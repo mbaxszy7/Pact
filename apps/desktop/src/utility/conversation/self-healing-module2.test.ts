@@ -1084,28 +1084,6 @@ describe('Module 2: Auto context-carryover, returned-input decoupling, and local
     }
   })
 
-  it('Astra R2 A2-2: retired legacy unconfirmed rebuild never blocks explicit Lead Send while keeping unknown preserved', async () => {
-    const f = await createModule2Fixture('codex')
-    try {
-      const now = new Date().toISOString()
-      f.db.drizzle.run(
-        `INSERT INTO native_agent_contexts (session_id, role_id, agent_id, state, continuation_state, binding_generation, updated_at)
-         VALUES ('${f.sessionId}', 'legacy:claude', 'claude', 'active', 'recovery_required', 1, '${now}')`,
-      )
-      f.db.drizzle.run(
-        `INSERT INTO native_rebuild_operations (id, session_id, role_id, agent_id, old_generation, stage, native_work_state, abandon, created_at, updated_at)
-         VALUES ('${randomUUID()}', '${f.sessionId}', 'legacy:claude', 'claude', 1, 'unconfirmed', 'unknown', 0, '${now}', '${now}')`,
-      )
-      expect(f.repo.nativeRecoveryBlocksInput(f.sessionId, 'interactive_send')).toBe(false)
-      expect(f.repo.nativeRecoveryBlocksInput(f.sessionId, 'strict')).toBe(true)
-      const sent = await f.send('Explicit Lead Send succeeds despite legacy unconfirmed rebuild')
-      expect(sent.ok).toBe(true)
-      await f.waitIdle()
-    } finally {
-      await f.dispose()
-    }
-  })
-
   it('Astra R6-A2, R6-A3, R6-B1-3, R6-B2-3, R6-B2-4 & R6-B2-5: prioritizes live/anchor background within 8-item cap, keeps Codex archived separate from occupied, localizes unconfirmed delegation/workflow pauses, persists fanout cutoff across reopen, and drops session-wide delegation sweep', async () => {
     const f = await createModule2Fixture('codex')
     try {
@@ -1227,11 +1205,6 @@ describe('Module 2: Auto context-carryover, returned-input decoupling, and local
       expect(decodeDelegationResumeFailure('background_work_unconfirmed')).toEqual({
         code: 'background_work_unconfirmed',
       })
-      expect(
-        decodeDelegationResumeFailure(
-          'Background work could not be confirmed before resuming Lead.',
-        ),
-      ).toEqual({ code: 'background_work_unconfirmed' })
       expect(
         classifyCollaborationNotice(
           'Background work could not be confirmed before continuing this workflow. Resume when ready.',

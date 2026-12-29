@@ -65,9 +65,7 @@ export class TrackedTerminalMirror {
       projectTerminals.map((terminal) =>
         setVisibility({
           terminalId: terminal.id,
-          visible: false,
           rendererRetained: false,
-          backpressurePaused: false,
         }).catch(() => undefined),
       ),
     )

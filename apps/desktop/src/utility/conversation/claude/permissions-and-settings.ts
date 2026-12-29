@@ -1188,8 +1188,8 @@ export async function* promptMessages(
     const content = await claudePromptContent(
       input.promptEnvelope,
       signal,
-      sourceReader ? (target) => sourceReader.navigation(target, 'legacy') : undefined,
-      cutoffSourceNavigator(sourceReader, 'legacy'),
+      sourceReader ? (target) => sourceReader.navigation(target, 'explicitGrant') : undefined,
+      cutoffSourceNavigator(sourceReader, 'explicitGrant'),
       { omitCompactRoster },
     )
     const message: SDKUserMessage = {

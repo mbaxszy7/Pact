@@ -74,7 +74,8 @@ function persistentBucketKey(item: {
   roleId?: string | undefined
   agentId: RuntimeAgentId
 }): string {
-  return item.roleId ?? `legacy:${item.agentId}`
+  if (!item.roleId) throw new Error('Persistent Session state requires a role identity.')
+  return item.roleId
 }
 
 function isWriteCapableRun(run: SessionIssueRun): boolean {
@@ -275,11 +276,7 @@ export function projectSessionIssues(
       cursor?.agentId ??
       operations.find((entry) => persistentBucketKey(entry) === key)?.agentId
     if (!agentId) continue
-    const roleId =
-      context?.roleId ??
-      latest?.roleId ??
-      cursor?.roleId ??
-      (key.startsWith('legacy:') ? undefined : key)
+    const roleId = key
     buckets.push({
       key,
       roleId,

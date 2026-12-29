@@ -44,10 +44,10 @@ import {
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
 import { hydrateLinkedTargetStates } from './conversation-repository/cross-session-inbox-queries.js'
+import { streamRange, hasMessageChunks } from './conversation-repository/stream-chunks.js'
 import { RunOperationConflictError } from './conversation-repository/types.js'
 import { historyAllowed, liveProjects, liveRootSessions } from './live-predicates.js'
 import {
-  agentEventJournal,
   agentRuns,
   collaborationTasks,
   conversationBodyInputs,
@@ -341,7 +341,21 @@ function readLatestPlanExcerpt(
   return planExcerpt
 }
 
+const excerptColumns = {
+  content: sql<string>`substr(${conversationMessages.content},1,${SESSION_CONTROL_READ_MAX_BYTES})`,
+  fullLength: sql<number>`coalesce(nullif(content_chars,0),length(content))`,
+  hasChunks: hasMessageChunks,
+}
+const emptyStream = sql`${conversationMessages.state}='streaming' AND NOT ${hasMessageChunks} AND trim(${conversationMessages.content})=''`
+
+function excerpt(database: PactDrizzleDatabase, row: RawVisibleSessionMessageRow) {
+  return row.hasChunks
+    ? streamRange(database, 'message', row.id, row.content, 0, SESSION_CONTROL_READ_MAX_BYTES).text
+    : row.content
+}
+
 interface RawVisibleSessionMessageRow {
+  readonly hasChunks: number
   readonly id: string
   readonly sequence: number
   readonly role: 'user' | 'assistant' | 'system'
@@ -355,6 +369,7 @@ interface RawVisibleSessionMessageRow {
 }
 
 function collectBudgetedSessionMessages<TEntry extends ReadSessionMessageExcerpt>(
+  database: PactDrizzleDatabase,
   newestSlice: readonly RawVisibleSessionMessageRow[],
   baseEnvelopeBytes: number,
   initialTruncated: boolean,
@@ -380,12 +395,13 @@ function collectBudgetedSessionMessages<TEntry extends ReadSessionMessageExcerpt
     }
 
     // Reserve conservative JSON escaping headroom for message content.
-    const preClipped = row.fullLength > row.content.length
+    const content = excerpt(database, row)
+    const preClipped = row.fullLength > content.length
     const rawBudget = Math.max(16, remainingBytes - shellOverhead)
     const visible =
       row.role === 'assistant'
-        ? projectAssistantDisplayText(row.content, { phase: 'preview' })
-        : row.content
+        ? projectAssistantDisplayText(content, { phase: 'preview' })
+        : content
     let contentSlice = truncateUtf8Safely(visible, rawBudget)
     let entry = buildEntry(
       row,
@@ -497,8 +513,7 @@ export function querySessionControlRead(
       roleSlug: conversationMessages.roleSlug,
       roleDisplayName: conversationMessages.roleDisplayName,
       state: conversationMessages.state,
-      content: sql<string>`substr(${conversationMessages.content}, 1, ${SESSION_CONTROL_READ_MAX_BYTES})`,
-      fullLength: sql<number>`length(${conversationMessages.content})`,
+      ...excerptColumns,
       createdAt: conversationMessages.createdAt,
     })
     .from(conversationMessages)
@@ -541,6 +556,7 @@ export function querySessionControlRead(
   )
 
   const collected = collectBudgetedSessionMessages<ReadSessionMessageExcerpt>(
+    database,
     rawMessages.slice(0, limit),
     baseEnvelopeBytes,
     rawMessages.length > limit || Boolean(latestPlan?.truncated),
@@ -622,10 +638,7 @@ export function queryParentSessionIncrementalRead(
     eq(conversationMessages.isVisible, true),
     historyAllowed(),
   )
-  const nonEmptyVisibleFilter = and(
-    visibleFilter,
-    sql`NOT (${conversationMessages.state} = 'streaming' AND trim(${conversationMessages.content}) = '')`,
-  )
+  const nonEmptyVisibleFilter = and(visibleFilter, sql`NOT (${emptyStream})`)
   const latestRow = database
     .select({ latest: sql<number>`coalesce(max(${conversationMessages.sequence}), -1)` })
     .from(conversationMessages)
@@ -692,8 +705,7 @@ export function queryParentSessionIncrementalRead(
       roleSlug: conversationMessages.roleSlug,
       roleDisplayName: conversationMessages.roleDisplayName,
       state: conversationMessages.state,
-      content: sql<string>`substr(${conversationMessages.content}, 1, ${SESSION_CONTROL_READ_MAX_BYTES})`,
-      fullLength: sql<number>`length(${conversationMessages.content})`,
+      ...excerptColumns,
       createdAt: conversationMessages.createdAt,
       isUnsettled: sql<number>`CASE
         WHEN ${conversationMessages.state} = 'streaming' THEN 1
@@ -713,7 +725,7 @@ export function queryParentSessionIncrementalRead(
         ELSE 0
       END`,
       isEmptyStreaming: sql<number>`CASE
-        WHEN ${conversationMessages.state} = 'streaming' AND trim(${conversationMessages.content}) = '' THEN 1
+        WHEN ${emptyStream} THEN 1
         ELSE 0
       END`,
     })
@@ -789,12 +801,13 @@ export function queryParentSessionIncrementalRead(
       truncated = true
       break
     }
-    const preClipped = row.fullLength > row.content.length
+    const content = excerpt(database, row)
+    const preClipped = row.fullLength > content.length
     const rawBudget = Math.max(16, remainingBytes - shellOverhead)
     const visible =
       row.role === 'assistant'
-        ? projectAssistantDisplayText(row.content, { phase: 'preview' })
-        : row.content
+        ? projectAssistantDisplayText(content, { phase: 'preview' })
+        : content
     let contentSlice = truncateUtf8Safely(visible, rawBudget)
     // Defer a second+ message intact to the next page when it would only be clipped due to
     // remaining page budget rather than exceeding a single-page excerpt cap.
@@ -1283,35 +1296,6 @@ function queryRunTriggerOriginCrossSessions(
     )
     .all()
     .flatMap((row) => (row.originCrossSessionJson ? [row.originCrossSessionJson] : []))
-}
-
-/** Continuations sharing a user message inherit its trusted admission receipt. */
-export function readRunRemoteRestricted(database: PactDrizzleDatabase, runId: string): boolean {
-  const row = database
-    .select({
-      restricted: sql<number>`json_extract(${agentEventJournal.payload}, '$.remoteRestricted')`,
-    })
-    .from(agentRuns)
-    .innerJoin(
-      conversationMessages,
-      and(
-        eq(conversationMessages.id, agentRuns.userMessageId),
-        eq(conversationMessages.sessionId, agentRuns.sessionId),
-      ),
-    )
-    .innerJoin(
-      agentEventJournal,
-      and(
-        eq(agentEventJournal.runId, conversationMessages.runId),
-        eq(agentEventJournal.eventType, 'user.message'),
-        eq(agentEventJournal.sessionId, agentRuns.sessionId),
-      ),
-    )
-    .where(eq(agentRuns.id, runId))
-    .limit(1)
-    .get()
-  // Missing origin evidence must not grant access to host-global skills.
-  return !row || row.restricted === 1
 }
 
 export function readRunTriggerOriginHopDepth(

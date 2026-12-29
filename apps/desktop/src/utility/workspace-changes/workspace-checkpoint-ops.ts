@@ -1,5 +1,6 @@
 import { statSync } from 'node:fs'
 import { realpath } from 'node:fs/promises'
+import { dirname } from 'node:path'
 
 import type {
   PersistedWorkspaceFileChange,
@@ -37,7 +38,8 @@ import {
   type SnapshotMetadata,
   type VerifiedGitRoot,
 } from './git-checkpoint-store'
-import { WorkspaceChangeError } from './workspace-restore-engine'
+import { isPathInsideRoot } from './workspace-git'
+import { WorkspaceChangeError, validateSafeRelativePath } from './workspace-restore-engine'
 
 const MAX_ORPHAN_REFS_PER_PRUNE = 16
 
@@ -510,6 +512,29 @@ export function assertRootIdentityMatches(
   }
 }
 
+/**
+ * Collects registered Project directories (and their ancestors up to `scopeRoot`) strictly inside
+ * `scopeRoot` so parent-Project Undo/Restore never removes a child Project's physical anchor dir.
+ */
+export function collectProtectedChildProjectDirs(
+  projects: readonly { directoryPath: string }[],
+  scopeRoot: string,
+): ReadonlySet<string> {
+  const protectedDirs = new Set<string>()
+  for (const project of projects) {
+    const candidate = project.directoryPath
+    if (candidate === scopeRoot || !isPathInsideRoot(candidate, scopeRoot)) continue
+    let current = candidate
+    while (current !== scopeRoot && isPathInsideRoot(current, scopeRoot)) {
+      protectedDirs.add(current)
+      const parent = dirname(current)
+      if (parent === current) break
+      current = parent
+    }
+  }
+  return protectedDirs
+}
+
 export function assertUndoEligible(record: {
   state: WorkspaceChangeSet['state']
   undoUnavailableReason: string | null
@@ -526,6 +551,42 @@ export function assertUndoEligible(record: {
   if (record.undoUnavailableReason !== null) {
     throw new WorkspaceChangeError('CONFLICT', record.undoUnavailableReason)
   }
+}
+
+export function selectUndoTargets(
+  allFiles: readonly PersistedWorkspaceFileChange[],
+  targetPath: string | undefined,
+  remoteRepoPrefix: string | undefined,
+): PersistedWorkspaceFileChange[] {
+  let targets: PersistedWorkspaceFileChange[]
+  if (targetPath !== undefined) {
+    const safePath = validateSafeRelativePath(targetPath)
+    const match = allFiles.find((file) => !file.hidden && file.path === safePath)
+    if (!match)
+      throw new WorkspaceChangeError(
+        'VALIDATION',
+        'The requested file does not belong to this round.',
+      )
+    if (match.undone)
+      throw new WorkspaceChangeError(
+        'WORKSPACE_UNDO_UNAVAILABLE',
+        'This file has already been undone.',
+      )
+    targets = [match]
+  } else {
+    targets = allFiles.filter((file) => !file.hidden && !file.undone)
+  }
+  if (remoteRepoPrefix !== undefined) {
+    for (const target of targets) {
+      const checkedPath = validateRemoteScopedRelativePath(target.path, remoteRepoPrefix)
+      if (!checkedPath.ok) throw new WorkspaceChangeError('PERMISSION_DENIED', checkedPath.reason)
+      if (target.previousPath) {
+        const checkedPrev = validateRemoteScopedRelativePath(target.previousPath, remoteRepoPrefix)
+        if (!checkedPrev.ok) throw new WorkspaceChangeError('PERMISSION_DENIED', checkedPrev.reason)
+      }
+    }
+  }
+  return targets
 }
 
 export async function readDiffEntryPreview(input: {

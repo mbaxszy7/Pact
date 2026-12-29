@@ -92,7 +92,6 @@ export class WorkspaceWriteLeaseCoordinator {
     this.store?.recover(
       workspaceIdentity,
       this.core.workspaceChanges?.recordingOwners?.(),
-      (root) => gitCheckout(root)?.root,
       overlaps,
     )
   }
@@ -308,11 +307,7 @@ export class WorkspaceWriteLeaseCoordinator {
     const rows = this.store.retireRecoveredForSession(sessionId, this.live)
     if (rows.length > 1) return wait
     const lease = rows[0]
-    if (
-      lease &&
-      (lease.priorRunId || lease.token.startsWith('legacy:') || lease.effectRunId === 'unconfirmed')
-    )
-      return wait
+    if (lease && (lease.priorRunId || lease.effectRunId === 'unconfirmed')) return wait
     if (!writable) return { kind: 'coordinate_read_only' }
     if (!lease) {
       if (this.store.owner(target.runId) || this.store.effectOwner(target.runId)) return wait
@@ -650,9 +645,7 @@ export function preStartIsReadOnly(
   run: AgentRun,
   settings: SessionSettings,
 ) {
-  const role = resolveSessionRoleConfig(settings, run.agentId, run.roleId, {
-    allowLegacyFallback: true,
-  })
+  const role = resolveSessionRoleConfig(settings, run.agentId, run.roleId)
   return (
     run.turnWriteAccess === 'read_only' ||
     (run.roleCapability ?? role.roleCapability) === 'read_only' ||

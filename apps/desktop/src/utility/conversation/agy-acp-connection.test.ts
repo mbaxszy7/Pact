@@ -560,7 +560,7 @@ describe('AgyAcpConnectionPool lifecycle, CWD canonicalization, and Full access 
 
     // Deliver late RPC reply -> physical request completes -> retired Full connection closes immediately!
     fullFake.send({ jsonrpc: '2.0', id: op.requestId, result: { stopReason: 'cancelled' } })
-    await op.physicalCompletion
+    await op.physicalOutcome
     await vi.waitFor(() => {
       expect(fullLease.connection.isOpen).toBe(false)
     })
@@ -587,7 +587,7 @@ describe('AgyAcpConnectionPool lifecycle, CWD canonicalization, and Full access 
     expect(stdLease.connection.hasPendingPhysicalWork()).toBe(true)
 
     standardFake.send({ jsonrpc: '2.0', id: stdOp.requestId, result: { stopReason: 'cancelled' } })
-    await stdOp.physicalCompletion
+    await stdOp.physicalOutcome
     expect(stdLease.connection.hasPendingPhysicalWork()).toBe(false)
     expect(stdLease.connection.isOpen).toBe(true)
 
@@ -629,10 +629,16 @@ describe('AgyAcpConnection multiplexing, backpressure, bounds, and unsent proof'
       },
     })
 
-    const mainMsg = await mainStream.next(1_000)
-    const sideMsg = await sideStream.next(1_000)
-    expect(Reflect.get(Reflect.get(mainMsg, 'params') as object, 'sessionId')).toBe('sid-main')
-    expect(Reflect.get(Reflect.get(sideMsg, 'params') as object, 'sessionId')).toBe('sid-side')
+    const mainMsg = await mainStream.nextIngress(1_000)
+    const sideMsg = await sideStream.nextIngress(1_000)
+    expect(mainMsg).toMatchObject({
+      kind: 'notification',
+      message: { params: { sessionId: 'sid-main' } },
+    })
+    expect(sideMsg).toMatchObject({
+      kind: 'notification',
+      message: { params: { sessionId: 'sid-side' } },
+    })
 
     mainStream.close()
     sideStream.close()
@@ -687,7 +693,7 @@ describe('AgyAcpConnection multiplexing, backpressure, bounds, and unsent proof'
     )
     const overflow = connection.requestOwned('ping', { overflow: true }, { timeoutMs: undefined })
     await expect(overflow.result).rejects.toThrow(/pending request budget/u)
-    await expect(overflow.physicalCompletion).resolves.toBe('not_sent')
+    await expect(overflow.physicalOutcome).resolves.toBe('not_sent')
 
     for (let id = 0; id < ops.length; id += 1) {
       fake.send({ jsonrpc: '2.0', id, result: {} })
@@ -729,7 +735,7 @@ describe('AgyAcpConnection multiplexing, backpressure, bounds, and unsent proof'
     await blocker.result
 
     await expect(queuedPrompt.result).rejects.toThrow(/interrupted/u)
-    const notSentPhysical = await queuedPrompt.physicalCompletion
+    const notSentPhysical = await queuedPrompt.physicalOutcome
     expect(notSentPhysical).toBe('not_sent')
     expect(fake.receivedFrames.some((f) => f.method === 'session/prompt')).toBe(false)
 
@@ -762,7 +768,7 @@ describe('AgyAcpConnection multiplexing, backpressure, bounds, and unsent proof'
     fake.child.kill('SIGKILL')
 
     await expect(dispatchedPrompt.result).rejects.toThrow(/exited|closed/u)
-    const closedPhysical = await dispatchedPrompt.physicalCompletion
+    const closedPhysical = await dispatchedPrompt.physicalOutcome
     expect(closedPhysical).toBe('connection_closed')
     expect(
       createAgyRootFrameNotWrittenProof({
@@ -1243,7 +1249,7 @@ describe('session/close positive confirmation and retiring connection state mach
 
     // Deliver physical reply for second request while `session/close` STILL NEVER replies -> immediate bounded shutdown!
     fake1.send({ jsonrpc: '2.0', id: siblingBgOp.requestId, result: { stopReason: 'cancelled' } })
-    await siblingBgOp.physicalCompletion
+    await siblingBgOp.physicalOutcome
     await vi.waitFor(() => {
       expect(conn1.isOpen).toBe(false)
       expect(pool.retiringCount).toBe(0)
@@ -1481,7 +1487,7 @@ describe('session/close positive confirmation and retiring connection state mach
       expect(gen0Fake.receivedFrames).toHaveLength(1)
     })
     let physicalResult: string | undefined
-    void dispatchedOp.physicalCompletion.then((res) => {
+    void dispatchedOp.physicalOutcome.then((res) => {
       physicalResult = res
       return undefined
     })
@@ -1535,7 +1541,7 @@ describe('session/close positive confirmation and retiring connection state mach
     gen0GroupReleased = true
     gen0GroupReleaseGate.resolve()
 
-    await expect(dispatchedOp.physicalCompletion).resolves.toBe('connection_closed')
+    await expect(dispatchedOp.physicalOutcome).resolves.toBe('connection_closed')
     expect(physicalResult).toBe('connection_closed')
     const replacementLease = await reacquirePromise
     expect(reacquired).toBe(true)
@@ -1937,7 +1943,7 @@ describe('session/close positive confirmation and retiring connection state mach
 
     failingGroupReleased = true
     failingGroupGate.resolve()
-    await expect(failingOp.physicalCompletion).resolves.toBe('connection_closed')
+    await expect(failingOp.physicalOutcome).resolves.toBe('connection_closed')
     await vi.waitFor(() => {
       expect(pool.unconfirmedClosingCount).toBe(0)
       expect(pool.occupiedProcessSlotCount).toBe(0)
@@ -2140,7 +2146,7 @@ describe('session/close positive confirmation and retiring connection state mach
     const pipeResult = pipeOp.result.catch((err: unknown) => err)
     await pipeDispatched.promise
     let pipePhysical: string | undefined
-    void pipeOp.physicalCompletion.then((res) => {
+    void pipeOp.physicalOutcome.then((res) => {
       pipePhysical = res
       return undefined
     })
@@ -2159,7 +2165,7 @@ describe('session/close positive confirmation and retiring connection state mach
 
     // Once the inherited pipe closes late, physicalCompletion settles cleanly.
     pipeFake.emitCloseOnly(0, 'SIGTERM')
-    await expect(pipeOp.physicalCompletion).resolves.toBe('connection_closed')
+    await expect(pipeOp.physicalOutcome).resolves.toBe('connection_closed')
     await expect(pipeConn.whenPhysicallyReleased()).resolves.toBeUndefined()
     expect(pipeConn.isPhysicallyReleased).toBe(true)
 
@@ -2316,7 +2322,7 @@ describe('session/close positive confirmation and retiring connection state mach
     const successOpResult = successOp.result.catch((err: unknown) => err)
     await successDispatched.promise
     let successPhysicalCount = 0
-    void successOp.physicalCompletion.then(() => {
+    void successOp.physicalOutcome.then(() => {
       successPhysicalCount += 1
       return undefined
     })
@@ -2332,7 +2338,7 @@ describe('session/close positive confirmation and retiring connection state mach
     })
 
     successGate.resolve()
-    await expect(successOp.physicalCompletion).resolves.toBe('connection_closed')
+    await expect(successOp.physicalOutcome).resolves.toBe('connection_closed')
     expect(successPhysicalCount).toBe(1)
     await vi.waitFor(() => {
       expect(pool.unconfirmedClosingCount).toBe(0)
@@ -2355,7 +2361,7 @@ describe('session/close positive confirmation and retiring connection state mach
     const failureOpResult = failureOp.result.catch((err: unknown) => err)
     await failureDispatched.promise
     let failurePhysicalCount = 0
-    void failureOp.physicalCompletion.then(() => {
+    void failureOp.physicalOutcome.then(() => {
       failurePhysicalCount += 1
       return undefined
     })
@@ -2375,7 +2381,7 @@ describe('session/close positive confirmation and retiring connection state mach
     failureGate.resolve()
     await pendingRelease
     expect(pool.whenPhysicallyReleased()).toBeUndefined()
-    await expect(failureOp.physicalCompletion).resolves.toBe('connection_closed')
+    await expect(failureOp.physicalOutcome).resolves.toBe('connection_closed')
     expect(failurePhysicalCount).toBe(1)
     await vi.waitFor(() => {
       expect(pool.unconfirmedClosingCount).toBe(0)
@@ -2455,7 +2461,7 @@ describe('session/close positive confirmation and retiring connection state mach
       const opResult = op.result.catch((err: unknown) => err)
       await realDispatched.promise
       let physicalSettled = 0
-      void op.physicalCompletion.then(() => {
+      void op.physicalOutcome.then(() => {
         physicalSettled += 1
         return undefined
       })
@@ -2492,7 +2498,7 @@ describe('session/close positive confirmation and retiring connection state mach
         },
         { interval: 25, timeout: 5_000 },
       )
-      await expect(op.physicalCompletion).resolves.toBe('connection_closed')
+      await expect(op.physicalOutcome).resolves.toBe('connection_closed')
       expect(physicalSettled).toBe(1)
       await pool.dispose()
     },
@@ -2722,7 +2728,7 @@ describe('session/close positive confirmation and retiring connection state mach
     const reply = (await op.result) as { result?: { stopReason?: string; payload?: string } }
     expect(reply.result?.stopReason).toBe('end_turn')
     expect(reply.result?.payload).toBe(largeText)
-    await expect(op.physicalCompletion).resolves.toBe('reply')
+    await expect(op.physicalOutcome).resolves.toBe('reply')
 
     // Physical slot for conn1 MUST remain held until owned group release + close complete.
     expect(pool.occupiedProcessSlotCount).toBe(2)
@@ -2785,7 +2791,7 @@ describe('session/close positive confirmation and retiring connection state mach
     )
     await dispatched.promise
     const promptErrorPromise = promptOp.result.catch((err: unknown) => err)
-    const notifErrorPromise = stream.next(undefined).catch((err: unknown) => err)
+    const notifEndPromise = stream.nextIngress(undefined)
 
     // Only root exits; inherited descendant holds stdout/stderr pipes open (no 'end' or 'close').
     fake.emitExitOnly(1, null)
@@ -2794,9 +2800,9 @@ describe('session/close positive confirmation and retiring connection state mach
 
     // Bounded exit-drain timer fires and ends both accepted-Turn logical waits without hanging forever.
     await vi.advanceTimersByTimeAsync(AGY_EXIT_INBOUND_DRAIN_TIMEOUT_MS + 10)
-    const [promptErr, notifErr] = await Promise.all([promptErrorPromise, notifErrorPromise])
+    const [promptErr, notifEnd] = await Promise.all([promptErrorPromise, notifEndPromise])
     expect(promptErr).toBeInstanceOf(Error)
-    expect(notifErr).toBeInstanceOf(Error)
+    expect(notifEnd).toMatchObject({ kind: 'end', cause: 'deadline' })
     expect(closeCalls).toBe(1)
     expect(conn.isPhysicallyReleased).toBe(false)
     expect(pool.occupiedProcessSlotCount).toBe(1)
@@ -2811,7 +2817,7 @@ describe('session/close positive confirmation and retiring connection state mach
       expect(conn.isPhysicallyReleased).toBe(true)
       expect(pool.occupiedProcessSlotCount).toBe(0)
     })
-    await expect(promptOp.physicalCompletion).resolves.toBe('connection_closed')
+    await expect(promptOp.physicalOutcome).resolves.toBe('connection_closed')
     await pool.dispose()
   })
 
@@ -2832,7 +2838,7 @@ describe('session/close positive confirmation and retiring connection state mach
     )
     blockedFake.send({ jsonrpc: '2.0', id: queuedCloseOp.requestId, result: {} })
     await expect(queuedCloseOp.result).rejects.toThrow(/undispatched/iu)
-    await expect(queuedCloseOp.physicalCompletion).resolves.toBe('not_sent')
+    await expect(queuedCloseOp.physicalOutcome).resolves.toBe('not_sent')
     blockedFake.unblockWrite()
     await new Promise((resolve) => setTimeout(resolve, 20))
     expect(blockedFake.receivedFrames.some((f) => f.method === 'session/close')).toBe(false)
@@ -3201,7 +3207,7 @@ describe('AgyIngress ordered stream, exit-drain separation, invalid_reply tainti
   it('orders server_request and session/update strictly by monotonic seq in the same stdout chunk and auto-cancels unconsumed server_requests on abandon/close', async () => {
     const fake = fakeAcpChild()
     const conn = new AgyAcpConnection(fake.child, '/tmp/proj-ordered', 'standard')
-    const stream = conn.openSessionStream('sid-order', { ordered: true })
+    const stream = conn.openSessionStream('sid-order')
 
     // Deliver notification + permission request + notification + elicitation in ONE single stdout chunk while consumer is paused.
     const chunk =
@@ -3287,7 +3293,7 @@ describe('AgyIngress ordered stream, exit-drain separation, invalid_reply tainti
   it('injects requestOwned({ replyTo }) reply frame strictly before subsequent chunks in the same stdout write even when paused', async () => {
     const fake = fakeAcpChild()
     const conn = new AgyAcpConnection(fake.child, '/tmp/proj-replyto', 'standard')
-    const stream = conn.openSessionStream('sid-reply', { ordered: true })
+    const stream = conn.openSessionStream('sid-reply')
 
     const dispatched = Promise.withResolvers<void>()
     const promptOp = conn.requestOwned(
@@ -3365,8 +3371,8 @@ describe('AgyIngress ordered stream, exit-drain separation, invalid_reply tainti
     //    + Frame 3 (terminal reply) are written, output.end() is called, and facade 'close' fires immediately!
     const fake1 = fakeAcpChild()
     const conn1 = new AgyAcpConnection(fake1.child, '/tmp/proj-win32-drain', 'standard')
-    const stream1 = conn1.openSessionStream('sid-win32', { ordered: true })
-    const legacyStream1 = conn1.openSessionStream('sid-legacy')
+    const stream1 = conn1.openSessionStream('sid-win32')
+    const secondStream1 = conn1.openSessionStream('sid-legacy')
 
     const dispatched = Promise.withResolvers<void>()
     const promptOp = conn1.requestOwned(
@@ -3433,11 +3439,15 @@ describe('AgyIngress ordered stream, exit-drain separation, invalid_reply tainti
     })
     expect(conn1.workingMemoryBytes).toBeGreaterThan(0)
 
-    // Legacy stream STILL shifts its queued trailing item after EOF!
-    const legacyTail = legacyStream1.shift()
-    expect(legacyTail).toMatchObject({ params: { update: { text: 'legacy-trailing' } } })
-    expect(legacyStream1.shift()).toBeUndefined()
-    legacyStream1.close()
+    // Second session stream STILL shifts its queued trailing item and EOF end cleanly!
+    const secondTail = secondStream1.shift()
+    expect(secondTail).toMatchObject({
+      kind: 'notification',
+      message: { params: { update: { text: 'legacy-trailing' } } },
+    })
+    expect(secondStream1.shift()).toMatchObject({ kind: 'end', cause: 'eof', incomplete: false })
+    expect(secondStream1.shift()).toBeUndefined()
+    secondStream1.close()
 
     // Ordered stream drains all 3 frames in strict seq order and THEN delivers { kind: 'end', cause: 'eof', incomplete: false }.
     const drained: AgyIngress[] = []
@@ -3455,7 +3465,7 @@ describe('AgyIngress ordered stream, exit-drain separation, invalid_reply tainti
     // 2. Half-frame at EOF reports incomplete: true AND unconsumed reservations release ONLY on explicit abandon().
     const fake2 = fakeAcpChild()
     const conn2 = new AgyAcpConnection(fake2.child, '/tmp/proj-half-frame', 'standard')
-    const stream2 = conn2.openSessionStream('sid-half', { ordered: true })
+    const stream2 = conn2.openSessionStream('sid-half')
     fake2.sendRaw(
       JSON.stringify({
         jsonrpc: '2.0',
@@ -3492,7 +3502,7 @@ describe('AgyIngress ordered stream, exit-drain separation, invalid_reply tainti
     // Verify full drain after half-frame EOF delivers end { cause: 'eof', incomplete: true }.
     const fake3 = fakeAcpChild()
     const conn3 = new AgyAcpConnection(fake3.child, '/tmp/proj-half-drain', 'standard')
-    const stream3 = conn3.openSessionStream('sid-half-drain', { ordered: true })
+    const stream3 = conn3.openSessionStream('sid-half-drain')
     fake3.sendRaw(
       JSON.stringify({
         jsonrpc: '2.0',
@@ -3517,7 +3527,7 @@ describe('AgyIngress ordered stream, exit-drain separation, invalid_reply tainti
     vi.useFakeTimers()
     const fake4 = fakeAcpChild()
     const conn4 = new AgyAcpConnection(fake4.child, '/tmp/proj-deadline-half', 'standard')
-    const stream4 = conn4.openSessionStream('sid-deadline', { ordered: true })
+    const stream4 = conn4.openSessionStream('sid-deadline')
     fake4.sendRaw(
       JSON.stringify({
         jsonrpc: '2.0',
@@ -3590,7 +3600,6 @@ describe('AgyIngress ordered stream, exit-drain separation, invalid_reply tainti
     await expect(op1.result).rejects.toThrow(/jsonrpc/iu)
     const outcome1: AgyRequestPhysicalCompletion = await op1.physicalOutcome
     expect(outcome1).toBe('invalid_reply')
-    await expect(op1.physicalCompletion).resolves.toBe('connection_closed')
     expect(conn1.isTainted).toBe(true)
     expect(conn1.isOpen).toBe(false)
     expect(pool.retiringCount).toBe(1)
@@ -3988,7 +3997,7 @@ describe('AgyIngress ordered stream, exit-drain separation, invalid_reply tainti
     // 2. Once sole owner binds knownSessionId and opens ordered stream, unscoped elicitation arriving
     //    after prompt reply enters the ordered stream with real seq > reply.seq (never bypassing stream!).
     owner1.updateSessionId('sid-sole')
-    const stream1 = conn1.openSessionStream('sid-sole', { ordered: true })
+    const stream1 = conn1.openSessionStream('sid-sole')
     const dispatched = Promise.withResolvers<void>()
     const promptOp = conn1.requestOwned(
       'session/prompt',
@@ -4080,7 +4089,7 @@ describe('AgyIngress ordered stream, exit-drain separation, invalid_reply tainti
       permissionMode: 'ask',
       sessionId: 'sess-tail-1',
     })
-    const stream1 = lease1.connection.openSessionStream('sid-tail', { ordered: true })
+    const stream1 = lease1.connection.openSessionStream('sid-tail')
     const frame1 = JSON.stringify({
       jsonrpc: '2.0',
       method: 'session/update',
@@ -4133,7 +4142,7 @@ describe('AgyIngress ordered stream, exit-drain separation, invalid_reply tainti
     // 2. Exit drain chunk with an unowned server request BEFORE a valid terminal RPC reply MUST deliver the reply.
     const fake2 = fakeAcpChild()
     const conn2 = new AgyAcpConnection(fake2.child, '/tmp/proj-exit-unowned', 'standard')
-    const stream2 = conn2.openSessionStream('sid-unowned', { ordered: true })
+    const stream2 = conn2.openSessionStream('sid-unowned')
     const dispatched = Promise.withResolvers<void>()
     const op = conn2.requestOwned(
       'session/prompt',
@@ -4176,7 +4185,7 @@ describe('AgyIngress ordered stream, exit-drain separation, invalid_reply tainti
     // 1. Order A (malformed first, valid second while writer drain pending) & Order B (valid first, malformed second).
     const fakeA = fakeAcpChild()
     const connA = new AgyAcpConnection(fakeA.child, '/tmp/proj-freeze-a', 'standard')
-    const streamA = connA.openSessionStream('sid-freeze-a', { ordered: true })
+    const streamA = connA.openSessionStream('sid-freeze-a')
     fakeA.blockWrite()
     const dispatchedA = Promise.withResolvers<void>()
     const opA = connA.requestOwned(
@@ -4203,7 +4212,7 @@ describe('AgyIngress ordered stream, exit-drain separation, invalid_reply tainti
 
     const fakeB = fakeAcpChild()
     const connB = new AgyAcpConnection(fakeB.child, '/tmp/proj-freeze-b', 'standard')
-    const streamB = connB.openSessionStream('sid-freeze-b', { ordered: true })
+    const streamB = connB.openSessionStream('sid-freeze-b')
     fakeB.blockWrite()
     const dispatchedB = Promise.withResolvers<void>()
     const opB = connB.requestOwned(
@@ -4264,7 +4273,7 @@ describe('AgyIngress ordered stream, exit-drain separation, invalid_reply tainti
     })
     expect(leaseA.connection).toBe(leaseB.connection)
 
-    const streamRunB = leaseB.connection.openSessionStream('sid-run-b', { ordered: true })
+    const streamRunB = leaseB.connection.openSessionStream('sid-run-b')
     const dispA = Promise.withResolvers<void>()
     const dispB = Promise.withResolvers<void>()
     const opRunA = leaseA.connection.requestOwned(
@@ -4580,7 +4589,7 @@ describe('AgyIngress ordered stream, exit-drain separation, invalid_reply tainti
     //    even though simultaneous enqueueing of 6 cancels (~1.5 MiB) would exceed the 128 MiB cap.
     const fake1 = fakeAcpChild()
     const conn1 = new AgyAcpConnection(fake1.child, '/tmp/proj-abandon-bp', 'standard')
-    const stream1 = conn1.openSessionStream('sid-bp', { ordered: true })
+    const stream1 = conn1.openSessionStream('sid-bp')
     const batchChunk =
       Array.from({ length: 6 }, (_, idx) =>
         JSON.stringify({
@@ -4630,7 +4639,7 @@ describe('AgyIngress ordered stream, exit-drain separation, invalid_reply tainti
       sessionId: 'sess-abandon-oom',
     })
     const conn2 = lease.connection
-    const stream2 = conn2.openSessionStream('sid-oom', { ordered: true })
+    const stream2 = conn2.openSessionStream('sid-oom')
     // Queue 2 unconsumed server requests via the child's stdout.
     const child2 = Reflect.get(conn2, 'child') as ChildProcessWithoutNullStreams
     child2.stdout.emit(
@@ -4675,7 +4684,7 @@ describe('AgyIngress ordered stream, exit-drain separation, invalid_reply tainti
   it('activates stdout backpressure hysteresis when a serverRequestOwner is backed by an active ordered sessionStream, while keeping unstreamed owners unpaused', async () => {
     const fake = fakeAcpChild()
     const connection = new AgyAcpConnection(fake.child, '/tmp/proj-owner-bp', 'standard')
-    const stream = connection.openSessionStream('sid-streamed', { ordered: true })
+    const stream = connection.openSessionStream('sid-streamed')
 
     // Initially registered with an unstreamed knownSessionId (direct owner) -> stdout stays unpaused even past high-water!
     const owner = connection.registerServerRequestOwner({
@@ -4734,7 +4743,7 @@ describe('AgyIngress ordered stream, exit-drain separation, invalid_reply tainti
     })
     expect(connection.diagnostics().stdoutPaused).toBe(false)
 
-    const lateStream = connection.openSessionStream('sid-late-stream', { ordered: true })
+    const lateStream = connection.openSessionStream('sid-late-stream')
     expect(connection.diagnostics().stdoutPaused).toBe(true)
 
     while (connection.diagnostics().queuedInboundBytes > AGY_QUEUE_LOW_WATER_BYTES) {

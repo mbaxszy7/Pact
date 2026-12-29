@@ -1,6 +1,6 @@
 import type { SupportedUiLocale } from '@pact/contracts'
 
-import { createI18n } from '@pact/i18n'
+import { createI18n } from '@pact/i18n/renderer'
 
 const NOTIFICATIONS_PREF_KEY = 'pact-web:notifications-enabled'
 const SHARE_INTAKE_KEY = 'pact-web:pending-share'
@@ -73,8 +73,10 @@ export function readOpaqueHostFromUrl(): string | null {
 export function syncOpaqueHostInUrl(hostId: string | null): void {
   if (typeof window === 'undefined') return
   const params = new URLSearchParams(window.location.search)
-  if (hostId && /^[a-f0-9]{32}$/u.test(hostId)) {
-    params.set('host', hostId)
+  const validHostId = hostId && /^[a-f0-9]{32}$/u.test(hostId) ? hostId : null
+  if (params.get('host') === validHostId) return
+  if (validHostId) {
+    params.set('host', validHostId)
   } else {
     params.delete('host')
   }
@@ -107,9 +109,11 @@ export class PwaController {
   private active = false
   private lifecycleGen = 0
   private swRegistered = false
+  private lastBadgeCount: number | undefined
   private readonly reloadPage: () => void
   private readonly listeners = new Set<() => void>()
   private readonly cleanups: Array<() => void> = []
+  private readonly candidateCleanups = new Map<ServiceWorker, () => void>()
 
   constructor(options?: { readonly reloadPage?: () => void }) {
     this.reloadPage = options?.reloadPage ?? (() => window.location.reload())
@@ -225,6 +229,9 @@ export class PwaController {
     this.wakeLockGen += 1
     void this.releaseWakeLock()
     this.updateAttentionBadge(0)
+    this.lastBadgeCount = undefined
+    for (const cleanup of this.candidateCleanups.values()) cleanup()
+    this.candidateCleanups.clear()
     for (const cleanup of this.cleanups.splice(0)) cleanup()
   }
 
@@ -248,19 +255,26 @@ export class PwaController {
           return undefined
         }
         const trackCandidate = (worker: ServiceWorker) => {
+          if (this.candidateCleanups.has(worker)) return
           const onState = () => {
             if (!this.active || this.lifecycleGen !== myGen) return
             if (worker.state === 'installed' && navigator.serviceWorker.controller) {
               this.setWaitingWorker(registration.waiting ?? worker)
-            } else if (
-              worker.state === 'redundant' &&
-              (this.waitingWorker === worker || this.approvedWorker === worker)
-            ) {
-              this.setWaitingWorker(undefined)
+            } else if (worker.state === 'redundant') {
+              const cleanup = this.candidateCleanups.get(worker)
+              if (cleanup) {
+                this.candidateCleanups.delete(worker)
+                cleanup()
+              }
+              if (this.waitingWorker === worker || this.approvedWorker === worker) {
+                this.setWaitingWorker(undefined)
+              }
             }
           }
           worker.addEventListener('statechange', onState)
-          this.cleanups.push(() => worker.removeEventListener('statechange', onState))
+          this.candidateCleanups.set(worker, () =>
+            worker.removeEventListener('statechange', onState),
+          )
         }
         if (registration.waiting) {
           this.setWaitingWorker(registration.waiting)
@@ -359,13 +373,16 @@ export class PwaController {
 
   updateAttentionBadge(count: number): void {
     if (typeof navigator === 'undefined') return
+    const normalized = count > 0 ? Math.floor(count) : 0
+    if (this.lastBadgeCount === normalized) return
+    this.lastBadgeCount = normalized
     const nav = navigator as Navigator & {
       setAppBadge?: (count?: number) => Promise<void>
       clearAppBadge?: () => Promise<void>
     }
-    if (count > 0 && typeof nav.setAppBadge === 'function') {
-      void nav.setAppBadge(count).catch(() => undefined)
-    } else if (count <= 0 && typeof nav.clearAppBadge === 'function') {
+    if (normalized > 0 && typeof nav.setAppBadge === 'function') {
+      void nav.setAppBadge(normalized).catch(() => undefined)
+    } else if (normalized === 0 && typeof nav.clearAppBadge === 'function') {
       void nav.clearAppBadge().catch(() => undefined)
     }
   }

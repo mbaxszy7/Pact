@@ -2,18 +2,15 @@ import type { SupportedUiLocale } from '@pact/contracts'
 
 import type { LocaleCatalog } from './translator.js'
 
-import { enConversationCatalog } from './catalogs/en/conversation.js'
-import { enFoundationCatalog } from './catalogs/en/foundation.js'
-import { enNativeCatalog } from './catalogs/en/native.js'
-import { enSettingsShellCatalog } from './catalogs/en/settings-shell.js'
-import { enWorkspaceCatalog } from './catalogs/en/workspace.js'
-import { zhHansConversationCatalog } from './catalogs/zh-Hans/conversation.js'
-import { zhHansFoundationCatalog } from './catalogs/zh-Hans/foundation.js'
-import { zhHansNativeCatalog } from './catalogs/zh-Hans/native.js'
-import { zhHansSettingsShellCatalog } from './catalogs/zh-Hans/settings-shell.js'
-import { zhHansWorkspaceCatalog } from './catalogs/zh-Hans/workspace.js'
-import { createFormatters, type LocaleFormatters } from './formatters.js'
-import { createTranslator, type Translator } from './translator.js'
+import { createFormatters } from './formatters.js'
+import {
+  enRendererCatalog,
+  type PactRendererCatalog,
+  type PactRendererCatalogKey,
+  type RendererI18nRuntime,
+} from './renderer.js'
+import { createTranslator } from './translator.js'
+import { zhHansRendererCatalog } from './zh-hans-catalog.js'
 
 export {
   clearIntlFormatterCache,
@@ -54,24 +51,12 @@ export {
   type Translator,
 } from './translator.js'
 
-export const enCatalog = {
-  ...enFoundationCatalog,
-  ...enSettingsShellCatalog,
-  ...enWorkspaceCatalog,
-  ...enConversationCatalog,
-  ...enNativeCatalog,
-} as const
+export const enCatalog = enRendererCatalog
 
-export type PactCatalog = typeof enCatalog
-export type PactCatalogKey = keyof PactCatalog
+export type PactCatalog = PactRendererCatalog
+export type PactCatalogKey = PactRendererCatalogKey
 
-export const zhHansCatalog: LocaleCatalog<PactCatalog> = {
-  ...zhHansFoundationCatalog,
-  ...zhHansSettingsShellCatalog,
-  ...zhHansWorkspaceCatalog,
-  ...zhHansConversationCatalog,
-  ...zhHansNativeCatalog,
-}
+export const zhHansCatalog: LocaleCatalog<PactCatalog> = zhHansRendererCatalog
 
 export const BUNDLED_CATALOGS: Readonly<Record<SupportedUiLocale, LocaleCatalog<PactCatalog>>> = {
   en: enCatalog,
@@ -121,13 +106,7 @@ export async function loadLocaleCatalog(locale: string): Promise<LocaleCatalog<P
   return loaded
 }
 
-export interface I18nRuntime {
-  readonly locale: SupportedUiLocale
-  readonly t: Translator<LocaleCatalog<PactCatalog>>['t']
-  readonly tKey: Translator<LocaleCatalog<PactCatalog>>['tKey']
-  readonly has: Translator<LocaleCatalog<PactCatalog>>['has']
-  readonly formatters: LocaleFormatters
-}
+export type I18nRuntime = RendererI18nRuntime
 
 export function createI18n(locale: SupportedUiLocale): I18nRuntime {
   const translator = createTranslator(locale, BUNDLED_CATALOGS[locale], enCatalog)

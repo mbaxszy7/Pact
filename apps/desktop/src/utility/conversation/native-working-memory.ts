@@ -1,8 +1,6 @@
-import {
-  DECISION_WORKING_BYTES,
-  type NativeMemoryDiagnostics,
-  type NativeMemoryCapacities,
-} from '@pact/contracts'
+import type { NativeMemoryDiagnostics, NativeMemoryCapacities } from '@pact/contracts'
+
+import { DECISION_WORKING_BYTES } from '@pact/contracts/execution-limits'
 
 import { AgentExecutionError, NativeCapacityError } from './agent-execution-error'
 

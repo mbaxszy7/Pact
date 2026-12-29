@@ -17,10 +17,6 @@ import {
   projectScriptsListResultSchema,
   remoteTerminalCapabilitiesSchema,
   rpcResultSchema,
-  TERMINAL_FLOW_HIGH_WATERMARK_BYTES,
-  TERMINAL_FLOW_LOW_WATERMARK_BYTES,
-  terminalAckOutputInputSchema,
-  terminalAckOutputResultSchema,
   terminalClaimControlInputSchema,
   terminalClaimControlResultSchema,
   terminalCloseInputSchema,
@@ -62,9 +58,6 @@ interface TerminalSubscriptionEntry {
   projectId: string
   webContentsId: number
   webContents: Electron.WebContents
-  directPort: boolean
-  unackedBytes: number
-  backpressurePaused: boolean
 }
 
 interface PendingSubscriptionEntry {
@@ -96,6 +89,11 @@ export interface TerminalIpcOptions {
   readonly workspaceClient?: WorkspaceRpcClient | undefined
   readonly isRemoteActive?: (() => boolean) | undefined
 }
+
+const invalidRequest = (message: string) => ({
+  ok: false as const,
+  error: { code: 'VALIDATION' as const, message },
+})
 
 function closePortQuietly(port: MessagePortMain): void {
   try {
@@ -184,30 +182,6 @@ export function registerTerminalIpcHandlers(
     }
   }
 
-  const syncLegacyAggregateBackpressure = (terminalId: string): void => {
-    const subIds = subscriptionIdsByTerminal.get(terminalId)
-    let hasLegacy = false
-    let anyPaused = false
-    if (subIds) {
-      for (const id of subIds) {
-        const sub = bySubscriptionId.get(id)
-        if (!sub || sub.directPort) continue
-        hasLegacy = true
-        if (sub.backpressurePaused) {
-          anyPaused = true
-          break
-        }
-      }
-    }
-    if (hasLegacy) {
-      void utilityClient.setTerminalVisibility({
-        terminalId,
-        visible: true,
-        backpressurePaused: anyPaused,
-      })
-    }
-  }
-
   const countTotalForTerminal = (terminalId: string): number => {
     let count = subscriptionIdsByTerminal.get(terminalId)?.size ?? 0
     // All unsettled pending transfers consume capacity until Utility settles them.
@@ -234,7 +208,6 @@ export function registerTerminalIpcHandlers(
   const removeSubscription = (
     subscriptionId: string,
     removeOptions?: {
-      notifyVisibilityIfEmpty?: boolean
       rendererRetained?: boolean
       skipUtilityDetach?: boolean
     },
@@ -257,33 +230,14 @@ export function registerTerminalIpcHandlers(
       }
     }
 
-    if (entry.directPort) {
-      if (!removeOptions?.skipUtilityDetach) {
-        utilityClient.detachTerminalSubscriptionPort?.({
-          subscriptionId,
-          terminalId: entry.terminalId,
-          ...(removeOptions?.rendererRetained !== undefined
-            ? { rendererRetained: removeOptions.rendererRetained }
-            : {}),
-        })
-      }
-      return
-    }
-
-    let remainingLegacy = 0
-    for (const id of subscriptionIdsByTerminal.get(entry.terminalId) ?? []) {
-      const sub = bySubscriptionId.get(id)
-      if (sub && !sub.directPort) remainingLegacy += 1
-    }
-    if (remainingLegacy === 0 && removeOptions?.notifyVisibilityIfEmpty) {
-      void utilityClient.setTerminalVisibility({
+    if (!removeOptions?.skipUtilityDetach) {
+      utilityClient.detachTerminalSubscriptionPort?.({
+        subscriptionId,
         terminalId: entry.terminalId,
-        visible: false,
-        rendererRetained: removeOptions.rendererRetained ?? true,
-        backpressurePaused: false,
+        ...(removeOptions?.rendererRetained !== undefined
+          ? { rendererRetained: removeOptions.rendererRetained }
+          : {}),
       })
-    } else if (remainingLegacy > 0 && entry.backpressurePaused) {
-      syncLegacyAggregateBackpressure(entry.terminalId)
     }
   }
 
@@ -312,7 +266,7 @@ export function registerTerminalIpcHandlers(
           projectId: existing.projectId,
         })
       }
-      removeSubscription(subId, { notifyVisibilityIfEmpty: true, rendererRetained })
+      removeSubscription(subId, { rendererRetained })
     }
   }
 
@@ -418,7 +372,9 @@ export function registerTerminalIpcHandlers(
 
   ipcMain.handle(IPC_CHANNELS.terminalList, async (event, raw: unknown) => {
     trust.assertTrustedMainFrame(event)
-    const input = terminalListInputSchema.parse(raw)
+    const parsed = terminalListInputSchema.safeParse(raw)
+    if (!parsed.success) return invalidRequest('Choose a valid Project to list terminals.')
+    const input = parsed.data
     const target = isRemoteActive() ? remoteClient() : utilityClient
     if (!target) {
       return rpcResultSchema(terminalListResultSchema).parse({
@@ -481,7 +437,9 @@ export function registerTerminalIpcHandlers(
 
   ipcMain.handle(IPC_CHANNELS.terminalCreate, async (event, raw: unknown) => {
     trust.assertTrustedMainFrame(event)
-    const input = terminalCreateInputSchema.parse(raw)
+    const parsed = terminalCreateInputSchema.safeParse(raw)
+    if (!parsed.success) return invalidRequest('Choose a valid Project and terminal settings.')
+    const input = parsed.data
     const target = isRemoteActive() ? remoteClient() : utilityClient
     if (!target) {
       return rpcResultSchema(terminalSummarySchema).parse({
@@ -518,7 +476,9 @@ export function registerTerminalIpcHandlers(
     if (isRemoteActive()) {
       return rpcResultSchema(terminalSubscribeResultSchema).parse(remoteForbidden)
     }
-    const input = terminalSubscribeInputSchema.parse(raw)
+    const parsed = terminalSubscribeInputSchema.safeParse(raw)
+    if (!parsed.success) return invalidRequest('Invalid terminal subscription.')
+    const input = parsed.data
     const summary = utilityClient.getTrackedTerminal?.(input.terminalId)
     if (!summary) {
       return rpcResultSchema(terminalSubscribeResultSchema).parse({
@@ -565,7 +525,7 @@ export function registerTerminalIpcHandlers(
         existing.terminalId === input.terminalId &&
         existingId !== input.subscriptionId
       ) {
-        removeSubscription(existingId, { notifyVisibilityIfEmpty: false, rendererRetained: true })
+        removeSubscription(existingId, { rendererRetained: true })
       }
     }
     cancelPendingFor(
@@ -575,7 +535,6 @@ export function registerTerminalIpcHandlers(
     )
     if (existingById) {
       removeSubscription(input.subscriptionId, {
-        notifyVisibilityIfEmpty: false,
         rendererRetained: true,
       })
     }
@@ -598,107 +557,65 @@ export function registerTerminalIpcHandlers(
       !senderFrame.isDestroyed?.() &&
       typeof senderFrame.postMessage === 'function'
 
-    if (canUseDirectPort) {
-      const pending: PendingSubscriptionEntry = {
+    if (!canUseDirectPort)
+      return {
+        ok: false,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE',
+          message: 'Terminal output requires a live MessagePort.',
+        },
+      }
+    const pending: PendingSubscriptionEntry = {
+      subscriptionId: input.subscriptionId,
+      terminalId: input.terminalId,
+      projectId: summary.projectId,
+      webContentsId,
+      webContents: event.sender,
+      cancelled: false,
+      cancelRendererRetained: true,
+    }
+    pendingSubscribes.set(input.subscriptionId, pending)
+
+    const { port1, port2 } = createChannel()
+    const attachRes = await utilityClient.attachTerminalSubscriptionPort!(
+      { subscriptionId: input.subscriptionId, terminalId: input.terminalId },
+      port1,
+    )
+    if (pendingSubscribes.get(input.subscriptionId) === pending) {
+      pendingSubscribes.delete(input.subscriptionId)
+    }
+
+    if (!attachRes.ok) {
+      closePortQuietly(port2)
+      return rpcResultSchema(terminalSubscribeResultSchema).parse(attachRes)
+    }
+
+    const stillValid =
+      !pending.cancelled &&
+      !docState.navigating &&
+      !event.sender.isDestroyed() &&
+      !event.sender.isCrashed() &&
+      isWebContentsTrusted(event.sender) &&
+      event.sender.mainFrame === senderFrame &&
+      !senderFrame.isDestroyed?.()
+
+    if (!stillValid) {
+      closePortQuietly(port2)
+      const retainOnRollback =
+        pending.cancelled && pending.cancelRendererRetained && !docState.navigating
+      utilityClient.detachTerminalSubscriptionPort?.({
         subscriptionId: input.subscriptionId,
         terminalId: input.terminalId,
-        projectId: summary.projectId,
-        webContentsId,
-        webContents: event.sender,
-        cancelled: false,
-        cancelRendererRetained: true,
-      }
-      pendingSubscribes.set(input.subscriptionId, pending)
-
-      const { port1, port2 } = createChannel()
-      const attachRes = await utilityClient.attachTerminalSubscriptionPort!(
-        { subscriptionId: input.subscriptionId, terminalId: input.terminalId },
-        port1,
-      )
-      if (pendingSubscribes.get(input.subscriptionId) === pending) {
-        pendingSubscribes.delete(input.subscriptionId)
-      }
-
-      if (!attachRes.ok) {
-        closePortQuietly(port2)
-        return rpcResultSchema(terminalSubscribeResultSchema).parse(attachRes)
-      }
-
-      const stillValid =
-        !pending.cancelled &&
-        !docState.navigating &&
-        !event.sender.isDestroyed() &&
-        !event.sender.isCrashed() &&
-        isWebContentsTrusted(event.sender) &&
-        event.sender.mainFrame === senderFrame &&
-        !senderFrame.isDestroyed?.()
-
-      if (!stillValid) {
-        closePortQuietly(port2)
-        const retainOnRollback =
-          pending.cancelled && pending.cancelRendererRetained && !docState.navigating
-        utilityClient.detachTerminalSubscriptionPort?.({
-          subscriptionId: input.subscriptionId,
-          terminalId: input.terminalId,
-          rendererRetained: retainOnRollback,
-        })
-        return rpcResultSchema(terminalSubscribeResultSchema).parse({
-          ok: false,
-          error: {
-            code: docState.navigating ? 'CONFLICT' : 'RUNTIME_UNAVAILABLE',
-            message: docState.navigating
-              ? 'Renderer frame navigated before subscription completed.'
-              : 'Renderer frame is no longer available.',
-          },
-        })
-      }
-
-      const entry: TerminalSubscriptionEntry = {
-        subscriptionId: input.subscriptionId,
-        terminalId: input.terminalId,
-        projectId: summary.projectId,
-        webContentsId,
-        webContents: event.sender,
-        directPort: true,
-        unackedBytes: 0,
-        backpressurePaused: false,
-      }
-      bySubscriptionId.set(input.subscriptionId, entry)
-      let terminalSet = subscriptionIdsByTerminal.get(input.terminalId)
-      if (!terminalSet) {
-        terminalSet = new Set<string>()
-        subscriptionIdsByTerminal.set(input.terminalId, terminalSet)
-      }
-      terminalSet.add(input.subscriptionId)
-      let wcSet = subscriptionIdsByWebContents.get(webContentsId)
-      if (!wcSet) {
-        wcSet = new Set<string>()
-        subscriptionIdsByWebContents.set(webContentsId, wcSet)
-      }
-      wcSet.add(input.subscriptionId)
-
-      try {
-        senderFrame.postMessage(
-          IPC_CHANNELS.terminalPortGrant,
-          terminalPortGrantSchema.parse({
-            subscriptionId: input.subscriptionId,
-            terminalId: input.terminalId,
-          }),
-          [port2],
-        )
-      } catch {
-        closePortQuietly(port2)
-        removeSubscription(input.subscriptionId, { rendererRetained: false })
-        return rpcResultSchema(terminalSubscribeResultSchema).parse({
-          ok: false,
-          error: { code: 'RUNTIME_UNAVAILABLE', message: 'Renderer frame is no longer available.' },
-        })
-      }
-
-      const latest = utilityClient.getTrackedTerminal?.(input.terminalId) ?? summary
+        rendererRetained: retainOnRollback,
+      })
       return rpcResultSchema(terminalSubscribeResultSchema).parse({
-        ok: true,
-        value: { subscribed: true, terminal: latest },
+        ok: false,
+        error: {
+          code: docState.navigating ? 'CONFLICT' : 'RUNTIME_UNAVAILABLE',
+          message: docState.navigating
+            ? 'Renderer frame navigated before subscription completed.'
+            : 'Renderer frame is no longer available.',
+        },
       })
     }
 
@@ -708,9 +625,6 @@ export function registerTerminalIpcHandlers(
       projectId: summary.projectId,
       webContentsId,
       webContents: event.sender,
-      directPort: false,
-      unackedBytes: 0,
-      backpressurePaused: false,
     }
     bySubscriptionId.set(input.subscriptionId, entry)
     let terminalSet = subscriptionIdsByTerminal.get(input.terminalId)
@@ -726,18 +640,22 @@ export function registerTerminalIpcHandlers(
     }
     wcSet.add(input.subscriptionId)
 
-    const vis = await utilityClient.setTerminalVisibility({
-      terminalId: input.terminalId,
-      visible: true,
-      rendererRetained: true,
-      backpressurePaused: false,
-    })
-    if (!vis.ok) {
-      removeSubscription(input.subscriptionId, {
-        notifyVisibilityIfEmpty: true,
-        rendererRetained: true,
+    try {
+      senderFrame.postMessage(
+        IPC_CHANNELS.terminalPortGrant,
+        terminalPortGrantSchema.parse({
+          subscriptionId: input.subscriptionId,
+          terminalId: input.terminalId,
+        }),
+        [port2],
+      )
+    } catch {
+      closePortQuietly(port2)
+      removeSubscription(input.subscriptionId, { rendererRetained: false })
+      return rpcResultSchema(terminalSubscribeResultSchema).parse({
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Renderer frame is no longer available.' },
       })
-      return rpcResultSchema(terminalSubscribeResultSchema).parse(vis)
     }
 
     const latest = utilityClient.getTrackedTerminal?.(input.terminalId) ?? summary
@@ -749,7 +667,9 @@ export function registerTerminalIpcHandlers(
 
   ipcMain.handle(IPC_CHANNELS.terminalUnsubscribe, (event, raw: unknown) => {
     trust.assertTrustedMainFrame(event)
-    const input = terminalUnsubscribeInputSchema.parse(raw)
+    const parsed = terminalUnsubscribeInputSchema.safeParse(raw)
+    if (!parsed.success) return invalidRequest('Invalid terminal subscription.')
+    const input = parsed.data
     cancelPendingFor(
       (pending) =>
         pending.subscriptionId === input.subscriptionId &&
@@ -759,7 +679,6 @@ export function registerTerminalIpcHandlers(
     const entry = bySubscriptionId.get(input.subscriptionId)
     if (entry && entry.webContentsId === event.sender.id) {
       removeSubscription(input.subscriptionId, {
-        notifyVisibilityIfEmpty: true,
         rendererRetained: true,
       })
     }
@@ -769,31 +688,11 @@ export function registerTerminalIpcHandlers(
     })
   })
 
-  ipcMain.handle(IPC_CHANNELS.terminalAckOutput, (event, raw: unknown) => {
-    trust.assertTrustedMainFrame(event)
-    const input = terminalAckOutputInputSchema.parse(raw)
-    const entry = bySubscriptionId.get(input.subscriptionId)
-    if (
-      entry &&
-      !entry.directPort &&
-      entry.webContentsId === event.sender.id &&
-      entry.terminalId === input.terminalId
-    ) {
-      entry.unackedBytes = Math.max(0, entry.unackedBytes - input.ackedBytes)
-      if (entry.backpressurePaused && entry.unackedBytes <= TERMINAL_FLOW_LOW_WATERMARK_BYTES) {
-        entry.backpressurePaused = false
-        syncLegacyAggregateBackpressure(entry.terminalId)
-      }
-    }
-    return rpcResultSchema(terminalAckOutputResultSchema).parse({
-      ok: true,
-      value: { acknowledged: true },
-    })
-  })
-
   ipcMain.handle(IPC_CHANNELS.terminalReleaseProjectViews, async (event, raw: unknown) => {
     trust.assertTrustedMainFrame(event)
-    const input = terminalReleaseProjectViewsInputSchema.parse(raw)
+    const parsed = terminalReleaseProjectViewsInputSchema.safeParse(raw)
+    if (!parsed.success) return invalidRequest('Choose a valid Project to release terminal views.')
+    const input = parsed.data
     if (isRemoteActive()) {
       return rpcResultSchema(terminalReleaseProjectViewsResultSchema).parse({
         ok: true,
@@ -808,7 +707,7 @@ export function registerTerminalIpcHandlers(
     for (const subId of subIds) {
       const sub = bySubscriptionId.get(subId)
       if (sub && sub.projectId === input.projectId) {
-        removeSubscription(subId, { notifyVisibilityIfEmpty: false, rendererRetained: false })
+        removeSubscription(subId, { rendererRetained: false })
       }
     }
     return rpcResultSchema(terminalReleaseProjectViewsResultSchema).parse(
@@ -818,7 +717,9 @@ export function registerTerminalIpcHandlers(
 
   ipcMain.handle(IPC_CHANNELS.terminalWrite, async (event, raw: unknown) => {
     trust.assertTrustedMainFrame(event)
-    const input = terminalWriteInputSchema.parse(raw)
+    const parsed = terminalWriteInputSchema.safeParse(raw)
+    if (!parsed.success) return invalidRequest('Invalid terminal input.')
+    const input = parsed.data
     const target = isRemoteActive() ? remoteClient() : utilityClient
     if (!target) {
       return rpcResultSchema(terminalWriteResultSchema).parse({
@@ -831,7 +732,9 @@ export function registerTerminalIpcHandlers(
 
   ipcMain.handle(IPC_CHANNELS.terminalResize, async (event, raw: unknown) => {
     trust.assertTrustedMainFrame(event)
-    const input = terminalResizeInputSchema.parse(raw)
+    const parsed = terminalResizeInputSchema.safeParse(raw)
+    if (!parsed.success) return invalidRequest('Invalid terminal dimensions.')
+    const input = parsed.data
     const target = isRemoteActive() ? remoteClient() : utilityClient
     if (!target) {
       return rpcResultSchema(terminalResizeResultSchema).parse({
@@ -844,7 +747,9 @@ export function registerTerminalIpcHandlers(
 
   ipcMain.handle(IPC_CHANNELS.terminalClose, async (event, raw: unknown) => {
     trust.assertTrustedMainFrame(event)
-    const input = terminalCloseInputSchema.parse(raw)
+    const parsed = terminalCloseInputSchema.safeParse(raw)
+    if (!parsed.success) return invalidRequest('Choose a valid terminal to close.')
+    const input = parsed.data
     const target = isRemoteActive() ? remoteClient() : utilityClient
     if (!target) {
       return rpcResultSchema(terminalCloseResultSchema).parse({
@@ -858,7 +763,9 @@ export function registerTerminalIpcHandlers(
   ipcMain.handle(IPC_CHANNELS.terminalReadSnapshot, async (event, raw: unknown) => {
     trust.assertTrustedMainFrame(event)
     if (isRemoteActive()) return remoteForbidden
-    const input = terminalSnapshotInputSchema.parse(raw)
+    const parsed = terminalSnapshotInputSchema.safeParse(raw)
+    if (!parsed.success) return invalidRequest('Invalid terminal snapshot request.')
+    const input = parsed.data
     return rpcResultSchema(terminalSnapshotResultSchema).parse(
       await utilityClient.readTerminalSnapshot(input),
     )
@@ -1029,36 +936,12 @@ export function registerTerminalIpcHandlers(
     )
   })
 
-  const unsubscribeOutput = utilityClient.subscribeTerminalOutput((payload) => {
-    if (isRemoteActive()) return
-    const subIds = subscriptionIdsByTerminal.get(payload.terminalId)
-    if (!subIds || subIds.size === 0) return
-    for (const subId of Array.from(subIds)) {
-      const entry = bySubscriptionId.get(subId)
-      if (!entry || entry.directPort) continue
-      if (!isWebContentsTrusted(entry.webContents)) {
-        removeSubscription(subId, { notifyVisibilityIfEmpty: true, rendererRetained: false })
-        continue
-      }
-      entry.unackedBytes += payload.utf8Bytes
-      if (!entry.backpressurePaused && entry.unackedBytes >= TERMINAL_FLOW_HIGH_WATERMARK_BYTES) {
-        entry.backpressurePaused = true
-        void utilityClient.setTerminalVisibility({
-          terminalId: payload.terminalId,
-          visible: true,
-          backpressurePaused: true,
-        })
-      }
-      entry.webContents.send(IPC_CHANNELS.terminalOutput, payload)
-    }
-  })
-
   const unsubscribeState = utilityClient.subscribeTerminalState((payload) => {
     if (payload.kind === 'removed') {
       cancelPendingFor((pending) => pending.terminalId === payload.terminalId)
       const subIds = [...(subscriptionIdsByTerminal.get(payload.terminalId) ?? [])]
       for (const subId of subIds) {
-        removeSubscription(subId, { notifyVisibilityIfEmpty: false, skipUtilityDetach: true })
+        removeSubscription(subId, { skipUtilityDetach: true })
       }
     }
     if (isRemoteActive()) return
@@ -1075,7 +958,6 @@ export function registerTerminalIpcHandlers(
       const entry = bySubscriptionId.get(event.subscriptionId)
       if (!entry) return
       removeSubscription(event.subscriptionId, {
-        notifyVisibilityIfEmpty: false,
         skipUtilityDetach: true,
       })
       sendPortRevokedNotice(entry.webContents, {
@@ -1099,7 +981,7 @@ export function registerTerminalIpcHandlers(
         pending.cancelled = true
       }
       for (const [subId, entry] of Array.from(bySubscriptionId)) {
-        removeSubscription(subId, { notifyVisibilityIfEmpty: false, skipUtilityDetach: true })
+        removeSubscription(subId, { skipUtilityDetach: true })
         sendPortRevokedNotice(entry.webContents, {
           subscriptionId: subId,
           terminalId: entry.terminalId,
@@ -1109,7 +991,6 @@ export function registerTerminalIpcHandlers(
     }) ?? (() => undefined)
 
   return () => {
-    unsubscribeOutput()
     unsubscribeState()
     unsubscribePortRevoked()
     unsubscribeUtilityExit()
@@ -1118,7 +999,7 @@ export function registerTerminalIpcHandlers(
     }
     pendingSubscribes.clear()
     for (const subId of Array.from(bySubscriptionId.keys())) {
-      removeSubscription(subId, { notifyVisibilityIfEmpty: false, rendererRetained: false })
+      removeSubscription(subId, { rendererRetained: false })
     }
     for (const docState of documentStates.values()) {
       docState.dispose()
@@ -1132,7 +1013,6 @@ export function registerTerminalIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.terminalClaimControl)
     ipcMain.removeHandler(IPC_CHANNELS.terminalSubscribe)
     ipcMain.removeHandler(IPC_CHANNELS.terminalUnsubscribe)
-    ipcMain.removeHandler(IPC_CHANNELS.terminalAckOutput)
     ipcMain.removeHandler(IPC_CHANNELS.terminalReleaseProjectViews)
     ipcMain.removeHandler(IPC_CHANNELS.terminalWrite)
     ipcMain.removeHandler(IPC_CHANNELS.terminalResize)

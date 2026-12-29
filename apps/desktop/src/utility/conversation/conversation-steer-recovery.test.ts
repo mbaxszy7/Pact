@@ -1050,7 +1050,7 @@ it.each(['accepted', 'consumed'] as const)(
       let read: import('@pact/contracts').CollaborationSourceWireRead
       try {
         read = collaborationSourceWireReadSchema.parse(
-          reader.navigation({ source: 'batch', batchId: batch.id }, 'legacy'),
+          reader.navigation({ source: 'batch', batchId: batch.id }, 'explicitGrant'),
         )
       } catch (error) {
         preparedError = error instanceof Error ? error.message : 'unknown'

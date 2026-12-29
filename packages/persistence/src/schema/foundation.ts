@@ -241,6 +241,11 @@ export const conversationImageAssets = sqliteTable(
     updatedAt: text('updated_at').notNull(),
   },
   (t) => [
+    index('conversation_image_assets_owner_session_id_idx').on(t.ownerSessionId),
+    index('conversation_image_assets_pending_receipt_id_idx')
+      .on(t.pendingReceiptId)
+      .where(sql`pending_receipt_id IS NOT NULL`),
+
     index('conversation_image_assets_owner_temp_idx')
       .on(t.ownerKey)
       .where(sql`${t.committed} = 0`),

@@ -1,6 +1,7 @@
 import { z } from 'zod'
 
 import { runtimeAgentIdSchema } from './runtime-and-sessions.js'
+import { jsonUtf8WithinBytes } from './utf8.js'
 
 export const SESSION_LINE_ORIGINS_MAX_CHECKPOINTS = 16
 export const SESSION_LINE_ORIGINS_MAX_FILE_BYTES = 1024 * 1024
@@ -114,8 +115,7 @@ export const workspaceChangesPageSchema = z
     nextPath: z.string().nullable(),
   })
   .refine(
-    (page) =>
-      new TextEncoder().encode(JSON.stringify(page)).byteLength <= WORKSPACE_CHANGES_PAGE_BYTES,
+    (page) => jsonUtf8WithinBytes(page, WORKSPACE_CHANGES_PAGE_BYTES),
     'Workspace metadata exceeds the page byte limit.',
   )
 export type WorkspaceChangesPage = z.infer<typeof workspaceChangesPageSchema>
@@ -292,9 +292,7 @@ export const sessionCheckpointRestorePreviewSchema = z
     targetAnchor: sessionCheckpointTargetAnchorSchema.nullable().optional(),
   })
   .refine(
-    (preview) =>
-      new TextEncoder().encode(JSON.stringify(preview)).byteLength <=
-      CHECKPOINT_RESTORE_PREVIEW_BYTES,
+    (preview) => jsonUtf8WithinBytes(preview, CHECKPOINT_RESTORE_PREVIEW_BYTES),
     'Checkpoint restore preview exceeds the byte limit.',
   )
 export type SessionCheckpointRestorePreview = z.infer<typeof sessionCheckpointRestorePreviewSchema>
@@ -369,8 +367,7 @@ export const sessionChangeStepsPageSchema = z
     nextCursor: sessionChangeStepCursorSchema.nullable(),
   })
   .refine(
-    (page) =>
-      new TextEncoder().encode(JSON.stringify(page)).byteLength <= WORKSPACE_CHANGES_PAGE_BYTES,
+    (page) => jsonUtf8WithinBytes(page, WORKSPACE_CHANGES_PAGE_BYTES),
     'Session change steps metadata exceeds the page byte limit.',
   )
 export type SessionChangeStepsPage = z.infer<typeof sessionChangeStepsPageSchema>
@@ -430,8 +427,7 @@ export const sessionDiffPageSchema = z
     unavailableReason: z.string().max(1024).nullable(),
   })
   .refine(
-    (page) =>
-      new TextEncoder().encode(JSON.stringify(page)).byteLength <= WORKSPACE_CHANGES_PAGE_BYTES,
+    (page) => jsonUtf8WithinBytes(page, WORKSPACE_CHANGES_PAGE_BYTES),
     'Session diff metadata exceeds the page byte limit.',
   )
 export type SessionDiffPage = z.infer<typeof sessionDiffPageSchema>
@@ -519,9 +515,7 @@ export const sessionLineOriginsSchema = z
     blocks: z.array(sessionLineOriginBlockSchema).max(SESSION_LINE_ORIGINS_MAX_LINES),
   })
   .refine(
-    (result) =>
-      new TextEncoder().encode(JSON.stringify(result)).byteLength <=
-      SESSION_LINE_ORIGINS_MAX_RESPONSE_BYTES,
+    (result) => jsonUtf8WithinBytes(result, SESSION_LINE_ORIGINS_MAX_RESPONSE_BYTES),
     'Session line origins exceed the response byte limit.',
   )
 export type SessionLineOrigins = z.infer<typeof sessionLineOriginsSchema>
@@ -553,8 +547,7 @@ export const workingTreeDiffPageSchema = z
     unavailableReason: z.string().max(1024).nullable(),
   })
   .refine(
-    (page) =>
-      new TextEncoder().encode(JSON.stringify(page)).byteLength <= WORKSPACE_CHANGES_PAGE_BYTES,
+    (page) => jsonUtf8WithinBytes(page, WORKSPACE_CHANGES_PAGE_BYTES),
     'Working tree diff metadata exceeds the page byte limit.',
   )
 export type WorkingTreeDiffPage = z.infer<typeof workingTreeDiffPageSchema>

@@ -4,7 +4,6 @@ import type { NativeForkFileResult } from './native-fork-files'
 
 import { executeClaudeNativeFork, type ClaudeForkWorkerHost } from './claude-native-fork'
 import { executeCodexNativeFork, type CodexForkWorkerHost } from './codex-native-fork'
-import { measureNativeWorkerReply } from './native-json-encoder'
 import { isNativeForkWorkerInput, isObject, UUID_PATTERN } from './native-transcript-io'
 
 const measureTraffic =
@@ -12,6 +11,7 @@ const measureTraffic =
 
 async function postReply(reply: Record<string, unknown>): Promise<void> {
   if (measureTraffic) {
+    const { measureNativeWorkerReply } = await import('./native-json-worker-measurement')
     const ipcMeasurement = await measureNativeWorkerReply(reply)
     parentPort!.postMessage({ ...reply, ipcMeasurement })
   } else parentPort!.postMessage(reply)

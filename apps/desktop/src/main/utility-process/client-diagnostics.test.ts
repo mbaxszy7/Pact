@@ -42,7 +42,7 @@ afterEach(() => {
   harness.children.length = 0
 })
 
-function start() {
+function start(options?: { debugEnabled?: boolean }) {
   const events: DiagnosticEvent[] = []
   const diagnostics = {
     identity: {
@@ -51,6 +51,7 @@ function start() {
       launchId: randomUUID(),
       appVersion: '0.0.0',
     },
+    ...(options?.debugEnabled !== undefined ? { isDebugEnabled: () => options.debugEnabled! } : {}),
     record: (event: DiagnosticEvent) => {
       events.push(diagnosticEventSchema.parse(event))
     },
@@ -120,6 +121,115 @@ describe('Main request diagnostic names', () => {
       })
       expect(events.at(-1)).not.toHaveProperty('input')
       expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      client.dispose()
+    }
+  })
+
+  it('rejects private unrecognized fields on conversation.patch.event at the Utility->Main trust seam', () => {
+    const { client, child } = start()
+    try {
+      const received: unknown[] = []
+      client.subscribeConversation((patch) => received.push(patch))
+      const sessionId = randomUUID()
+      const now = new Date().toISOString()
+      const validPatch = {
+        version: 'conversation-patch-v1' as const,
+        sessionId,
+        observation: { incarnation: randomUUID(), sequence: 1 },
+        session: {
+          id: sessionId,
+          title: 'Session',
+          titleSource: 'local' as const,
+          status: 'idle' as const,
+          activity: { state: 'idle' as const },
+          hasUnread: false,
+          updatedAt: now,
+        },
+        messages: [],
+        runs: [],
+        activities: [],
+        activityStates: [],
+      }
+
+      // Unrecognized private `witness` field must be dropped at the Utility->Main seam.
+      child.emit('message', {
+        type: 'conversation.patch.event',
+        progress: false,
+        patch: { ...validPatch, witness: { prefix: 'private-native-history' } },
+      })
+      expect(received).toHaveLength(0)
+
+      // Valid patch passes cleanly through the same O(1) discriminator path.
+      child.emit('message', {
+        type: 'conversation.patch.event',
+        progress: false,
+        patch: validPatch,
+      })
+      expect(received).toHaveLength(1)
+    } finally {
+      client.dispose()
+    }
+  })
+
+  it('rejects unknown top-level fields on strict Utility responses while preserving debug-off skip and failure warnings', async () => {
+    vi.useFakeTimers()
+    const { client, child, events } = start({ debugEnabled: false })
+    try {
+      // Successful debug-level `ipc` request emits ZERO diagnostics when debug is disabled.
+      const okReq = client.request(
+        { type: 'runtime.health.request' },
+        'runtime.health.response',
+        50,
+      )
+      const okId = child.posted.at(-1)!.requestId
+      const healthValue = {
+        status: 'ready' as const,
+        database: 'ready' as const,
+        pid: 123,
+        checkedAt: new Date().toISOString(),
+      }
+      // Extra unrecognized field on strict response envelope must be rejected (ignored).
+      child.emit('message', {
+        type: 'runtime.health.response',
+        requestId: okId,
+        health: healthValue,
+        leakedSecret: true,
+      })
+      // Valid response resolves cleanly.
+      child.emit('message', {
+        type: 'runtime.health.response',
+        requestId: okId,
+        health: healthValue,
+      })
+      await expect(okReq).resolves.toMatchObject({ kind: 'response' })
+      expect(events.filter((e) => e.operationId === okId)).toHaveLength(0)
+
+      // Timed-out debug-level `ipc` request STILL records a warn diagnostic with full correlation.
+      const sessionId = randomUUID()
+      const timedOutReq = client.request(
+        { type: 'conversation.get.request', input: { scope: 'messages', sessionId } },
+        'conversation.page.response',
+        30,
+      )
+      const timedOutId = child.posted.at(-1)!.requestId
+      await vi.advanceTimersByTimeAsync(30)
+      await expect(timedOutReq).resolves.toMatchObject({
+        kind: 'unknown-delivery',
+        error: { code: 'TIMEOUT' },
+      })
+      expect(events.filter((e) => e.operationId === timedOutId)).toEqual([
+        expect.objectContaining({
+          operation: 'ipc',
+          operationId: timedOutId,
+          requestType: 'conversation.get.request',
+          phase: 'unknown_delivery',
+          level: 'warn',
+          code: 'TIMEOUT',
+          sessionId,
+          durationMs: 30,
+        }),
+      ])
     } finally {
       client.dispose()
     }

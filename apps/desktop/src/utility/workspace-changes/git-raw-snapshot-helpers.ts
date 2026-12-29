@@ -440,33 +440,19 @@ export async function verifyGitTreeObjectExists(
   return res.code === 0 && res.stdout.toString('utf8').trim() === 'tree'
 }
 
-export async function resolveVerifiedRawTreeBaseline(input: {
-  scopeRoot: string
-  topLevel: string
-  headCommitOid: string | null
-  headSubtreeOid: string | null
-  protectedDbKey: string
-  gitObjectsDir?: string
-  signal: AbortSignal
-}): Promise<RawTreeBaseline | null> {
-  const candidate = getRawTreeBaseline(input.scopeRoot, performance.now())
-  if (
-    !candidate ||
-    candidate.headCommitOid !== input.headCommitOid ||
-    candidate.headSubtreeOid !== input.headSubtreeOid ||
-    candidate.protectedDbKey !== input.protectedDbKey
-  ) {
-    return null
-  }
-  const present = await verifyGitTreeObjectExists(
-    input.topLevel,
-    candidate.treeOid,
-    input.gitObjectsDir ? { GIT_OBJECT_DIRECTORY: input.gitObjectsDir } : {},
-    input.signal,
-  )
-  if (present) return candidate
-  clearRawTreeBaseline(input.scopeRoot)
-  return null
+export function matchingRawTreeBaseline(
+  scopeRoot: string,
+  headCommitOid: string | null,
+  headSubtreeOid: string | null,
+  protectedDbKey: string,
+): RawTreeBaseline | null {
+  const candidate = getRawTreeBaseline(scopeRoot, performance.now())
+  return candidate &&
+    candidate.headCommitOid === headCommitOid &&
+    candidate.headSubtreeOid === headSubtreeOid &&
+    candidate.protectedDbKey === protectedDbKey
+    ? candidate
+    : null
 }
 
 export function collectOccupiedAncestorAndExactPaths(
@@ -539,6 +525,16 @@ export function extractHeadTreeSpecialMaps(
   return { headGitlinksByPath, headExecutableOidsByPath }
 }
 
+export function rawFileSignature(entry: {
+  dev: bigint
+  ino: bigint
+  bytes: number
+  mtimeNs: bigint
+  ctimeNs: bigint
+}): string {
+  return `${entry.dev}:${entry.ino}:${entry.bytes}:${entry.mtimeNs}:${entry.ctimeNs}`
+}
+
 export function diffWorktreeAgainstRawBaseline(input: {
   baseline: RawTreeBaseline
   regularEntries: ReadonlyArray<{
@@ -548,6 +544,7 @@ export function diffWorktreeAgainstRawBaseline(input: {
     readonly dev: bigint
     readonly ino: bigint
     readonly mtimeNs: bigint
+    readonly ctimeNs: bigint
   }>
   symlinkEntries: ReadonlyArray<{ readonly path: string; readonly target: string }>
   liveGitlinkDirs: ReadonlySet<string>
@@ -562,7 +559,7 @@ export function diffWorktreeAgainstRawBaseline(input: {
   for (let i = 0; i < input.regularEntries.length; i += 1) {
     const entry = input.regularEntries[i]!
     liveRegularPaths.add(entry.path)
-    const sig = `${entry.dev}:${entry.ino}:${entry.bytes}:${entry.mtimeNs}`
+    const sig = rawFileSignature(entry)
     const prev = input.baseline.regularByPath.get(entry.path)
     if (!prev || prev.sig !== sig || prev.diskMode !== entry.mode) {
       dirtyRegularIndices.push(i)
@@ -612,6 +609,7 @@ export function persistRawTreeBaseline(input: {
     readonly dev: bigint
     readonly ino: bigint
     readonly mtimeNs: bigint
+    readonly ctimeNs: bigint
   }>
   resolvedRegularByIndex: ReadonlyMap<number, { oid: string; treeMode: '100644' | '100755' }>
   symlinkEntries: ReadonlyArray<{ readonly path: string; readonly target: string }>
@@ -681,6 +679,7 @@ export function buildRawTreeBaselineSnapshot(input: {
     readonly dev: bigint
     readonly ino: bigint
     readonly mtimeNs: bigint
+    readonly ctimeNs?: bigint
   }>
   resolvedRegularByIndex: ReadonlyMap<number, { oid: string; treeMode: '100644' | '100755' }>
   symlinkEntries: ReadonlyArray<{ readonly path: string; readonly target: string }>
@@ -696,7 +695,9 @@ export function buildRawTreeBaselineSnapshot(input: {
     const resolved = input.resolvedRegularByIndex.get(i)
     if (resolved) {
       regularByPath.set(entry.path, {
-        sig: `${entry.dev}:${entry.ino}:${entry.bytes}:${entry.mtimeNs}`,
+        // A partial metadata record can seed the tree, but can never match a live file.
+        sig:
+          entry.ctimeNs === undefined ? '' : rawFileSignature({ ...entry, ctimeNs: entry.ctimeNs }),
         diskMode: entry.mode,
         treeMode: resolved.treeMode,
         oid: resolved.oid,
@@ -1002,6 +1003,7 @@ export async function computeStreamingRawFileBlobOid(
     readonly dev: bigint
     readonly ino: bigint
     readonly mtimeNs: bigint
+    readonly ctimeNs: bigint
   },
   protectedDb: ProtectedLiveDbScope,
   algo: 'sha1' | 'sha256',
@@ -1020,7 +1022,8 @@ export async function computeStreamingRawFileBlobOid(
       pre.dev !== entry.dev ||
       pre.ino !== entry.ino ||
       Number(pre.size) !== entry.bytes ||
-      pre.mtimeNs !== entry.mtimeNs
+      pre.mtimeNs !== entry.mtimeNs ||
+      pre.ctimeNs !== entry.ctimeNs
     ) {
       return null
     }
@@ -1043,7 +1046,8 @@ export async function computeStreamingRawFileBlobOid(
       post.dev !== entry.dev ||
       post.ino !== entry.ino ||
       Number(post.size) !== entry.bytes ||
-      post.mtimeNs !== entry.mtimeNs
+      post.mtimeNs !== entry.mtimeNs ||
+      post.ctimeNs !== entry.ctimeNs
     ) {
       return null
     }
@@ -1229,27 +1233,46 @@ export async function runBoundedPool<T>(
   signal.throwIfAborted()
 }
 
-export function readEffectiveScopedConfigValue(stdout: Buffer): string {
-  if (stdout.length === 0) return ''
-  const tokens = stdout.toString('utf8').split('\0')
-  let effective = ''
-  for (let i = 0; i + 1 < tokens.length; i += 2) {
-    const scope = tokens[i]?.trim().toLowerCase()
-    const value = tokens[i + 1]?.trim().toLowerCase() ?? ''
-    if (!scope || scope === 'command') continue
-    effective = value
+export async function inspectSnapshotIndex(
+  scopeRoot: string,
+  topLevel: string,
+  driverArgs: string[],
+  signal: AbortSignal,
+): Promise<{ requiresFullRawScan: boolean; paths?: string[] }> {
+  const options = { maxOutputBytes: METADATA_OUTPUT_BYTES, trustRoot: topLevel }
+  const listing = ['--cached', '--others', '--exclude-standard', '-z']
+  const run = (args: string[], maxOutputBytes = options.maxOutputBytes) =>
+    workspaceGitBuffer([...driverArgs, 'ls-files', ...args], scopeRoot, signal, {
+      ...options,
+      maxOutputBytes,
+    })
+  let stdout: Buffer
+  try {
+    stdout = (await run(['-v', ...listing])).stdout
+  } catch (error) {
+    if (!(error instanceof WorkspaceGitCommandError && error.kind === 'output_budget_exceeded'))
+      throw error
+    const [attrs, flags] = await Promise.all([
+      run([...listing, '--', '.gitattributes', '**/.gitattributes'], 64 * 1024),
+      run(['-v', '-z']),
+    ])
+    return {
+      requiresFullRawScan:
+        attrs.stdout.length > 0 ||
+        parseNullDelimitedStrings(flags.stdout).some((record) => /^[SMa-z]/u.test(record)),
+    }
   }
-  return effective
-}
-
-export function hasHiddenIndexFlags(lsFilesVOutput: Buffer): boolean {
-  if (lsFilesVOutput.length === 0) return false
-  for (const token of lsFilesVOutput.toString('utf8').split('\0')) {
-    if (!token) continue
-    const tag = token[0]
-    if (tag === 'S' || (tag !== undefined && tag >= 'a' && tag <= 'z')) return true
+  const paths = parseNullDelimitedStrings(stdout)
+  let requiresFullRawScan = false
+  for (let i = 0; i < paths.length; i++) {
+    const record = paths[i]!
+    if (record.length < 3 || record[1] !== ' ') throw new Error('Invalid Git index listing.')
+    const path = record.slice(2)
+    paths[i] = path
+    if (/^[SMa-z]/u.test(record) || path === '.gitattributes' || path.endsWith('/.gitattributes'))
+      requiresFullRawScan = true
   }
-  return false
+  return { requiresFullRawScan, paths }
 }
 
 export function stripRepoPrefix(rawPath: string, repoPrefix: string): string | null {
@@ -1291,41 +1314,48 @@ export function parseStatusZEntries(
   return { livePaths, removedOnly }
 }
 
-export function parseDiffTreeRawZ(buffer: Buffer): RawDiffTreeEntry[] {
-  if (buffer.length === 0) return []
+export function parseCombinedDiffTreeRawAndNumstatZ(buffer: Buffer) {
+  if (buffer.length && buffer.at(-1) !== 0) throw new Error('Truncated Git tree diff.')
   const tokens = buffer.toString('utf8').split('\0')
-  const entries: RawDiffTreeEntry[] = []
-  for (let index = 0; index < tokens.length;) {
-    const header = tokens[index++]
-    if (!header?.startsWith(':')) continue
+  const rawEntries: RawDiffTreeEntry[] = []
+  let index = 0
+  // Only inspect a header at a record boundary. Both rename paths may themselves start with ':'.
+  while (tokens[index]?.startsWith(':')) {
+    const header = tokens[index++]!
     const [beforeMode, afterMode, beforeOid, afterOid, rawStatus] = header.slice(1).split(' ')
-    const code = rawStatus?.[0]
-    if (!beforeMode || !afterMode || !beforeOid || !afterOid || !code) continue
+    const statusCode = rawStatus?.[0]
+    const renamed = statusCode === 'R' || statusCode === 'C'
+    const previousPath = renamed ? tokens[index++] : null
+    const path = tokens[index++]
     if (
-      code !== 'R' &&
-      code !== 'C' &&
-      code !== 'A' &&
-      code !== 'M' &&
-      code !== 'D' &&
-      code !== 'T'
-    ) {
-      continue
-    }
-    const previousPath = code === 'R' || code === 'C' ? (tokens[index++] ?? '') || null : null
-    const path = tokens[index++] ?? ''
-    if (path) {
-      entries.push({
-        beforeMode,
-        afterMode,
-        beforeOid,
-        afterOid,
-        statusCode: code,
-        path,
-        previousPath,
-      })
-    }
+      !beforeMode ||
+      !afterMode ||
+      !beforeOid ||
+      !afterOid ||
+      !path ||
+      (renamed && !previousPath) ||
+      (!renamed &&
+        statusCode !== 'A' &&
+        statusCode !== 'M' &&
+        statusCode !== 'D' &&
+        statusCode !== 'T')
+    )
+      throw new Error('Malformed Git tree diff.')
+    rawEntries.push({
+      beforeMode,
+      afterMode,
+      beforeOid,
+      afterOid,
+      statusCode,
+      path,
+      previousPath: previousPath ?? null,
+    })
   }
-  return entries
+  return { rawEntries, numstats: parseNumstatTokens(tokens, index) }
+}
+
+export function parseDiffTreeRawZ(buffer: Buffer): RawDiffTreeEntry[] {
+  return parseCombinedDiffTreeRawAndNumstatZ(buffer).rawEntries
 }
 
 function parseNumstatCount(raw: string): number | null {
@@ -1337,10 +1367,12 @@ function parseNumstatCount(raw: string): number | null {
 export function parseDiffTreeNumstatZ(
   buffer: Buffer,
 ): Map<string, { additions: number | null; deletions: number | null }> {
+  return parseNumstatTokens(buffer.toString('utf8').split('\0'), 0)
+}
+
+function parseNumstatTokens(tokens: string[], start: number) {
   const result = new Map<string, { additions: number | null; deletions: number | null }>()
-  if (buffer.length === 0) return result
-  const tokens = buffer.toString('utf8').split('\0')
-  for (let index = 0; index < tokens.length;) {
+  for (let index = start; index < tokens.length;) {
     const token = tokens[index++]
     if (!token) continue
     const tab1 = token.indexOf('\t')

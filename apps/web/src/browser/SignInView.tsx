@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react'
 
 import type { LocalePreference, SupportedUiLocale } from '@pact/contracts'
 
-import { createI18n } from '@pact/i18n'
+import { createI18n } from '@pact/i18n/renderer'
 
 import { loginWithPassword, type WebAuthSessionState } from './auth-client.js'
 

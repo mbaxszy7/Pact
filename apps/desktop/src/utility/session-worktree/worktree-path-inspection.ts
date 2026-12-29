@@ -42,23 +42,6 @@ export function samePathForPlatform(left: string, right: string): boolean {
   return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
 }
 
-export function slugifySegment(raw: string, fallback: string): string {
-  const cleaned = raw
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/gu, '-')
-    .replace(/^-+|-+$/gu, '')
-    .slice(0, 32)
-  return cleaned || fallback
-}
-
-export function legacyProjectBucket(project: {
-  id: string
-  name?: string
-  directoryPath: string
-}): string {
-  return `${slugifySegment(project.name || basename(project.directoryPath), 'project')}-${project.id.slice(0, 8)}`
-}
-
 function mapWorktreesRootFallbackCode(error: unknown): WorktreesRootFallbackCode {
   if (error && typeof error === 'object' && 'code' in error && typeof error.code === 'string') {
     if (error.code === 'EACCES') return 'EACCES'
@@ -120,13 +103,13 @@ function historicalLocation(
 
 /** A creation preference never grants ownership of an existing checkout. */
 export class ManagedWorktreeRoots {
-  private readonly legacyDir: string
+  private readonly storageDir: string
   private readonly candidates: string[]
   private activeCreateRoot: string | undefined
-  private canonicalLegacyRoot: string | undefined
+  private canonicalStorageRoot: string | undefined
   private readonly blocked = new Set<string>()
   private overflow = false
-  private legacyPath: string
+  private storagePath: string
   private initializing: Promise<void> | undefined
 
   constructor(
@@ -137,11 +120,11 @@ export class ManagedWorktreeRoots {
       readonly onFallback?: ((code: WorktreesRootFallbackCode) => void) | undefined
     },
   ) {
-    this.legacyDir = resolve(options.storageRoot, 'worktrees')
+    this.storageDir = resolve(options.storageRoot, 'worktrees')
     this.candidates = options.worktreesRootCandidates
       .map((root) => resolve(root))
-      .filter((root) => !samePathForPlatform(root, this.legacyDir))
-    this.legacyPath = this.legacyDir
+      .filter((root) => !samePathForPlatform(root, this.storageDir))
+    this.storagePath = this.storageDir
   }
 
   async initialize(): Promise<void> {
@@ -173,31 +156,8 @@ export class ManagedWorktreeRoots {
       this.cacheRoot(row.canonicalPath)
     }
     const storage = await canonicalStoragePath(this.options.storageRoot)
-    this.legacyPath = join(storage, 'worktrees')
-    this.remember(this.legacyDir, this.legacyPath, 'legacy')
-    let cursor = ''
-    for (;;) {
-      const page = repo.listUnlocatedWorktrees(cursor)
-      if (!page.length) break
-      const updates = []
-      for (const row of page) {
-        cursor = row.id
-        const location = historicalLocation(row, this.legacyPath)
-        if (!location) {
-          // Unknown legacy rows can only deny preview, never authorize filesystem operations.
-          this.remember(row.canonicalPath, row.canonicalPath, 'legacy')
-          continue
-        }
-        const root = location.managedRoot
-        if (!this.blocked.has(root) && !repo.hasManagedRoot([root])) {
-          // oxlint-disable-next-line no-await-in-loop -- Only distinct historical roots need a probe.
-          const canonical = await realpath(root).catch(() => root)
-          this.remember(root, canonical, location.layoutVersion)
-        }
-        updates.push({ id: row.id, location })
-      }
-      repo.saveHistoricalLocations(updates)
-    }
+    this.storagePath = join(storage, 'worktrees')
+    this.remember(this.storageDir, this.storagePath, 'flat-v2')
     for (const root of this.candidates) this.blocked.add(root)
   }
 
@@ -234,7 +194,7 @@ export class ManagedWorktreeRoots {
       } catch (error) {
         if (!isEnoent(error)) throw error
         this.activeCreateRoot = undefined
-        this.canonicalLegacyRoot = undefined
+        this.canonicalStorageRoot = undefined
       }
     }
     for (const candidate of this.candidates) {
@@ -246,14 +206,10 @@ export class ManagedWorktreeRoots {
         return canonical
       }
     }
-    const legacy = await this.ensureLegacyRoot()
-    this.remember(this.legacyDir, legacy, 'legacy')
-    this.activeCreateRoot = legacy
-    return legacy
-  }
-
-  usesFlatLayout(): boolean {
-    return this.activeCreateRoot !== this.canonicalLegacyRoot
+    const root = await this.ensureStorageRoot()
+    this.remember(this.storageDir, root, 'flat-v2')
+    this.activeCreateRoot = root
+    return root
   }
 
   async resolveExistingLocation(
@@ -263,9 +219,7 @@ export class ManagedWorktreeRoots {
     await this.initialize()
     const { layoutVersion, managedRoot: root, checkoutTopLevel: top } = record
     let location: SessionWorktreeLocation | undefined
-    if (layoutVersion === null && root === null && top === null) {
-      location = historicalLocation(record, this.legacyPath)
-    } else if (
+    if (
       root &&
       top &&
       layoutVersion &&
@@ -283,7 +237,7 @@ export class ManagedWorktreeRoots {
         } else {
           const historical = historicalLocation(
             { ...record, canonicalPath: candidate },
-            this.legacyPath,
+            this.storagePath,
           )
           if (historical?.layoutVersion === layoutVersion && historical.managedRoot === root)
             location = historical
@@ -362,7 +316,7 @@ export class ManagedWorktreeRoots {
   }
 
   private async probeConfiguredCreateRoot(candidateDir: string): Promise<string | undefined> {
-    if (rootsOverlap(candidateDir, this.legacyDir)) {
+    if (rootsOverlap(candidateDir, this.storageDir)) {
       this.options.onFallback?.('CONFLICT')
       return undefined
     }
@@ -375,10 +329,10 @@ export class ManagedWorktreeRoots {
         return undefined
       }
       const canonical = await realpath(candidateDir)
-      const legacyActual = await this.inspectExistingLegacyCanonical()
+      const existingStorageRoot = await this.inspectExistingStorageRoot()
       if (
-        rootsOverlap(canonical, this.legacyDir) ||
-        (legacyActual && rootsOverlap(canonical, legacyActual))
+        rootsOverlap(canonical, this.storageDir) ||
+        (existingStorageRoot && rootsOverlap(canonical, existingStorageRoot))
       ) {
         this.options.onFallback?.('CONFLICT')
         return undefined
@@ -398,34 +352,34 @@ export class ManagedWorktreeRoots {
     }
   }
 
-  private async inspectExistingLegacyCanonical(): Promise<string | undefined> {
-    if (this.canonicalLegacyRoot) return this.canonicalLegacyRoot
+  private async inspectExistingStorageRoot(): Promise<string | undefined> {
+    if (this.canonicalStorageRoot) return this.canonicalStorageRoot
     try {
-      const stat = await lstat(this.legacyDir)
+      const stat = await lstat(this.storageDir)
       if (stat.isSymbolicLink() || !stat.isDirectory()) return undefined
-      const canonical = await realpath(this.legacyDir)
-      this.canonicalLegacyRoot = canonical
-      this.legacyPath = canonical
+      const canonical = await realpath(this.storageDir)
+      this.canonicalStorageRoot = canonical
+      this.storagePath = canonical
       return canonical
     } catch {
       return undefined
     }
   }
 
-  private async ensureLegacyRoot(): Promise<string> {
-    if (this.canonicalLegacyRoot) return this.canonicalLegacyRoot
-    await mkdir(this.legacyDir, { recursive: true, mode: 0o700 })
-    const stat = await lstat(this.legacyDir)
+  private async ensureStorageRoot(): Promise<string> {
+    if (this.canonicalStorageRoot) return this.canonicalStorageRoot
+    await mkdir(this.storageDir, { recursive: true, mode: 0o700 })
+    const stat = await lstat(this.storageDir)
     if (stat.isSymbolicLink() || !stat.isDirectory()) {
-      this.canonicalLegacyRoot = undefined
+      this.canonicalStorageRoot = undefined
       throw new SessionWorktreeError(
         'PERMISSION_DENIED',
         'Managed worktrees directory is redirected or invalid.',
       )
     }
-    this.canonicalLegacyRoot = await realpath(this.legacyDir)
-    this.legacyPath = this.canonicalLegacyRoot
-    return this.canonicalLegacyRoot
+    this.canonicalStorageRoot = await realpath(this.storageDir)
+    this.storagePath = this.canonicalStorageRoot
+    return this.canonicalStorageRoot
   }
 }
 

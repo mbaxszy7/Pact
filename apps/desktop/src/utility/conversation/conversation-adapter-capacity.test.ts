@@ -174,7 +174,24 @@ function inspectNativeProbe(input: AgentNativeProbeInput, signal: AbortSignal) {
 const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle')
 const settings: DefaultSessionSettings = {
   lead: { agentId: 'codex', model: null, effort: null },
-  roles: [defaultBuiltInAdvisorRole('claude')],
+  roles: [
+    defaultBuiltInAdvisorRole('claude'),
+    {
+      id: '00000000-0000-4000-8000-0000000000c1',
+      slug: 'claude-writer',
+      isBuiltin: false,
+      displayName: 'Claude Writer',
+      specialty: 'Implementation',
+      capability: 'write',
+      writeScope: null,
+      agentId: 'claude',
+      model: null,
+      effort: null,
+      speed: 'native',
+      instructions: '',
+      position: 1,
+    },
+  ],
 }
 
 describe('bounded Conversation Adapter lifetime', () => {

@@ -58,9 +58,11 @@ import {
   type PreviewTabViewMode,
   type PreviewWorkbenchState,
 } from './preview-tabs'
+import {
+  acquireSharedPreviewReadSlot,
+  releaseSharedPreviewReadSlot,
+} from './project-file-read-scheduler'
 
-const MAX_CONCURRENT_WORKBENCH_READS = 3
-const MAX_QUEUED_WORKBENCH_READS = 12
 const WORKBENCH_READ_DEADLINE_MS = 35_000
 
 interface PendingWorkbenchReadEntry {
@@ -398,8 +400,6 @@ export function useWorkspacePanels({
 
   const projectFileRequestRef = useRef(0)
   const previewTabRequestRef = useRef(0)
-  const activeWorkbenchReadsRef = useRef(0)
-  const queuedWorkbenchReadsRef = useRef<Array<{ wake: () => void; cancel: () => void }>>([])
   const inFlightWorkbenchReadsRef = useRef(new Map<string, PendingWorkbenchReadEntry>())
   /** Synchronous tab-request ownership table so queued wakes in the same React batch never mistake an uncommitted tab for an evicted one. */
   const liveTabRequestIdsRef = useRef(new Map<string, number>())
@@ -408,12 +408,7 @@ export function useWorkspacePanels({
   const viewSourceTimerRef = useRef<number | undefined>(undefined)
 
   const releaseWorkbenchReadSlot = useCallback((): void => {
-    const next = queuedWorkbenchReadsRef.current.shift()
-    if (next) {
-      next.wake()
-      return
-    }
-    activeWorkbenchReadsRef.current = Math.max(0, activeWorkbenchReadsRef.current - 1)
+    releaseSharedPreviewReadSlot()
   }, [])
 
   const cancelWorkbenchReadEntry = useCallback(
@@ -505,53 +500,38 @@ export function useWorkspacePanels({
 
   const acquireWorkbenchReadSlot = useCallback(
     (entry: PendingWorkbenchReadEntry): Promise<boolean> | undefined => {
-      if (activeWorkbenchReadsRef.current < MAX_CONCURRENT_WORKBENCH_READS) {
-        activeWorkbenchReadsRef.current += 1
+      const cleanupOnCancel = (): void => {
+        entry.state = 'settled'
+        entry.cancelled = true
+        entry.cancelQueued = undefined
+        if (inFlightWorkbenchReadsRef.current.get(entry.readKey) === entry) {
+          inFlightWorkbenchReadsRef.current.delete(entry.readKey)
+        }
+        const tabOwnerKey = `${entry.sessionId}\0${entry.tabId}`
+        if (liveTabRequestIdsRef.current.get(tabOwnerKey) === entry.tabRequestId) {
+          liveTabRequestIdsRef.current.delete(tabOwnerKey)
+        }
+        if (mountedRef.current) {
+          setWorkbenchState((current) =>
+            cancelLoadingPreviewTab(current, entry.sessionId, entry.tabId, entry.tabRequestId),
+          )
+        }
+      }
+      const slot = acquireSharedPreviewReadSlot({
+        priority: 'foreground',
+        onCancelled: cleanupOnCancel,
+      })
+      if (!slot.wait) {
         entry.state = 'dispatched'
         return undefined
       }
-      if (queuedWorkbenchReadsRef.current.length >= MAX_QUEUED_WORKBENCH_READS) {
-        // Evict the oldest queued entry and transition its tab back to a recoverable non-loading state.
-        const oldest = queuedWorkbenchReadsRef.current.shift()
-        oldest?.cancel()
-      }
-      return new Promise<boolean>((resolve) => {
-        let settled = false
-        const removeFromQueue = (): void => {
-          const idx = queuedWorkbenchReadsRef.current.indexOf(waiter)
-          if (idx >= 0) queuedWorkbenchReadsRef.current.splice(idx, 1)
-        }
-        const cancel = (): void => {
-          if (settled) return
-          settled = true
-          removeFromQueue()
-          entry.state = 'settled'
-          entry.cancelled = true
-          entry.cancelQueued = undefined
-          if (inFlightWorkbenchReadsRef.current.get(entry.readKey) === entry) {
-            inFlightWorkbenchReadsRef.current.delete(entry.readKey)
-          }
-          const tabOwnerKey = `${entry.sessionId}\0${entry.tabId}`
-          if (liveTabRequestIdsRef.current.get(tabOwnerKey) === entry.tabRequestId) {
-            liveTabRequestIdsRef.current.delete(tabOwnerKey)
-          }
-          if (mountedRef.current) {
-            setWorkbenchState((current) =>
-              cancelLoadingPreviewTab(current, entry.sessionId, entry.tabId, entry.tabRequestId),
-            )
-          }
-          resolve(false)
-        }
-        const wake = (): void => {
-          if (settled) return
-          settled = true
+      entry.cancelQueued = slot.cancelQueued
+      return slot.wait.then((acquired) => {
+        entry.cancelQueued = undefined
+        if (acquired) {
           entry.state = 'dispatched'
-          entry.cancelQueued = undefined
-          resolve(true)
         }
-        const waiter = { wake, cancel }
-        entry.cancelQueued = cancel
-        queuedWorkbenchReadsRef.current.push(waiter)
+        return acquired
       })
     },
     [],
@@ -703,7 +683,6 @@ export function useWorkspacePanels({
 
   useEffect(() => {
     mountedRef.current = true
-    const queuedReads = queuedWorkbenchReadsRef.current
     const inFlightReads = inFlightWorkbenchReadsRef.current
     const liveTabRequestIds = liveTabRequestIdsRef.current
     return () => {
@@ -722,9 +701,6 @@ export function useWorkspacePanels({
         if (wasDispatched) {
           void window.pact?.cancelProjectPreviewRead?.(entry.ipcRequestId)?.catch(() => undefined)
         }
-      }
-      for (const waiter of queuedReads.splice(0)) {
-        waiter.cancel()
       }
       inFlightReads.clear()
       liveTabRequestIds.clear()
@@ -1786,10 +1762,6 @@ export function useWorkspacePanels({
         return
       }
       const anchor = resolved.value.anchor
-      if (anchor.type === 'unavailable') {
-        showToast(anchor.reason || t('comment.error.source_unavailable'), 'warning')
-        return
-      }
       if (anchor.type === 'file') {
         const isSideChatComment = requestedSessionId !== parentSessionId
         void readProjectFile(
@@ -1887,10 +1859,6 @@ export function useWorkspacePanels({
 
   const openSentComment = (comment: AnchoredComment): void => {
     if (!selectedSessionId) return
-    if (comment.anchor.type === 'unavailable') {
-      showToast(comment.anchor.reason || t('comment.error.source_unavailable'), 'warning')
-      return
-    }
     openCommentById(comment.sessionId, comment.id, { expectedParentSessionId: selectedSessionId })
   }
 
@@ -1950,24 +1918,37 @@ export function useWorkspacePanels({
     })
   }
 
-  // Lightweight disk-freshness check (ZERO persistent fs.watch): runs at most once per 1.5s
-  // on window focus or when the active session updates, coalescing bursts into one trailing
-  // check and inspecting ONLY the currently active tab.
+  // Lightweight disk-freshness check (ZERO persistent fs.watch): runs on window focus or when
+  // workspace mutations/runs settle (NOT on every streaming text updatedAt tick), inspecting
+  // ONLY the currently active tab.
   const activeTabIdForWatch = activePreviewTab?.id
   const activeTabKindForWatch = activePreviewTab?.kind
   const activeTabRequestIdForWatch = activePreviewTab?.requestId
   const activeTabLoadingForWatch = activePreviewTab?.loading ?? false
   const activeTabDirtyForWatch = activePreviewTab?.dirtyOnDisk ?? false
-  const activeSessionUpdatedAt =
+  const activeWatchedSnapshot =
     activeWorkbenchSessionId &&
     sideChatConversation.snapshot?.sessionId === activeWorkbenchSessionId
-      ? sideChatConversation.snapshot.session.updatedAt
+      ? sideChatConversation.snapshot
       : activeWorkbenchSessionId && conversation.snapshot?.sessionId === activeWorkbenchSessionId
-        ? conversation.snapshot.session.updatedAt
+        ? conversation.snapshot
         : undefined
+  const activeSessionWorkspaceToken = useMemo(() => {
+    if (!activeWatchedSnapshot) return undefined
+    let changesSig = ''
+    for (const run of activeWatchedSnapshot.runs) {
+      if (run.workspaceChanges) {
+        changesSig += `${run.id}:${run.workspaceChanges.revision ?? 0}:${run.workspaceChanges.state}|`
+      }
+      if (run.status === 'completed' || run.status === 'failed' || run.status === 'interrupted') {
+        changesSig += `${run.id}:${run.status}|`
+      }
+    }
+    return `${activeWatchedSnapshot.sessionId}:${activeWatchedSnapshot.session.workspaceGeneration ?? 0}:${changesSig}`
+  }, [activeWatchedSnapshot])
   const lastDiskCheckAtRef = useRef(0)
   const scheduleFreshnessCheckRef = useRef<(() => void) | undefined>(undefined)
-  const prevUpdatedAtRef = useRef<string | undefined>(undefined)
+  const prevWorkspaceTokenRef = useRef<string | undefined>(undefined)
 
   useEffect(() => {
     const sessionId = activeWorkbenchSessionId
@@ -1987,6 +1968,7 @@ export function useWorkspacePanels({
     let pendingFollowUp = false
     let throttleTimer: number | undefined
     let activeCheckRequestId: string | undefined
+    let cancelQueuedCheck: (() => void) | undefined
 
     const runCheck = async (): Promise<void> => {
       if (cancelled) return
@@ -2011,7 +1993,30 @@ export function useWorkspacePanels({
       inFlight = true
       const checkRequestId = crypto.randomUUID()
       activeCheckRequestId = checkRequestId
+      let ownsSlot = false
       try {
+        const slot = acquireSharedPreviewReadSlot({ priority: 'background' })
+        if (slot.wait) {
+          cancelQueuedCheck = slot.cancelQueued
+          const acquired = await slot.wait
+          if (cancelQueuedCheck === slot.cancelQueued) cancelQueuedCheck = undefined
+          if (!acquired) return
+          ownsSlot = true
+          if (cancelled) return
+        } else {
+          ownsSlot = true
+        }
+        const currentTab = activePreviewTabRef.current
+        if (
+          !currentTab ||
+          currentTab.id !== tab.id ||
+          currentTab.requestId !== tab.requestId ||
+          currentTab.loading ||
+          currentTab.dirtyOnDisk ||
+          !currentTab.target
+        ) {
+          return
+        }
         if (
           tab.kind === 'image' &&
           tab.image &&
@@ -2084,6 +2089,7 @@ export function useWorkspacePanels({
       } catch {
         // Best-effort single-shot freshness check; ignore transient errors.
       } finally {
+        if (ownsSlot) releaseSharedPreviewReadSlot()
         if (activeCheckRequestId === checkRequestId) {
           activeCheckRequestId = undefined
         }
@@ -2123,6 +2129,8 @@ export function useWorkspacePanels({
     return () => {
       cancelled = true
       pendingFollowUp = false
+      cancelQueuedCheck?.()
+      cancelQueuedCheck = undefined
       if (activeCheckRequestId) {
         void window.pact?.cancelProjectPreviewRead?.(activeCheckRequestId)?.catch(() => undefined)
         activeCheckRequestId = undefined
@@ -2146,12 +2154,12 @@ export function useWorkspacePanels({
   ])
 
   useEffect(() => {
-    const prev = prevUpdatedAtRef.current
-    prevUpdatedAtRef.current = activeSessionUpdatedAt
-    if (prev && activeSessionUpdatedAt && prev !== activeSessionUpdatedAt) {
+    const prev = prevWorkspaceTokenRef.current
+    prevWorkspaceTokenRef.current = activeSessionWorkspaceToken
+    if (prev && activeSessionWorkspaceToken && prev !== activeSessionWorkspaceToken) {
       scheduleFreshnessCheckRef.current?.()
     }
-  }, [activeSessionUpdatedAt])
+  }, [activeSessionWorkspaceToken])
 
   // Schedule ONE timer for the earliest non-displayed tab reaching `PREVIEW_TAB_IDLE_TTL_MS`
   // so background payloads are proactively released without waiting for a future user click.

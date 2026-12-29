@@ -12,6 +12,11 @@ import {
   type ProjectPreviewRootScope,
 } from '@pact/contracts'
 
+import {
+  acquireSharedPreviewReadSlot,
+  releaseSharedPreviewReadSlot,
+  resetSharedPreviewReadSchedulerForTests,
+} from '../../../app/project-file-read-scheduler'
 import { useI18n } from '../../../i18n/LocaleProvider'
 import { ScrollArea } from '../../ui/ScrollArea'
 import {
@@ -256,6 +261,7 @@ interface InFlightImageRead {
   remoteGeneration: number
   promise: Promise<WorkspaceImageReadOutcome>
   cancelQueued?: (() => void) | undefined
+  cancelSharedSlotWait?: (() => void) | undefined
 }
 
 const inFlightReads = new Map<string, InFlightImageRead>()
@@ -315,6 +321,7 @@ export function clearWorkspaceImageCache(): void {
   deferredWaiters.clear()
   for (const entry of inFlightReads.values()) {
     entry.invalidated = true
+    entry.cancelSharedSlotWait?.()
   }
   inFlightReads.clear()
   for (const waiter of pendingQueue.splice(0)) waiter.cancel()
@@ -359,6 +366,7 @@ export function invalidateRemoteWorkspaceMediaCache(phase: RemoteMediaLifecycleP
     if (entry.state === 'queued') {
       entry.cancelQueued?.()
     }
+    entry.cancelSharedSlotWait?.()
   }
   for (const key of purgedMediaKeys) {
     notifyCacheKeyLifecycle(key, 'remote-disconnected')
@@ -371,6 +379,7 @@ export function invalidateRemoteWorkspaceMediaCache(phase: RemoteMediaLifecycleP
 export function resetWorkspaceImageCacheForTests(): void {
   schedulerResetEpoch += 1
   clearWorkspaceImageCache()
+  resetSharedPreviewReadSchedulerForTests()
   activeLightboxBytes = 0
   activeClientReads = 0
   deferredWakeCountForTests = 0
@@ -631,6 +640,7 @@ function subscribeWorkspaceImageRead(
           return created.disconnectedCancel ? { ok: false, disconnected: true } : { ok: false }
         }
       }
+      let ownsSharedSlot = false
       try {
         if (
           created.invalidated ||
@@ -641,6 +651,48 @@ function subscribeWorkspaceImageRead(
           return created.disconnectedCancel || (!isSvg && remoteMediaDisconnected)
             ? { ok: false, disconnected: true }
             : { ok: false }
+        }
+        const sharedSlot = acquireSharedPreviewReadSlot({ priority: 'foreground' })
+        if (sharedSlot.wait) {
+          let waitTimer: number | undefined
+          const cancelShared = (): void => {
+            if (waitTimer !== undefined) {
+              window.clearTimeout(waitTimer)
+              waitTimer = undefined
+            }
+            created.state = 'settled'
+            created.cancelSharedSlotWait = undefined
+            if (inFlightReads.get(cacheKey) === created) inFlightReads.delete(cacheKey)
+            sharedSlot.cancelQueued()
+          }
+          created.cancelSharedSlotWait = cancelShared
+          waitTimer = window.setTimeout(cancelShared, IMAGE_QUEUE_WAIT_TIMEOUT_MS)
+          const acquiredShared = await sharedSlot.wait
+          if (waitTimer !== undefined) {
+            window.clearTimeout(waitTimer)
+            waitTimer = undefined
+          }
+          if (created.cancelSharedSlotWait === cancelShared) {
+            created.cancelSharedSlotWait = undefined
+          }
+          if (!acquiredShared) {
+            return created.disconnectedCancel ? { ok: false, disconnected: true } : { ok: false }
+          }
+          ownsSharedSlot = true
+          if (
+            created.refs === 0 ||
+            created.invalidated ||
+            created.generation !== cacheGeneration ||
+            (!isSvg &&
+              (created.remoteGeneration !== remoteMediaGeneration || remoteMediaDisconnected))
+          ) {
+            return created.disconnectedCancel || (!isSvg && remoteMediaDisconnected)
+              ? { ok: false, disconnected: true }
+              : { ok: false }
+          }
+        } else {
+          ownsSharedSlot = true
+          if (created.refs === 0) return { ok: false }
         }
         if (isSvg) {
           const fileResult = await window.pact?.readProjectFile?.({
@@ -764,9 +816,14 @@ function subscribeWorkspaceImageRead(
       } catch {
         return { ok: false }
       } finally {
+        created.cancelSharedSlotWait = undefined
         created.state = 'settled'
         if (inFlightReads.get(cacheKey) === created) {
           inFlightReads.delete(cacheKey)
+        }
+        if (ownsSharedSlot && resetEpoch === schedulerResetEpoch) {
+          ownsSharedSlot = false
+          releaseSharedPreviewReadSlot()
         }
         if (ownsActiveSlot && resetEpoch === schedulerResetEpoch) {
           ownsActiveSlot = false
@@ -788,8 +845,9 @@ function subscribeWorkspaceImageRead(
       if (released) return
       released = true
       bound.refs = Math.max(0, bound.refs - 1)
-      if (bound.refs === 0 && bound.state === 'queued') {
-        bound.cancelQueued?.()
+      if (bound.refs === 0) {
+        if (bound.state === 'queued') bound.cancelQueued?.()
+        bound.cancelSharedSlotWait?.()
       }
     },
   }
@@ -1485,9 +1543,6 @@ export function RichPreviewProvider({
   const [localImageState, setLocalImageState] = useState<
     { sessionId: string; image: LocalWorkspaceImageItem } | undefined
   >()
-  if (localImageState && localImageState.sessionId !== session.id) {
-    setLocalImageState(undefined)
-  }
   const localImage = localImageState?.sessionId === session.id ? localImageState.image : undefined
   const cacheScope = session.worktree?.id ?? session.worktree?.canonicalPath ?? 'root'
   const value = useMemo(

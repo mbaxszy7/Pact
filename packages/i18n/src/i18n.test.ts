@@ -18,6 +18,12 @@ import {
   zhHansCatalog,
 } from './index.js'
 import { createNativeTranslator, NATIVE_CATALOGS } from './native.js'
+import {
+  createI18n as createRendererI18n,
+  enRendererCatalog,
+  isLocaleCatalogLoaded,
+  preloadLocaleCatalog,
+} from './renderer.js'
 
 function collectPlaceholders(
   value: string | Readonly<Record<string, string | undefined>>,
@@ -98,30 +104,42 @@ describe('@pact/i18n translator, plurals, interpolation & LRU Intl cache', () =>
 
   it('selects CLDR plural forms and preserves technical numeric strings without thousands separators', () => {
     const en = createI18n('en')
-    const zh = createI18n('zh-Hans')
+    const nativeEn = createNativeTranslator('en')
+    const nativeZh = createNativeTranslator('zh-Hans')
 
-    expect(en.t('native.presence.overlay.unread', { count: 1 })).toBe(
+    expect(nativeEn.t('native.presence.overlay.unread', { count: 1 })).toBe(
       '1 unread Session notification',
     )
-    expect(en.t('native.presence.overlay.unread', { count: 3 })).toBe(
+    expect(nativeEn.t('native.presence.overlay.unread', { count: 3 })).toBe(
       '3 unread Session notifications',
     )
-    expect(en.t('native.presence.overlay.unread', { count: 1240 })).toBe(
+    expect(nativeEn.t('native.presence.overlay.unread', { count: 1240 })).toBe(
       '1,240 unread Session notifications',
     )
-    expect(zh.t('native.presence.overlay.unread', { count: 1 })).toBe('1 条未读会话通知')
-    expect(zh.t('native.presence.overlay.unread', { count: 3 })).toBe('3 条未读会话通知')
+    expect(nativeZh.t('native.presence.overlay.unread', { count: 1 })).toBe('1 条未读会话通知')
+    expect(nativeZh.t('native.presence.overlay.unread', { count: 3 })).toBe('3 条未读会话通知')
 
     // Technical revision/ID numbers passed as strings must never gain thousands separators.
-    expect(en.t('native.dialog.fallback_quit.active_items', { count: '12345' })).toBe(
+    expect(nativeEn.t('native.dialog.fallback_quit.active_items', { count: '12345' })).toBe(
       'Active items: 12345',
     )
-    expect(zh.t('native.dialog.fallback_quit.active_items', { count: '12345' })).toBe(
+    expect(nativeZh.t('native.dialog.fallback_quit.active_items', { count: '12345' })).toBe(
       '进行中的任务：12345',
     )
 
     expect(en.tKey('common.retry')).toBe('Try again')
     expect(en.tKey('unknown.missing.key')).toBeUndefined()
+  })
+
+  it('excludes native.* keys from @pact/i18n/renderer and lazy-loads zh-Hans catalog on demand', async () => {
+    expect(Object.keys(enRendererCatalog).some((key) => key.startsWith('native.'))).toBe(false)
+    expect(isLocaleCatalogLoaded('en')).toBe(true)
+
+    await preloadLocaleCatalog('zh-Hans')
+    expect(isLocaleCatalogLoaded('zh-Hans')).toBe(true)
+    const zhRenderer = createRendererI18n('zh-Hans')
+    expect(zhRenderer.t('common.retry')).toBe('重试')
+    expect(zhRenderer.t('web.loading.workspace')).toBe('正在加载工作区…')
   })
 
   it('bounds the shared Intl formatter LRU cache to MAX_INTL_FORMATTER_CACHE_SIZE (32)', () => {

@@ -102,7 +102,6 @@ export const RUN_FAILURE_KIND_KEYS = {
 export const RESUME_FAILURE_CODE_KEYS = {
   loop_breaker_paused: 'conversation.delegation.resume_reason_loop_breaker',
   restart_interrupted: 'conversation.delegation.resume_reason_restart',
-  upgrade_backfill: 'conversation.delegation.resume_reason_upgrade',
   workspace_record_failed: 'conversation.delegation.resume_reason_workspace_record',
   dispatch_not_started: 'conversation.delegation.resume_reason_dispatch_not_started',
   native_recovery_required: 'conversation.delegation.resume_reason_native_recovery',

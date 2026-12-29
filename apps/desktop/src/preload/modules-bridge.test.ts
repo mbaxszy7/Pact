@@ -104,7 +104,12 @@ describe('Preload bridge for SessionNotifications and ProviderUsage', () => {
       id: 'rem-1',
     })
 
-    await expect(bridge.viewSessionReminder({ id: '' })).rejects.toThrow(/Too small|>=1/u)
+    const validationError = {
+      ok: false,
+      error: { code: 'VALIDATION', message: 'Choose a current Session reminder.' },
+    }
+    harness.invoke.mockResolvedValueOnce(validationError)
+    await expect(bridge.viewSessionReminder({ id: '' })).resolves.toEqual(validationError)
   })
 
   it('validates provider usage read, refresh, and cancel invocations and outputs', async () => {
@@ -144,8 +149,13 @@ describe('Preload bridge for SessionNotifications and ProviderUsage', () => {
       IPC_CHANNELS.providerUsageCancel,
     ])
 
+    const validationError = {
+      ok: false,
+      error: { code: 'VALIDATION', message: 'Invalid provider usage request.' },
+    }
+    harness.invoke.mockResolvedValueOnce(validationError)
     await expect(
       bridge.refreshProviderUsage({ provider: 'claude', requestId: 'not-a-uuid' }),
-    ).rejects.toThrow(/Invalid UUID/u)
+    ).resolves.toEqual(validationError)
   })
 })

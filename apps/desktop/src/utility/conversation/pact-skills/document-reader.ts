@@ -23,16 +23,10 @@ export function readUniversalSkillDocument(
     },
   activeFile = 'SKILL.md',
   track?: (owner: SkillReadOwner) => void,
-  remoteRestricted = false,
 ): Promise<UniversalSkillDocument> {
   return runSkillRead(
     3000,
     async (signal) => {
-      if (remoteRestricted && selection.scope !== 'project')
-        throw new SkillFailure(
-          'PERMISSION_DENIED',
-          'Only approved project Skills are available remotely.',
-        )
       if (
         !isSkillPath(activeFile) ||
         (activeFile !== 'SKILL.md' &&
@@ -43,11 +37,6 @@ export function readUniversalSkillDocument(
       const root = await resolveSkillRoot(workspace, selection.scope)
       if (!root) throw new Error('Skill directory unavailable.')
       const { skill, files, findings } = await inspectSkill(workspace, root, selection.name, signal)
-      if (remoteRestricted && !skill.approved)
-        throw new SkillFailure(
-          'PERMISSION_DENIED',
-          'Only approved project Skills are available remotely.',
-        )
       if (
         (selection.expectedContentHash !== undefined &&
           skill.contentHash !== selection.expectedContentHash) ||

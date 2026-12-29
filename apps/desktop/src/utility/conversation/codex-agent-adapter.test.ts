@@ -5349,7 +5349,8 @@ it.each(['cold', 'loaded'] as const)(
       navigation = vi.fn<
         import('@pact/agent-runtime').AgentCollaborationSourceReader['navigation']
       >((target, form) => {
-        if (form !== 'legacy') throw Error('Codex must reuse a complete legacy object')
+        if (form !== 'explicitGrant')
+          throw Error('Codex must reuse a complete explicitGrant object')
         return { ...target, runId, grant, offset: 0 }
       })
     let blocks: Array<{ text?: string }> = []
@@ -5409,7 +5410,7 @@ it.each(['cold', 'loaded'] as const)(
         steering: 'unknown',
       })
       expect(navigation.mock.calls.length).toBeGreaterThan(0)
-      expect(navigation.mock.calls.every((call) => call[1] === 'legacy')).toBe(true)
+      expect(navigation.mock.calls.every((call) => call[1] === 'explicitGrant')).toBe(true)
       const text = blocks.find((block) =>
         block.text?.includes('Pact context (JSON reference data;'),
       )!.text!
@@ -5422,7 +5423,7 @@ it.each(['cold', 'loaded'] as const)(
         offset: 0,
       })
       expect(blocks.some((block) => block.text?.includes('opaque, host-signed token'))).toBe(true)
-      expect(blocks.some((block) => block.text?.includes('For legacy calls'))).toBe(true)
+      expect(blocks.some((block) => block.text?.includes('For explicit-grant calls'))).toBe(true)
       expect(
         blocks.some((block) =>
           block.text?.includes('tools["mcp__pact_lead__read_collaboration_source"]'),
@@ -5442,7 +5443,7 @@ it('keeps Codex root and Steer source arguments bound to the exact current owner
   const navigation = vi.fn<
     import('@pact/agent-runtime').AgentCollaborationSourceReader['navigation']
   >((target, form) => {
-    if (target.batchId === nextBatch && form !== 'legacy')
+    if (target.batchId === nextBatch && form !== 'explicitGrant')
       throw Error('Prepared Batch is not reference-authorized')
     return form === 'sourceReference'
       ? { sourceReference: 'controlled-root-reference', offset: 0 }
@@ -5570,7 +5571,7 @@ it('keeps Codex root and Steer source arguments bound to the exact current owner
       navigation.mock.calls
         .filter(([target]) => target.batchId === nextBatch)
         .map(([, form]) => form),
-    ).toEqual(['legacy'])
+    ).toEqual(['explicitGrant'])
     notifyRoot!({
       method: 'turn/completed',
       params: { threadId: 'encoding-thread', turn: { id: 'encoding-turn', status: 'completed' } },
@@ -5787,7 +5788,7 @@ it.each([
       navigation = vi.fn<
         import('@pact/agent-runtime').AgentCollaborationSourceReader['navigation']
       >((target, form) => {
-        expect(form).toBe(supported ? 'nativeRoot' : 'legacy')
+        expect(form).toBe(supported ? 'nativeRoot' : 'explicitGrant')
         return supported
           ? { ...target, context: 'native-root-v1', offset: 0 }
           : { ...target, runId, grant, offset: 0 }
@@ -5852,7 +5853,9 @@ it.each([
       })
       expect(navigation.mock.calls.length).toBeGreaterThan(0)
       expect(
-        navigation.mock.calls.every((call) => call[1] === (supported ? 'nativeRoot' : 'legacy')),
+        navigation.mock.calls.every(
+          (call) => call[1] === (supported ? 'nativeRoot' : 'explicitGrant'),
+        ),
       ).toBe(true)
       const text = blocks.find((block) =>
         block.text?.includes('Pact context (JSON reference data;'),
@@ -5864,7 +5867,7 @@ it.each([
           : { source: 'batch', runId, grant, batchId, offset: 0 },
       )
       expect(blocks.some((block) => block.text?.includes('opaque, host-signed token'))).toBe(true)
-      expect(blocks.some((block) => block.text?.includes('For legacy calls'))).toBe(true)
+      expect(blocks.some((block) => block.text?.includes('For explicit-grant calls'))).toBe(true)
     } finally {
       await adapter.dispose()
     }

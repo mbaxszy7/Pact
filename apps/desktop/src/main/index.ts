@@ -12,6 +12,8 @@ import {
   LogicalIpcWorkerTraffic,
 } from '@pact/shared/logical-ipc-traffic'
 
+import type { LocalTelemetryController } from './modules/local-telemetry/controller'
+
 import macIcon from '../../build/icon-mac.png?asset'
 import { registerAppProtocol } from './app-protocol'
 import {
@@ -28,7 +30,6 @@ import {
 import { ApplicationMenu } from './modules/application-menu'
 import { DiagnosticLogs } from './modules/diagnostics'
 import { loadLocalTelemetryConfig } from './modules/local-telemetry/config'
-import { LocalTelemetryController } from './modules/local-telemetry/controller'
 import { createLocaleController, type LocaleController } from './modules/locale/controller'
 import {
   createNativeLastExitNoticeStore,
@@ -194,6 +195,8 @@ async function bootstrap(): Promise<void> {
   )
   const localTelemetryConfig = loadLocalTelemetryConfig(dataDir)
   if (localTelemetryConfig) {
+    const { LocalTelemetryController } = await import('./modules/local-telemetry/controller')
+    if (quitting) return
     localTelemetry = new LocalTelemetryController({
       config: localTelemetryConfig,
       logsDir: logsDirectory,

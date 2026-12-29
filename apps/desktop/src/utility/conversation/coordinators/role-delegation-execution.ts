@@ -117,7 +117,7 @@ export interface RoleDelegationExecutionHost {
     timeoutReason: string,
     fallbackError: string,
   ): ReturnType<typeof prepareSessionForDelegationSlot>
-  publish(patch: ConversationPatch | undefined): void
+  publish(patch: ConversationPatch | undefined): ConversationPatch | undefined
   readClarificationTail(run: AgentRun): string | undefined
   recordDelegationDiagnostic(input: {
     readonly phase: 'started' | 'failed' | 'blocked'
@@ -795,8 +795,7 @@ export class RoleDelegationExecution {
         !!loc?.git,
       )
       if (review) {
-        this.host.publish(review.patch)
-        return review.patch
+        return this.host.publish(review.patch)
       }
     }
     const writes = this.host.core.writes
@@ -903,8 +902,7 @@ export class RoleDelegationExecution {
                 stage: 'evaluate',
                 reason: 'approval_required',
               })
-              this.host.core.publish(waiting.patch)
-              return { kind: 'patch' as const, patch: waiting.patch }
+              return { kind: 'patch' as const, patch: this.host.core.publish(waiting.patch) }
             }
           }
           const parentAuth = this.host.core.conversations.collaborationTurnAuthorization(
@@ -1015,8 +1013,7 @@ export class RoleDelegationExecution {
                 finalIsGitRepo,
               )
               if (waiting) {
-                this.host.core.publish(waiting.patch)
-                return { kind: 'patch' as const, patch: waiting.patch }
+                return { kind: 'patch' as const, patch: this.host.core.publish(waiting.patch) }
               }
             }
           }
@@ -1258,13 +1255,14 @@ export class RoleDelegationExecution {
             ticket?.release('rollback')
             ticket = undefined
             adapterReservation.release()
-            this.host.core.publish(started.patch)
+            const published = this.host.core.publish(started.patch)
             if (started.reason === 'plan_superseded') {
               this.host.core.collaboration.schedulePendingRoutedContinuations()
             }
-            return { kind: 'patch' as const, patch: started.patch }
+            return { kind: 'patch' as const, patch: published }
           }
 
+          let published: ConversationPatch | undefined
           let dispatched = false
           let premarkedPreparing = false
           try {
@@ -1283,7 +1281,7 @@ export class RoleDelegationExecution {
               { publish: false },
             )
             premarkedPreparing = true
-            this.host.publish(started.patch)
+            published = this.host.publish(started.patch)
             releaseSlot()
             void this.host.core.executor.execute(
               started.run,
@@ -1334,7 +1332,7 @@ export class RoleDelegationExecution {
             }
             throw error
           }
-          if (started.patch) return { kind: 'patch' as const, patch: started.patch }
+          if (started.patch) return { kind: 'patch' as const, patch: published }
           try {
             return {
               kind: 'patch' as const,

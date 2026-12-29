@@ -1,8 +1,6 @@
 import { and, asc, eq, sql } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { resolve } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, test } from 'vitest'
 
 import {
@@ -14,7 +12,6 @@ import {
 import { createInputReturnFixture } from './conversation-input-return.test-helper.js'
 import { createQueueFixture } from './conversation-queue.test-helper.js'
 import { takePromptChange } from './conversation-repository/helpers.js'
-import { copyLegacyDatabase } from './legacy-database.test-support.js'
 import { PactDatabase } from './pact-database.js'
 import {
   agentRuns,
@@ -39,12 +36,9 @@ const defaultSettings: DefaultSessionSettings = {
 }
 
 describe('SessionRepository Catalog projection', () => {
-  it('rebuilds lookup indexes when an existing database receives the migrations', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'pact-catalog-upgrade-'))
-    const filePath = join(directory, 'pact.sqlite')
-    let database: PactDatabase | undefined
+  it('provisions catalog lookup indexes on the baseline schema', async () => {
+    const database = await PactDatabase.open({ filePath: ':memory:', migrationsFolder })
     try {
-      database = await PactDatabase.open({ filePath, migrationsFolder })
       const projectId = randomUUID()
       const sessionId = randomUUID()
       database.drizzle
@@ -52,7 +46,7 @@ describe('SessionRepository Catalog projection', () => {
         .values({
           id: projectId,
           name: 'Existing Catalog',
-          directoryPath: join(directory, 'project'),
+          directoryPath: '/opt/pact-catalog-baseline',
           kind: 'directory',
           createdAt,
         })
@@ -83,10 +77,6 @@ describe('SessionRepository Catalog projection', () => {
           createdAt,
         })
         .run()
-      const legacyPath = join(directory, 'legacy.sqlite')
-      copyLegacyDatabase(database, legacyPath, migrationsFolder, 14)
-      database.close()
-      database = await PactDatabase.open({ filePath: legacyPath, migrationsFolder })
       expect(database.sessionRepository.readPage(projectId).sessions).toMatchObject([
         { id: sessionId, title: 'Preserved Session', activity: { state: 'idle' } },
       ])
@@ -106,8 +96,7 @@ describe('SessionRepository Catalog projection', () => {
         `),
       ).toHaveLength(1)
     } finally {
-      database?.close()
-      await rm(directory, { recursive: true })
+      database.close()
     }
   })
 

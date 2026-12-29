@@ -23,12 +23,12 @@ export function fixtureSourceReader(
     read(raw) {
       const request = collaborationSourceAnyReadSchema.parse(raw)
       return {
-        submitted: 'legacy',
+        submitted: 'explicitGrant',
         request,
         page: {
           ...pageFor(raw),
           binding: {
-            submitted: 'legacy',
+            submitted: 'explicitGrant',
             callerRunId: identity.runId,
             referenceSha256: null,
             grantSha256: createHash('sha256').update(identity.grant).digest('hex'),

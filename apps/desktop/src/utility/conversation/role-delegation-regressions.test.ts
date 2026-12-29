@@ -3335,7 +3335,7 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
     })
     f.db.conversationRepository.pausePlanOnDelegationResumeFailure({
       delegationId: enq.delegationId,
-      reason: 'Loop breaker paused automatic Lead resumption.',
+      reason: 'loop_breaker_paused',
     })
     const coordinator: unknown =
       core && typeof core === 'object' ? Reflect.get(core, 'delegations') : undefined

@@ -20,7 +20,6 @@ import {
   collaborationActionReceipts,
   collaborationInputs,
   collaborationTasks,
-  collaborationTurns,
   conversationBodyInputs,
   conversationCutoffRevisions,
   conversationCutoffs,
@@ -446,17 +445,6 @@ describe('SessionRepository.deletePermanently (Module D)', () => {
         totalCount: 0,
         blockingCount: 0,
         createdAt,
-      })
-      .run()
-    raw
-      .insert(collaborationTurns)
-      .values({
-        runId,
-        taskId,
-        stateJson: '{}',
-        pendingEnvelopeBodyId: bodyInputId,
-        nativeEnvelopeBodyId: bodyInputId,
-        answerProjectionBodyId: bodyInputId,
       })
       .run()
 
@@ -1344,16 +1332,8 @@ describe('SessionRepository.deletePermanently (Module D)', () => {
       .all()
     expect(commentsC).toHaveLength(2)
     expect(commentsC.map((row) => commentAnchorSchema.parse(JSON.parse(row.anchorJson)))).toEqual([
-      {
-        type: 'unavailable',
-        quote: emptyQuote,
-        reason: 'The source side chat was permanently deleted.',
-      },
-      {
-        type: 'unavailable',
-        quote: noteQuote,
-        reason: 'The source side chat was permanently deleted.',
-      },
+      expect.objectContaining({ type: 'cutoff_message', quote: emptyQuote }),
+      expect.objectContaining({ type: 'cutoff_message', quote: noteQuote }),
     ])
 
     const batchC = raw
@@ -1368,16 +1348,8 @@ describe('SessionRepository.deletePermanently (Module D)', () => {
       .all()
     expect(membersC).toHaveLength(2)
     expect(membersC.map((row) => commentAnchorSchema.parse(JSON.parse(row.anchorJson)))).toEqual([
-      {
-        type: 'unavailable',
-        quote: emptyQuote,
-        reason: 'The source side chat was permanently deleted.',
-      },
-      {
-        type: 'unavailable',
-        quote: noteQuote,
-        reason: 'The source side chat was permanently deleted.',
-      },
+      expect.objectContaining({ type: 'cutoff_message', quote: emptyQuote }),
+      expect.objectContaining({ type: 'cutoff_message', quote: noteQuote }),
     ])
   })
 

@@ -110,7 +110,7 @@ export function sourceFailureFacts(raw: unknown): SourceReadDiagnostic {
       ? 'nativeRoot'
       : Object.hasOwn(obj, 'sourceReference')
         ? 'sourceReference'
-        : 'legacy',
+        : 'explicitGrant',
     source:
       sourceReadDiagnosticSchema.shape.source.safeParse(Reflect.get(obj, 'source')).data ??
       'unknown',
@@ -331,7 +331,7 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
       collaborationSourceAnyReadSchema.parse({ ...target, ...this.identity, offset: 0 }),
     )
     if (
-      form !== 'legacy' ||
+      form !== 'explicitGrant' ||
       request.source === 'cutoff' ||
       request.source === 'session_history' ||
       request.source === 'search'
@@ -349,7 +349,7 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
     form: AgentSourceReadForm,
   ): CodexCollaborationSourceWireRead {
     if (!this.key) throw Error('The source reader belongs to a retired Turn.')
-    if (form === 'legacy') return request
+    if (form === 'explicitGrant') return request
     if (form === 'nativeRoot') {
       const { runId: _runId, grant: _grant, ...target } = request
       return nativeStep(true, 'navigation', () =>
@@ -423,7 +423,7 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
         ? 'nativeRoot'
         : raw !== null && typeof raw === 'object' && Object.hasOwn(raw, 'sourceReference')
           ? 'sourceReference'
-          : 'legacy'
+          : 'explicitGrant'
       const reference =
         submitted === 'sourceReference'
           ? collaborationSourceReferenceReadSchema.parse(raw)
@@ -468,10 +468,7 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
                       const document =
                         native.part === 'body'
                           ? batch.body
-                          : native.part === 'user_information'
-                            ? batch.userInformation
-                            : batch.members.find((member) => member.ordinal === native.ordinal)
-                                ?.body
+                          : batch.members.find((member) => member.ordinal === native.ordinal)?.body
                       if (!document) throw new Error('The original Batch source is unavailable.')
                       return document
                     })
@@ -623,7 +620,7 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
       } else if (request.source === 'batch') {
         const readPart = (
           document: NonNullable<CollaborationSourceAnyRead['document']>,
-          part: 'body' | 'user_information' | 'comment',
+          part: 'body' | 'comment',
           ordinal?: number,
         ) => {
           const explicit = readDocument(document)
@@ -644,9 +641,6 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
           text: JSON.stringify({
             ...index,
             ...(index.body ? { bodyRead: readPart(index.body, 'body') } : {}),
-            ...(index.userInformation
-              ? { userInformationRead: readPart(index.userInformation, 'user_information') }
-              : {}),
             members: index.members.map((member) => ({
               ...member,
               bodyRead: readPart(member.body, 'comment', member.ordinal),

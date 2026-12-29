@@ -1,1 +1,0 @@
-ALTER TABLE `sessions` ADD `last_seen_message_sequence` integer;

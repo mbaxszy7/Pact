@@ -84,11 +84,11 @@ async function resolveAsset(root: string, path: string): Promise<string | undefi
 export async function serveStatic(
   req: IncomingMessage,
   res: ServerResponse,
-  staticDir: string,
+  staticRoot: Promise<string>,
   path: string,
 ): Promise<void> {
   try {
-    const root = await realpath(staticDir)
+    const root = await staticRoot
     if (path === '/') path = '/index.html'
     let file = await resolveAsset(root, path)
     if (!file && !extname(path) && req.headers.accept?.includes('text/html')) {

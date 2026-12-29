@@ -18,7 +18,7 @@ import {
   type AgyStoragePortRequestMessage,
   type AgyStorageRequestPayload,
   type AgyStorageResultByAction,
-} from '@pact/contracts'
+} from '@pact/contracts/agy-storage'
 
 import { AgentExecutionError } from './conversation/agent-execution-error'
 import {
@@ -31,7 +31,6 @@ import {
   withAgyTempStagingRoot,
   type AgyForkOperationResult,
 } from './conversation/agy-native-storage'
-import { measureNativeWorkerReply } from './conversation/native-json-encoder'
 
 const INIT_TIMEOUT_MS = 10_000
 const REQUEST_TIMEOUT_MS = 10_000
@@ -114,6 +113,8 @@ async function sendPortMessage(
   measure: boolean,
 ): Promise<void> {
   if (measure) {
+    const { measureNativeWorkerReply } =
+      await import('./conversation/native-json-worker-measurement')
     const ipcMeasurement = await measureNativeWorkerReply(payload)
     await port.postMessage({ ...payload, ipcMeasurement })
   } else {

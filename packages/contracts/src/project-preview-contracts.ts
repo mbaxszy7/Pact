@@ -5,6 +5,7 @@ import {
   PROJECT_IMAGE_STREAM_BYTES,
 } from './directory-file-operations.js'
 import { projectImageMimeTypeSchema } from './local-image-path.js'
+import { jsonUtf8WithinBytes } from './utf8.js'
 import { WORKSPACE_PREVIEW_BYTES } from './workspace-changes.js'
 
 export const projectPreviewSourceKindSchema = z.enum(['current', 'main', 'worktree', 'external'])
@@ -264,8 +265,7 @@ export const workspaceChangeFilePreviewSchema = z
     }),
   ])
   .refine(
-    (preview) =>
-      new TextEncoder().encode(JSON.stringify(preview)).byteLength <= WORKSPACE_PREVIEW_BYTES,
+    (preview) => jsonUtf8WithinBytes(preview, WORKSPACE_PREVIEW_BYTES),
     'Saved preview exceeds its serialized byte limit.',
   )
 export type WorkspaceChangeFilePreview = z.infer<typeof workspaceChangeFilePreviewSchema>

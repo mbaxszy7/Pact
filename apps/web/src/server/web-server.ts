@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto'
+import { realpath } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 
 import {
@@ -139,6 +140,8 @@ export async function createPactWebServer(
     'SameSite=Strict; Path=/' +
     (maxAge === undefined ? '' : '; Max-Age=' + String(maxAge))
   const allowedOrigins = new Set<string>()
+  // Pin one canonical directory per server, retrying only failed resolutions.
+  let staticRoot: Promise<string> | undefined
 
   const login = async (
     req: IncomingMessage,
@@ -304,7 +307,11 @@ export async function createPactWebServer(
       res.writeHead(404).end()
       return
     }
-    await serveStatic(req, res, config.staticDir, path)
+    staticRoot ??= realpath(config.staticDir).catch((error: unknown) => {
+      staticRoot = undefined
+      throw error
+    })
+    await serveStatic(req, res, staticRoot, path)
   }
 
   const server = createServer(

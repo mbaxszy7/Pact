@@ -6,7 +6,10 @@ import { lstat, mkdir, open, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 
-import { claudePlanCheckpointReplySchema, claudePlanCheckpointWorkingBytes } from '@pact/contracts'
+import {
+  claudePlanCheckpointReplySchema,
+  claudePlanCheckpointWorkingBytes,
+} from '@pact/contracts/claude-plan-checkpoint'
 
 import type {
   NativeForkAnswerResult,

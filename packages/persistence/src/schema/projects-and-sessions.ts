@@ -383,13 +383,17 @@ export const sessionGroupMembers = sqliteTable(
   ],
 )
 
-export const sessionOpenOperations = sqliteTable('session_open_operations', {
-  openingId: text('opening_id').primaryKey(),
-  sessionId: text('session_id')
-    .notNull()
-    .references(() => sessions.id, { onDelete: 'cascade' }),
-  ordinal: integer('ordinal').notNull(),
-})
+export const sessionOpenOperations = sqliteTable(
+  'session_open_operations',
+  {
+    openingId: text('opening_id').primaryKey(),
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    ordinal: integer('ordinal').notNull(),
+  },
+  (t) => [index('session_open_operations_session_id_idx').on(t.sessionId)],
+)
 
 export const workspaceArchiveOperations = sqliteTable(
   'workspace_archive_operations',
@@ -410,6 +414,9 @@ export const workspaceArchiveOperations = sqliteTable(
     updatedAt: text('updated_at').notNull(),
   },
   (table) => [
+    index('workspace_archive_operations_session_id_idx').on(table.sessionId),
+    index('workspace_archive_operations_project_id_idx').on(table.projectId),
+
     index('workspace_archive_scope_active_idx')
       .on(table.projectId, table.sessionId)
       .where(sql`${table.state} IN ('stopping', 'unresolved')`),

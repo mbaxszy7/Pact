@@ -40,11 +40,8 @@ export async function freezeUniversalSkills(
   workspace: SkillWorkspace,
   selected: UniversalSkillSelection[],
   bare: ComposerCommandPrefix['skills'],
-  remoteRestricted: boolean,
   track: (owner: SkillReadOwner) => void,
 ): Promise<FrozenUniversalSkillInvocation | undefined> {
-  if (remoteRestricted && selected.some((entry) => entry.scope === 'global'))
-    throw new RunOperationConflictError('Global Skills are unavailable remotely.')
   const explicit = new Map(selected.map((selection) => [selection.start, selection]))
   const tokens = [...selected, ...bare].toSorted((a, b) => a.start - b.start)
   const names = new Set(
@@ -54,7 +51,7 @@ export async function freezeUniversalSkills(
   )
   if (!names.size) return undefined
   const bodies = new Map<string, string>()
-  const { skills } = await discoverUniversalSkills(workspace, track, remoteRestricted, {
+  const { skills } = await discoverUniversalSkills(workspace, track, {
     names,
     capture(skill, markdown) {
       // At most 32 distinct entries per scope can be admitted, even before merging.

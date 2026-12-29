@@ -65,7 +65,24 @@ async function createSessionFixture() {
     { id: sessionId, projectId, title: 'Context v2 Session', createdAt },
     {
       lead: { agentId: 'claude', model: null, effort: null },
-      roles: [defaultBuiltInAdvisorRole('codex')],
+      roles: [
+        defaultBuiltInAdvisorRole('codex'),
+        {
+          id: '00000000-0000-4000-8000-0000000000c2',
+          slug: 'codex-writer',
+          isBuiltin: false,
+          displayName: 'Codex Writer',
+          specialty: 'Implementation',
+          capability: 'write',
+          writeScope: null,
+          agentId: 'codex',
+          model: null,
+          effort: null,
+          speed: 'native',
+          instructions: '',
+          position: 1,
+        },
+      ],
     },
   )
   return {
@@ -150,8 +167,9 @@ describe('Phase 1 Context Engine v2', () => {
     const undo = () => {
       const sequence = repo.latestJournalSequence(sessionId)! + 1
       const payload = JSON.stringify({
+        changeSetId: randomUUID(),
         appliedFileCount: 1,
-        files: [{ path: 'a'.repeat(886), action: 'undo' }],
+        files: [{ path: 'a'.repeat(835), action: 'undo' }],
       })
       db.drizzle.run(
         sql`INSERT INTO agent_event_journal(session_id,run_id,event_type,sequence,payload,created_at) VALUES(${sessionId},${runId},'workspace.round_undone',${sequence},${payload},${new Date().toISOString()})`,
@@ -500,18 +518,18 @@ describe('Phase 1 Context Engine v2', () => {
       envelope.sourceGrant = reader.identity
       try {
         const navigator =
-          (form: 'legacy' | 'sourceReference' | 'nativeRoot'): AgentSourceNavigation =>
+          (form: 'explicitGrant' | 'sourceReference' | 'nativeRoot'): AgentSourceNavigation =>
           (target) =>
             reader.navigation(target, form)
         const [claude, agy] = await Promise.all([
-          claudePromptContent(envelope, undefined, navigator('legacy')),
+          claudePromptContent(envelope, undefined, navigator('explicitGrant')),
           agyPromptInput(envelope, undefined, navigator('sourceReference')),
         ])
         const codex = codexPromptInput(envelope, navigator('nativeRoot'))
         if (typeof claude !== 'string' || agy[0]?.type !== 'text' || codex[0]?.type !== 'text')
           throw Error('Missing workflow prompt')
         for (const [form, wire] of [
-          ['legacy', claude],
+          ['explicitGrant', claude],
           ['sourceReference', agy[0].text],
           ['nativeRoot', codex[0].text],
         ] as const) {

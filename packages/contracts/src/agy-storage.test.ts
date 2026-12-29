@@ -224,7 +224,6 @@ describe('Antigravity isolated storage wire contracts', () => {
             responseHash: hash('b'),
             plan: { nativeId: 'plan-1', text: '# Plan' },
             hasCompletedPactPublishPlan: true,
-            completedPactPublishPlanTokens: ['tok-1', 'tok-2'],
           },
         },
       },
@@ -636,7 +635,6 @@ describe('Antigravity isolated storage wire contracts', () => {
           answer: 'ok',
           responseHash: hash('a'),
           hasCompletedPactPublishPlan: true,
-          completedPactPublishPlanTokens: ['tok-1'],
           completedPactPublishPlanCalls: [
             {
               serverName: 'pact',

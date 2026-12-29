@@ -1,11 +1,10 @@
-import type { spawn } from 'node:child_process'
-
-import {
+import type {
   getSessionInfo,
   getSessionMessages,
   query,
-  type startup,
+  startup,
 } from '@anthropic-ai/claude-agent-sdk'
+import type { spawn } from 'node:child_process'
 
 import type {
   AgentCollaborationSourceReader,
@@ -57,12 +56,6 @@ export interface ClaudeAgentDependencies {
   startup?: typeof startup
   getSessionMessages?: typeof getSessionMessages
   spawn?: typeof spawn
-}
-
-export const defaultClaudeAgentDependencies: ClaudeAgentDependencies = {
-  query,
-  getSessionInfo,
-  getSessionMessages,
 }
 
 export interface ClaudeSteeringInput {
@@ -117,7 +110,7 @@ export type ClaudeRecordableEvidence =
 export interface ClaudeAdapterRuntime {
   readonly id: 'claude'
   readonly executablePath: string
-  readonly dependencies: ClaudeAgentDependencies
+  readonly dependencies: ClaudeAgentDependencies | undefined
   readonly evidenceCacheWork: NativeMemoryReservation
   readonly nativeEvidence: Map<string, NativeProbeResult>
   readonly activeControllers: Set<AbortController>

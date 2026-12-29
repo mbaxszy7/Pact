@@ -27,22 +27,12 @@ export function workspaceIdentity(cwd: string): WorkspaceIdentity {
   }
 }
 export function overlaps(a: WorkspaceIdentity, b: WorkspaceIdentity) {
-  if (
+  return (
     !a.canonicalRoot ||
     !b.canonicalRoot ||
     a.checkoutId === b.checkoutId ||
     pathsOverlap(a.canonicalRoot, b.canonicalRoot)
   )
-    return true
-  const legacy = a.checkoutId.startsWith('legacy:')
-    ? a
-    : b.checkoutId.startsWith('legacy:')
-      ? b
-      : undefined
-  if (!legacy) return false
-  const target = legacy === a ? b : a
-  const checkout = gitCheckout(target.canonicalRoot)
-  return !!checkout && pathsOverlap(legacy.canonicalRoot, checkout.root)
 }
 
 export function rootsOverlap(left: string, right: string) {

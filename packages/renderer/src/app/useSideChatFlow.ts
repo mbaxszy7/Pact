@@ -494,7 +494,6 @@ export function useSideChatFlow({
       latest.sideChatConversation.composerImages.length > 0 ||
       latest.sideChatConversation.composerSkills.length > 0 ||
       latest.sideChatConversation.composerMention ||
-      latest.sideChatConversation.composerUserInformation ||
       latest.sideChatConversation.composerReturnedInputOperationId
     ) {
       return false

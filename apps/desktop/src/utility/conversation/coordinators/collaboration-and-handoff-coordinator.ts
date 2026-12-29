@@ -221,17 +221,13 @@ export class CollaborationAndHandoffCoordinator {
     return deriveCollaborationNotification(this.core.conversations, task)
   }
 
-  actOnCollaboration(
-    input: CollaborationActionInput,
-    remoteRestricted = false,
-  ): Promise<RpcResult<ConversationPatch>> {
+  actOnCollaboration(input: CollaborationActionInput): Promise<RpcResult<ConversationPatch>> {
     if (this.core.disposed) return Promise.resolve(this.core.shuttingDown())
     if (this.core.gate.nativeQuitSealed()) return Promise.resolve(this.core.quitPrepared())
     if (this.core.conversations.archives.blocksSession(input.sessionId)) {
       return Promise.resolve(this.core.archiveBusy())
     }
     const request = JSON.stringify({
-      remoteRestricted,
       taskId: input.taskId,
       revision: input.revision,
       action: input.action,
@@ -255,7 +251,7 @@ export class CollaborationAndHandoffCoordinator {
     }
     const entry = {
       request,
-      task: this.actOnCollaborationAdmitted(input, remoteRestricted).finally(() => {
+      task: this.actOnCollaborationAdmitted(input).finally(() => {
         if (this.core.collaborationActions.get(input.sessionId) === entry) {
           this.core.collaborationActions.delete(input.sessionId)
           if (!this.core.disposed) this.schedulePendingRoutedContinuations()
@@ -294,15 +290,12 @@ export class CollaborationAndHandoffCoordinator {
       readonly roleId: string
       readonly turnWriteAccess?: 'read_only' | 'write' | undefined
     },
-    remoteRestricted = false,
   ): Promise<RpcResult<ConversationPatch>> {
     const attachComments =
       action === 'fix' &&
       fixAttachments?.freezeDrafts !== false &&
       (fixAttachments?.freezeDrafts === true || (fixAttachments?.commentIds?.length ?? 0) > 0)
     const options: SendOptions = {
-      remoteRestricted:
-        remoteRestricted || this.core.conversations.readRunRemoteRestricted(task.runId),
       preserveDraftComments: !attachComments,
       collaboration: next,
       expectedCollaborationRevision: task.revision,
@@ -345,7 +338,6 @@ export class CollaborationAndHandoffCoordinator {
 
   private async actOnCollaborationAdmitted(
     input: CollaborationActionInput,
-    remoteRestricted: boolean,
   ): Promise<RpcResult<ConversationPatch>> {
     if (this.core.disposed) return this.core.shuttingDown()
     if (this.core.gate.nativeQuitSealed()) return this.core.quitPrepared()
@@ -488,7 +480,6 @@ export class CollaborationAndHandoffCoordinator {
               }
             : undefined,
           prepared.retryRoleOrigin,
-          remoteRestricted,
         )
       } finally {
         this.core.conversations.cancelPreparedCollaborationAction(prepared.receipt.id)
@@ -553,7 +544,7 @@ export class CollaborationAndHandoffCoordinator {
         this.core.publish(this.core.conversations.setCollaborationState(reboundTask))
         task = reboundTask
         activeReviewerAgentId = advisorRole.agentId
-      } else if (!task.rolePolicy && reviewerRole.agentId !== task.reviewer) {
+      } else if (reviewerRole.agentId !== task.reviewer) {
         activeReviewerAgentId = reviewerRole.agentId
       }
     }
@@ -1166,15 +1157,6 @@ export class CollaborationAndHandoffCoordinator {
       )
       return
     }
-    if (input.taskId && activeTask?.kind === 'build') {
-      this.core.publish(
-        this.core.conversations.pauseConversationQueue(
-          sessionId,
-          '/build has been retired; historical /build tasks are read-only. Edit or remove this queued message.',
-        ),
-      )
-      return
-    }
     if (expectedInTaskReview && input.taskId && activeTask) {
       const reviewRole = explicitRole ?? resolveAdvisorRole(activeRoles)
       const explicitReviewer =
@@ -1326,10 +1308,6 @@ export class CollaborationAndHandoffCoordinator {
           : {}),
         preserveDraftComments: true,
         receivedInputId: input.id,
-        remoteRestricted: Boolean(
-          input.metadata.remoteRestricted ||
-          (next && activeTask && this.core.conversations.readRunRemoteRestricted(activeTask.runId)),
-        ),
         frozenUniversal: input.universalSkillInvocation ?? null,
         allowDelegatedReaders,
         expectedReceivedQueueRevision: input.queueRevision,

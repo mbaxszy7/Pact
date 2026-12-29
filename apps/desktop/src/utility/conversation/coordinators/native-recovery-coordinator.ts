@@ -23,6 +23,7 @@ import type { NativeObservation } from '../conversation-types'
 
 import { recordDiagnostic } from '../../../diagnostics/utility-log'
 import { AgentExecutionError, classifyAgentError } from '../agent-execution-error'
+import { patchReply } from '../conversation-patch-budget'
 import {
   adapterKeyForSlot,
   persistentRoleSuffix,
@@ -368,10 +369,10 @@ export class NativeRecoveryCoordinator {
       if (alreadySettled && bindingStillMatches) {
         try {
           const armedPatch = armCompoundStop()!
-          this.core.publish(armedPatch)
+          const published = this.core.publish(armedPatch)
           this.cancelBackgroundDelegations(run)
           this.core.collaboration.schedulePendingRoutedContinuations()
-          return { ok: true, value: armedPatch }
+          return patchReply(published)
         } catch (error) {
           rollbackNewlyArmed(
             'Stop could not be started. Resume when ready, or edit or remove the queued message.',
@@ -458,7 +459,7 @@ export class NativeRecoveryCoordinator {
     target: ActiveExecution,
     alreadyCancelled: boolean,
     byLead = false,
-  ): ConversationPatch {
+  ): ConversationPatch | undefined {
     return stopSpecialist(this.core, target, alreadyCancelled, byLead)
   }
 
@@ -479,7 +480,7 @@ export class NativeRecoveryCoordinator {
           ((target.run.delegationId && target.run.roleId !== LEAD_ROLE_ID) ||
             (target.run.fanoutBatchId && target.run.turnWriteAccess === 'read_only'))
         ) {
-          return { ok: true, value: this.stopSpecialist(target, false) }
+          return patchReply(this.stopSpecialist(target, false))
         }
         // Targeted stop with an explicit runId MUST NEVER fall through to full-session stop-all!
         const savedTarget = this.core.conversations.findRun(input.runId)
@@ -610,8 +611,7 @@ export class NativeRecoveryCoordinator {
         ) {
           stopDelegations()
           const patch = this.core.conversations.cancelPendingRoutedContinuation(input.sessionId)
-          this.core.publish(patch)
-          return { ok: true, value: patch }
+          return patchReply(this.core.publish(patch))
         }
         // When `beforeStop` is already terminal (e.g., Primary completed and `@all` is preparing
         // its Secondary continuation), cancel only `continuationAbortController` when active so an
@@ -625,8 +625,7 @@ export class NativeRecoveryCoordinator {
           }
           stopDelegations()
           const patch = this.core.conversations.cancelPendingRoutedContinuation(input.sessionId)
-          this.core.publish(patch)
-          return { ok: true, value: patch }
+          return patchReply(this.core.publish(patch))
         }
         // Freeze foreground output synchronously so every Delta already accepted by Pact
         // crosses the durable checkpoint before the provider is interrupted; late post-Stop
@@ -690,8 +689,7 @@ export class NativeRecoveryCoordinator {
         } else {
           patch = this.core.conversations.cancelPendingRoutedContinuation(input.sessionId)
         }
-        this.core.publish(patch)
-        return { ok: true, value: patch }
+        return patchReply(this.core.publish(patch))
       }
       if (continuation) continuation.controller.abort()
       if (preparingSend) preparingSend.controller.abort()
@@ -714,8 +712,7 @@ export class NativeRecoveryCoordinator {
         }
       stopDelegations()
       const patch = this.core.conversations.cancelPendingRoutedContinuation(input.sessionId)
-      this.core.publish(patch)
-      return { ok: true, value: patch }
+      return patchReply(this.core.publish(patch))
     } catch (error) {
       return {
         ok: false,
@@ -750,8 +747,7 @@ export class NativeRecoveryCoordinator {
               input.expectedCommentsRevision ?? -1,
             )
           : this.core.conversations.discardReturnedInput(input.sessionId, input.operationId)
-      this.core.publish(patch)
-      return { ok: true, value: patch }
+      return patchReply(this.core.publish(patch))
     } catch (error) {
       return this.core.sendFailure(error)
     }
@@ -2089,7 +2085,6 @@ export class NativeRecoveryCoordinator {
             session.settings,
             agentId,
             run?.roleId ?? context.roleId,
-            { allowLegacyFallback: true },
           )
           const evidence = await runNativeCheckStage(
             this.core.nativeChecks,

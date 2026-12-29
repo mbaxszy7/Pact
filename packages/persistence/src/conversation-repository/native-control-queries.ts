@@ -48,6 +48,7 @@ import { syncMessageSearchDocTx } from '../search-index-mutations.js'
 import { preserveMessagesBeforeCutoffMutation } from '../side-chat-persistence.js'
 import { clearStaleDelegationResumeFailuresTx } from './helpers.js'
 import { deliveryBatchId } from './result-delivery.js'
+import { materializeRun } from './stream-chunks.js'
 import { publicRunColumns, RunOperationConflictError } from './types.js'
 
 /**
@@ -90,34 +91,20 @@ export function resolvePersistentRoleId(
     .limit(1)
     .get()
   if (activeWritableRole) return activeWritableRole.id
-  const nonLegacyCtx = database
+  const activeContext = database
     .select({ roleId: nativeAgentContexts.roleId })
     .from(nativeAgentContexts)
     .where(
       and(
         eq(nativeAgentContexts.sessionId, sessionId),
         eq(nativeAgentContexts.agentId, agentId),
-        sql`${nativeAgentContexts.roleId} NOT LIKE 'legacy:%'`,
         sql`(${nativeAgentContexts.roleId} = ${LEAD_ROLE_ID} OR EXISTS (SELECT 1 FROM session_roles sr WHERE sr.session_id = ${nativeAgentContexts.sessionId} AND sr.id = ${nativeAgentContexts.roleId} AND sr.retired_at IS NULL))`,
       ),
     )
     .orderBy(sql`CASE WHEN ${nativeAgentContexts.roleId} = ${LEAD_ROLE_ID} THEN 0 ELSE 1 END`)
     .limit(1)
     .get()
-  if (nonLegacyCtx) return nonLegacyCtx.roleId
-  const legacyCtx = database
-    .select({ roleId: nativeAgentContexts.roleId })
-    .from(nativeAgentContexts)
-    .where(
-      and(
-        eq(nativeAgentContexts.sessionId, sessionId),
-        eq(nativeAgentContexts.agentId, agentId),
-        sql`${nativeAgentContexts.roleId} LIKE 'legacy:%'`,
-      ),
-    )
-    .limit(1)
-    .get()
-  if (legacyCtx) return legacyCtx.roleId
+  if (activeContext) return activeContext.roleId
   return undefined
 }
 
@@ -269,16 +256,8 @@ export const synthesisBatchSql = sql`(SELECT d.fanout_batch_id FROM agent_event_
     AND agent_runs.collaboration_stage IS NULL AND agent_runs.fork_source_run_id IS NULL
     LIMIT 1)`
 
-// Legacy receipts used intentChanged itself as a freeze. New receipts record the decision.
-export const strictFrozenResumeSql = sql`CASE
-  WHEN json_type(j.payload,'$.workflowOrSideChatFrozenResume') IS NULL
-    OR json_type(j.payload,'$.strictFrozenResume') IS NULL
-    THEN (json_extract(j.payload,'$.strictFrozenResume') IS 1
-      OR json_extract(j.payload,'$.intentChanged') IS 1
-      OR json_extract(j.payload,'$.workflowOrSideChatFrozenResume') IS 1)
-  ELSE (json_extract(j.payload,'$.strictFrozenResume') IS 1
-    OR json_extract(j.payload,'$.workflowOrSideChatFrozenResume') IS 1)
-END`
+// Only explicit unfrozen decisions can authorize a writable resume.
+export const strictFrozenResumeSql = sql`(json_type(j.payload,'$.strictFrozenResume') IS NOT 'false' OR json_type(j.payload,'$.workflowOrSideChatFrozenResume') IS NOT 'false')`
 
 export function delegationResumeFacts(repo: ConversationRepositoryHost, runId: string) {
   const row = repo.database.get<{
@@ -289,11 +268,7 @@ export function delegationResumeFacts(repo: ConversationRepositoryHost, runId: s
     batchId: string | null
   }>(sql`
     SELECT ${strictFrozenResumeSql} frozen,
-      CASE
-        WHEN json_type(j.payload,'$.workflowOrSideChatFrozenResume') IS NULL
-          THEN (json_extract(j.payload,'$.strictFrozenResume') IS 1 OR json_extract(j.payload,'$.intentChanged') IS 1)
-        ELSE (json_extract(j.payload,'$.workflowOrSideChatFrozenResume') IS 1)
-      END wfFrozen,
+      (json_type(j.payload,'$.workflowOrSideChatFrozenResume') IS NOT 'false') wfFrozen,
       (json_extract(j.payload,'$.intentChanged') IS 1) intentChanged,
       json_extract(j.payload,'$.freezeReason') freezeReason,
       ${synthesisBatchSql} batchId
@@ -570,8 +545,9 @@ export function recordNativeEvidence(
           evidence.identity.sessionId,
           evidence.identity.agentId,
           evidence.identity.roleId,
-        ) ??
-        `legacy:${evidence.identity.agentId}`
+        )
+      if (!targetRoleId)
+        throw new RunOperationConflictError('The active role for this CLI is unavailable.')
       const receipt = confirmedNativeInitialization(
         repo,
         evidence.identity.sessionId,
@@ -797,6 +773,7 @@ export function observationUnavailable(
   const fanoutBatchId = deliveryBatchId(repo.database, runId)
   let affectedVisibleIds: string[] = []
   nativeMetadataTransaction(repo, run.sessionId, () => {
+    materializeRun(repo.database, runId)
     if (ownsNativeControl(repo, runId))
       retired = repo.retirePendingRoute(run.sessionId, 'native_observation_unavailable')
     if (
@@ -914,6 +891,7 @@ export function recordOutputFailure(
           .get()
     // Only short-circuit when confirmed complete output already exists (idempotent guard for late errors).
     if (hasCompletedRunOutput(repo.database, runId)) return repo.runPatch(runId)
+    materializeRun(repo.database, runId)
     const fanoutBatchId = deliveryBatchId(repo.database, runId)
     repo.database
       .update(agentRuns)

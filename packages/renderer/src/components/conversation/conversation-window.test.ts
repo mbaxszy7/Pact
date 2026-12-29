@@ -2744,4 +2744,144 @@ describe('turn timeline historical merge guards', () => {
     })
     expect(evictedRows.some((row) => row.run?.id === standaloneSpecRunId)).toBe(false)
   })
+
+  it('W6: executes O(1) single-message streaming append fast path with exact parity and safe oversized/authoritative bailouts', () => {
+    const user = message(1, 'Explain fast path')
+    const streamBase = message(2, 'Hello ')
+    const stream = {
+      ...streamBase,
+      role: 'assistant' as const,
+      agentId: 'codex' as const,
+      replyToMessageId: user.id,
+      state: 'streaming' as const,
+      contentRevision: 1,
+    }
+    const { content: _unusedContent, ...streamMeta } = stream
+    const w0 = windowFromPage(page([user, stream], { observationSequence: 10 }))
+
+    // Contiguous pure append keeps messageMeta reference intact and appends text directly.
+    const p1: ConversationPatch = {
+      ...patch(11),
+      messages: [
+        {
+          mode: 'append',
+          previousRevision: 1,
+          text: 'world!',
+          hasComments: false,
+          message: { ...streamMeta, contentRevision: 2 },
+        },
+      ],
+    }
+    delete p1.fanoutBatch
+    const m1 = mergeConversationPatch(w0, p1)
+    expect(m1.applied).toBe(true)
+    expect(m1.resyncMessages).toBe(false)
+    expect(m1.window.view.messages[1]?.content).toBe('Hello world!')
+    expect(m1.window.messageMeta).toBe(w0.messageMeta)
+
+    // Completing the streaming assistant message updates latestCompleteAssistantSequence.
+    const p2: ConversationPatch = {
+      ...patch(12),
+      messages: [
+        {
+          mode: 'append',
+          previousRevision: 2,
+          text: ' Done.',
+          hasComments: false,
+          message: { ...streamMeta, contentRevision: 3, state: 'complete' },
+        },
+      ],
+    }
+    delete p2.fanoutBatch
+    const m2 = mergeConversationPatch(m1.window, p2)
+    expect(m2.window.view.messages[1]?.content).toBe('Hello world! Done.')
+    expect(m2.window.latestCompleteAssistantSequence).toBe(2)
+
+    // Oversized append (length * 3 > CONVERSATION_MARKDOWN_BYTES) bails to full path & marks oversized.
+    const hugeChunk = 'x'.repeat(300 * 1024)
+    const p3: ConversationPatch = {
+      ...patch(13),
+      messages: [
+        {
+          mode: 'append',
+          previousRevision: 3,
+          text: hugeChunk,
+          hasComments: false,
+          message: { ...streamMeta, contentRevision: 4, state: 'complete' },
+        },
+      ],
+    }
+    delete p3.fanoutBatch
+    const m3 = mergeConversationPatch(m2.window, p3)
+    expect(m3.window.messageMeta[stream.id]?.oversized).toBeDefined()
+    expect(m3.window.view.messages[1]?.content).toBe('')
+  })
+
+  it('W6 R1: updates retainedMessageIds and cleans displaced messageMeta when installReply swaps same-slot reply ID', () => {
+    const user = message(1, 'Retry prompt')
+    const oldReply = {
+      ...message(2, 'Partial old reply'),
+      role: 'assistant' as const,
+      agentId: 'codex' as const,
+      replyToMessageId: user.id,
+      state: 'incomplete' as const,
+      contentRevision: 1,
+    }
+    const w0 = windowFromPage(page([user, oldReply], { observationSequence: 10 }))
+    expect(w0.messageMeta[oldReply.id]).toBeDefined()
+
+    const newReplyBase = message(3, 'Fresh retry reply')
+    const newReply = {
+      ...newReplyBase,
+      role: 'assistant' as const,
+      agentId: 'codex' as const,
+      replyToMessageId: user.id,
+      state: 'complete' as const,
+      contentRevision: 1,
+    }
+    const { content: _c, ...newReplyMeta } = newReply
+    const swapPatch: ConversationPatch = {
+      ...patch(11),
+      messages: [
+        {
+          mode: 'replace',
+          text: 'Fresh retry reply',
+          hasComments: true,
+          message: newReplyMeta,
+        },
+      ],
+      comments: {
+        revision: 1,
+        removedIds: [],
+        upserts: [
+          {
+            id: crypto.randomUUID(),
+            sessionId,
+            body: 'Check retry',
+            anchor: {
+              type: 'message',
+              messageId: newReply.id,
+              contentHash: 'a'.repeat(64),
+              textBasis: 'markdown-visible-v2',
+              startOffset: 0,
+              endOffset: 5,
+              quote: 'Fresh',
+            },
+            status: 'sent',
+            position: 0,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+            sentWithMessageId: newReply.id,
+          },
+        ],
+      },
+    }
+    delete swapPatch.fanoutBatch
+
+    const merged = mergeConversationPatch(w0, swapPatch).window
+    expect(merged.view.messages.map((m) => m.id)).toEqual([user.id, newReply.id])
+    expect(merged.messageMeta[oldReply.id]).toBeUndefined()
+    expect(merged.messageMeta[newReply.id]).toBeDefined()
+    expect(merged.sentCommentsByMessage[newReply.id]).toHaveLength(1)
+  })
 })

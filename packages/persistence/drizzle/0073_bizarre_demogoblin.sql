@@ -1,1 +1,0 @@
-ALTER TABLE `workflow_turns` ADD `reservation` text;

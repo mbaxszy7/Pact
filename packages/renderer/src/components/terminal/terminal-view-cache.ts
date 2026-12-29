@@ -284,7 +284,7 @@ function ensureThemeWatcher(): void {
   })
   observer.observe(document.documentElement, {
     attributes: true,
-    attributeFilter: ['data-theme', 'data-material', 'data-text-size', 'style'],
+    attributeFilter: ['data-theme', 'data-material', 'data-text-size'],
   })
   const media = window.matchMedia?.('(prefers-color-scheme: dark)')
   media?.addEventListener?.('change', () => syncAllTerminalThemes())

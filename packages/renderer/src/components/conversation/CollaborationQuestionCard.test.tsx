@@ -4,8 +4,6 @@ import type { ComponentProps } from 'react'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 
-import type { DesktopBridge } from '@pact/contracts'
-
 import { CollaborationQuestionCard } from './CollaborationQuestionCard'
 
 type Props = ComponentProps<typeof CollaborationQuestionCard>
@@ -16,11 +14,8 @@ afterEach(() => {
 })
 function fixture(): ComponentProps<typeof CollaborationQuestionCard> {
   return {
-    sessionId: crypto.randomUUID(),
-    runId: crypto.randomUUID(),
     actor: 'codex',
     disabled: false,
-    onOpenProjectFile: vi.fn<Props['onOpenProjectFile']>(),
     onSubmit: vi.fn<Props['onSubmit']>(),
     canSubmit: false,
     onDraftChange: vi.fn<NonNullable<Props['onDraftChange']>>().mockReturnValue(true),
@@ -118,29 +113,4 @@ it('surfaces a rejected draft edit while keeping the controlled saved answer', (
   fireEvent.change(screen.getAllByRole('textbox')[0]!, { target: { value: 'Rejected edit' } })
   expect(screen.getByRole('alert').textContent).toContain('Earlier answers are kept')
   expect(screen.getAllByRole<HTMLTextAreaElement>('textbox')[0]!.value).toBe('Saved')
-})
-it('keeps legacy requests lazy, retries unavailable source reads, and saves free text through the draft owner', async () => {
-  const props = fixture()
-  props.decision.questions = []
-  const read = vi.fn<DesktopBridge['getConversation']>().mockResolvedValue({
-    ok: false,
-    error: { code: 'CONTEXT_UNAVAILABLE', message: 'Source unavailable' },
-  })
-  vi.stubGlobal('pact', { getConversation: read })
-  render(<CollaborationQuestionCard {...props} />)
-  expect(read).not.toHaveBeenCalled()
-  fireEvent.change(screen.getByRole('textbox', { name: 'Your answer' }), {
-    target: { value: 'My reply' },
-  })
-  expect(props.onDraftChange).toHaveBeenCalledWith({
-    ...props.decision,
-    answers: {},
-    originalReply: 'My reply',
-  })
-  fireEvent.click(screen.getByRole('button', { name: 'Read original request' }))
-  await screen.findByText('Source unavailable')
-  fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
-  await screen.findByText('Source unavailable')
-  expect(read).toHaveBeenCalledTimes(2)
-  expect(props.onSubmit).not.toHaveBeenCalled()
 })

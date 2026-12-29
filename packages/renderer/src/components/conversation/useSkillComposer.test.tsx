@@ -183,8 +183,8 @@ it('hides Pact slash options and rejects /plan, /build, /review, and /btw in a s
     expect(hook.result.current.checking).toBe(false)
   }
   hook.rerender({ text: '/build follow up' })
-  expect(hook.result.current.warning).toContain('/build has been retired.')
-  expect(hook.result.current.checking).toBe(false)
+  expect(hook.result.current.warning).toBeUndefined()
+  expect(hook.result.current.pactOptions).toEqual([])
 })
 
 it('keeps main-chat /btw handoff unblocked and routes side-chat @Main validation to mainTargetAgentId', () => {

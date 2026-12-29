@@ -7,6 +7,7 @@ import {
   anchoredCommentSummarySchema,
   MAX_COMMENTS_PER_MESSAGE,
 } from './anchored-comments.js'
+import { CONVERSATION_INPUT_WRITE_BYTES, CONVERSATION_INPUT_PART_CHARS } from './channels.js'
 import { codeTrailSummarySchema } from './code-trail.js'
 import {
   COLLABORATION_BYTES,
@@ -26,7 +27,7 @@ import {
   collaborationReplacementSchema,
   MAX_REVIEW_FINDINGS,
   MAX_REVIEW_FINDINGS_SCAN,
-  historicalPactSkillSchema,
+  pactSkillSchema,
   reviewFindingsCurrencySchema,
   reviewFindingsRepairDispatchSchema,
   reviewFindingsWorkspaceStateSchema,
@@ -58,7 +59,6 @@ import {
 } from './native-presence.js'
 import { loopBreakerStateSchema, runUsageMetricsSchema } from './observability.js'
 import { runPurposes } from './orchestration.js'
-import { userInformationDeclarationSchema } from './prepared-input.js'
 import {
   contextModeSchema,
   fanoutBatchProjectionSchema,
@@ -120,12 +120,15 @@ import {
   terminalAttachmentDraftsSchema,
   terminalAttachmentSnapshotsSchema,
 } from './terminal.js'
+import { utf8ByteLength, jsonUtf8WithinBytes } from './utf8.js'
 import {
   gitOidSchema,
   sessionCheckpointRestoreResultSchema,
   workspaceChangeSetSchema,
   workspaceRestoreMessageMetaSchema,
 } from './workspace-changes.js'
+
+export { CONVERSATION_INPUT_WRITE_BYTES, CONVERSATION_INPUT_PART_CHARS } from './channels.js'
 
 export {
   agentActivitySchema,
@@ -811,7 +814,7 @@ export const agentRunSchema = z.strictObject({
   collaboration: z
     .strictObject({
       taskId: z.string().uuid(),
-      kind: historicalPactSkillSchema,
+      kind: pactSkillSchema,
       stage: collaborationStageSchema,
       planVersion: z.number().int().positive().optional(),
     })
@@ -988,7 +991,7 @@ export const conversationQueuedInputSchema = z.strictObject({
   /** Display-only projection of the task this queued command confirmed it replaces. */
   replacesTask: z
     .strictObject({
-      kind: historicalPactSkillSchema,
+      kind: pactSkillSchema,
       actor: runtimeAgentIdSchema,
     })
     .optional(),
@@ -1140,8 +1143,7 @@ export const conversationInterestsSchema = z
   })
   .refine(
     (value) =>
-      new Set(value.sessionIds).size === value.sessionIds.length &&
-      new TextEncoder().encode(JSON.stringify(value)).byteLength <= 512,
+      new Set(value.sessionIds).size === value.sessionIds.length && jsonUtf8WithinBytes(value, 512),
     'Conversation interests exceed their unique-item or byte limit.',
   )
 
@@ -1432,7 +1434,7 @@ export const conversationPageSchema = z.discriminatedUnion('scope', [
           (value.offset + value.text.length < value.endOffset
             ? value.offset + value.text.length
             : null) &&
-        new TextEncoder().encode(JSON.stringify(value)).byteLength <= 48 * 1024,
+        jsonUtf8WithinBytes(value, 48 * 1024),
       'Invalid document selection page.',
     ),
   z.strictObject({
@@ -1457,7 +1459,7 @@ export const conversationPageSchema = z.discriminatedUnion('scope', [
       previousOffset: z.number().int().nonnegative().nullable(),
     })
     .refine(
-      (v) => new TextEncoder().encode(JSON.stringify(v)).byteLength <= 48 * 1024,
+      (v) => jsonUtf8WithinBytes(v, 48 * 1024),
       'Collaboration Markdown page exceeds its byte budget.',
     )
     .refine(
@@ -1474,7 +1476,7 @@ export const conversationPageSchema = z.discriminatedUnion('scope', [
       nextOffset: z.number().int().nonnegative().nullable(),
     })
     .refine(
-      (v) => new TextEncoder().encode(JSON.stringify(v)).byteLength <= 48 * 1024,
+      (v) => jsonUtf8WithinBytes(v, 48 * 1024),
       'Collaboration text page exceeds its byte budget.',
     ),
   z.strictObject({
@@ -1499,7 +1501,7 @@ export const conversationPageSchema = z.discriminatedUnion('scope', [
       repairDispatch: reviewFindingsRepairDispatchSchema.optional(),
     })
     .refine(
-      (v) => new TextEncoder().encode(JSON.stringify(v)).byteLength <= COLLABORATION_BYTES,
+      (v) => jsonUtf8WithinBytes(v, COLLABORATION_BYTES),
       'Collaboration findings page exceeds its byte budget.',
     ),
   z.strictObject({
@@ -1516,7 +1518,7 @@ export const conversationPageSchema = z.discriminatedUnion('scope', [
     brief: z
       .string()
       .refine(
-        (value) => new TextEncoder().encode(value).byteLength <= MAX_DELEGATION_BRIEF_BYTES,
+        (value) => utf8ByteLength(value) <= MAX_DELEGATION_BRIEF_BYTES,
         `Delegation brief must not exceed ${MAX_DELEGATION_BRIEF_BYTES} UTF-8 bytes.`,
       )
       .nullable(),
@@ -1657,13 +1659,10 @@ export const conversationPageSchema = z.discriminatedUnion('scope', [
 ])
 export type ConversationPage = z.infer<typeof conversationPageSchema>
 
-const conversationPatchTextEncoder = new TextEncoder()
-
 const patchTextSchema = z
   .string()
   .refine(
-    (value) =>
-      conversationPatchTextEncoder.encode(value).byteLength <= CONVERSATION_PATCH_TEXT_BYTES,
+    (value) => utf8ByteLength(value) <= CONVERSATION_PATCH_TEXT_BYTES,
     `Patch text must not exceed ${CONVERSATION_PATCH_TEXT_BYTES} UTF-8 bytes.`,
   )
 
@@ -1820,9 +1819,7 @@ export const conversationPatchSchema = z
       .optional(),
   })
   .refine(
-    (patch) =>
-      conversationPatchTextEncoder.encode(JSON.stringify(patch)).byteLength <=
-      CONVERSATION_PATCH_BYTES,
+    (patch) => jsonUtf8WithinBytes(patch, CONVERSATION_PATCH_BYTES),
     `Conversation Patch must not exceed ${CONVERSATION_PATCH_BYTES} UTF-8 bytes.`,
   )
 export type ConversationPatch = z.infer<typeof conversationPatchSchema>
@@ -1857,8 +1854,7 @@ export function stripOversizedPatchRunFields(patch: ConversationPatch, fits: () 
 }
 
 /** Bounded physical writes; logical message text is assembled by the Utility owner. */
-export const CONVERSATION_INPUT_PART_CHARS = 8192
-export const CONVERSATION_INPUT_WRITE_BYTES = 64 * 1024
+
 export const conversationInputWriteSchema = z
   .discriminatedUnion('type', [
     z.strictObject({
@@ -1885,9 +1881,7 @@ export const conversationInputWriteSchema = z
     }),
   ])
   .refine(
-    (input) =>
-      conversationPatchTextEncoder.encode(JSON.stringify(input)).byteLength <=
-      CONVERSATION_INPUT_WRITE_BYTES,
+    (input) => jsonUtf8WithinBytes(input, CONVERSATION_INPUT_WRITE_BYTES),
     'Input write exceeds its transport budget.',
   )
 export type ConversationInputWrite = z.infer<typeof conversationInputWriteSchema>
@@ -1911,7 +1905,6 @@ export const conversationSendInputSchema = z
     routeIntent: z.enum(['implicit', 'explicit']).optional(),
     askOnly: collaborationAskRefSchema.optional(),
     composerRevision: z.number().int().nonnegative().optional(),
-    userInformation: userInformationDeclarationSchema.optional(),
     replyToDecision: z
       .strictObject({
         taskId: z.string().uuid(),
@@ -1953,7 +1946,6 @@ export const conversationSendInputSchema = z
         input.independentReview ||
         input.resumeFromRunId ||
         input.resendFreshFromRunId ||
-        input.userInformation ||
         input.replyToDecision ||
         input.returnedInputOperationId ||
         input.queueReturnOperationId ||
@@ -1995,7 +1987,6 @@ export const conversationSendInputSchema = z
         input.resumeFromRunId ||
         input.replyToDecision ||
         input.replaceTask ||
-        input.userInformation ||
         input.returnedInputOperationId ||
         input.queueReturnOperationId ||
         input.route?.type === 'all')
@@ -2013,7 +2004,7 @@ export const conversationSendInputSchema = z
         message: 'Implicit routing must retain the original Primary intent.',
         path: ['routeIntent'],
       })
-    if (input.replaceTask && (input.askOnly || input.replyToDecision || input.userInformation))
+    if (input.replaceTask && (input.askOnly || input.replyToDecision))
       context.addIssue({
         code: 'custom',
         message: 'A task replacement belongs to an explicit new Pact command only.',
@@ -2071,7 +2062,6 @@ export const collaborationReceivedMetadataSchema = z.strictObject({
   workflowCommand: z.boolean().default(false),
   inTaskReview: z.boolean().optional(),
   routeIntent: z.enum(['implicit', 'explicit']).optional(),
-  rolePolicy: z.literal('split-stages-v1').optional(),
   skills: composerSkillSelectionsSchema.default([]),
   imageIds: conversationSendInputSchema.shape.imageIds.default([]),
   terminalAttachments: terminalAttachmentSnapshotsSchema.optional(),

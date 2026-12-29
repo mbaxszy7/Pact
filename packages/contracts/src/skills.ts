@@ -8,6 +8,7 @@ import {
   universalSkillScopeSchema,
   universalSkillRefSchema,
 } from './skill-refs.js'
+import { utf8ByteLength, jsonUtf8WithinBytes } from './utf8.js'
 
 export {
   MAX_PINNED_SKILLS_PER_ROLE,
@@ -30,8 +31,6 @@ export const SKILL_INVOCATION_BYTES = 64 * 1_024
 export const SKILL_ITEM_BYTES = 8 * 1_024
 
 const agentSchema = z.enum(['claude', 'codex', 'agy'])
-const fits = (value: unknown, bytes: number): boolean =>
-  new TextEncoder().encode(JSON.stringify(value)).byteLength <= bytes
 
 /** A disposable native projection; paths and configuration remain in Utility. */
 export const nativeSkillSchema = z
@@ -43,7 +42,10 @@ export const nativeSkillSchema = z
     argumentHint: z.string().max(1_024),
     source: z.enum(['system', 'user', 'project', 'plugin', 'native']),
   })
-  .refine((value) => fits(value, SKILL_ITEM_BYTES), 'Skill metadata exceeds its byte limit.')
+  .refine(
+    (value) => jsonUtf8WithinBytes(value, SKILL_ITEM_BYTES),
+    'Skill metadata exceeds its byte limit.',
+  )
 export type NativeSkill = z.infer<typeof nativeSkillSchema>
 
 export const skillSelectionSchema = z.strictObject({
@@ -59,7 +61,7 @@ export const skillSelectionsSchema = z
   .array(skillSelectionSchema)
   .max(SKILL_CATALOG_ITEMS)
   .refine(
-    (value) => fits(value, SKILL_INVOCATION_BYTES),
+    (value) => jsonUtf8WithinBytes(value, SKILL_INVOCATION_BYTES),
     'Selected Skills exceed their byte limit.',
   )
 
@@ -73,7 +75,10 @@ export const skillCatalogReadSchema = z
     offset: z.number().int().min(0).max(SKILL_CATALOG_ITEMS).default(0),
     refresh: z.boolean().default(false),
   })
-  .refine((value) => fits(value, SKILL_PAGE_BYTES), 'Skill catalog request exceeds its byte limit.')
+  .refine(
+    (value) => jsonUtf8WithinBytes(value, SKILL_PAGE_BYTES),
+    'Skill catalog request exceeds its byte limit.',
+  )
 export type SkillCatalogRead = z.infer<typeof skillCatalogReadSchema>
 
 export const skillCatalogPageSchema = z
@@ -85,7 +90,10 @@ export const skillCatalogPageSchema = z
     total: z.number().int().min(0).max(SKILL_CATALOG_ITEMS),
     nextOffset: z.number().int().min(0).max(SKILL_CATALOG_ITEMS).nullable(),
   })
-  .refine((value) => fits(value, SKILL_PAGE_BYTES), 'Skill page exceeds its byte limit.')
+  .refine(
+    (value) => jsonUtf8WithinBytes(value, SKILL_PAGE_BYTES),
+    'Skill page exceeds its byte limit.',
+  )
 export type SkillCatalogPage = z.infer<typeof skillCatalogPageSchema>
 
 export const skillDocumentReadSchema = z.strictObject({
@@ -116,7 +124,10 @@ export const skillDocumentSchema = z
       argumentHint: z.string().max(1_024),
     }),
   ])
-  .refine((value) => fits(value, 1_024 * 1_024 - 2_048), 'Skill document exceeds its byte limit.')
+  .refine(
+    (value) => jsonUtf8WithinBytes(value, 1_024 * 1_024 - 2_048),
+    'Skill document exceeds its byte limit.',
+  )
 export type SkillDocument = z.infer<typeof skillDocumentSchema>
 
 export const composerEditingStateSchema = z.strictObject({
@@ -181,12 +192,13 @@ export const frozenSkillInvocationSchema = z
       .array(skillBindingSchema)
       .max(SKILL_CATALOG_ITEMS * 2)
       .refine(
-        (value) => fits(value, SKILL_INVOCATION_BYTES),
+        (value) => jsonUtf8WithinBytes(value, SKILL_INVOCATION_BYTES),
         'Skill bindings exceed their byte limit.',
       ),
   })
   .refine(
-    ({ arguments: _arguments, ...metadata }) => fits(metadata, SKILL_INVOCATION_BYTES),
+    ({ arguments: _arguments, ...metadata }) =>
+      jsonUtf8WithinBytes(metadata, SKILL_INVOCATION_BYTES),
     'Skill invocation metadata exceeds its total byte limit.',
   )
 export interface FrozenSkillInvocation {
@@ -221,7 +233,10 @@ export function parseComposerCommandPrefix(
   selections: readonly Pick<SkillSelection, 'name' | 'start' | 'end'>[] = [],
 ): ComposerCommandPrefix {
   const result: ComposerCommandPrefix = { skills: [], argumentsStart: 0 }
-  if (selections.length > SKILL_CATALOG_ITEMS || !fits(selections, SKILL_INVOCATION_BYTES))
+  if (
+    selections.length > SKILL_CATALOG_ITEMS ||
+    !jsonUtf8WithinBytes(selections, SKILL_INVOCATION_BYTES)
+  )
     return { ...result, error: 'Too many skills selected at once (over capacity).' }
   const atoms = new Map<number, Pick<SkillSelection, 'name' | 'start' | 'end'>>()
   let previousEnd = 0
@@ -302,10 +317,6 @@ export function parseComposerCommandPrefix(
         result.roleSlug = target
         result.roleSlugs = [target]
       }
-    } else if (token[2]?.toLowerCase() === 'build') {
-      result.error =
-        '/build has been retired. Send your request directly to the Lead Agent, or use /plan or /review.'
-      break
     } else if (token[2] === 'btw') {
       if (result.pact || result.btw) {
         result.error = 'Choose one Pact Skill for this task.'
@@ -417,7 +428,7 @@ export const availablePactSkillsSchema = z
   .max(UNIVERSAL_SKILL_INDEX_MAX_BYTES)
   .refine(
     (text) =>
-      new TextEncoder().encode(text).byteLength <= UNIVERSAL_SKILL_INDEX_MAX_BYTES &&
+      utf8ByteLength(text) <= UNIVERSAL_SKILL_INDEX_MAX_BYTES &&
       text.split('\n').length <= UNIVERSAL_SKILL_INDEX_MAX_ITEMS,
   )
 export const UNIVERSAL_SKILL_MCP_READ_MAX_BYTES = 32 * 1024
@@ -434,12 +445,11 @@ export const UNIVERSAL_SKILL_PROPOSAL_MAX_PENDING_GLOBAL = 16
 export const UNIVERSAL_SKILL_PROPOSAL_TTL_MS = 30 * 60 * 1000
 
 const hashSchema = nativeSkillSchema.shape.id
-const utf8Bytes = (value: string) => new TextEncoder().encode(value).byteLength
 const boundedText = (max: number) =>
   z
     .string()
     .max(max)
-    .refine((value) => utf8Bytes(value) <= max)
+    .refine((value) => utf8ByteLength(value) <= max)
 const fileName = z.string().min(1).max(512)
 const skillFiles = z.array(fileName).max(UNIVERSAL_SKILL_MAX_FILES)
 export const universalSkillStaticFindingSchema = z.strictObject({
@@ -458,7 +468,7 @@ export const universalSkillSourceSchema = z
     commit: z.string().max(128).optional(),
     installedAt: z.string().datetime().optional(),
   })
-  .refine((value) => fits(value, 4096))
+  .refine((value) => jsonUtf8WithinBytes(value, 4096))
 export type UniversalSkillSource = z.infer<typeof universalSkillSourceSchema>
 
 export const universalSkillSchema = z
@@ -476,7 +486,10 @@ export const universalSkillSchema = z
     files: skillFiles,
     source: universalSkillSourceSchema.optional(),
   })
-  .refine((value) => fits(value, SKILL_ITEM_BYTES), 'Skill metadata exceeds its byte limit.')
+  .refine(
+    (value) => jsonUtf8WithinBytes(value, SKILL_ITEM_BYTES),
+    'Skill metadata exceeds its byte limit.',
+  )
 export type UniversalSkill = z.infer<typeof universalSkillSchema>
 
 export const universalSkillSelectionSchema = z.strictObject({
@@ -497,7 +510,7 @@ export const composerSkillSelectionsSchema = z
   .array(composerSkillSelectionSchema)
   .max(SKILL_CATALOG_ITEMS)
   .refine(
-    (value) => fits(value, SKILL_INVOCATION_BYTES),
+    (value) => jsonUtf8WithinBytes(value, SKILL_INVOCATION_BYTES),
     'Selected Skills exceed their byte limit.',
   )
 
@@ -515,7 +528,7 @@ export const frozenUniversalSkillInvocationSchema = z
   })
   .refine(
     ({ entries }) =>
-      entries.reduce((total, entry) => total + utf8Bytes(entry.body), 0) <=
+      entries.reduce((total, entry) => total + utf8ByteLength(entry.body), 0) <=
       UNIVERSAL_SKILL_EXPLICIT_MAX_BYTES,
     'Combined Skill bodies exceed their byte limit.',
   )
@@ -537,7 +550,10 @@ export const persistedSkillInvocationSchema = z.discriminatedUnion('version', [
       universalSkillInvocation: frozenUniversalSkillInvocationSchema,
     })
     .refine(({ selections, bindings }) =>
-      fits({ version: 'pact-skills-v1', selections, bindings }, SKILL_INVOCATION_BYTES),
+      jsonUtf8WithinBytes(
+        { version: 'pact-skills-v1', selections, bindings },
+        SKILL_INVOCATION_BYTES,
+      ),
     ),
 ])
 export type PersistedSkillInvocation = z.infer<typeof persistedSkillInvocationSchema>
@@ -581,8 +597,8 @@ export const universalSkillDocumentSchema = z
     (value) =>
       value.files.includes(value.activeFile) &&
       (value.activeFile !== 'SKILL.md' ||
-        utf8Bytes(value.content) <= UNIVERSAL_SKILL_MAX_MARKDOWN_BYTES) &&
-      fits(value, 1024 * 1024 - 2048),
+        utf8ByteLength(value.content) <= UNIVERSAL_SKILL_MAX_MARKDOWN_BYTES) &&
+      jsonUtf8WithinBytes(value, 1024 * 1024 - 2048),
   )
 export type UniversalSkillDocument = z.infer<typeof universalSkillDocumentSchema>
 
@@ -647,9 +663,14 @@ export const skillChangeProposalSummarySchema = skillChangeProposalSchema
   })
 export type SkillChangeProposalSummary = z.infer<typeof skillChangeProposalSummarySchema>
 export const skillChangeProposalsSchema = z.array(skillChangeProposalSummarySchema).max(16)
+const skillTargetHostKey = z
+  .union([z.literal('local'), z.string().regex(/^remote:[a-f0-9]{32}$/u)])
+  .optional()
+
 export const readSkillChangeProposalInputSchema = z.strictObject({
   sessionId: z.string().uuid(),
   proposalId,
+  targetHostKey: skillTargetHostKey,
 })
 export type ReadSkillChangeProposalInput = z.infer<typeof readSkillChangeProposalInputSchema>
 export const skillChangeProposalDetailSchema = z.strictObject({
@@ -702,11 +723,6 @@ function hasSkillOwner(input: {
   )
 }
 
-// Routing metadata is valid only on the two read operations.
-const skillTargetHostKey = z
-  .union([z.literal('local'), z.string().regex(/^remote:[a-f0-9]{32}$/u)])
-  .optional()
-
 export const listUniversalSkillsInputSchema = z
   .strictObject({
     scope: z.enum(['global', 'project', 'all']),
@@ -726,7 +742,7 @@ export const listUniversalSkillsResultSchema = z
     totalCount: z.number().int().min(0).max(SKILL_CATALOG_ITEMS),
     generation: z.string().min(1).max(128),
   })
-  .refine((value) => fits(value, SKILL_PAGE_BYTES))
+  .refine((value) => jsonUtf8WithinBytes(value, SKILL_PAGE_BYTES))
 export type ListUniversalSkillsResult = z.infer<typeof listUniversalSkillsResultSchema>
 export const readUniversalSkillPreviewInputSchema = z
   .strictObject({
@@ -764,7 +780,7 @@ export const createBlankUniversalSkillInputSchema = z
       .string()
       .min(1)
       .max(UNIVERSAL_SKILL_PROPOSAL_MAX_BYTES)
-      .refine((value) => utf8Bytes(value) <= UNIVERSAL_SKILL_PROPOSAL_MAX_BYTES),
+      .refine((value) => utf8ByteLength(value) <= UNIVERSAL_SKILL_PROPOSAL_MAX_BYTES),
   })
   .refine(hasSkillOwner)
 export type CreateBlankUniversalSkillInput = z.infer<typeof createBlankUniversalSkillInputSchema>

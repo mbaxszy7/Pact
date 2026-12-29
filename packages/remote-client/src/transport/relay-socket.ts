@@ -40,10 +40,12 @@ export function openRelayWebSocket(options: RelayConnectionOptions): WebSocket {
   const validated = validateRemoteRelayUrl(relayUrl)
   if (!validated.ok) throw new Error('Invalid relay URL.')
   if (authMode === 'header') {
-    return webSocketFactory(
+    const ws = webSocketFactory(
       validated.value.normalizedUrl,
       relayToken ? { headers: { Authorization: 'Bearer ' + relayToken } } : {},
     )
+    ws.binaryType = 'arraybuffer'
+    return ws
   }
   const auth = remoteRelayClientAuthMessageSchema.safeParse({
     type: 'relay.auth',
@@ -54,6 +56,7 @@ export function openRelayWebSocket(options: RelayConnectionOptions): WebSocket {
   const ws = webSocketFactory(validated.value.normalizedUrl, {
     protocols: [RELAY_BROWSER_AUTH_SUBPROTOCOL],
   })
+  ws.binaryType = 'arraybuffer'
   ws.addEventListener(
     'open',
     () => {

@@ -790,9 +790,7 @@ export function dispatchUtilityRpcRequest(
       return
     case 'conversation.send.request':
       replyAsync('conversation.patch.response', request.requestId, () =>
-        conversation.send(request.input, request.ownerKey, {
-          remoteRestricted: request.remoteRestricted,
-        }),
+        conversation.send(request.input, request.ownerKey),
       )
       return
     case 'conversation.queue.steer.request':
@@ -832,7 +830,7 @@ export function dispatchUtilityRpcRequest(
       return
     case 'collaboration.action.request':
       replyAsync('conversation.patch.response', request.requestId, () =>
-        conversation.actOnCollaboration(request.input, request.remoteRestricted),
+        conversation.actOnCollaboration(request.input),
       )
       return
     case 'delegation.respond.request':
@@ -1076,9 +1074,7 @@ export function dispatchUtilityRpcRequest(
       return
     case 'side-chat.sync-main.request':
       replyAsync('side-chat.sync-main.response', request.requestId, () =>
-        conversation.syncSideChatToMain(request.input, request.ownerKey, {
-          remoteRestricted: request.remoteRestricted,
-        }),
+        conversation.syncSideChatToMain(request.input, request.ownerKey),
       )
       return
     case 'side-chat.sync-main-receipt.request':

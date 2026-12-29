@@ -41,9 +41,12 @@ import { refreshNativeSessionMetadata } from '../native-presence-metadata.js'
 import {
   agentEventJournal,
   agentRunActivities,
+  agentRunActivityChunks,
   agentRuns,
   anchoredComments,
   conversationBodyInputs,
+  conversationBodyParts,
+  conversationMessageChunks,
   conversationMessages,
   conversationOutputSnapshots,
   nativeAgentContexts,
@@ -75,6 +78,13 @@ import {
   restorePreDispatchContext,
   settleKnownNativeEnding,
 } from './run-lifecycle-recovery-queries.js'
+import {
+  materializeRun,
+  materializeStream,
+  messageText,
+  planAppend,
+  writeTail,
+} from './stream-chunks.js'
 import { hasActivePeer, ownsParallelRun } from './task-control-queries.js'
 export {
   hasCommittedStop,
@@ -283,6 +293,8 @@ function commitBackgroundReport(
         .set({
           state,
           content,
+          contentBytes: body?.bytes ?? 0,
+          contentChars: body?.chars ?? 0,
           updatedAt: now,
           isVisible: current,
           contentRevision: sql`${conversationMessages.contentRevision} + 1`,
@@ -310,6 +322,8 @@ function commitBackgroundReport(
           isVisible: current,
           state,
           content,
+          contentBytes: body?.bytes ?? 0,
+          contentChars: body?.chars ?? 0,
           contentRevision: !body && phase === 'unavailable' ? 1 : 0,
           sequence: messageSequence,
           createdAt: now,
@@ -384,6 +398,35 @@ async function sealAnswerBody<T>(
     if (performance.now() >= expiresAt) deadline.abort()
     observed.throwIfAborted()
   }
+  const digest = createHash('sha256')
+  const batch: (typeof conversationBodyParts.$inferInsert)[] = []
+  let bytes = 0,
+    chars = 0,
+    parts = 0,
+    pendingBytes = 0
+  const flush = () => {
+    check()
+    repo.database.transaction((tx) => {
+      const row = repo.bodyInput(inputId, run.sessionId, ownerKey)
+      if (
+        row.sealed ||
+        row.sourceRunId !== runId ||
+        row.chars !== batch[0]?.offset ||
+        row.bytes !== bytes - pendingBytes ||
+        row.parts !== parts - batch.length
+      )
+        throw new RunOperationConflictError('Complete answer candidate changed.')
+      tx.insert(conversationBodyParts).values(batch).run()
+      tx.update(conversationBodyInputs)
+        .set({ bytes, chars, parts, updatedAt: new Date().toISOString() })
+        .where(eq(conversationBodyInputs.id, inputId))
+        .run()
+      check()
+    })
+    batch.length = 0
+    pendingBytes = 0
+    return yieldImmediate(undefined, { signal: observed })
+  }
   let iterator: AsyncIterator<string> | undefined
   try {
     // This seam accepts only controlled, cooperative snapshot sources. It does not
@@ -410,21 +453,40 @@ async function sealAnswerBody<T>(
           end--
         const part = text.slice(offset, end)
         check()
-        repo.database.transaction(() => {
-          const row = repo.bodyInput(inputId, run.sessionId, ownerKey)
-          repo.appendBodyPart(row, row.chars, part)
-        })
+        const size = Buffer.byteLength(part)
+        if (batch.length === 32 || pendingBytes + size > 256 * 1024) {
+          // oxlint-disable-next-line no-await-in-loop -- Yield between committed batches.
+          await flush()
+        }
+        digest.update(part)
+        bytes += size
+        pendingBytes += size
+        batch.push({ inputId, offset: chars, text: part, endBytes: bytes })
+        chars += part.length
+        parts++
         offset = end
-        // oxlint-disable-next-line no-await-in-loop -- Durable candidate segments yield the Utility control plane between writes.
-        await yieldImmediate(undefined, { signal: observed })
       }
     }
+    if (batch.length) await flush()
     check()
-    repo.database.transaction(() => repo.sealBody(repo.bodyInput(inputId, run.sessionId, ownerKey)))
-    const row = repo.bodyInput(inputId, run.sessionId, ownerKey)
-    if (!row.hash) throw new RunOperationConflictError('Complete answer candidate changed.')
+    const sha256 = digest.digest('hex')
+    repo.database.transaction((tx) => {
+      const row = repo.bodyInput(inputId, run.sessionId, ownerKey)
+      if (
+        row.sealed ||
+        row.sourceRunId !== runId ||
+        row.chars !== chars ||
+        row.bytes !== bytes ||
+        row.parts !== parts
+      )
+        throw new RunOperationConflictError('Complete answer candidate changed.')
+      tx.update(conversationBodyInputs)
+        .set({ sealed: true, hash: sha256, updatedAt: new Date().toISOString() })
+        .where(eq(conversationBodyInputs.id, inputId))
+        .run()
+    })
     check()
-    return commit({ version: 1, inputId, sha256: row.hash, bytes: row.bytes, chars: row.chars })
+    return commit({ version: 1, inputId, sha256, bytes, chars })
   } finally {
     deadline.abort()
     try {
@@ -479,7 +541,7 @@ function prepareNativeOutput(
   const previous = !acceptedComplete
     ? repo.database
         .select({
-          content: conversationMessages.content,
+          content: messageText,
           state: conversationMessages.state,
           isVisible: conversationMessages.isVisible,
         })
@@ -673,37 +735,8 @@ export function commitEvents(
   try {
     const patch = repo.database.transaction((transaction) => {
       if (events.some((event) => event.type !== 'session.title.updated')) {
-        const latest = archive
-          ? undefined
-          : transaction
-              .select({
-                id: agentRuns.id,
-                fanoutBatchId: agentRuns.fanoutBatchId,
-                turnWriteAccess: agentRuns.turnWriteAccess,
-              })
-              .from(agentRuns)
-              .where(
-                and(
-                  eq(agentRuns.sessionId, sessionId),
-                  ne(agentRuns.runPurpose, 'incremental_triage'),
-                ),
-              )
-              .orderBy(desc(agentRuns.createdAt), desc(sql`rowid`))
-              .limit(1)
-              .get()
-        const current = transaction
-          .select({
-            id: agentRuns.id,
-            agentId: agentRuns.agentId,
-            status: agentRuns.status,
-            nativeTurnId: agentRuns.nativeTurnId,
-            runPurpose: agentRuns.runPurpose,
-            fanoutBatchId: agentRuns.fanoutBatchId,
-            turnWriteAccess: agentRuns.turnWriteAccess,
-          })
-          .from(agentRuns)
-          .where(and(eq(agentRuns.id, runId), eq(agentRuns.sessionId, sessionId)))
-          .get()
+        const latest = archive ? undefined : repo.streamQueries.latest().get({ sessionId })
+        const current = repo.streamQueries.current().get({ sessionId, runId })
         const ownsSession =
           archive ||
           (latest?.id === runId && current?.runPurpose !== 'delegation_synthesis') ||
@@ -775,15 +808,7 @@ export function commitEvents(
         uniqueMessages.set(change.id, previous?.mode === 'replace' ? previous : change)
       }
       const messages = [...uniqueMessages.values()]
-        .filter((change) =>
-          Boolean(
-            transaction
-              .select({ visible: conversationMessages.isVisible })
-              .from(conversationMessages)
-              .where(eq(conversationMessages.id, change.id))
-              .get()?.visible,
-          ),
-        )
+        .filter((change) => Boolean(repo.streamQueries.visible().get({ id: change.id })?.visible))
         .map((change) =>
           repo.messageChange(change.id, change.mode, change.text, change.previousRevision),
         )
@@ -816,9 +841,14 @@ export function commitEvents(
       const streamDeltaOnly =
         !archive &&
         events.length > 0 &&
-        events.every((event) => event.type === 'text.delta') &&
+        events.every(
+          (event) => event.type === 'text.delta' || event.type === 'reasoning.summary.delta',
+        ) &&
+        messages.length === uniqueMessages.size &&
+        messages.length + activities.length === events.length &&
         removedMessageIds.length === 0 &&
-        activities.length === 0 &&
+        activities.length === activityChanges.length &&
+        activities.every((change) => change.mode === 'append') &&
         activityStates.length === 0 &&
         supersededHandoffRuns.length === 0 &&
         messages.every((change) => change.mode === 'append')
@@ -848,7 +878,7 @@ export function commitEvents(
 
 function applyEventWithinTransaction(
   repo: ConversationRepositoryHost,
-  transaction: Pick<PactDrizzleDatabase, 'select' | 'insert' | 'update' | 'delete'>,
+  transaction: PactDrizzleDatabase,
   sessionId: string,
   runId: string,
   event: NormalizedAgentEvent,
@@ -885,7 +915,7 @@ function applyEventWithinTransaction(
     event.type !== 'reasoning.summary.delta' &&
     event.type !== 'run.steps.updated'
   ) {
-    eventSequence = appendAgentEvent(transaction, {
+    eventSequence = repo.streamQueries.append({
       sessionId,
       runId,
       eventType: event.type,
@@ -1168,29 +1198,34 @@ function applyEventWithinTransaction(
       event.type === 'reasoning.summary.delta' || event.type === 'reasoning.summary.completed'
         ? ('reasoning' as const)
         : ('tool' as const)
-    const existing = transaction
-      .select()
-      .from(agentRunActivities)
-      .where(
-        and(
-          eq(agentRunActivities.runId, runId),
-          eq(agentRunActivities.kind, kind),
-          eq(agentRunActivities.nativeId, nativeId),
-        ),
-      )
-      .get()
+    const existing = repo.streamQueries.activity().get({ runId, kind, nativeId })
     repo.streamLookups.activity.queries += 1
     repo.streamLookups.activity.returnedRows += Number(existing !== undefined)
     const title =
       event.type === 'tool.started' || event.type === 'tool.completed' ? event.title : 'Reasoning'
     const toolName =
       event.type === 'tool.started' || event.type === 'tool.completed' ? event.toolName : undefined
-    const detail =
+    const append =
       event.type === 'reasoning.summary.delta'
-        ? `${existing?.detail ?? ''}${event.text}`
-        : event.type === 'reasoning.summary.completed'
-          ? event.text
-          : event.detail
+        ? planAppend(
+            existing && existing.detailBytes > 8192 ? undefined : (existing?.detail ?? ''),
+            existing?.detailBytes ?? 0,
+            existing?.detailChars ?? 0,
+            event.text,
+          )
+        : undefined
+    const detail = 'text' in event ? event.text : event.detail
+    const fields = append
+      ? {
+          ...(append.inline !== undefined ? { detail: append.inline || null } : {}),
+          detailBytes: append.bytes,
+          detailChars: append.chars,
+        }
+      : {
+          detail: detail || null,
+          detailBytes: Buffer.byteLength(detail ?? ''),
+          detailChars: detail?.length ?? 0,
+        }
     const status =
       event.type === 'reasoning.summary.completed'
         ? ('completed' as const)
@@ -1199,24 +1234,36 @@ function applyEventWithinTransaction(
           : ('running' as const)
 
     if (existing) {
+      if (!append && existing.detailBytes > 8192)
+        transaction
+          .delete(agentRunActivityChunks)
+          .where(eq(agentRunActivityChunks.activityId, existing.id))
+          .run()
       transaction
         .update(agentRunActivities)
         .set({
           toolName: toolName ?? null,
           title,
-          detail: detail || null,
+          ...fields,
           detailRevision: existing.detailRevision + 1,
           status,
           updatedAt: now,
         })
         .where(eq(agentRunActivities.id, existing.id))
         .run()
+      if (append) writeTail(transaction, 'activity', existing.id, append)
+      const appending = event.type === 'reasoning.summary.delta' && status === existing.status
       activityChange = {
         id: existing.id,
-        mode: event.type === 'reasoning.summary.delta' ? 'append' : 'replace',
-        ...(event.type === 'reasoning.summary.delta'
-          ? { detail: event.text, previousRevision: existing.detailRevision }
-          : { detail: detail ?? '' }),
+        ...(appending
+          ? {
+              mode: 'append' as const,
+              detail: event.text,
+              previousRevision: existing.detailRevision,
+            }
+          : append?.tail
+            ? { mode: 'invalidate' as const }
+            : { mode: 'replace' as const, detail: append?.inline ?? detail ?? '' }),
       }
       if (status !== existing.status) {
         const owningCut = transaction
@@ -1253,7 +1300,7 @@ function applyEventWithinTransaction(
           kind,
           toolName: toolName ?? null,
           title,
-          detail: detail || null,
+          ...fields,
           status,
           segmentOrdinal: activeSegmentOrdinal,
           sequence,
@@ -1261,6 +1308,7 @@ function applyEventWithinTransaction(
           updatedAt: now,
         })
         .run()
+      if (append) writeTail(transaction, 'activity', activityId, append)
       activityChange = {
         id: activityId,
         mode: detail === undefined ? 'metadata' : 'replace',
@@ -1295,47 +1343,50 @@ function applyEventWithinTransaction(
         ? offset
         : null
     let cutPrefixMismatch = false
-    let cutSkipBytesForSealed = 0
+    let cutSkipBytesForSealed = 0,
+      cutSkipChars = 0
     if (cut && event.type === 'text.delta' && !event.text)
       return { activityStates, removedMessageIds }
     const previous =
-      transaction
-        .select({
-          ...getTableColumns(conversationMessages),
-          content: sealedBody ? sql<string>`''` : conversationMessages.content,
-        })
-        .from(conversationMessages)
-        .where(
-          cut
-            ? mayProjectBody
-              ? cut.sourceMessageId
-                ? eq(conversationMessages.id, cut.sourceMessageId)
-                : sql`0 = 1`
-              : and(
-                  eq(conversationMessages.runId, runId),
-                  eq(conversationMessages.replyToMessageId, cut.afterMessageId),
-                  eq(conversationMessages.role, 'assistant'),
-                  eq(conversationMessages.isVisible, false),
-                )
-            : and(
-                eq(conversationMessages.runId, runId),
-                eq(conversationMessages.role, 'assistant'),
-              ),
-        )
-        .orderBy(desc(conversationMessages.sequence))
-        .limit(1)
-        .get() ??
-      (cut && !mayProjectBody && event.type === 'text.delta' && cut.sourceMessageId
-        ? transaction
+      !cut && !sealedBody
+        ? repo.streamQueries.message().get({ runId })
+        : (transaction
             .select({
               ...getTableColumns(conversationMessages),
-              content: sealedBody ? sql<string>`''` : conversationMessages.content,
+              content: sql<string>`CASE WHEN content_bytes<=8192 THEN content ELSE '' END`,
             })
             .from(conversationMessages)
-            .where(eq(conversationMessages.id, cut.sourceMessageId))
+            .where(
+              cut
+                ? mayProjectBody
+                  ? cut.sourceMessageId
+                    ? eq(conversationMessages.id, cut.sourceMessageId)
+                    : sql`0 = 1`
+                  : and(
+                      eq(conversationMessages.runId, runId),
+                      eq(conversationMessages.replyToMessageId, cut.afterMessageId),
+                      eq(conversationMessages.role, 'assistant'),
+                      eq(conversationMessages.isVisible, false),
+                    )
+                : and(
+                    eq(conversationMessages.runId, runId),
+                    eq(conversationMessages.role, 'assistant'),
+                  ),
+            )
+            .orderBy(desc(conversationMessages.sequence))
             .limit(1)
-            .get()
-        : undefined)
+            .get() ??
+          (cut && !mayProjectBody && event.type === 'text.delta' && cut.sourceMessageId
+            ? transaction
+                .select({
+                  ...getTableColumns(conversationMessages),
+                  content: sql<string>`CASE WHEN content_bytes<=8192 THEN content ELSE '' END`,
+                })
+                .from(conversationMessages)
+                .where(eq(conversationMessages.id, cut.sourceMessageId))
+                .limit(1)
+                .get()
+            : undefined))
     repo.streamLookups.text.queries += 1
     repo.streamLookups.text.returnedRows += Number(previous !== undefined)
 
@@ -1346,12 +1397,14 @@ function applyEventWithinTransaction(
       const resolved = resolveSteerSegmentContent(transaction, cut, {
         eventType: event.type,
         text: event.text,
-        previousContent: previous?.content,
+        previousBytes: previous?.contentBytes ?? 0,
         hasPrevious: Boolean(previous),
         sealedBodyInputId: sealedBody?.inputId,
       })
       nextSeamChars = resolved.seamChars
       if (resolved.kind === 'empty') {
+        if (previous && event.type === 'text.completed')
+          materializeStream(transaction, 'message', previous.id, 'item')
         if (sealedBody && event.type === 'text.completed') {
           // Retain the sealed cumulative run-level native evidence even when the post-steer suffix is empty.
           transaction
@@ -1435,6 +1488,7 @@ function applyEventWithinTransaction(
       if (resolved.kind === 'prefix_mismatch') {
         cutPrefixMismatch = true
       } else {
+        cutSkipChars = resolved.skipChars ?? 0
         cutSkipBytesForSealed = (cut.prefixChars > 0 ? cut.prefixChars : 0) + resolved.seamChars
       }
       deltaText = resolved.deltaText
@@ -1442,16 +1496,14 @@ function applyEventWithinTransaction(
     } else {
       nextContent = sealedBody
         ? sql<string>`(SELECT group_concat(text, '') FROM (SELECT text FROM conversation_body_parts WHERE input_id=${sealedBody.inputId} ORDER BY offset))`
-        : event.type === 'text.delta'
-          ? `${previous?.content ?? ''}${event.text}`
-          : event.text
+        : event.text
     }
 
     const previousContentMatches = Boolean(
       previous &&
       event.type === 'text.completed' &&
       transaction
-        .select({ same: sql<number>`${conversationMessages.content} = ${nextContent}` })
+        .select({ same: sql<number>`${messageText} = ${nextContent}` })
         .from(conversationMessages)
         .where(eq(conversationMessages.id, previous.id))
         .get()?.same,
@@ -1491,6 +1543,25 @@ function applyEventWithinTransaction(
       )
         ? previous
         : undefined
+    const append =
+      event.type === 'text.delta'
+        ? planAppend(
+            previous && previous.contentBytes > 8192 ? undefined : (previous?.content ?? ''),
+            previous?.contentBytes ?? 0,
+            previous?.contentChars ?? 0,
+            deltaText,
+          )
+        : undefined
+    const sizes = append
+      ? { contentBytes: append.bytes, contentChars: append.chars }
+      : typeof nextContent === 'string'
+        ? { contentBytes: Buffer.byteLength(nextContent), contentChars: nextContent.length }
+        : {
+            contentBytes: sealedBody!.bytes - cutSkipBytesForSealed,
+            contentChars: sealedBody!.chars - cutSkipChars,
+          }
+    if (!append && previous && (!existing || identicalHiddenSnapshot))
+      materializeStream(transaction, 'message', previous.id, 'item')
     if (identicalHiddenSnapshot && previous) {
       // Deduplicate repeated hidden-only recovery of identical text and state without mutating the visible row.
       if (finalSegmentOffset !== null && previous.finalSegmentOffset !== finalSegmentOffset) {
@@ -1503,10 +1574,20 @@ function applyEventWithinTransaction(
       messageChange = { id: previous.id, mode: 'metadata' }
     } else if (existing) {
       preserveMessagesBeforeCutoffMutation(transaction, [existing.id])
+      if (!append)
+        transaction
+          .delete(conversationMessageChunks)
+          .where(eq(conversationMessageChunks.messageId, existing.id))
+          .run()
       transaction
         .update(conversationMessages)
         .set({
-          content: nextContent,
+          ...sizes,
+          ...(append
+            ? append.inline === undefined
+              ? {}
+              : { content: append.inline }
+            : { content: nextContent }),
           finalSegmentOffset:
             finalSegmentOffset ??
             (previousContentMatches && !cut && bodyState !== 'incomplete'
@@ -1518,6 +1599,7 @@ function applyEventWithinTransaction(
         })
         .where(eq(conversationMessages.id, existing.id))
         .run()
+      if (append) writeTail(transaction, 'message', existing.id, append)
       if (bodyState === 'complete' || bodyState === 'incomplete') {
         syncMessageSearchDocTx(transaction, existing.id)
       }
@@ -1563,7 +1645,7 @@ function applyEventWithinTransaction(
             id: conversationMessages.id,
             runId: conversationMessages.runId,
             state: conversationMessages.state,
-            hasBody: sql<number>`length(trim(${conversationMessages.content}, char(9) || char(10) || char(13) || ' ')) > 0`,
+            hasBody: sql<number>`length(trim(${messageText}, char(9) || char(10) || char(13) || ' ')) > 0`,
           })
           .from(conversationMessages)
           .where(
@@ -1582,7 +1664,7 @@ function applyEventWithinTransaction(
                 id: conversationMessages.id,
                 runId: conversationMessages.runId,
                 state: conversationMessages.state,
-                hasBody: sql<number>`length(trim(${conversationMessages.content}, char(9) || char(10) || char(13) || ' ')) > 0`,
+                hasBody: sql<number>`length(trim(${messageText}, char(9) || char(10) || char(13) || ' ')) > 0`,
               })
               .from(conversationMessages)
               .where(
@@ -1609,6 +1691,8 @@ function applyEventWithinTransaction(
           replacesRecoveredSource)
       ) {
         preserveMessagesBeforeCutoffMutation(transaction, [visible.id])
+        if (visible.state === 'streaming')
+          materializeStream(transaction, 'message', visible.id, 'item')
         transaction
           .update(conversationMessages)
           .set({
@@ -1624,6 +1708,9 @@ function applyEventWithinTransaction(
       }
       const messageSequence = allocateSessionMessageSequence(transaction, sessionId)
       const messageId = randomUUID()
+      // An archived continuation owns a new row. Copy the prefix and tail without
+      // hydrating the source or changing the revision referenced by a Comment.
+      const copyFrom = append && previous && previous.contentBytes > 8192 ? previous.id : undefined
       transaction
         .insert(conversationMessages)
         .values({
@@ -1642,7 +1729,10 @@ function applyEventWithinTransaction(
           contextMode: run.contextMode,
           delegationId: run.delegationId ?? null,
           fanoutBatchId: run.fanoutBatchId ?? null,
-          content: nextContent,
+          ...sizes,
+          content: copyFrom
+            ? sql<string>`(SELECT content FROM conversation_messages WHERE id=${copyFrom})`
+            : (append?.inline ?? nextContent),
           finalSegmentOffset,
           state: bodyState ?? 'streaming',
           sequence: messageSequence,
@@ -1650,6 +1740,10 @@ function applyEventWithinTransaction(
           updatedAt: now,
         })
         .run()
+      if (copyFrom)
+        transaction.run(sql`INSERT INTO conversation_message_chunks(message_id,offset,end_bytes,text)
+          SELECT ${messageId},offset,end_bytes,text FROM conversation_message_chunks WHERE message_id=${copyFrom}`)
+      if (append) writeTail(transaction, 'message', messageId, append)
       if (bodyState === 'complete' || bodyState === 'incomplete') {
         syncMessageSearchDocTx(transaction, messageId)
       }
@@ -1668,7 +1762,13 @@ function applyEventWithinTransaction(
       messageChange = {
         id: messageId,
         mode: 'replace',
-        ...(sealedBody ? {} : { text: typeof nextContent === 'string' ? nextContent : deltaText }),
+        ...(append && previous
+          ? append.tail === '' && append.inline !== undefined
+            ? { text: append.inline }
+            : {}
+          : sealedBody
+            ? {}
+            : { text: typeof nextContent === 'string' ? nextContent : deltaText }),
       }
     }
     if (sealedBody && event.type === 'text.completed' && messageChange) {
@@ -1721,6 +1821,7 @@ function applyEventWithinTransaction(
       })
     }
   } else if (event.type === 'turn.completed') {
+    materializeRun(transaction, runId)
     const existingRunOutcome = transaction
       .select({
         roleId: agentRuns.roleId,
@@ -1846,7 +1947,7 @@ function applyEventWithinTransaction(
         visible: conversationMessages.isVisible,
         sequence: conversationMessages.sequence,
         replyTo: conversationMessages.replyToMessageId,
-        hasBody: sql<number>`length(trim(${conversationMessages.content}, char(9) || char(10) || char(13) || ' ')) > 0`,
+        hasBody: sql<number>`length(trim(${messageText}, char(9) || char(10) || char(13) || ' ')) > 0`,
       })
       .from(conversationMessages)
       .where(
@@ -1926,6 +2027,8 @@ function applyEventWithinTransaction(
           repo.ownsNativeControl(runId)
         if (previous && (!archive || replacesArchivedSource)) {
           preserveMessagesBeforeCutoffMutation(transaction, [previous.id])
+          if (previous.state === 'streaming')
+            materializeStream(transaction, 'message', previous.id, 'item')
           transaction
             .update(conversationMessages)
             .set({
@@ -2103,6 +2206,7 @@ export function failRun(
   let supersededHandoffRunIds: string[] = []
   const nextActivityStatus: 'failed' | 'interrupted' = cleanStop ? 'interrupted' : 'failed'
   repo.nativeMetadataTransaction(run.sessionId, (transaction) => {
+    materializeRun(transaction, runId)
     const partialMessage = transaction
       .select({ content: conversationMessages.content })
       .from(conversationMessages)

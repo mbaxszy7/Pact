@@ -414,43 +414,12 @@ describe('Side-chat DesktopBridge Zod validation at named seams', () => {
     })
   })
 
-  it('rejects invalid inputs before invoking IPC and rejects malformed responses for all 6 side-chat RPCs', async () => {
+  it('enforces local pre-IPC size guardrails, preserves default arguments, and forwards Main validation results without Zod', async () => {
     const { bridge } = await load(false)
-    const parentSessionId = randomUUID()
     const sideChatId = randomUUID()
     const opId = randomUUID()
 
-    await expect(
-      bridge.createSideChat({
-        origin: 'selection',
-        operationId: opId,
-        parentSessionId,
-        messageId: randomUUID(),
-        quote: 'quoted',
-        startOffset: 5,
-        endOffset: 5,
-      }),
-    ).rejects.toThrow(/range is invalid/u)
-    await expect(bridge.readCreateSideChatReceipt({ operationId: 'not-a-uuid' })).rejects.toThrow(
-      /UUID/iu,
-    )
-    await expect(
-      bridge.listSideChats({ parentSessionId, direction: 'older', limit: 6 }),
-    ).rejects.toThrow(/<=5|at most 5|too_big/iu)
-    await expect(bridge.discardEmptySideChat({ sideChatId: 'not-a-uuid' })).rejects.toThrow(
-      /UUID/iu,
-    )
-    await expect(
-      bridge.syncSideChatToMain({
-        operationId: opId,
-        sideChatId,
-        content: '   ',
-        imageIds: [],
-        commentIds: [],
-        skills: [],
-        expectedCommentsRevision: 0,
-      }),
-    ).rejects.toThrow(/required/u)
+    // Local pre-IPC size guardrails stop oversized text before structured-clone IPC.
     await expect(
       bridge.syncSideChatToMain({
         operationId: opId,
@@ -463,38 +432,25 @@ describe('Side-chat DesktopBridge Zod validation at named seams', () => {
       }),
     ).rejects.toThrow(/64 KiB/u)
     await expect(
-      bridge.syncSideChatToMain({
-        operationId: opId,
-        sideChatId,
+      bridge.writeConversationInput({
+        type: 'append',
         inputId: randomUUID(),
-        content: '',
-        imageIds: [],
-        commentIds: [],
-        skills: [],
-        expectedCommentsRevision: 0,
+        sessionId: randomUUID(),
+        offset: 0,
+        text: 'x'.repeat(16 * 1024 + 1),
       }),
-    ).rejects.toThrow(/contentSha256/u)
-    await expect(
-      bridge.syncSideChatToMain({
-        operationId: opId,
-        sideChatId,
-        content: 'dup comments',
-        imageIds: [],
-        commentIds: [opId, opId],
-        skills: [],
-        expectedCommentsRevision: 0,
-      }),
-    ).rejects.toThrow(/unique/u)
-    await expect(bridge.readSyncSideChatReceipt({ operationId: 'bad-id' })).rejects.toThrow(
-      /UUID/iu,
-    )
-
+    ).rejects.toThrow(/transport budget/u)
     expect(harness.invoke).not.toHaveBeenCalled()
 
-    harness.invoke.mockResolvedValueOnce({ ok: true, value: { discarded: 'yes' } })
-    await expect(bridge.discardEmptySideChat({ sideChatId })).rejects.toThrow(/boolean/iu)
-    harness.invoke.mockResolvedValueOnce({ ok: true, value: { unexpected: true } })
-    await expect(bridge.readCreateSideChatReceipt({ operationId: opId })).rejects.toThrow(/.+/u)
+    // Structured Main validation results pass through unchanged without Preload re-parsing.
+    const mainValidationError = {
+      ok: false,
+      error: { code: 'VALIDATION', message: 'Choose a valid side chat request.' },
+    }
+    harness.invoke.mockResolvedValueOnce(mainValidationError)
+    await expect(bridge.readCreateSideChatReceipt({ operationId: 'not-a-uuid' })).resolves.toEqual(
+      mainValidationError,
+    )
 
     harness.invoke.mockResolvedValue({
       ok: true,
@@ -506,18 +462,8 @@ describe('Side-chat DesktopBridge Zod validation at named seams', () => {
     expect(harness.invoke).toHaveBeenLastCalledWith(IPC_CHANNELS.runtimePreparationGet, {
       forceRefresh: true,
     })
-    const invalidRuntimePrepInput: Record<string, unknown> = { forceRefresh: 'yes' }
-    await expect(
-      Reflect.apply(
-        (input?: Parameters<DesktopBridge['getRuntimePreparation']>[0]) =>
-          bridge.getRuntimePreparation(input),
-        undefined,
-        [invalidRuntimePrepInput],
-      ),
-    ).rejects.toThrow(/.+/u)
-    expect(harness.invoke).toHaveBeenLastCalledWith(IPC_CHANNELS.runtimePreparationGet, {
-      forceRefresh: true,
-    })
+    await bridge.listInstalledEditors?.()
+    expect(harness.invoke).toHaveBeenLastCalledWith(IPC_CHANNELS.externalEditorsList, {})
   })
 
   it('meters valid reportTranscriptScrollDiagnostic sends and silently drops invalid inputs without invalidating bridge traffic', async () => {

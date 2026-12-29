@@ -33,6 +33,7 @@ import {
   toWorkspaceRestore,
   truncateUtf16Safe,
 } from './helpers.js'
+import { streamRange, messageText, messageBytes } from './stream-chunks.js'
 import {
   BODY_INTERNAL_READ_BYTES,
   BODY_PREVIEW_CHARS,
@@ -40,6 +41,7 @@ import {
   OversizedConversationEntityError,
   RunOperationConflictError,
   TaskResultRangeError,
+  StaleConversationCursorError,
 } from './types.js'
 
 function messageInSession(messageId: string, sessionId: string) {
@@ -80,12 +82,12 @@ export function pageMessageQuery(repo: ConversationRepositoryHost) {
       sequence: conversationMessages.sequence,
       createdAt: conversationMessages.createdAt,
       updatedAt: conversationMessages.updatedAt,
-      contentBytes: sql<number>`length(CAST(${conversationMessages.content} AS BLOB))`,
+      contentBytes: messageBytes,
       contentRevision: conversationMessages.contentRevision,
       // The outer column must remain qualified: a raw interpolated column here
       // renders unqualified and SQLite resolves it against the inner table.
       hasComments: sql<number>`EXISTS (SELECT 1 FROM anchored_comments c WHERE c.sent_with_message_id = "conversation_messages"."id" LIMIT 1)`,
-      content: sql<string>`CASE WHEN length(CAST(${conversationMessages.content} AS BLOB)) <= ${INLINE_CONTENT_BYTES} THEN ${conversationMessages.content} ELSE substr(${conversationMessages.content}, 1, ${BODY_PREVIEW_CHARS}) END`,
+      content: sql<string>`CASE WHEN ${messageBytes} <= ${INLINE_CONTENT_BYTES} THEN ${messageText} ELSE substr(${conversationMessages.content}, 1, ${BODY_PREVIEW_CHARS}) END`,
     })
     .from(conversationMessages)
 }
@@ -127,11 +129,11 @@ export function message(
       sequence: conversationMessages.sequence,
       createdAt: conversationMessages.createdAt,
       updatedAt: conversationMessages.updatedAt,
-      contentBytes: sql<number>`length(CAST(${conversationMessages.content} AS BLOB))`,
+      contentBytes: messageBytes,
       contentRevision: conversationMessages.contentRevision,
       content: sql<
         string | null
-      >`CASE WHEN length(CAST(${conversationMessages.content} AS BLOB)) <= ${CONVERSATION_MARKDOWN_BYTES} THEN ${conversationMessages.content} ELSE NULL END`,
+      >`CASE WHEN ${messageBytes} <= ${CONVERSATION_MARKDOWN_BYTES} THEN ${messageText} ELSE NULL END`,
     })
     .from(conversationMessages)
     .where(messageInSession(messageId, sessionId))
@@ -152,7 +154,7 @@ export function internalMessage(
       ...getTableColumns(conversationMessages),
       content: sql<
         string | null
-      >`CASE WHEN length(CAST(${conversationMessages.content} AS BLOB)) <= ${BODY_INTERNAL_READ_BYTES} THEN ${conversationMessages.content} ELSE NULL END`,
+      >`CASE WHEN ${messageBytes} <= ${BODY_INTERNAL_READ_BYTES} THEN ${messageText} ELSE NULL END`,
     })
     .from(conversationMessages)
     .where(messageInSession(messageId, sessionId))
@@ -174,7 +176,7 @@ export function messageMetadata(
     .select({
       sequence: conversationMessages.sequence,
       contentRevision: conversationMessages.contentRevision,
-      contentBytes: sql<number>`length(CAST(${conversationMessages.content} AS BLOB))`,
+      contentBytes: messageBytes,
     })
     .from(conversationMessages)
     .where(messageInSession(messageId, sessionId))
@@ -252,23 +254,57 @@ function* sectionSteps(
     bytes: number
     chars: number
   }>(sql`
-    SELECT m.content_revision contentRevision, m.final_segment_offset finalSegmentOffset,length(CAST(m.content AS BLOB)) inlineBytes,
-      CASE WHEN b.id IS NULL AND length(CAST(m.content AS BLOB)) <= ${INLINE_CONTENT_BYTES}
+    SELECT m.content_revision contentRevision, m.final_segment_offset finalSegmentOffset,octet_length(m.content) inlineBytes,
+      CASE WHEN b.id IS NULL AND octet_length(m.content) <= ${INLINE_CONTENT_BYTES}
         THEN m.content END content, b.id, b.hash sha256, b.bytes, b.chars
     FROM conversation_messages m LEFT JOIN conversation_body_inputs b
       ON b.committed_message_id=m.id AND b.session_id=m.session_id AND b.source_run_id=m.run_id
       AND b.purpose='answer' AND b.sealed=1
-      AND (m.content='' OR b.bytes=length(CAST(m.content AS BLOB)))
+      AND (m.content='' OR b.bytes=octet_length(m.content))
     WHERE m.id=${messageId} AND m.session_id=${sessionId} AND m.run_id=${runId}
       AND m.role='assistant' AND m.is_visible=1 AND m.state='complete'
     ORDER BY b.rowid DESC LIMIT 1`)
+  if (!row && section === 'full') {
+    // A live range is a revisioned preview, never a settled conclusion or a sealed document.
+    const live = repo.database.get<{ prefix: string; chars: number; revision: number }>(sql`
+      SELECT content prefix,content_chars chars,content_revision revision FROM conversation_messages
+      WHERE id=${messageId} AND session_id=${sessionId} AND run_id=${runId}
+        AND role='assistant' AND is_visible=1 AND state='streaming' AND octet_length(content)<=${BODY_INTERNAL_READ_BYTES}`)
+    if (!live) return undefined
+    if (offset > live.chars) throw new TaskResultRangeError('Answer offset is out of range.')
+    const range = streamRange(
+      repo.database,
+      'message',
+      messageId,
+      live.prefix,
+      offset,
+      maxChars + 2,
+    )
+    return answerPage(range.text, offset, maxChars, live.revision)
+  }
   if (!row) return undefined
   const document =
     row.id && row.sha256
       ? { id: row.id, sha256: row.sha256, bytes: row.bytes, chars: row.chars }
       : undefined
   if (!document && row.content === null && section === 'full') {
-    // Legacy inline answers have no UTF-16 index. SQLite text substr counts code
+    if (row.inlineBytes <= BODY_INTERNAL_READ_BYTES) {
+      scan?.check()
+      const source = repo.database.get<{ body: Buffer }>(sql`SELECT CAST(content AS BLOB) AS body
+        FROM conversation_messages WHERE id=${messageId} AND session_id=${sessionId} AND run_id=${runId}
+        AND content_revision=${row.contentRevision} AND octet_length(content)=${row.inlineBytes}
+        AND role='assistant' AND is_visible=1 AND state='complete'`)
+      if (!source) throw new RunOperationConflictError('The answer changed during reading.')
+      const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(source.body)
+      if (offset > text.length) throw new TaskResultRangeError('Answer offset is out of range.')
+      return answerPage(
+        text.slice(offset, offset + maxChars + 1),
+        offset,
+        maxChars,
+        row.contentRevision,
+      )
+    }
+    // Larger inline answers have no UTF-16 index. SQLite text substr counts code
     // points, so decode bounded byte slices and count JS units, including NULs.
     if (offset > row.inlineBytes) throw new TaskResultRangeError('Answer offset is out of range.')
     // For BMP-only text, scalar offsets and UTF-16 offsets coincide. Avoid
@@ -431,6 +467,7 @@ export function toMessage(
   repo: ConversationRepositoryHost,
   row: Omit<
     typeof conversationMessages.$inferSelect,
+    | 'contentChars'
     | 'isVisible'
     | 'finalSegmentOffset'
     | 'skillInvocationJson'
@@ -497,5 +534,50 @@ export function toMessage(
     ...toTerminalAttachments(row),
     ...toConversationAttachments(row),
     ...(resolvedHandoffs.get(row.id) ? { workflowHandoff: resolvedHandoffs.get(row.id)! } : {}),
+  }
+}
+
+export function readActivityBody(
+  db: ConversationRepositoryHost['database'],
+  input: { activityId: string; sessionId: string; offset: number; detailRevision: number },
+  count: number,
+) {
+  const row = db.get<{
+    revision: number
+    prefix: string | null
+    text: string | null
+    chars: number | null
+    hasNul: number
+  }>(sql`
+ SELECT detail_revision revision,
+ CASE WHEN detail_bytes<=octet_length(CAST(detail AS BLOB)) THEN instr(CAST(detail AS BLOB), X'00') ELSE 0 END hasNul,
+ CASE WHEN detail_bytes>octet_length(CAST(detail AS BLOB)) THEN detail END prefix,
+ CASE WHEN detail_bytes<=octet_length(CAST(detail AS BLOB)) THEN substr(detail,${input.offset + 1},${count}) END text,
+ CASE WHEN detail_bytes<=octet_length(CAST(detail AS BLOB)) THEN length(detail) END chars
+ FROM agent_run_activities WHERE id=${input.activityId} AND session_id=${input.sessionId}`)
+  if (!row) throw new Error('The selected Conversation item is unavailable.')
+  if (row.revision !== input.detailRevision) throw new StaleConversationCursorError()
+  if (row.hasNul > 0) {
+    const raw = db.get<{ body: Buffer }>(
+      sql`SELECT CAST(detail AS BLOB) body FROM agent_run_activities WHERE id=${input.activityId} AND session_id=${input.sessionId} AND detail_revision=${input.detailRevision}`,
+    )
+    if (!raw) throw new StaleConversationCursorError()
+    const units = Array.from(Buffer.from(raw.body).toString('utf8'))
+    if (input.offset > units.length) throw new Error('Body offset is invalid.')
+    const end = input.offset + count
+    return {
+      text: units.slice(input.offset, end).join(''),
+      nextOffset: end < units.length ? end : undefined,
+    }
+  }
+  if (row.prefix === null && input.offset > (row.chars ?? 0))
+    throw new Error('Body offset is invalid.')
+  const page =
+    row.prefix === null
+      ? { text: row.text ?? '', more: input.offset + count < (row.chars ?? 0) }
+      : streamRange(db, 'activity', input.activityId, row.prefix, input.offset, count)
+  return {
+    text: page.text,
+    nextOffset: page.more ? input.offset + Array.from(page.text).length : undefined,
   }
 }

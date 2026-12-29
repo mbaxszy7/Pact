@@ -777,6 +777,8 @@ export const zhHansSettingsShellCatalog: LocaleCatalog<SettingsShellCatalog> = {
   'web.notification.attention_title': 'Pact 需要你的处理',
   'web.notification.attention_body': '远程会话有新进展或正在等待你的授权确认。',
   'web.appearance.subtitle': '自定义当前浏览器中 Pact Web 的主题、语言、字号与对话阅读宽度。',
+  'web.loading.connecting': '正在准备 Pact Web…',
+  'web.loading.workspace': '正在加载工作区…',
 
   // Universal Skills (Global Settings, Project Defaults, Centered Modal, Role Pinning)
   'skills.title': '技能',

@@ -133,7 +133,6 @@ import {
   listSessionControlActionsForRuns,
   listSessionControlActionsTargetingChild,
   querySanitizedRunFailures,
-  readRunRemoteRestricted,
   readRunTriggerOriginHopDepth,
   readRunTriggerOriginReadOnly,
   deleteSessionControlAction,
@@ -199,9 +198,6 @@ export class ConversationRepository extends ConversationReviewQueries {
   }
   nativeRunStatus(runId: string): AgentRun['status'] | undefined {
     return nativeControlQueries.nativeRunStatus(this.host, runId)
-  }
-  refreshNativeAttention(sessionId: string): void {
-    return nativeControlQueries.refreshNativeAttention(this.host, sessionId)
   }
   initializeNativeAttention(sessionIds: string[]): void {
     return nativeControlQueries.initializeNativeAttention(this.host, sessionIds)
@@ -761,7 +757,7 @@ export class ConversationRepository extends ConversationReviewQueries {
 
   isInTaskReviewCommand(
     task: CollaborationTask | undefined,
-    command: 'plan' | 'build' | 'review' | undefined,
+    command: 'plan' | 'review' | undefined,
   ): boolean {
     return workflowPlanQueries.isInTaskReviewCommand(this.host, task, command)
   }
@@ -792,16 +788,8 @@ export class ConversationRepository extends ConversationReviewQueries {
     )
   }
 
-  adoptOpenModeInputRecipient(sessionId: string, inputId: string, actor: RuntimeAgentId): void {
-    return workflowPlanQueries.adoptOpenModeInputRecipient(this.host, sessionId, inputId, actor)
-  }
-
   collaborationTurnAuthorization(runId: string): FrozenCollaborationAuthorization | undefined {
     return workflowPlanQueries.collaborationTurnAuthorization(this.host, runId)
-  }
-
-  hasRunSources(runId: string): boolean {
-    return handoffSourceQueries.hasRunSources(this.host, runId)
   }
 
   readRunSources(
@@ -870,7 +858,6 @@ export class ConversationRepository extends ConversationReviewQueries {
     options?: {
       originSideChat?: OriginSideChat
       originCrossSession?: OriginCrossSession
-      remoteRestricted?: boolean | undefined
       initialQueueState?: 'queued' | 'paused'
       initialQueueReason?: string
       initialQueueReasonCode?: 'cross_session_permission'
@@ -1324,21 +1311,6 @@ export class ConversationRepository extends ConversationReviewQueries {
     return runLifecycleQueries.cancelPendingRoutedContinuation(this.host, sessionId, reason)
   }
 
-  failPendingRoutedContinuation(
-    sessionId: string,
-    userMessageId: string,
-    agentId: RuntimeAgentId,
-    message: string,
-  ): ConversationPatch {
-    return runLifecycleQueries.failPendingRoutedContinuation(
-      this.host,
-      sessionId,
-      userMessageId,
-      agentId,
-      message,
-    )
-  }
-
   runPatch(runId: string): ConversationPatch {
     return messageWindowQueries.runPatch(this.host, runId)
   }
@@ -1550,23 +1522,6 @@ export class ConversationRepository extends ConversationReviewQueries {
     )
   }
 
-  recordNativeRebuildCheck(
-    sessionId: string,
-    agentId: RuntimeAgentId,
-    expected: NativeRebuildOperation,
-    expectedNativeSessionId: string | undefined,
-    roleId?: string,
-  ): ConversationPatch {
-    return nativeRebuildQueries.recordNativeRebuildCheck(
-      this.host,
-      sessionId,
-      agentId,
-      expected,
-      expectedNativeSessionId,
-      roleId,
-    )
-  }
-
   nativeRebuildOperation(id: string): NativeRebuildOperation | undefined {
     return nativeRebuildQueries.nativeRebuildOperation(this.host, id)
   }
@@ -1658,10 +1613,6 @@ export class ConversationRepository extends ConversationReviewQueries {
 
   markNativeRebuildDispatched(id: string, executorId?: string): void {
     return nativeRebuildQueries.markNativeRebuildDispatched(this.host, id, executorId)
-  }
-
-  readNativeRebuildSource(id: string): NativeContextRebuildChunk[] {
-    return nativeRebuildQueries.readNativeRebuildSource(this.host, id)
   }
 
   recordNativeRebuildIdentity(id: string, nativeSessionId: string): void {
@@ -2171,12 +2122,6 @@ export class ConversationRepository extends ConversationReviewQueries {
     )
   }
 
-  recordDirectReadOnlyWorkspaceModified(
-    input: Parameters<typeof roleDelegationQueries.recordDirectReadOnlyWorkspaceModified>[1],
-  ) {
-    return roleDelegationQueries.recordDirectReadOnlyWorkspaceModified(this.host, input)
-  }
-
   recordReadOnlyGitAuditUnavailable(
     input: Parameters<typeof roleDelegationQueries.recordReadOnlyGitAuditUnavailable>[1],
   ) {
@@ -2218,10 +2163,6 @@ export class ConversationRepository extends ConversationReviewQueries {
     target: roleDelegationResumeQueries.DelegationStopTarget,
   ) {
     return roleDelegationResumeQueries.cancelDelegationsForStop(this.host, sessionId, target)
-  }
-
-  listExecutableDelegations(limit = 128) {
-    return roleDelegationResumeQueries.listExecutableDelegations(this.host, limit)
   }
 
   listExecutableDelegationCandidates(
@@ -2346,10 +2287,6 @@ export class ConversationRepository extends ConversationReviewQueries {
       targetSessionId,
       sinceIso,
     )
-  }
-
-  readRunRemoteRestricted(runId: string): boolean {
-    return readRunRemoteRestricted(this.host.database, runId)
   }
 
   readRunTriggerOriginHopDepth(sourceRunId: string): number {

@@ -991,14 +991,7 @@ export function applySessionRoleReconciliationTx(
         typeof rawReviewerRoleId === 'string' && rawReviewerRoleId.length > 0
           ? rawReviewerRoleId
           : undefined
-      const hasLegacyPendingWork = !openMode && Boolean(nextState.pendingWork)
-      if (
-        !openMode &&
-        status !== 'complete' &&
-        !ending &&
-        explicitReviewerRoleId &&
-        !hasLegacyPendingWork
-      ) {
+      if (!openMode && status !== 'complete' && !ending && explicitReviewerRoleId) {
         const currentReviewer = transaction
           .select({
             agentId: sessionRoles.agentId,
@@ -1073,7 +1066,6 @@ export function applySessionRoleReconciliationTx(
           }
         } else if (
           !reviewerNoLongerValidReadOnly &&
-          !nextState.rolePolicy &&
           typeof nextState.reviewer === 'string' &&
           currentReviewer.agentId !== nextState.reviewer
         ) {
@@ -1083,13 +1075,7 @@ export function applySessionRoleReconciliationTx(
           }
           taskMutated = true
         }
-      } else if (
-        openMode &&
-        status !== 'complete' &&
-        !ending &&
-        explicitReviewerRoleId &&
-        !nextState.rolePolicy
-      ) {
+      } else if (openMode && status !== 'complete' && !ending && explicitReviewerRoleId) {
         const currentReviewer = transaction
           .select({
             id: sessionRoles.id,

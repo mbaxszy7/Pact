@@ -12,8 +12,9 @@ import type {
   RemoteActiveHostContext,
   SupportedUiLocale,
 } from '@pact/contracts'
+import type { I18nRuntime } from '@pact/i18n'
 
-import { getCachedDateTimeFormat, getCachedNumberFormat, type I18nRuntime } from '@pact/i18n'
+import { getCachedDateTimeFormat, getCachedNumberFormat } from '@pact/i18n/renderer'
 
 import { useI18n } from '../../i18n/LocaleProvider'
 import { ScrollArea } from '../ui/ScrollArea'

@@ -1,7 +1,5 @@
 import Database from 'better-sqlite3'
-import { sql } from 'drizzle-orm'
 import { drizzle as createDrizzleDatabase } from 'drizzle-orm/better-sqlite3'
-import { integer, sqliteTable, text } from 'drizzle-orm/sqlite-core'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   existsSync,
@@ -23,6 +21,12 @@ import {
   DrizzleAppearanceSettingsRepository,
   type AppearanceSettingsRepository,
 } from './appearance-settings-repository.js'
+import {
+  computeSchemaFingerprint,
+  EXPECTED_BASELINE_SCHEMA_FINGERPRINT,
+  EXPECTED_BASELINE_MIGRATION_HASH,
+  EXPECTED_BASELINE_MIGRATION_WHEN,
+} from './baseline-schema-fingerprint.js'
 import { ConversationRepository } from './conversation-repository.js'
 import { DatabasePerformance } from './database-performance.js'
 import { DefaultSessionSettingsRepository } from './default-session-settings-repository.js'
@@ -50,7 +54,6 @@ import { WorkspaceChangesRepository } from './workspace-changes-repository.js'
 export interface PactDatabaseOpenOptions {
   filePath: string
   migrationsFolder: string
-  backupFilePath?: string
   signal?: AbortSignal
   measurePerformance?: boolean
 }
@@ -92,58 +95,27 @@ export class DatabaseOpenError extends Error {
   }
 }
 export class DatabaseMigrationError extends DatabaseOpenError {
-  constructor(
-    filePath: string,
-    options: { cause: unknown; backupFilePath?: string; stagingFilePath?: string },
-  ) {
+  constructor(filePath: string, options: { cause: unknown; stagingFilePath?: string }) {
     super('DATABASE_MIGRATION_FAILED', 'migration-failed', filePath, options)
     this.name = 'DatabaseMigrationError'
   }
 }
-interface Migration {
-  hash: string
-  legacyHash?: string
-  createdAt: number
-  statements: string[]
-}
-interface HistoryRow {
+interface Baseline {
   hash: string
   createdAt: number
+  source: string
 }
-interface MigrationHistory {
-  applied: number
-  legacyGroupCleanupApplied: boolean
-}
-const MIGRATION_COUNT_LIMIT = 4096
-const MIGRATION_FILE_BYTES = 1024 * 1024
-const MIGRATION_TOTAL_BYTES = 16 * 1024 * 1024
 const OPEN_DEADLINE_MS = 30_000
-const RETIRED_GROUP_CLEANUP = {
-  index: 105,
-  tag: '0105_legacy_sidebar_empty_groups',
-  createdAt: 1794315022661,
-  hash: '0f44dd6853d47ddc3c53dfcd98570866c498bb07ac59f25d58ffed1496cf3378',
-  legacyHash: 'ee38836d26c694b1116ac2fb615be4d8793ad9a39857978240aab25fb05f03f7',
-} as const
-
-function sameMigrationHistory(left: MigrationHistory, right: MigrationHistory): boolean {
-  return (
-    left.applied === right.applied &&
-    left.legacyGroupCleanupApplied === right.legacyGroupCleanupApplied
-  )
-}
-
-const drizzleMigrations = sqliteTable('__drizzle_migrations', {
-  id: integer('id').primaryKey(),
-  hash: text('hash').notNull(),
-  createdAt: integer('created_at'),
-})
+const receiptSql =
+  'CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY, hash TEXT NOT NULL, created_at INTEGER NOT NULL)'
 
 export class PactDatabase {
   // An uncertain native close must retain both handles and stop admission until process exit.
-  private static failedOpenCleanup:
-    | { sqlite: Database.Database | undefined; writer: Database.Database | undefined }
-    | undefined
+  private static readonly failedOpenCleanup = new Set<{
+    sqlite: Database.Database | undefined
+    writer: Database.Database | undefined
+  }>()
+  private state: 'open' | 'closing' | 'closed' | 'close-unconfirmed' = 'open'
   private readonly performanceProbe: DatabasePerformance | undefined
 
   readonly appUpdatesRepository: AppUpdatesRepository
@@ -192,7 +164,7 @@ export class PactDatabase {
   }
 
   static async open(options: PactDatabaseOpenOptions): Promise<PactDatabase> {
-    if (PactDatabase.failedOpenCleanup)
+    if (PactDatabase.failedOpenCleanup.size)
       throw new DatabaseOpenError(
         'DATABASE_STORAGE_FAILED',
         'writer-cleanup-unconfirmed',
@@ -210,7 +182,7 @@ export class PactDatabase {
     }
     let filePath = options.filePath
     let writer: Database.Database | undefined, sqlite: Database.Database | undefined
-    let backupFilePath: string | undefined, stagingFilePath: string | undefined
+    let stagingFilePath: string | undefined
     try {
       if (!memory) {
         const requested = resolve(options.filePath)
@@ -232,144 +204,105 @@ export class PactDatabase {
         }
       }
       checkDeadline()
-      const migrations = PactDatabase.loadMigrations(options.migrationsFolder, checkDeadline)
-      if (memory) {
-        sqlite = new Database(':memory:')
-        sqlite.pragma('foreign_keys = ON')
-        const drizzleDatabase = createDrizzleDatabase(sqlite, { schema })
-        PactDatabase.applyMigrations(drizzleDatabase, migrations, 0, checkDeadline)
-        return new PactDatabase(
-          sqlite,
-          drizzleDatabase,
-          undefined,
-          ':memory:',
-          options.measurePerformance,
-        )
-      }
-      let checkedHistory: MigrationHistory
-      if (!existsSync(filePath)) {
-        stagingFilePath = join(dirname(filePath), `.pact-initialize-${randomUUID()}.sqlite`)
-        closeSync(openSync(stagingFilePath, 'wx', 0o600))
-        sqlite = new Database(stagingFilePath, { fileMustExist: true })
-        sqlite.pragma('foreign_keys = ON')
-        const staged = createDrizzleDatabase(sqlite, { schema })
+      const baseline = PactDatabase.loadBaseline(options.migrationsFolder)
+      const initialize = (db: Database.Database) => {
+        db.pragma('foreign_keys = ON')
+        db.pragma('synchronous = FULL')
         try {
-          PactDatabase.applyMigrations(staged, migrations, 0, checkDeadline)
-        } catch (cause) {
-          throw new DatabaseMigrationError(filePath, { cause, stagingFilePath })
-        }
-        checkedHistory = PactDatabase.requireCompatibleHistory(sqlite, migrations, filePath, true)
-        sqlite.close()
-        sqlite = undefined
-        checkDeadline()
-        // Atomic no-overwrite publication: a concurrent/unmanaged file is never replaced.
-        linkSync(stagingFilePath, filePath)
-        unlinkSync(stagingFilePath)
-        stagingFilePath = undefined
-      } else {
-        PactDatabase.requireRegularFile(filePath)
-        sqlite = new Database(filePath, { readonly: true, fileMustExist: true, timeout: 0 })
-        checkedHistory = PactDatabase.requireCompatibleHistory(sqlite, migrations, filePath)
-        if (checkedHistory.applied < migrations.length) {
-          checkDeadline()
-          const reservedBackup = options.backupFilePath
-            ? resolve(options.backupFilePath)
-            : `${filePath}.before-migrate-${randomUUID()}.sqlite`
-          PactDatabase.requireExactDriverPath(reservedBackup, filePath)
-          mkdirSync(dirname(reservedBackup), { recursive: true, mode: 0o700 })
-          try {
-            closeSync(openSync(reservedBackup, 'wx', 0o600))
-          } catch (cause) {
-            throw new DatabaseOpenError(
-              'DATABASE_BACKUP_FAILED',
-              'backup-target-unavailable',
-              filePath,
-              { cause },
-            )
-          }
-          try {
-            // A failed backup retains its uniquely reserved target; no existing backup is overwritten.
-            await sqlite.backup(reservedBackup, {
-              progress: () => {
-                checkDeadline()
-                return 256
-              },
-            })
-            const backup = new Database(reservedBackup, { readonly: true, fileMustExist: true })
-            try {
-              const history = PactDatabase.requireCompatibleHistory(backup, migrations, filePath)
-              if (!sameMigrationHistory(history, checkedHistory))
-                throw new Error('Backup history differs')
-            } finally {
-              backup.close()
+          db.transaction(() => {
+            db.exec(receiptSql)
+            const statements = baseline.source.split('--> statement-breakpoint')
+            if (statements.length > 4096) throw new Error('Baseline exceeds its statement budget.')
+            for (const statement of statements) {
+              checkDeadline()
+              db.exec(statement)
             }
-            backupFilePath = reservedBackup
-          } catch (cause) {
-            throw new DatabaseOpenError('DATABASE_BACKUP_FAILED', 'backup-failed', filePath, {
-              cause,
-              partialBackupFilePath: reservedBackup,
-            })
-          }
-        }
-        sqlite.close()
-        sqlite = undefined
-      }
-      checkDeadline()
-      sqlite = new Database(filePath, { fileMustExist: true, timeout: 0 })
-      // The lock remains held over the readonly-to-writable transition and revalidation.
-      const openedHistory = PactDatabase.requireCompatibleHistory(sqlite, migrations, filePath)
-      if (!sameMigrationHistory(openedHistory, checkedHistory))
-        throw new DatabaseOpenError(
-          'DATABASE_INCOMPATIBLE',
-          'migration-history-changed-during-open',
-          filePath,
-          backupFilePath ? { backupFilePath } : undefined,
-        )
-      sqlite.pragma('foreign_keys = ON')
-      sqlite.pragma('journal_mode = WAL')
-      const drizzleDatabase = createDrizzleDatabase(sqlite, { schema })
-      if (openedHistory.applied < migrations.length) {
-        try {
-          PactDatabase.applyMigrations(
-            drizzleDatabase,
-            migrations,
-            openedHistory.applied,
-            checkDeadline,
-          )
+            db.prepare('INSERT INTO __drizzle_migrations VALUES (1, ?, ?)').run(
+              baseline.hash,
+              baseline.createdAt,
+            )
+            PactDatabase.verifyBaseline(db, baseline, filePath)
+          })()
         } catch (cause) {
+          if (cause instanceof DatabaseOpenError) throw cause
           throw new DatabaseMigrationError(filePath, {
             cause,
-            ...(backupFilePath ? { backupFilePath } : {}),
+            ...(stagingFilePath ? { stagingFilePath } : {}),
           })
         }
       }
-      return new PactDatabase(sqlite, drizzleDatabase, writer, filePath, options.measurePerformance)
+      if (memory) {
+        sqlite = new Database(':memory:')
+        initialize(sqlite)
+      } else {
+        if (!existsSync(filePath)) {
+          stagingFilePath = join(dirname(filePath), `.pact-initialize-${randomUUID()}.sqlite`)
+          closeSync(openSync(stagingFilePath, 'wx', 0o600))
+          sqlite = new Database(stagingFilePath, { fileMustExist: true })
+          initialize(sqlite)
+          sqlite.close()
+          checkDeadline()
+          linkSync(stagingFilePath, filePath)
+          unlinkSync(stagingFilePath)
+          stagingFilePath = undefined
+        } else {
+          PactDatabase.requireRegularFile(filePath)
+          sqlite = new Database(filePath, { readonly: true, fileMustExist: true, timeout: 0 })
+          PactDatabase.verifyBaseline(sqlite, baseline, filePath)
+          sqlite.close()
+        }
+        checkDeadline()
+        PactDatabase.requireRegularFile(filePath)
+        sqlite = new Database(filePath, { fileMustExist: true, timeout: 0 })
+        PactDatabase.verifyBaseline(sqlite, baseline, filePath)
+        sqlite.pragma('foreign_keys = ON')
+        sqlite.pragma('journal_mode = WAL')
+        sqlite.pragma('synchronous = FULL')
+        if (
+          sqlite.pragma('foreign_keys', { simple: true }) !== 1 ||
+          sqlite.pragma('journal_mode', { simple: true }) !== 'wal' ||
+          sqlite.pragma('synchronous', { simple: true }) !== 2
+        )
+          throw new Error('SQLite durability settings were not applied.')
+      }
+      checkDeadline()
+      return new PactDatabase(
+        sqlite,
+        createDrizzleDatabase(sqlite, { schema }),
+        writer,
+        filePath,
+        options.measurePerformance,
+      )
     } catch (cause) {
       // A connection which has not physically closed retains its writer reservation.
       try {
         if (sqlite?.open) sqlite.close()
+        if (sqlite?.open) throw new Error('Database close was not confirmed.', { cause })
         if (writer?.open) writer.close()
+        if (writer?.open) throw new Error('Writer close was not confirmed.', { cause })
       } catch (closeCause) {
-        PactDatabase.failedOpenCleanup = { sqlite, writer }
+        PactDatabase.failedOpenCleanup.add({ sqlite, writer })
         throw new DatabaseOpenError(
           'DATABASE_STORAGE_FAILED',
           'writer-cleanup-unconfirmed',
           filePath,
           {
             cause: closeCause,
-            ...(backupFilePath ? { backupFilePath } : {}),
             ...(stagingFilePath ? { stagingFilePath } : {}),
           },
         )
       }
       if (cause instanceof DatabaseOpenError) throw cause
+      if (cause instanceof Database.SqliteError && /^SQLITE_(CORRUPT|NOTADB)/u.test(cause.code))
+        throw new DatabaseOpenError('DATABASE_INCOMPATIBLE', 'invalid-baseline', filePath, {
+          cause,
+        })
       throw new DatabaseOpenError(
         'DATABASE_STORAGE_FAILED',
         'storage-or-migration-package-unavailable',
         filePath,
         {
           cause,
-          ...(backupFilePath ? { backupFilePath } : {}),
           ...(stagingFilePath ? { stagingFilePath } : {}),
         },
       )
@@ -377,9 +310,27 @@ export class PactDatabase {
   }
 
   close(): void {
-    if (this.sqlite.open) this.sqlite.close()
-    this.performanceProbe?.dispose(this.drizzle)
-    if (this.writer?.open) this.writer.close()
+    if (this.state === 'closed') return
+    if (this.state !== 'open') throw new Error('Database close is already pending or unconfirmed.')
+    this.state = 'closing'
+    let probeFailure: unknown
+    try {
+      this.performanceProbe?.dispose(this.drizzle)
+    } catch (error) {
+      probeFailure = error
+    }
+    try {
+      if (this.sqlite.open) this.sqlite.close()
+      if (this.sqlite.open) throw new Error('Database close was not confirmed.')
+      if (this.writer?.open) this.writer.close()
+      if (this.writer?.open) throw new Error('Writer close was not confirmed.')
+      this.state = 'closed'
+    } catch (error) {
+      this.state = 'close-unconfirmed'
+      PactDatabase.failedOpenCleanup.add({ sqlite: this.sqlite, writer: this.writer })
+      throw error
+    }
+    if (probeFailure !== undefined) throw probeFailure
   }
 
   private static requireExactDriverPath(path: string, filePath: string): void {
@@ -392,7 +343,7 @@ export class PactDatabase {
   }
 
   isHealthy(): boolean {
-    return this.sqlite.open
+    return this.state === 'open' && this.sqlite.open
   }
 
   performanceDiagnostics(): ReturnType<DatabasePerformance['snapshot']> | undefined {
@@ -405,171 +356,67 @@ export class PactDatabase {
       throw new Error('Database and writer files must be owned regular single-link files')
   }
 
-  private static loadMigrations(folder: string, checkDeadline: () => void): Migration[] {
-    const journalPath = join(folder, 'meta/_journal.json')
-    const journalInfo = lstatSync(journalPath)
-    if (!journalInfo.isFile() || journalInfo.isSymbolicLink())
-      throw new Error('Migration journal must be a regular file')
-    if (journalInfo.size > MIGRATION_FILE_BYTES) throw new Error('Migration journal exceeds 1 MiB')
-    const journal: unknown = JSON.parse(readFileSync(journalPath, 'utf8'))
-    if (!journal || typeof journal !== 'object' || Reflect.get(journal, 'dialect') !== 'sqlite')
-      throw new Error('Invalid migration journal')
-    const entries: unknown = Reflect.get(journal, 'entries')
-    if (!Array.isArray(entries) || entries.length === 0 || entries.length > MIGRATION_COUNT_LIMIT)
-      throw new Error('Migration inventory exceeds its bound or is empty')
-    let total = 0,
-      previousTime = 0
-    return entries.map((entry: unknown, index: number) => {
-      checkDeadline()
-      if (!entry || typeof entry !== 'object') throw new Error('Invalid migration entry')
-      const tag: unknown = Reflect.get(entry, 'tag'),
-        createdAt: unknown = Reflect.get(entry, 'when')
-      if (
-        Reflect.get(entry, 'idx') !== index ||
-        typeof tag !== 'string' ||
-        !/^\d{4}_[a-z0-9_-]+$/iu.test(tag) ||
-        typeof createdAt !== 'number' ||
-        !Number.isSafeInteger(createdAt) ||
-        createdAt <= previousTime
-      )
-        throw new Error('Invalid ordered migration identity')
-      previousTime = createdAt
-      const path = join(folder, `${tag}.sql`)
+  private static loadBaseline(folder: string): Baseline {
+    const read = (name: string) => {
+      const path = join(folder, name)
       const info = lstatSync(path)
-      if (!info.isFile() || info.isSymbolicLink() || info.size > MIGRATION_FILE_BYTES)
-        throw new Error('Invalid or oversized SQL migration')
-      const bytes = readFileSync(path)
-      total += bytes.byteLength
-      if (bytes.byteLength === 0 || total > MIGRATION_TOTAL_BYTES)
-        throw new Error('SQL migration working set exceeds 16 MiB')
-      const source = bytes.toString('utf8')
-      if (!Buffer.from(source).equals(bytes)) throw new Error('SQL migration is not complete UTF-8')
-      const statements = source
-        .split('--> statement-breakpoint')
-        .filter((statement) => statement.trim())
-      if (statements.length === 0 || statements.length > 4096)
-        throw new Error('Invalid SQL statement inventory')
-      const hash = createHash('sha256').update(bytes).digest('hex')
-      if (index !== RETIRED_GROUP_CLEANUP.index) return { hash, createdAt, statements }
-      // Both variants have the same schema. Execute only the pinned replacement.
-      if (
-        tag !== RETIRED_GROUP_CLEANUP.tag ||
-        createdAt !== RETIRED_GROUP_CLEANUP.createdAt ||
-        hash !== RETIRED_GROUP_CLEANUP.hash
-      )
-        throw new Error('Invalid replacement for the retired Session group cleanup migration.')
-      return { hash, createdAt, statements, legacyHash: RETIRED_GROUP_CLEANUP.legacyHash }
-    })
+      if (!info.isFile() || info.size === 0 || info.size > 1024 * 1024)
+        throw new Error('Invalid baseline resource.')
+      return readFileSync(path)
+    }
+    const journal: unknown = JSON.parse(read('meta/_journal.json').toString('utf8'))
+    if (!journal || typeof journal !== 'object' || Reflect.get(journal, 'dialect') !== 'sqlite')
+      throw new Error('Invalid baseline journal.')
+    const entries: unknown = Reflect.get(journal, 'entries')
+    if (!Array.isArray(entries) || entries.length !== 1)
+      throw new Error('Expected a single baseline.')
+    const entry: unknown = entries[0]
+    if (
+      !entry ||
+      typeof entry !== 'object' ||
+      Reflect.get(entry, 'idx') !== 0 ||
+      Reflect.get(entry, 'tag') !== '0000_initial'
+    )
+      throw new Error('Unexpected baseline.')
+    const createdAt: unknown = Reflect.get(entry, 'when')
+    if (typeof createdAt !== 'number' || !Number.isSafeInteger(createdAt) || createdAt <= 0)
+      throw new Error('Invalid baseline timestamp.')
+    const source = new TextDecoder('utf-8', { fatal: true })
+      .decode(read('0000_initial.sql'))
+      .replaceAll('\r\n', '\n')
+    const hash = createHash('sha256').update(source).digest('hex')
+    if (hash !== EXPECTED_BASELINE_MIGRATION_HASH || createdAt !== EXPECTED_BASELINE_MIGRATION_WHEN)
+      throw new Error('Invalid baseline migration.')
+    return { createdAt, hash, source }
   }
 
-  private static requireCompatibleHistory(
-    sqlite: Database.Database,
-    migrations: Migration[],
-    filePath: string,
-    exact = false,
-  ): MigrationHistory {
-    const fail = (reason: string): never => {
-      throw new DatabaseOpenError('DATABASE_INCOMPATIBLE', reason, filePath)
-    }
-    let table: unknown
+  private static verifyBaseline(db: Database.Database, base: Baseline, filePath: string) {
     try {
-      table = sqlite
+      const table = db
         .prepare(
-          "SELECT name FROM sqlite_master WHERE type='table' AND name='__drizzle_migrations'",
+          "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='__drizzle_migrations' AND sql=?",
         )
-        .get()
-    } catch {
-      return fail('invalid-migration-history')
-    }
-    if (!table) return fail('missing-migration-history')
-    // A declared column named rowid can hide SQLite's insertion order and force an unbounded sort.
-    // Only the known ordinary rowid table shape can establish the migration-history proof.
-    try {
-      const columns = sqlite
-        .prepare<
-          [],
-          { cid: number; name: string; type: string; pk: number; hidden: number; required: number }
-        >(
-          'SELECT cid, CASE WHEN length(CAST(name AS BLOB)) <= 32 THEN name ELSE NULL END AS name, CASE WHEN length(type) <= 16 THEN upper(type) ELSE NULL END AS type, pk, hidden, "notnull" AS required FROM pragma_table_xinfo(\'__drizzle_migrations\') LIMIT 4',
-        )
-        .all()
-      const ordinary = sqlite
-        .prepare<[], { type: string; wr: number }>(
-          "SELECT type, wr FROM pragma_table_list WHERE schema='main' AND name='__drizzle_migrations' LIMIT 2",
-        )
-        .all()
+        .get(receiptSql)
       if (
-        columns.length !== 3 ||
-        ordinary.length !== 1 ||
-        ordinary[0]!.type !== 'table' ||
-        ordinary[0]!.wr !== 0 ||
-        columns.some(
-          (column, index) =>
-            column.cid !== index ||
-            column.hidden !== 0 ||
-            column.name !== ['id', 'hash', 'created_at'][index],
-        ) ||
-        !['SERIAL', 'INTEGER'].includes(columns[0]!.type) ||
-        columns[0]!.pk !== 1 ||
-        columns[1]!.type !== 'TEXT' ||
-        columns[1]!.required !== 1 ||
-        columns[1]!.pk !== 0 ||
-        !['NUMERIC', 'INTEGER'].includes(columns[2]!.type) ||
-        columns[2]!.pk !== 0
+        table &&
+        db
+          .prepare(
+            'SELECT (SELECT count(*) FROM (SELECT 1 FROM __drizzle_migrations LIMIT 2))=1 AND EXISTS (SELECT 1 FROM __drizzle_migrations WHERE id=1 AND hash=? AND created_at=?)',
+          )
+          .pluck()
+          .get(base.hash, base.createdAt) === 1 &&
+        db.prepare('SELECT 1 FROM session_catalog_revisions WHERE id=1').pluck().get() === 1 &&
+        computeSchemaFingerprint(db) === EXPECTED_BASELINE_SCHEMA_FINGERPRINT
       )
-        return fail('unproven-migration-history-shape')
-    } catch {
-      return fail('unproven-migration-history-shape')
-    }
-    let rows: HistoryRow[]
-    try {
-      rows = sqlite
-        .prepare<[number], HistoryRow>(
-          "SELECT CASE WHEN typeof(hash) = 'text' AND octet_length(hash) = 64 THEN hash ELSE NULL END AS hash, CASE WHEN typeof(created_at) IN ('integer', 'real') THEN created_at ELSE NULL END AS createdAt FROM __drizzle_migrations ORDER BY rowid LIMIT ?",
-        )
-        .all(migrations.length + 1)
-    } catch {
-      return fail('invalid-migration-history')
-    }
-    if (!rows.length) return fail('missing-migration-history')
-    if (rows.length > migrations.length) return fail('newer-migration-history')
-    for (const [index, row] of rows.entries()) {
-      const expected = migrations[index]!
+        return
+    } catch (cause) {
       if (
-        typeof row.hash !== 'string' ||
-        (row.hash !== expected.hash && (exact || row.hash !== expected.legacyHash)) ||
-        row.createdAt !== expected.createdAt
+        cause instanceof Database.SqliteError &&
+        !/^SQLITE_(CORRUPT|NOTADB|ERROR)/u.test(cause.code)
       )
-        return fail('divergent-migration-history')
+        throw cause
+      throw new DatabaseOpenError('DATABASE_INCOMPATIBLE', 'invalid-baseline', filePath, { cause })
     }
-    if (exact && rows.length !== migrations.length) return fail('incomplete-initialization')
-    return {
-      applied: rows.length,
-      legacyGroupCleanupApplied:
-        rows[RETIRED_GROUP_CLEANUP.index]?.hash === RETIRED_GROUP_CLEANUP.legacyHash,
-    }
-  }
-
-  private static applyMigrations(
-    database: PactDrizzleDatabase,
-    migrations: Migration[],
-    applied: number,
-    checkDeadline: () => void,
-  ): void {
-    database.transaction((transaction) => {
-      transaction.run(
-        sql`CREATE TABLE IF NOT EXISTS __drizzle_migrations (id SERIAL PRIMARY KEY, hash TEXT NOT NULL, created_at NUMERIC)`,
-      )
-      for (const migration of migrations.slice(applied)) {
-        for (const statement of migration.statements) {
-          checkDeadline()
-          transaction.run(sql.raw(statement))
-        }
-        transaction
-          .insert(drizzleMigrations)
-          .values({ hash: migration.hash, createdAt: migration.createdAt })
-          .run()
-      }
-    })
+    throw new DatabaseOpenError('DATABASE_INCOMPATIBLE', 'baseline-mismatch', filePath)
   }
 }

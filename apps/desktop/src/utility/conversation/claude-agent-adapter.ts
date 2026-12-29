@@ -33,7 +33,6 @@ import { withDeadline } from './claude/permissions-and-settings'
 import { ClaudeTurnSession } from './claude/turn-session'
 import {
   CLAUDE_TITLE_TIMEOUT_MS,
-  defaultClaudeAgentDependencies,
   type ClaudeAdapterRuntime,
   type ClaudeAgentDependencies,
   type ClaudeBackgroundRunOwner,
@@ -57,7 +56,7 @@ export class ClaudeAgentAdapter implements AgentAdapter {
 
   constructor(
     executablePath: string,
-    dependencies: ClaudeAgentDependencies = defaultClaudeAgentDependencies,
+    dependencies?: ClaudeAgentDependencies,
     ipcTraffic?: LogicalIpcWorkerTraffic,
   ) {
     const evidenceCacheWork = new NativeWorkingMemory().reserve(0)

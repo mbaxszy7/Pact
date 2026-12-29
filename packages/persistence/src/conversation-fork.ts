@@ -36,7 +36,6 @@ import {
   commentAnchorSchema,
   cutoffMessageCommentAnchorSchema,
   storedCommentAnchor,
-  unavailableCommentAnchorSchema,
   sessionForkOperationSchema,
   type AgentNativeForkBoundary,
   type AgentNativeForkWitness,
@@ -57,6 +56,11 @@ import {
   assertForkWitnessMatchesAgent,
 } from './conversation-fork-witness.js'
 import { hasCompletedRunOutput } from './conversation-output-snapshots.js'
+import {
+  inlineMessage,
+  messageText,
+  activityText,
+} from './conversation-repository/stream-chunks.js'
 import { refreshNativeSessionMetadata } from './native-presence-metadata.js'
 import {
   collaborationTasks,
@@ -744,14 +748,35 @@ export function commitFork(
         )
       return rows
     }
+    // Derived counters are recomputed at insertion, outside the frozen history budget.
+    const {
+      contentBytes: _bytes,
+      contentChars: _chars,
+      ...messageColumns
+    } = getTableColumns(conversationMessages)
+    const {
+      detailBytes: _detailBytes,
+      detailChars: _detailChars,
+      ...activityColumns
+    } = getTableColumns(agentRunActivities)
     const preflight = (table: SQLiteTable, predicate: SQL | undefined): void => {
-      const entries = Object.entries(getTableColumns(table))
-      const columns = entries.map(([, column]) => column)
-      const lengths = columns.map((column) =>
-        column.dataType === 'boolean'
-          ? sql`CASE WHEN ${column} IS NULL OR ${column}=1 THEN 4 ELSE 5 END`
-          : sql`length(CAST(json_quote(${column}) AS BLOB))`,
+      const entries = Object.entries(
+        table === conversationMessages
+          ? messageColumns
+          : table === agentRunActivities
+            ? activityColumns
+            : getTableColumns(table),
       )
+      const columns = entries.map(([, column]) => column)
+      const lengths = columns.map((column) => {
+        if (column.dataType === 'boolean')
+          return sql`CASE WHEN ${column} IS NULL OR ${column}=1 THEN 4 ELSE 5 END`
+        if (column === conversationMessages.content)
+          return sql`CASE WHEN ${conversationMessages.contentBytes}>${MAX_BYTES} THEN ${MAX_BYTES + 1} ELSE octet_length(json_quote(${messageText})) END`
+        if (column === agentRunActivities.detail)
+          return sql`CASE WHEN ${agentRunActivities.detailBytes}>${MAX_BYTES} THEN ${MAX_BYTES + 1} ELSE octet_length(json_quote(${activityText})) END`
+        return sql`octet_length(json_quote(${column}))`
+      })
       // Count the escaped strings and stored integer/boolean/null values before
       // hydration; fixed scalar reserves also falsely rejected valid near-limit histories.
       const metadataReserve =
@@ -778,7 +803,7 @@ export function commitFork(
     preflight(conversationMessages, messagePredicate)
     const messages = bound(
       database
-        .select()
+        .select({ ...messageColumns, content: messageText })
         .from(conversationMessages)
         .where(messagePredicate)
         .orderBy(asc(conversationMessages.sequence))
@@ -1001,7 +1026,6 @@ export function commitFork(
       const auth = historicalAuthorizations.get(turn.runId)!
       registerDocument(auth.reviewScopeRef, true)
       registerDocument(auth.sourceManifestRef, true)
-      registerDocument(auth.relayWorkRef, true)
       registerDocument(auth.targetedRepairRef, true)
       registerDocument(auth.planRevisionContextRef, true)
       if (auth.sourceManifestRef) guidanceDocuments.add(auth.sourceManifestRef.id)
@@ -1133,13 +1157,7 @@ export function commitFork(
         .from(sessions)
         .where(eq(sessions.id, anchor.sourceSessionId))
         .get()
-      if (!sourceSession) {
-        return unavailableCommentAnchorSchema.parse({
-          type: 'unavailable',
-          quote: anchor.quote,
-          reason: 'The source side chat was permanently deleted.',
-        })
-      }
+      if (!sourceSession) return anchor
       const cutoff = database
         .select({
           id: conversationCutoffs.id,
@@ -1234,14 +1252,13 @@ export function commitFork(
           if (pending && typeof pending === 'object' && typeof inputId === 'string')
             Object.assign(pending, { inputId: forkId(sessionId, 'workflow-input', inputId) })
           mapped[key] = processing
-        } else if (['taskId', 'sourceTaskId'].includes(key) && typeof item === 'string')
+        } else if (key === 'taskId' && typeof item === 'string')
           mapped[key] = identity('collaboration', item)
         else if (
           [
             'runId',
             'reviewRunId',
             'sourceRunId',
-            'responseRunId',
             'codeRunId',
             'sourceChangeSetId',
             'implementationRunId',
@@ -1317,7 +1334,6 @@ export function commitFork(
               inputSequence,
               handledInputSequence: Math.min(task.handledInputSequence, inputSequence),
               authorization: undefined,
-              pendingWork: undefined,
               planRevision: undefined,
               planAcceptanceCoverage: undefined,
               reviewControlCoverage: undefined,
@@ -1387,7 +1403,7 @@ export function commitFork(
     const activities = runIds.length
       ? bound(
           database
-            .select()
+            .select({ ...activityColumns, detail: activityText })
             .from(agentRunActivities)
             .where(activityPredicate)
             .limit(MAX_ENTITIES + 1)
@@ -1498,16 +1514,7 @@ export function commitFork(
             row.collaborationTaskId && taskSet.has(row.collaborationTaskId)
               ? row.collaborationStage
               : null,
-          answerFormat: null,
-          peerProposalId: row.peerProposalId
-            ? forkId(sessionId, 'proposal', row.peerProposalId)
-            : null,
-          peerProposalState: row.peerProposalState ? 'superseded' : null,
           leadHandoffState: row.leadHandoffState ? 'superseded' : null,
-          peerProposalAcceptedMessageId:
-            row.peerProposalAcceptedMessageId && messageSet.has(row.peerProposalAcceptedMessageId)
-              ? forkId(sessionId, 'message', row.peerProposalAcceptedMessageId)
-              : null,
           reexecutionOperationId: null,
           reexecutedFromRunId:
             row.reexecutedFromRunId && runSet.has(row.reexecutedFromRunId)
@@ -1528,6 +1535,8 @@ export function commitFork(
                 runId: forkId(sessionId, 'run', row.id),
                 sessionId,
                 undoUnavailableReason: 'Inherited history is read-only.',
+                undoUnavailableCode: 'inherited_history',
+                undoableFileCount: 0,
               })
             : null,
         })
@@ -1560,7 +1569,6 @@ export function commitFork(
             stateJson,
             active: false,
             inputSequence: task.inputSequence,
-            processedWatermark: task.handledInputSequence,
             updatedAt: now,
           })
           .run()
@@ -1571,7 +1579,6 @@ export function commitFork(
           .set({
             stateJson,
             inputSequence: task.inputSequence,
-            processedWatermark: task.handledInputSequence,
           })
           .where(eq(collaborationTasks.id, task.id))
           .run()
@@ -1618,6 +1625,7 @@ export function commitFork(
         .insert(conversationMessages)
         .values({
           ...row,
+          ...inlineMessage(row.content),
           id: forkId(sessionId, 'message', row.id),
           sessionId,
           runId: row.runId && runSet.has(row.runId) ? forkId(sessionId, 'run', row.runId) : null,
@@ -1754,10 +1762,6 @@ export function commitFork(
           runId: row.runId ? identity('run', row.runId) : null,
           messageId: row.messageId ? identity('message', row.messageId) : null,
           inputId: null,
-          dispatchInformationJson: null,
-          userInformationDocumentJson: row.userInformationDocumentJson
-            ? JSON.stringify(remapDocument(JSON.parse(row.userInformationDocumentJson)))
-            : null,
           bodyDocumentJson: body ? JSON.stringify(body) : null,
         })
         .run()
@@ -1779,14 +1783,6 @@ export function commitFork(
           anchorJson: remapCommentAnchor(row.anchorJson),
           bodyDocumentJson: body ? JSON.stringify(body) : null,
           anchorDocumentJson: anchor ? JSON.stringify(anchor) : null,
-          sourceTaskId: null,
-          sourceTodoId: null,
-          questionId: null,
-          questionRevision: null,
-          answerResolver: null,
-          responseRunId: null,
-          responseDocumentJson: null,
-          todoId: null,
         })
         .run()
     }
@@ -1806,6 +1802,8 @@ export function commitFork(
         .insert(agentRunActivities)
         .values({
           ...row,
+          detailBytes: Buffer.byteLength(row.detail ?? ''),
+          detailChars: row.detail?.length ?? 0,
           id: forkId(sessionId, 'activity', row.id),
           sessionId,
           runId: forkId(sessionId, 'run', row.runId),
@@ -1823,6 +1821,7 @@ export function commitFork(
           preCheckpointId: null,
           postCheckpointId: null,
           undoUnavailableReason: 'Inherited history is read-only.',
+          undoUnavailableCode: 'inherited_history',
           projectionPending: false,
         })
         .run()
@@ -1851,7 +1850,15 @@ export function commitFork(
         createdAt: now,
       })
       .run()
-    markBackfillPendingForForkTx(database, now)
+    markBackfillPendingForForkTx(database, now, {
+      sessionId,
+      message: messages.map((row) => identity('message', row.id)),
+      comment: comments.map((row) => identity('comment', row.id)),
+      plan: orderedHistory.filter((row) => row.planBodyId).map((row) => identity('run', row.runId)),
+      review_finding: orderedHistory
+        .filter((row) => reviewFindingsByRunId.has(row.runId))
+        .map((row) => identity('run', row.runId)),
+    })
     database
       .insert(nativeForkIntents)
       .values({
@@ -2292,19 +2299,11 @@ export function completeForkSide(
         )
         .where(eq(sessions.id, sessionId))
         .get()
-      const sideCount =
-        database
-          .select({ value: sql<number>`count(*)` })
-          .from(nativeForkIntents)
-          .where(eq(nativeForkIntents.operationId, operationId))
-          .get()?.value ?? 1
-      const targetRoleId =
-        sideCount === 1 || !leadAgentRow || leadAgentRow.leadAgentId === agentId
-          ? LEAD_ROLE_ID
-          : `legacy:${agentId}`
+      if (leadAgentRow?.leadAgentId !== agentId)
+        throw new Error('The Fork candidate must match the Session Lead.')
       upsertForkNativeContextTx(database, {
         sessionId,
-        roleId: targetRoleId,
+        roleId: LEAD_ROLE_ID,
         agentId,
         nativeSessionId,
         executorId: intent.executorId,

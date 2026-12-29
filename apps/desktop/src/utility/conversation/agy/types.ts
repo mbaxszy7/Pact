@@ -106,12 +106,6 @@ export interface AgySteerConsumptionReceipt {
   executionId?: string
 }
 
-/** Legacy per-run Antigravity MCP server name retained strictly for cold recovery of historical open-mode plans (Invariant I5). */
-export function buildAgyPactMcpServerName(runId: string): string {
-  const digest = createHash('sha256').update(`pact-agy-mcp-server-v1:${runId}`).digest('hex')
-  return `pact_peer_${digest.slice(0, 16)}`
-}
-
 /**
  * Per-run capability-scoped Antigravity MCP server name (`<tier>_<10hex>`).
  * Antigravity ACP retains/disambiguates MCP servers by name across `session/load` turns,
@@ -159,7 +153,6 @@ export interface AgyNativeStorageClient {
           planUnavailable?: true | undefined
           hasCompletedPactPublishPlan?: boolean | undefined
           completedPactPublishPlanCalls?: readonly AgyCompletedPactPublishPlanCall[] | undefined
-          completedPactPublishPlanTokens?: readonly string[] | undefined
         }
       | undefined
   }>

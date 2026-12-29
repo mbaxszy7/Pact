@@ -219,8 +219,6 @@ export default defineConfig(({ command }) => ({
         exclude: [
           '@pact/agent-runtime',
           '@pact/contracts',
-          '@pact/contracts/diagnostics',
-          '@pact/contracts/images',
           '@pact/i18n',
           '@pact/i18n/native',
           '@pact/persistence',
@@ -236,6 +234,10 @@ export default defineConfig(({ command }) => ({
           '@pact/shared/message-anchor-text',
           '@pact/shared/raster-image-header',
           '@pact/shared/remark-windows-paths',
+          'unified',
+          'remark-parse',
+          'remark-gfm',
+          'remark-rehype',
         ],
       }),
     ],
@@ -268,16 +270,11 @@ export default defineConfig(({ command }) => ({
           'utility/terminal-worker': resolve(__dirname, 'src/utility/terminal/terminal-worker.ts'),
           'utility/agy-storage-child': resolve(__dirname, 'src/utility/agy-storage-child.ts'),
         },
-        output: {
-          interop: (id) =>
-            id !== null && ['remark-parse', 'remark-gfm', 'remark-rehype'].includes(id)
-              ? 'esModule'
-              : 'default',
-        },
       },
     },
   },
   preload: {
+    build: { minify: command === 'build' },
     plugins: [
       externalizeDepsPlugin({
         exclude: [
@@ -290,6 +287,7 @@ export default defineConfig(({ command }) => ({
     ],
   },
   renderer: {
+    build: { minify: true },
     resolve: {
       alias: {
         '@renderer': resolve(__dirname, '../../packages/renderer/src'),

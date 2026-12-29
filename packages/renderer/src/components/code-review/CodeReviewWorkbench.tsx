@@ -1339,7 +1339,11 @@ export function CodeReviewWorkbench({
     const isMac = platform === 'darwin'
     const onKeyDown = (event: KeyboardEvent): void => {
       if (isDiffPanelShortcutBlocked(rootRef.current, event)) return
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'p') {
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        (event.code === 'KeyP' || event.key.toLowerCase() === 'p')
+      ) {
         event.preventDefault()
         setQuickOpenVisible(true)
         return

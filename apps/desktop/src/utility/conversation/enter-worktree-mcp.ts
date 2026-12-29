@@ -50,8 +50,8 @@ export function canUseExitWorktree(port?: RunSessionControlPort) {
 
 export function codexWorktreeCatalog(lead: boolean, port?: RunSessionControlPort) {
   if (!lead) return []
-  if (canUseWorktree(port)) return [{ ...enterWorktreeTool, agyEnabled: false }]
-  return canUseExitWorktree(port) ? [{ ...exitWorktreeTool, agyEnabled: false }] : []
+  if (canUseWorktree(port)) return [{ ...enterWorktreeTool, allowedForTurn: false }]
+  return canUseExitWorktree(port) ? [{ ...exitWorktreeTool, allowedForTurn: false }] : []
 }
 
 type WorktreeControlToolName = 'enter_worktree' | 'exit_worktree'

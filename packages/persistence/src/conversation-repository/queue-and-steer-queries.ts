@@ -72,6 +72,7 @@ import {
   toComment,
 } from './helpers.js'
 import { advanceIntent } from './result-delivery.js'
+import { inlineMessage } from './stream-chunks.js'
 import {
   COLLABORATION_INDEX_ITEMS,
   OversizedConversationEntityError,
@@ -204,7 +205,12 @@ export function queueState(
     ? repo.database
         .select({ count: conversationInputBatches.memberCount })
         .from(conversationInputBatches)
-        .where(eq(conversationInputBatches.clientMessageId, row.id))
+        .where(
+          and(
+            eq(conversationInputBatches.sessionId, sessionId),
+            eq(conversationInputBatches.clientMessageId, row.id),
+          ),
+        )
         .get()
     : undefined
   const state =
@@ -298,7 +304,6 @@ export function receiveQueuedInput(
   options?: {
     originSideChat?: OriginSideChat
     originCrossSession?: OriginCrossSession
-    remoteRestricted?: boolean | undefined
     initialQueueState?: 'queued' | 'paused'
     initialQueueReason?: string
     initialQueueReasonCode?: 'cross_session_permission'
@@ -313,10 +318,6 @@ export function receiveQueuedInput(
     conversationAttachments?: ConversationAttachmentSnapshot[]
   },
 ): ConversationPatch {
-  if (input.userInformation)
-    throw new RunOperationConflictError(
-      'Reserved information cannot be queued. Your draft was kept.',
-    )
   if (anchorRunId !== undefined) {
     const run = repo.findRun(anchorRunId)
     if (!run || run.sessionId !== input.sessionId)
@@ -1814,7 +1815,7 @@ export function markQueuedSteerAccepted(
         conversationAttachmentsJson: received.metadata.conversationAttachments?.length
           ? JSON.stringify(received.metadata.conversationAttachments)
           : null,
-        content: received.content,
+        ...inlineMessage(received.content),
         state: 'complete',
         sequence,
         skillInvocationJson: skillInvocation ? JSON.stringify(skillInvocation) : null,

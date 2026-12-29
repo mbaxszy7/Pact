@@ -19,7 +19,6 @@ import type {
 import {
   AGENTS,
   collaborationInputGate,
-  parseComposerCommandPrefix,
   resolveMainChatSyncTarget,
   validateSideChatMainSyncContent,
   universalInvocationPart,
@@ -290,7 +289,6 @@ export class SideChatCoordinator {
   async syncSideChatToMain(
     input: SideChatSyncMainInput,
     ownerKey?: string,
-    access?: import('./skills-coordinator').SkillAccess,
   ): Promise<RpcResult<SideChatSyncMainReceipt>> {
     let releaseSourceImages: (() => void) | undefined
     let releaseClonedImages: (() => void) | undefined
@@ -395,7 +393,6 @@ export class SideChatCoordinator {
       if (!syncValidation.ok) {
         throw new RunOperationConflictError(syncValidation.message)
       }
-      const prefix = parseComposerCommandPrefix(stripped.content, stripped.skills)
 
       const parentStopWatch = this.core.beginStopEpochWatch(parentSessionId)
       releaseParentStopWatch = parentStopWatch.release
@@ -422,18 +419,6 @@ export class SideChatCoordinator {
         this.core.gate.hasSessionOperation(parentSessionId) ||
         Boolean(parentInitialBg) ||
         Boolean(parentInitialFinalizing)
-      if (
-        input.userInformation &&
-        (parentTask ||
-          parentWaitingForWork ||
-          stripped.skills.length ||
-          input.imageIds.length ||
-          prefix.skills.length)
-      ) {
-        throw new RunOperationConflictError(
-          'Reserved information supports a new ordinary message only. Remove it before queueing, replying to a workflow, using Skills, images, or @all. Your draft was kept.',
-        )
-      }
 
       this.core.conversations.assertDecisionInput({
         sessionId: parentSessionId,
@@ -494,7 +479,6 @@ export class SideChatCoordinator {
         { sessionId: parentSessionId, content: stripped.content, skills: stripped.skills },
         parentTargets,
         skillController.signal,
-        { remoteRestricted: Boolean(access?.remoteRestricted) },
       )
 
       const postPrepGateFailure = this.checkSideChatSyncGateFailure(
@@ -538,13 +522,11 @@ export class SideChatCoordinator {
         ...(prepared.mainImageIds.length ? { imageIds: prepared.mainImageIds } : {}),
         commentIds: prepared.mainCommentIds,
         expectedCommentsRevision: expectedParentCommentsRevision,
-        ...(input.userInformation ? { userInformation: input.userInformation } : {}),
       }
       const sent = await this.core.sendAndSteer.sendWithOptions(sendInput, ownerKey, {
         originSideChat: prepared.originSideChat,
         syncMainOperationId: input.operationId,
         initialWaitContext: parentInitialWaitContext,
-        remoteRestricted: access?.remoteRestricted,
         frozenUniversal: universalInvocationPart(preparedSkills) ?? null,
       })
       if (!sent.ok) {

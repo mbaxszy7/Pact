@@ -5,6 +5,7 @@ import {
   errorMessageParamsSchema,
   titlePlaceholderKindSchema,
 } from './locale.js'
+import { jsonUtf8WithinBytes } from './utf8.js'
 
 export const SESSION_WORKTREE_BRANCH_LIMIT = 255
 export const SESSION_WORKTREE_PATH_LIMIT = 4096
@@ -308,8 +309,7 @@ export const worktreeDeliveryStatusSchema = z
     defaultCommitMessage: z.string().max(512),
   })
   .refine(
-    (status) =>
-      new TextEncoder().encode(JSON.stringify(status)).byteLength <= WORKTREE_DELIVERY_STATUS_BYTES,
+    (status) => jsonUtf8WithinBytes(status, WORKTREE_DELIVERY_STATUS_BYTES),
     'Worktree delivery status exceeds the byte limit.',
   )
 export type WorktreeDeliveryStatus = z.infer<typeof worktreeDeliveryStatusSchema>

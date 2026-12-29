@@ -1,5 +1,7 @@
 import { z } from 'zod'
 
+import { jsonUtf8WithinBytes } from './utf8.js'
+
 export const NATIVE_FORK_RECORDS = 10_000
 export const NATIVE_FORK_BYTES = 32 * 1024 * 1024
 export const NATIVE_FORK_WITNESS_BYTES = 1024 * 1024
@@ -75,7 +77,7 @@ export const nativeForkWitnessSchema = z
   .refine(
     (value) =>
       new Set(value.idMap.map(([id]) => id)).size === value.idMap.length &&
-      new TextEncoder().encode(JSON.stringify(value)).byteLength <= NATIVE_FORK_WITNESS_BYTES,
+      jsonUtf8WithinBytes(value, NATIVE_FORK_WITNESS_BYTES),
     'Native fork witness exceeds its unique-id or byte limit.',
   )
   .refine(

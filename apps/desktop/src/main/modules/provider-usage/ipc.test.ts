@@ -277,4 +277,27 @@ describe('ProviderUsage IPC handler', () => {
       f.dispose()
     }
   })
+
+  it('rejects malformed provider usage inputs with VALIDATION at the Main IPC boundary', async () => {
+    const f = createFixture()
+    try {
+      const { event } = f.createSender()
+      expect(
+        await f.invoke(IPC_CHANNELS.providerUsageRefresh, event, {
+          provider: 'claude',
+          requestId: 'not-a-uuid',
+        }),
+      ).toMatchObject({ ok: false, error: { code: 'VALIDATION' } })
+      expect(
+        await f.invoke(IPC_CHANNELS.providerUsageCancel, event, {
+          provider: 'claude',
+          requestId: 'not-a-uuid',
+        }),
+      ).toMatchObject({ ok: false, error: { code: 'VALIDATION' } })
+      expect(f.refreshProviderUsage).not.toHaveBeenCalled()
+      expect(f.cancelProviderUsage).not.toHaveBeenCalled()
+    } finally {
+      f.dispose()
+    }
+  })
 })

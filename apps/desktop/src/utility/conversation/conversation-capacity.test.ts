@@ -53,7 +53,24 @@ const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/p
 const createdAt = '2026-09-28T00:00:00.000Z'
 const settings: DefaultSessionSettings = {
   lead: { agentId: 'codex', model: null, effort: null },
-  roles: [defaultBuiltInAdvisorRole('claude')],
+  roles: [
+    defaultBuiltInAdvisorRole('claude'),
+    {
+      id: '00000000-0000-4000-8000-0000000000c1',
+      slug: 'claude-writer',
+      isBuiltin: false,
+      displayName: 'Claude Writer',
+      specialty: 'Implementation',
+      capability: 'write',
+      writeScope: null,
+      agentId: 'claude',
+      model: null,
+      effort: null,
+      speed: 'native',
+      instructions: '',
+      position: 1,
+    },
+  ],
 }
 
 async function fixture() {
@@ -1098,52 +1115,4 @@ describe('App-wide Agent admission', () => {
       }
     },
   )
-})
-
-it('binds a declared field to the original Send while native preparation is still pending', async () => {
-  const f = await fixture(),
-    gate = Promise.withResolvers<RpcResult<RuntimePreparation>>()
-  const probe = vi.spyOn(f.preparation, 'inspectReadiness').mockImplementation(() => gate.promise)
-  const input: ConversationSendInput = {
-    ...sendInput(f.sessionIds[0]!),
-    userInformation: {
-      version: 'user-information-v1',
-      id: randomUUID(),
-      kind: 'user_supplied_value',
-      question: 'What launch date should be used?',
-      input: 'text',
-      options: [],
-      state: { status: 'unanswered' },
-    },
-  }
-  try {
-    const first = f.conversation.send(input)
-    await vi.waitFor(() => expect(probe).toHaveBeenCalledTimes(1))
-    const same = f.conversation.send(structuredClone(input))
-    expect(
-      await f.conversation.send({
-        ...input,
-        userInformation: { ...input.userInformation!, question: 'A changed question' },
-      }),
-    ).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
-    expect(
-      await f.conversation.send({
-        ...input,
-        userInformation: {
-          ...input.userInformation!,
-          state: { status: 'answered', value: '2027-04-12' },
-        },
-      }),
-    ).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
-    gate.resolve(ready)
-    const [original, duplicate] = await Promise.all([first, same])
-    expect(original).toMatchObject({ ok: true })
-    expect(duplicate).toEqual(original)
-    expect(probe).toHaveBeenCalledTimes(1)
-    expect(f.db.conversationRepository.read(input.sessionId).runs).toHaveLength(1)
-  } finally {
-    gate.resolve(unavailable)
-    await f.conversation.dispose()
-    f.db.close()
-  }
 })

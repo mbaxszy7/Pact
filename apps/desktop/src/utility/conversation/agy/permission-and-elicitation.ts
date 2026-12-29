@@ -608,8 +608,8 @@ export async function prepareAgyTurnPromptBlocks(params: {
     ? 'sourceReference'
     : mcpServer.sourceCapability.nativeRoot
       ? 'nativeRoot'
-      : mcpServer.sourceCapability.legacy
-        ? 'legacy'
+      : mcpServer.sourceCapability.explicitGrant
+        ? 'explicitGrant'
         : undefined
   const navigate =
     sourceReader && sourceForm !== undefined

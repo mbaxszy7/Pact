@@ -406,7 +406,7 @@ it.each(['append', 'same-count-replace'] as const)(
       })
     const foreignId = randomUUID()
     const draftAnchor = value.drafts()[0]!.anchor
-    if (draftAnchor.type === 'unavailable') throw new Error('Fixture requires a live anchor')
+    if (draftAnchor.type === 'cutoff_message') throw new Error('Fixture requires a live anchor')
     value.repo.saveCommentDraft({
       mode: 'create',
       sessionId: value.sessionId,

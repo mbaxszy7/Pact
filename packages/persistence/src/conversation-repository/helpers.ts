@@ -1,4 +1,16 @@
-import { and, desc, eq, inArray, isNotNull, isNull, lte, max, ne, sql } from 'drizzle-orm'
+import {
+  getTableColumns,
+  and,
+  desc,
+  eq,
+  inArray,
+  isNotNull,
+  isNull,
+  lte,
+  max,
+  ne,
+  sql,
+} from 'drizzle-orm'
 import { createHash } from 'node:crypto'
 
 import {
@@ -31,8 +43,8 @@ import {
   type RunProgressStep,
 } from '@pact/contracts'
 
-import type { PactDrizzleDatabase } from '../drizzle-database.js'
-
+import { prepareAgentEvent } from '../agent-event-journal.js'
+import { lazyStatement, type PactDrizzleDatabase } from '../drizzle-database.js'
 import { workspaceGenerationFor } from '../live-predicates.js'
 import {
   agentRuns,
@@ -45,7 +57,7 @@ import {
   roleDelegations,
   sessionCheckpoints,
   sessions,
-  type agentRunActivities,
+  agentRunActivities,
   type anchoredComments,
 } from '../schema/index.js'
 import { projectSessionTitle, type ProjectedSessionTitle } from '../session-projection.js'
@@ -237,17 +249,83 @@ export function storedDocuments(
   })
 }
 
-/** A fixed template belongs to one connection; rows and parameters are never cached. */
-function lazyStatement<T>(build: () => { toSQL(): { sql: string }; prepare(): T }): () => T {
-  let statement: T | undefined
-  return () => {
-    if (statement === undefined) {
-      const query = build()
-      if (Buffer.byteLength(query.toSQL().sql) > 8192)
-        throw new Error('A fixed source query exceeds its SQL byte bound.')
-      statement = query.prepare()
-    }
-    return statement
+// Fixed stream statements use the same SQLite connection as the enclosing transaction.
+export function createStreamQueries(database: PactDrizzleDatabase) {
+  return {
+    latest: lazyStatement(() =>
+      database
+        .select({
+          id: agentRuns.id,
+          fanoutBatchId: agentRuns.fanoutBatchId,
+          turnWriteAccess: agentRuns.turnWriteAccess,
+        })
+        .from(agentRuns)
+        .where(
+          and(
+            eq(agentRuns.sessionId, sql.placeholder('sessionId')),
+            ne(agentRuns.runPurpose, 'incremental_triage'),
+          ),
+        )
+        .orderBy(desc(agentRuns.createdAt), desc(sql`rowid`))
+        .limit(1),
+    ),
+    current: lazyStatement(() =>
+      database
+        .select({
+          id: agentRuns.id,
+          agentId: agentRuns.agentId,
+          status: agentRuns.status,
+          nativeTurnId: agentRuns.nativeTurnId,
+          runPurpose: agentRuns.runPurpose,
+          fanoutBatchId: agentRuns.fanoutBatchId,
+          turnWriteAccess: agentRuns.turnWriteAccess,
+        })
+        .from(agentRuns)
+        .where(
+          and(
+            eq(agentRuns.id, sql.placeholder('runId')),
+            eq(agentRuns.sessionId, sql.placeholder('sessionId')),
+          ),
+        ),
+    ),
+    activity: lazyStatement(() =>
+      database
+        .select({
+          ...getTableColumns(agentRunActivities),
+          detail: sql<string | null>`CASE WHEN detail_bytes<=8192 THEN detail END`,
+        })
+        .from(agentRunActivities)
+        .where(
+          and(
+            eq(agentRunActivities.runId, sql.placeholder('runId')),
+            eq(agentRunActivities.kind, sql.placeholder('kind')),
+            eq(agentRunActivities.nativeId, sql.placeholder('nativeId')),
+          ),
+        ),
+    ),
+    message: lazyStatement(() =>
+      database
+        .select({
+          ...getTableColumns(conversationMessages),
+          content: sql<string>`CASE WHEN content_bytes<=8192 THEN content ELSE '' END`,
+        })
+        .from(conversationMessages)
+        .where(
+          and(
+            eq(conversationMessages.runId, sql.placeholder('runId')),
+            eq(conversationMessages.role, 'assistant'),
+          ),
+        )
+        .orderBy(desc(conversationMessages.sequence))
+        .limit(1),
+    ),
+    visible: lazyStatement(() =>
+      database
+        .select({ visible: conversationMessages.isVisible })
+        .from(conversationMessages)
+        .where(eq(conversationMessages.id, sql.placeholder('id'))),
+    ),
+    append: prepareAgentEvent(database),
   }
 }
 
@@ -447,17 +525,85 @@ export function createSourceQueries(database: PactDrizzleDatabase) {
 
 export type SourceQueries = ReturnType<typeof createSourceQueries>
 
-export function fitsPage(page: ConversationPage): boolean {
-  return (
-    Buffer.byteLength(
-      JSON.stringify({
-        type: 'conversation.page.response',
-        requestId: '00000000-0000-0000-0000-000000000000',
-        result: { ok: true, value: page },
-      }),
-      'utf8',
-    ) <= CONVERSATION_PAGE_BYTES
+function pageWireBytes(page: ConversationPage): number {
+  return Buffer.byteLength(
+    JSON.stringify({
+      type: 'conversation.page.response',
+      requestId: '00000000-0000-0000-0000-000000000000',
+      result: { ok: true, value: page },
+    }),
   )
+}
+
+export function fitsPage(page: ConversationPage): boolean {
+  return pageWireBytes(page) <= CONVERSATION_PAGE_BYTES
+}
+
+// During admission only a suffix is tentative. Commit lengths together so a
+// rejected item never charges the following candidate. Reversal preserves bytes.
+export function messagePageBudget(page: Extract<ConversationPage, { scope: 'messages' }>) {
+  let base = pageWireBytes(page)
+  const lists = [
+    'messages',
+    'runs',
+    'runArtifacts',
+    'terminalPreStartDelegations',
+    'pageDelegations',
+    'fanoutBatches',
+    'sessionControlActions',
+  ] as const
+  const counts = new Map<string, number>()
+  const sizes = new WeakMap<object, number>()
+  let next = base
+  function fits() {
+    next = base
+    for (const key of lists) {
+      const values = page[key]
+      if (!values) continue
+      const start = counts.get(key) ?? 0
+      if (!start && key !== 'messages' && key !== 'runs' && key !== 'runArtifacts') {
+        next += key.length + 6 // ,"key":[]
+      }
+      for (let i = start; i < values.length; i++) {
+        const item = values[i]!
+        let size = sizes.get(item)
+        if (size === undefined) {
+          size = Buffer.byteLength(JSON.stringify(item))
+          sizes.set(item, size)
+        }
+        next += size + Number(i > 0)
+      }
+    }
+    // Each false -> true shortens the literal by one byte.
+    return (
+      next -
+        Number(page.hasOlder) -
+        Number(page.hasNewer) +
+        (page.preStartDelegationsCompacted ? ',"preStartDelegationsCompacted":true'.length : 0) <=
+      CONVERSATION_PAGE_BYTES
+    )
+  }
+  function commit() {
+    base = next
+    for (const key of lists) counts.set(key, page[key]?.length ?? 0)
+  }
+  // Sibling hydration can replace arbitrary earlier delegations, not just append.
+  function allowDelegationReplacement() {
+    if (page.pageDelegations?.length) {
+      base -= Buffer.byteLength(JSON.stringify(page.pageDelegations)) + ',"pageDelegations":'.length
+      counts.delete('pageDelegations')
+    }
+  }
+  return { fits, commit, allowDelegationReplacement }
+}
+
+// Single-list pages only append. Reset the baseline if first-item metadata is shed.
+export function listPageBudget(page: ConversationPage) {
+  let bytes = pageWireBytes(page)
+  return (item: object, count: number) => {
+    bytes += Buffer.byteLength(JSON.stringify(item)) + Number(count > 1)
+    return bytes <= CONVERSATION_PAGE_BYTES
+  }
 }
 
 export function toOriginSideChat(

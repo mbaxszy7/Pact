@@ -1,21 +1,17 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import {
+  createHash,
+  createPrivateKey,
+  generateKeyPairSync,
+  randomInt,
+  sign as ed25519Sign,
+} from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createConnection } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
-import {
-  CRYPTO_PROTOCOL_VERSION,
-  computeSessionTranscriptHash,
-  computeX25519SharedSecret,
-  createEphemeralX25519KeyPair,
-  deriveSessionKeys,
-  generateDeviceIdentity,
-  generatePairingCode,
-  randomNonce32,
-  RemoteAeadChannel,
-  signRelayHostAuth,
-} from './crypto.ts'
+import { CRYPTO_PROTOCOL_VERSION, deriveDeviceId } from './crypto.ts'
 import {
   createRemoteRelayServer,
   parseAllowedWebOrigins,
@@ -25,6 +21,72 @@ import {
   type RemoteRelayHandle,
 } from './relay-server.ts'
 import { truncateUtf8Bytes } from './ws-server.ts'
+
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex')
+const PAIR_ID_ALPHABET = 'ABCDEFGHJKMNPQRSTVWXYZ23456789'
+
+function generateDeviceIdentity() {
+  const pair = generateKeyPairSync('ed25519')
+  const ed25519PublicKey = pair.publicKey
+    .export({ format: 'der', type: 'spki' })
+    .subarray(ED25519_SPKI_PREFIX.length)
+    .toString('base64url')
+  const ed25519PrivateKeyDer = pair.privateKey
+    .export({ format: 'der', type: 'pkcs8' })
+    .toString('base64')
+  return {
+    deviceId: deriveDeviceId(ed25519PublicKey),
+    ed25519PublicKey,
+    ed25519PrivateKeyDer,
+  }
+}
+
+function signRelayHostAuth(
+  privateKeyDerBase64: string,
+  input: { readonly relayOrigin: string; readonly timestampMs: number; readonly challenge: string },
+): string {
+  const key = createPrivateKey({
+    key: Buffer.from(privateKeyDerBase64, 'base64'),
+    format: 'der',
+    type: 'pkcs8',
+  })
+  const payload = Buffer.from(
+    `pact-relay-host-auth-v1\0${input.relayOrigin}\0${String(input.timestampMs)}\0${input.challenge}`,
+    'utf8',
+  )
+  return ed25519Sign(null, payload, key).toString('base64url')
+}
+
+function generatePairingCode() {
+  let pairId = ''
+  for (let i = 0; i < 4; i += 1) {
+    pairId += PAIR_ID_ALPHABET[randomInt(0, PAIR_ID_ALPHABET.length)]!
+  }
+  const pairPin = String(randomInt(0, 1_000_000)).padStart(6, '0')
+  const pairingSlotId = createHash('sha256')
+    .update('pact-pairing-slot-v1\0')
+    .update(pairId)
+    .digest()
+    .subarray(0, 16)
+    .toString('base64url')
+  return { pairId, pairPin, code: `${pairId}-${pairPin}`, pairingSlotId }
+}
+
+function encodeBinaryRelayFrame(peerId: string, payload: Buffer): Buffer {
+  const peerBuf = Buffer.from(peerId, 'ascii')
+  return Buffer.concat([Buffer.from([0x01, peerBuf.length]), peerBuf, payload])
+}
+
+function decodeBinaryRelayFrame(frame: Buffer): {
+  readonly peerId: string
+  readonly payload: Buffer
+} {
+  const len = frame[1]!
+  return {
+    peerId: frame.toString('ascii', 2, 2 + len),
+    payload: frame.subarray(2 + len),
+  }
+}
 
 function toRecord(raw: unknown): Record<string, unknown> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -47,22 +109,29 @@ function createNodeWebSocket(
   if (!(instance instanceof globalThis.WebSocket)) {
     throw new Error('Failed to construct WebSocket')
   }
+  instance.binaryType = 'arraybuffer'
   return instance
 }
 
-function encodeMaskedClientFrame(opcode: number, payload: Buffer): Buffer {
+function encodeMaskedClientFrame(opcode: number, payload: Buffer, fin = true): Buffer {
   const maskKey = Buffer.from([0x12, 0x34, 0x56, 0x78])
   const len = payload.length
+  const b0 = (fin ? 0x80 : 0x00) | (opcode & 0x0f)
   let header: Buffer
   if (len < 126) {
     header = Buffer.allocUnsafe(2)
-    header[0] = 0x80 | (opcode & 0x0f)
+    header[0] = b0
     header[1] = 0x80 | len
-  } else {
+  } else if (len < 65536) {
     header = Buffer.allocUnsafe(4)
-    header[0] = 0x80 | (opcode & 0x0f)
+    header[0] = b0
     header[1] = 0x80 | 126
     header.writeUInt16BE(len, 2)
+  } else {
+    header = Buffer.allocUnsafe(10)
+    header[0] = b0
+    header[1] = 0x80 | 127
+    header.writeBigUInt64BE(BigInt(len), 2)
   }
   const masked = Buffer.allocUnsafe(len)
   for (let i = 0; i < len; i += 1) {
@@ -75,6 +144,8 @@ class TestWsClient {
   readonly ws: WebSocket
   private readonly queue: Record<string, unknown>[] = []
   private readonly waiters: Array<(msg: Record<string, unknown>) => void> = []
+  private readonly binaryQueue: Buffer[] = []
+  private readonly binaryWaiters: Array<(buf: Buffer) => void> = []
   closeInfo: { readonly code: number; readonly reason: string } | undefined
   private readonly closePromise: Promise<{ readonly code: number; readonly reason: string }>
 
@@ -87,7 +158,19 @@ class TestWsClient {
       })
     })
     ws.addEventListener('message', (ev) => {
-      const parsed = toRecord(JSON.parse(String(ev.data)))
+      if (typeof ev.data !== 'string') {
+        const buf =
+          ev.data instanceof ArrayBuffer
+            ? Buffer.from(ev.data)
+            : ArrayBuffer.isView(ev.data)
+              ? Buffer.from(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength)
+              : Buffer.alloc(0)
+        const waiter = this.binaryWaiters.shift()
+        if (waiter) waiter(buf)
+        else this.binaryQueue.push(buf)
+        return
+      }
+      const parsed = toRecord(JSON.parse(ev.data))
       const waiter = this.waiters.shift()
       if (waiter) waiter(parsed)
       else this.queue.push(parsed)
@@ -111,6 +194,27 @@ class TestWsClient {
 
   send(payload: Record<string, unknown>): void {
     this.ws.send(JSON.stringify(payload))
+  }
+
+  sendBinary(payload: Uint8Array): void {
+    this.ws.send(new Uint8Array(payload))
+  }
+
+  nextBinary(timeoutMs = 5_000): Promise<Buffer> {
+    const queued = this.binaryQueue.shift()
+    if (queued) return Promise.resolve(queued)
+    return new Promise((resolvePromise, reject) => {
+      const timer = setTimeout(() => {
+        const idx = this.binaryWaiters.indexOf(onBuf)
+        if (idx >= 0) this.binaryWaiters.splice(idx, 1)
+        reject(new Error('Timed out waiting for binary relay frame'))
+      }, timeoutMs)
+      const onBuf = (buf: Buffer): void => {
+        clearTimeout(timer)
+        resolvePromise(buf)
+      }
+      this.binaryWaiters.push(onBuf)
+    })
   }
 
   nextMessage(timeoutMs = 5_000): Promise<Record<string, unknown>> {
@@ -374,46 +478,18 @@ describe('createRemoteRelayServer', () => {
     expect(hostExpiryNotice.reason).toBe('pairing_slot_expired')
   })
 
-  it('forwards E2EE AES-256-GCM frames end-to-end between Host and Client', async () => {
+  it('forwards opaque OP_BINARY frames end-to-end with peerId rewriting and exact wire billing', async () => {
     const relay = await createRemoteRelayServer()
     activeHandles.push(relay)
 
     const host = generateDeviceIdentity()
     const client = generateDeviceIdentity()
-    const { client: hostWs, relayOrigin } = await registerHost(relay.url, host)
+    const { client: hostWs } = await registerHost(relay.url, host)
     activeClients.push(hostWs)
 
     const clientWs = await TestWsClient.connect(relay.url)
     activeClients.push(clientWs)
     await clientWs.nextMessage()
-
-    const hostEph = createEphemeralX25519KeyPair()
-    const clientEph = createEphemeralX25519KeyPair()
-    const transcript = computeSessionTranscriptHash({
-      relayOrigin,
-      hostId: host.deviceId,
-      clientId: client.deviceId,
-      hostEphemeralPublicKey: hostEph.publicKey,
-      clientEphemeralPublicKey: clientEph.publicKey,
-      hostNonce: randomNonce32(),
-      clientNonce: randomNonce32(),
-      clientTimestampMs: 1_760_000_000_000,
-      hostTimestampMs: 1_760_000_000_010,
-    })
-    const hostChannel = new RemoteAeadChannel(
-      'host',
-      deriveSessionKeys(
-        computeX25519SharedSecret(hostEph.privateKeyDer, clientEph.publicKey),
-        transcript,
-      ),
-    )
-    const clientChannel = new RemoteAeadChannel(
-      'client',
-      deriveSessionKeys(
-        computeX25519SharedSecret(clientEph.privateKeyDer, hostEph.publicKey),
-        transcript,
-      ),
-    )
 
     clientWs.send({
       type: 'relay.client_connect',
@@ -425,36 +501,40 @@ describe('createRemoteRelayServer', () => {
     expect(hostConnectedMsg.type).toBe('relay.client_connected')
     const peerId = String(hostConnectedMsg.peerId)
 
-    const reqCipher = clientChannel
-      .encryptFrame(
-        Buffer.from(JSON.stringify({ kind: 'rpc.request', method: 'project-catalog.get.request' })),
-      )
-      .toString('base64')
-    clientWs.send({ type: 'relay.frame', peerId: host.deviceId, payload: reqCipher })
-
-    const hostFrame = await hostWs.nextMessage()
-    expect(hostFrame.type).toBe('relay.frame')
-    expect(hostFrame.peerId).toBe(peerId)
-    const decryptedReq = hostChannel
-      .decryptFrame(Buffer.from(String(hostFrame.payload), 'base64'))
-      .plaintext.toString('utf8')
-    expect(JSON.parse(decryptedReq)).toEqual({
-      kind: 'rpc.request',
-      method: 'project-catalog.get.request',
+    // Phase 1 text relay.frame (Host -> Client session.host_hello) still forwards as OP_TEXT
+    hostWs.send({
+      type: 'relay.frame',
+      peerId,
+      payload: JSON.stringify({ kind: 'session.host_hello' }),
+    })
+    const hostHelloFrame = await clientWs.nextMessage()
+    expect(hostHelloFrame).toEqual({
+      type: 'relay.frame',
+      peerId: host.deviceId,
+      payload: JSON.stringify({ kind: 'session.host_hello' }),
     })
 
-    const resCipher = hostChannel
-      .encryptFrame(Buffer.from(JSON.stringify({ kind: 'rpc.response', ok: true })))
-      .toString('base64')
-    hostWs.send({ type: 'relay.frame', peerId, payload: resCipher })
+    // Phase 2 Client -> Host binary frame rewrites peerId to conn.peerId
+    const reqOpaque = Buffer.from('opaque-aead-request-bytes-0123456789', 'utf8')
+    const billedBeforeReq = relay.getMetrics().monthlyBytesUsed
+    clientWs.sendBinary(encodeBinaryRelayFrame(host.deviceId, reqOpaque))
 
-    const clientFrame = await clientWs.nextMessage()
-    expect(clientFrame.type).toBe('relay.frame')
-    expect(clientFrame.peerId).toBe(host.deviceId)
-    const decryptedRes = clientChannel
-      .decryptFrame(Buffer.from(String(clientFrame.payload), 'base64'))
-      .plaintext.toString('utf8')
-    expect(JSON.parse(decryptedRes)).toEqual({ kind: 'rpc.response', ok: true })
+    const hostBin = decodeBinaryRelayFrame(await hostWs.nextBinary())
+    expect(hostBin.peerId).toBe(peerId)
+    expect(hostBin.payload.equals(reqOpaque)).toBe(true)
+    const expectedOutPayloadLen = 2 + peerId.length + reqOpaque.length
+    expect(relay.getMetrics().monthlyBytesUsed - billedBeforeReq).toBe(2 + expectedOutPayloadLen)
+
+    // Phase 2 Host -> Client binary frame rewrites peerId to room.hostId
+    const resOpaque = Buffer.from('opaque-aead-response-bytes-abcdef', 'utf8')
+    hostWs.sendBinary(encodeBinaryRelayFrame(peerId, resOpaque))
+    const clientBin = decodeBinaryRelayFrame(await clientWs.nextBinary())
+    expect(clientBin.peerId).toBe(host.deviceId)
+    expect(clientBin.payload.equals(resOpaque)).toBe(true)
+
+    // Client sending OP_TEXT relay.frame is rejected with BAD_FRAME (strict Phase-2 binary)
+    clientWs.send({ type: 'relay.frame', peerId: host.deviceId, payload: 'AAAA' })
+    expect(await clientWs.nextMessage()).toMatchObject({ type: 'relay.error', code: 'BAD_FRAME' })
   })
 
   it('bills ALL outbound traffic (including BAD_FRAME errors), trips 4029/503 without re-entrant duplicates, and resets on UTC rollover', async () => {
@@ -832,6 +912,8 @@ describe('createRemoteRelayServer', () => {
       // Rollover to next UTC month resets persisted usage cleanly
       nowMs = Date.UTC(2026, 7, 1, 0, 0, 0)
       expect(restarted.getMetrics().monthlyBytesUsed).toBe(0)
+      await restarted.close()
+      activeHandles.splice(activeHandles.indexOf(restarted), 1)
     } finally {
       rmSync(stateDir, { recursive: true, force: true })
     }
@@ -1099,5 +1181,319 @@ describe('createRemoteRelayServer', () => {
       }),
     })
     expect((await openBrowser.waitClose()).code).toBe(4003)
+  })
+
+  it('warns without leaking file path when usageStateFile is corrupt while ignoring ENOENT', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pact-relay-state-'))
+    try {
+      const missingPath = join(dir, 'fresh-missing.json')
+      const missingWarnings: string[] = []
+      const freshRelay = await createRemoteRelayServer({
+        usageStateFile: missingPath,
+        onWarning: (msg) => missingWarnings.push(msg),
+      })
+      activeHandles.push(freshRelay)
+      expect(missingWarnings).toEqual([])
+
+      const corruptPath = join(dir, 'corrupt-state.json')
+      writeFileSync(corruptPath, '{not valid json', 'utf8')
+      const corruptWarnings: string[] = []
+      const corruptRelay = await createRemoteRelayServer({
+        usageStateFile: corruptPath,
+        onWarning: (msg) => corruptWarnings.push(msg),
+      })
+      activeHandles.push(corruptRelay)
+      expect(corruptWarnings).toHaveLength(1)
+      expect(corruptWarnings[0]).toContain('usage_state_load_failed')
+      expect(corruptWarnings[0]).toContain('reason=INVALID_STATE')
+      expect(corruptWarnings[0]).not.toContain(corruptPath)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('W4.2 binary framing & 32-bit XOR: unmasks boundary lengths, assembles fragmented OP_BINARY with interleaved OP_PING, rejects pre-auth OP_BINARY (1003), and validates binary envelopes', async () => {
+    const relay = await createRemoteRelayServer({ relayToken: 'tok-w42-bin' })
+    activeHandles.push(relay)
+
+    // 1. Pre-auth browser awaiting_token & unauthenticated connections reject OP_BINARY with 1003
+    const awaitingToken = await TestWsClient.connect(
+      relay.url,
+      { Origin: 'https://pact.example.com' },
+      [RELAY_BROWSER_AUTH_SUBPROTOCOL],
+    )
+    activeClients.push(awaitingToken)
+    awaitingToken.sendBinary(Buffer.from([0x01, 0x01, 0x61, 0x42]))
+    expect((await awaitingToken.waitClose()).code).toBe(1003)
+
+    const unauth = await TestWsClient.connect(relay.url, { Authorization: 'Bearer tok-w42-bin' })
+    activeClients.push(unauth)
+    await unauth.nextMessage()
+    unauth.sendBinary(Buffer.from([0x01, 0x01, 0x61, 0x42]))
+    expect((await unauth.waitClose()).code).toBe(1003)
+
+    // 2. Register Host + connect Client
+    const host = generateDeviceIdentity()
+    const client = generateDeviceIdentity()
+    const { client: hostWs } = await registerHost(relay.url, host, {
+      headers: { Authorization: 'Bearer tok-w42-bin' },
+    })
+    activeClients.push(hostWs)
+
+    const clientWs = await TestWsClient.connect(relay.url, {
+      Authorization: 'Bearer tok-w42-bin',
+    })
+    activeClients.push(clientWs)
+    await clientWs.nextMessage()
+    clientWs.send({
+      type: 'relay.client_connect',
+      hostId: host.deviceId,
+      clientId: client.deviceId,
+      payload: '{}',
+    })
+    const peerId = String((await hostWs.nextMessage()).peerId)
+
+    // 3. 32-bit word XOR unmasking parity across boundary payload sizes (1..380 KiB)
+    for (const size of [1, 2, 3, 4, 5, 7, 15, 16, 125, 126, 65_536, 380 * 1024]) {
+      const payload = Buffer.allocUnsafe(size)
+      for (let i = 0; i < size; i += 1) payload[i] = (i * 131 + 17) & 0xff
+      hostWs.sendBinary(encodeBinaryRelayFrame(peerId, payload))
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Verify each payload size sequentially.
+      const got = decodeBinaryRelayFrame(await clientWs.nextBinary())
+      expect(got.peerId).toBe(host.deviceId)
+      expect(got.payload.equals(payload)).toBe(true)
+    }
+
+    // 4. Malformed binary envelopes (wrong type, non-ASCII peerId, empty payload) -> BAD_FRAME
+    hostWs.sendBinary(Buffer.from([0x02, 0x04, 0x61, 0x62, 0x63, 0x64, 0x99]))
+    expect(await hostWs.nextMessage()).toMatchObject({ type: 'relay.error', code: 'BAD_FRAME' })
+    hostWs.sendBinary(Buffer.from([0x01, 0x02, 0x80, 0x61, 0x99]))
+    expect(await hostWs.nextMessage()).toMatchObject({ type: 'relay.error', code: 'BAD_FRAME' })
+
+    // 5. Fragmented OP_BINARY with interleaved OP_PING over raw TCP delivers exact reassembled bytes
+    const fragPayload = Buffer.from(
+      'fragmented-binary-payload-with-interleaved-ping-0123456789',
+      'utf8',
+    )
+    const rawBin = encodeBinaryRelayFrame(host.deviceId, fragPayload)
+    const splitAt = Math.floor(rawBin.length / 2)
+    const sock = createConnection({ host: '127.0.0.1', port: relay.port })
+    let pongSeen = false
+    const client2Connected = new Promise<string>((resolvePeerId, reject) => {
+      let upgraded = false
+      let rx = Buffer.alloc(0)
+      sock.once('connect', () => {
+        sock.write(
+          [
+            'GET /v1 HTTP/1.1',
+            `Host: 127.0.0.1:${String(relay.port)}`,
+            'Upgrade: websocket',
+            'Connection: Upgrade',
+            'Sec-WebSocket-Version: 13',
+            `Sec-WebSocket-Key: ${Buffer.from('the sample nonce').toString('base64')}`,
+            'Authorization: Bearer tok-w42-bin',
+            '\r\n',
+          ].join('\r\n'),
+        )
+      })
+      sock.on('data', (chunk: Buffer) => {
+        rx = Buffer.concat([rx, chunk])
+        if (!upgraded) {
+          const end = rx.indexOf('\r\n\r\n')
+          if (end < 0) return
+          upgraded = true
+          rx = rx.subarray(end + 4)
+          sock.write(
+            encodeMaskedClientFrame(
+              0x1,
+              Buffer.from(
+                JSON.stringify({
+                  type: 'relay.client_connect',
+                  hostId: host.deviceId,
+                  clientId: generateDeviceIdentity().deviceId,
+                  payload: '{}',
+                }),
+                'utf8',
+              ),
+            ),
+          )
+          void hostWs.nextMessage().then((msg) => {
+            const p2 = String(msg.peerId)
+            sock.write(encodeMaskedClientFrame(0x2, rawBin.subarray(0, splitAt), false))
+            sock.write(encodeMaskedClientFrame(0x9, Buffer.from('hi', 'utf8'), true))
+            sock.write(encodeMaskedClientFrame(0x0, rawBin.subarray(splitAt), true))
+            resolvePeerId(p2)
+            return undefined
+          }, reject)
+        }
+        // Scan for OP_PONG (0x8a)
+        let off = 0
+        while (off + 2 <= rx.length) {
+          const op = rx[off]! & 0x0f
+          let len = rx[off + 1]! & 0x7f
+          let hdr = 2
+          if (len === 126) {
+            if (off + 4 > rx.length) break
+            len = rx.readUInt16BE(off + 2)
+            hdr = 4
+          }
+          if (off + hdr + len > rx.length) break
+          if (op === 0xa) pongSeen = true
+          off += hdr + len
+        }
+      })
+      sock.on('error', reject)
+    })
+    const peer2Id = await client2Connected
+    const gotFrag = decodeBinaryRelayFrame(await hostWs.nextBinary())
+    expect(gotFrag.peerId).toBe(peer2Id)
+    expect(gotFrag.payload.equals(fragPayload)).toBe(true)
+    expect(pongSeen).toBe(true)
+    sock.destroy()
+  })
+
+  it('W4.2 async monthly quota: flushes on 256 KiB threshold, handles UTC rollover across flushes, emits sanitized warning on write error, and rejects close() if final persist fails', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pact-relay-async-quota-'))
+    try {
+      const usageStateFile = join(dir, 'usage.json')
+      let nowMs = Date.UTC(2026, 8, 30, 23, 59, 50)
+      const relay = await createRemoteRelayServer({
+        usageStateFile,
+        now: () => nowMs,
+      })
+      activeHandles.push(relay)
+
+      const host = generateDeviceIdentity()
+      const client = generateDeviceIdentity()
+      const { client: hostWs } = await registerHost(relay.url, host, { nowMs })
+      activeClients.push(hostWs)
+      const clientWs = await TestWsClient.connect(relay.url)
+      activeClients.push(clientWs)
+      await clientWs.nextMessage()
+      clientWs.send({
+        type: 'relay.client_connect',
+        hostId: host.deviceId,
+        clientId: client.deviceId,
+        payload: '{}',
+      })
+      const peerId = String((await hostWs.nextMessage()).peerId)
+
+      // Exceed 256 KiB flush threshold without closing -> file must flush asynchronously
+      const chunk = Buffer.alloc(300 * 1024, 0x41)
+      hostWs.sendBinary(encodeBinaryRelayFrame(peerId, chunk))
+      await clientWs.nextBinary()
+
+      const deadline = Date.now() + 2_000
+      let persisted: { month: string; bytes: number; tripped: boolean } | undefined
+      while (Date.now() < deadline) {
+        try {
+          persisted = JSON.parse(readFileSync(usageStateFile, 'utf8'))
+          if (persisted && persisted.bytes >= 300 * 1024) break
+        } catch {
+          // Wait for async flush
+        }
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Bounded poll for async flush file.
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      expect(persisted?.month).toBe('2026-09')
+      expect(persisted?.bytes).toBeGreaterThanOrEqual(300 * 1024)
+
+      // Close sockets cleanly, then advance UTC month and verify rollover resets & persists cleanly on close()
+      clientWs.close()
+      hostWs.close()
+      await Promise.all([clientWs.waitClose(), hostWs.waitClose()])
+      nowMs = Date.UTC(2026, 9, 1, 0, 0, 5)
+      expect(relay.getMetrics().monthlyKey).toBe('2026-10')
+      expect(relay.getMetrics().monthlyBytesUsed).toBe(0)
+      await Promise.all([relay.close(), relay.close()]) // idempotent close()
+      activeHandles.splice(activeHandles.indexOf(relay), 1)
+
+      const afterClose = toRecord(JSON.parse(readFileSync(usageStateFile, 'utf8')))
+      expect(afterClose).toEqual({ month: '2026-10', bytes: 0, tripped: false })
+
+      // Unwritable usageStateFile (path is a directory) warns once without leaking path and rejects close()
+      const warnings: string[] = []
+      const failingRelay = await createRemoteRelayServer({
+        usageStateFile: dir,
+        onWarning: (msg) => warnings.push(msg),
+      })
+      const badClient = await TestWsClient.connect(failingRelay.url)
+      await badClient.nextMessage()
+      badClient.close()
+      await expect(failingRelay.close()).rejects.toThrow(/persist monthly usage/u)
+      expect(warnings.some((w) => w.includes('usage_state_persist_failed'))).toBe(true)
+      for (const w of warnings) expect(w).not.toContain(dir)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('Shard B1/B2: closes v2 browser auth with 4002 (no token oracle) and suppresses duplicate peer_disconnected on late pipelined host frames', async () => {
+    const relayToken = 'shard-b-token'
+    const relay = await createRemoteRelayServer({ relayToken })
+    activeHandles.push(relay)
+
+    // 1. B1: Valid token + old wire version 2 closes with 4002 (incompatible_version); wrong token + v2 still closes 4001.
+    const badTokBrowser = await TestWsClient.connect(relay.url, undefined, [
+      RELAY_BROWSER_AUTH_SUBPROTOCOL,
+    ])
+    activeClients.push(badTokBrowser)
+    badTokBrowser.send({ type: 'relay.auth', version: 2, token: 'wrong-token' })
+    expect((await badTokBrowser.waitClose()).code).toBe(4001)
+
+    const oldVerBrowser = await TestWsClient.connect(relay.url, undefined, [
+      RELAY_BROWSER_AUTH_SUBPROTOCOL,
+    ])
+    activeClients.push(oldVerBrowser)
+    oldVerBrowser.send({ type: 'relay.auth', version: 2, token: relayToken })
+    expect((await oldVerBrowser.waitClose()).code).toBe(4002)
+
+    // 2. B2: Client disconnects while Host sends 2 pipelined binary frames -> Host gets at most ONE peer_disconnected.
+    const host = generateDeviceIdentity()
+    const client = generateDeviceIdentity()
+    const { client: hostWs } = await registerHost(relay.url, host, {
+      headers: { authorization: `Bearer ${relayToken}` },
+    })
+    activeClients.push(hostWs)
+    const clientWs = await TestWsClient.connect(relay.url, {
+      authorization: `Bearer ${relayToken}`,
+    })
+    activeClients.push(clientWs)
+    await clientWs.nextMessage()
+    clientWs.send({
+      type: 'relay.client_connect',
+      hostId: host.deviceId,
+      clientId: client.deviceId,
+      payload: '{}',
+    })
+    const peerId = String((await hostWs.nextMessage()).peerId)
+
+    clientWs.close()
+    await clientWs.waitClose()
+    const firstDisconnect = await hostWs.nextMessage()
+    expect(firstDisconnect).toMatchObject({
+      type: 'relay.peer_disconnected',
+      peerId,
+      reason: 'client_disconnected',
+    })
+
+    // Late pipelined host frames targeting the already-disconnected peer MUST NOT emit duplicate peer_disconnected.
+    hostWs.sendBinary(encodeBinaryRelayFrame(peerId, Buffer.from('late-frag-1')))
+    hostWs.sendBinary(encodeBinaryRelayFrame(peerId, Buffer.from('late-frag-2')))
+    // Connect a second client so we have a deterministic barrier proving the late frames were already processed.
+    const client2 = generateDeviceIdentity()
+    const client2Ws = await TestWsClient.connect(relay.url, {
+      authorization: `Bearer ${relayToken}`,
+    })
+    activeClients.push(client2Ws)
+    await client2Ws.nextMessage()
+    client2Ws.send({
+      type: 'relay.client_connect',
+      hostId: host.deviceId,
+      clientId: client2.deviceId,
+      payload: '{}',
+    })
+    const nextHostMsg = await hostWs.nextMessage()
+    expect(nextHostMsg.type).toBe('relay.client_connected')
   })
 })

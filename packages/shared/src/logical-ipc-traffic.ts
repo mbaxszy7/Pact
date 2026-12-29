@@ -1,21 +1,57 @@
+import type {
+  IpcTraffic,
+  IpcTrafficCategory,
+  IpcTrafficIssue,
+  IpcTrafficOwnerSnapshot,
+  IpcTrafficMeasurement,
+} from '@pact/contracts/ipc-traffic'
+
 import {
   IPC_TRAFFIC_UNIT,
   IPC_TRAFFIC_OWNER_CATEGORIES,
-  ipcTrafficMeasurementSchema,
-  ipcTrafficCategorySchema,
-  ipcTrafficIssueSchema,
-  ipcTrafficSchema,
-  type IpcTraffic,
-  type IpcTrafficCategory,
-  type IpcTrafficIssue,
-  type IpcTrafficOwnerSnapshot,
-  type IpcTrafficMeasurement,
-} from '@pact/contracts'
+  IPC_TRAFFIC_ISSUES,
+  IPC_TRAFFIC_COVERAGE,
+  IPC_UUID_PATTERN,
+} from '@pact/contracts/channels'
 
 import { measureLogicalPayloadBytes, type LogicalPayloadProfile } from './logical-payload-bytes.js'
 
 const LIMITS = { maxBytes: 128 * 1024 * 1024, maxNodes: 262_144, maxDepth: 64 }
 const MAX_MESSAGES = 1_000_000
+function exact(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value) &&
+    Object.keys(value).every((key) => keys.includes(key))
+  )
+}
+
+function count(n: unknown, max = Number.MAX_SAFE_INTEGER): n is number {
+  return typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 && n <= max
+}
+
+function isOwner(value: unknown): value is IpcTrafficOwnerSnapshot['owner'] {
+  return typeof value === 'string' && Object.hasOwn(IPC_TRAFFIC_OWNER_CATEGORIES, value)
+}
+
+function isIssue(value: unknown): value is IpcTrafficIssue {
+  return typeof value === 'string' && (IPC_TRAFFIC_ISSUES as readonly string[]).includes(value)
+}
+
+export function isIpcTrafficMeasurement(value: unknown): value is IpcTrafficMeasurement {
+  return (
+    exact(value, ['complete', 'jsonBytes', 'binaryBytes', 'totalBytes', 'reason']) &&
+    count(value.jsonBytes, LIMITS.maxBytes) &&
+    count(value.binaryBytes, LIMITS.maxBytes) &&
+    count(value.totalBytes, LIMITS.maxBytes) &&
+    value.totalBytes === value.jsonBytes + value.binaryBytes &&
+    (value.complete === true
+      ? value.reason === undefined
+      : value.complete === false && isIssue(value.reason))
+  )
+}
+
 /** The E2E alias is generated internally by a credential-free, owned fixture. It never enables
  * packaged observation; Main independently requires a nonpackaged app and canonical data root. */
 export function hasLogicalIpcFixtureNonce(
@@ -34,7 +70,7 @@ const emptyCounts = () => ({
 })
 
 /** Existing transport owns this optional counter for one process/context lifetime. No timers,
- * callbacks, DTOs or unbounded keys are retained. <=9 fixed categories x two lanes, <=19 issues,
+ * callbacks, DTOs or unbounded keys are retained. <=11 fixed owners x two lanes, <=19 issues,
  * <=1,000,000 observations and <=64 transport epochs. Byte totals are safe integers. Limits
  * bound observation only; incomplete measurements leave business delivery and budgets unchanged.
  */
@@ -68,8 +104,7 @@ export class LogicalIpcTrafficCollector {
   }
 
   invalidate(issue: IpcTrafficIssue): void {
-    const parsed = ipcTrafficIssueSchema.safeParse(issue)
-    this.issues.add(parsed.success ? parsed.data : 'unknown_category')
+    this.issues.add(isIssue(issue) ? issue : 'unknown_category')
   }
 
   advanceTransportEpoch(): void {
@@ -116,10 +151,8 @@ export class LogicalIpcTrafficCollector {
       this.invalidate('disposed')
       return
     }
-    const categoryResult = ipcTrafficCategorySchema.safeParse(category)
-    const row = categoryResult.success
-      ? this.counters.find((value) => value.category === categoryResult.data)
-      : undefined
+    // The fixed owner rows are the complete allowlist for this transport.
+    const row = this.counters.find((value) => value.category === category)
     if (!row || (lane !== 'business' && lane !== 'control')) {
       this.invalidate('unknown_category')
       return
@@ -131,8 +164,7 @@ export class LogicalIpcTrafficCollector {
     this.messages += 1
     const counts = row[lane]
     counts.messages += 1
-    const parsedMeasurement = ipcTrafficMeasurementSchema.safeParse(measurement)
-    const measured = parsedMeasurement.success ? parsedMeasurement.data : undefined
+    const measured = isIpcTrafficMeasurement(measurement) ? measurement : undefined
     if (!measured) {
       counts.incompleteMessages += 1
       this.invalidate('unvalidated_message')
@@ -319,23 +351,7 @@ export function logicalIpcTrafficSnapshot(
   const owners = [main, ...additional]
   const covered = new Set(owners.map((owner) => owner.owner))
   const uncovered: IpcTraffic['uncovered'] = []
-  const coverage: readonly (readonly [
-    IpcTraffic['uncovered'][number],
-    IpcTrafficOwnerSnapshot['owner'],
-  ])[] = [
-    ['renderer-main-bridge', 'renderer-bridge'],
-    ['main-utility-diagnostic-control', 'main-utility'],
-    ['main-directory-worker', 'main-directory'],
-    ['utility-markdown-worker', 'utility-markdown'],
-    ['utility-image-codec-worker', 'utility-image'],
-    ['utility-native-json-worker', 'utility-native-json'],
-    ['utility-native-fork-worker', 'utility-native-fork'],
-    ['utility-terminal-worker', 'utility-terminal'],
-    ['main-diagnostic-log-worker', 'main-diagnostic-log'],
-    ['renderer-monaco-workers', 'renderer-monaco'],
-    ['utility-renderer-terminal-port', 'renderer-terminal-port'],
-  ]
-  for (const [hop, owner] of coverage)
+  for (const [hop, owner] of IPC_TRAFFIC_COVERAGE)
     if (
       !covered.has(owner) ||
       (hop === 'main-utility-diagnostic-control' && !covered.has('main-diagnostic-log'))
@@ -350,6 +366,93 @@ export function logicalIpcTrafficSnapshot(
   }
 }
 
+type Counts = IpcTrafficOwnerSnapshot['counters'][number]['business']
+function isCounts(value: unknown): value is Counts {
+  return (
+    exact(value, ['messages', 'incompleteMessages', 'jsonBytes', 'binaryBytes', 'totalBytes']) &&
+    count(value.messages, MAX_MESSAGES) &&
+    count(value.incompleteMessages, value.messages) &&
+    count(value.jsonBytes) &&
+    count(value.binaryBytes) &&
+    count(value.totalBytes) &&
+    value.totalBytes === value.jsonBytes + value.binaryBytes
+  )
+}
+
+// Validate cloned health snapshots before merging local owners or projecting reports.
+// Keep the same lifecycle, category coverage and arithmetic invariants as ipcTrafficSchema.
+export function isIpcTraffic(value: unknown): value is IpcTraffic {
+  if (
+    !exact(value, ['schemaVersion', 'unit', 'complete', 'owners', 'uncovered']) ||
+    value.schemaVersion !== 1 ||
+    value.unit !== IPC_TRAFFIC_UNIT ||
+    typeof value.complete !== 'boolean' ||
+    !Array.isArray(value.owners) ||
+    !Array.isArray(value.uncovered) ||
+    value.owners.length > IPC_TRAFFIC_COVERAGE.length ||
+    value.uncovered.length > IPC_TRAFFIC_COVERAGE.length ||
+    new Set(value.uncovered).size !== value.uncovered.length ||
+    (value.complete &&
+      (value.owners.length !== IPC_TRAFFIC_COVERAGE.length || value.uncovered.length))
+  )
+    return false
+  for (const hop of value.uncovered)
+    if (!IPC_TRAFFIC_COVERAGE.some(([name]) => name === hop)) return false
+  const seen = new Set<string>()
+  let total = 0
+  for (const owner of value.owners) {
+    if (
+      !exact(owner, [
+        'owner',
+        'epoch',
+        'transportEpoch',
+        'startedTransports',
+        'settledTransports',
+        'activeTransports',
+        'highWaterTransports',
+        'complete',
+        'issues',
+        'counters',
+      ]) ||
+      !isOwner(owner.owner) ||
+      seen.has(owner.owner) ||
+      typeof owner.complete !== 'boolean' ||
+      (value.complete && !owner.complete) ||
+      (owner.epoch !== null &&
+        (typeof owner.epoch !== 'string' || !IPC_UUID_PATTERN.test(owner.epoch))) ||
+      !count(owner.transportEpoch, 64) ||
+      !owner.transportEpoch ||
+      !count(owner.startedTransports, MAX_MESSAGES) ||
+      !count(owner.settledTransports, MAX_MESSAGES) ||
+      !count(owner.highWaterTransports, 64) ||
+      !count(owner.activeTransports, owner.highWaterTransports) ||
+      owner.startedTransports - owner.settledTransports !== owner.activeTransports ||
+      !Array.isArray(owner.issues) ||
+      owner.issues.length > IPC_TRAFFIC_ISSUES.length ||
+      new Set(owner.issues).size !== owner.issues.length ||
+      (owner.complete && (owner.epoch === null || owner.issues.length > 0))
+    )
+      return false
+    for (const issue of owner.issues) if (!isIssue(issue)) return false
+    seen.add(owner.owner)
+    const categories = new Set<string>(IPC_TRAFFIC_OWNER_CATEGORIES[owner.owner])
+    if (!Array.isArray(owner.counters) || owner.counters.length !== categories.size) return false
+    for (const row of owner.counters) {
+      if (
+        !exact(row, ['category', 'business', 'control']) ||
+        typeof row.category !== 'string' ||
+        !categories.delete(row.category) ||
+        !isCounts(row.business) ||
+        !isCounts(row.control) ||
+        (owner.complete && (row.business.incompleteMessages || row.control.incompleteMessages))
+      )
+        return false
+      total += row.business.totalBytes + row.control.totalBytes
+    }
+  }
+  return Number.isSafeInteger(total)
+}
+
 /** Bounded report projection; it never removes uncovered work or accepts an owner reset as progress. */
 export function projectLogicalIpcTraffic(
   raw: unknown,
@@ -362,8 +465,7 @@ export function projectLogicalIpcTraffic(
   issues: string[]
   snapshot?: IpcTraffic
 } {
-  const parsed = ipcTrafficSchema.safeParse(raw)
-  if (!parsed.success)
+  if (!isIpcTraffic(raw))
     return {
       observed: false,
       complete: false,
@@ -371,7 +473,7 @@ export function projectLogicalIpcTraffic(
       controlBytes: 0,
       issues: ['missing-or-invalid-ipc-observation'],
     }
-  const current = parsed.data
+  const current = raw
   let businessBytes = 0,
     controlBytes = 0
   const issues = new Set<string>()
@@ -413,7 +515,8 @@ export function projectLogicalIpcTraffic(
   for (const owner of previous?.owners ?? [])
     if (!current.owners.some((value) => value.owner === owner.owner))
       issues.add(`${owner.owner}:missing-owner`)
-  if (current.owners.length !== 10) issues.add('missing-ipc-owner')
+  if (current.owners.length !== Object.keys(IPC_TRAFFIC_OWNER_CATEGORIES).length)
+    issues.add('missing-ipc-owner')
   if (!current.complete) issues.add('partial-ipc-coverage')
   for (const hop of current.uncovered) issues.add(`uncovered:${hop}`)
   return {

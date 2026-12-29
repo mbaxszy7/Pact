@@ -11,8 +11,10 @@ export * from './native-presence.js'
 export * from './terminal.js'
 export * from './images.js'
 export * from './local-image-path.js'
+export * from './path-guards.js'
 export * from './skills.js'
 export * from './side-chats.js'
+export { utf8ByteLength, jsonUtf8WithinBytes } from './utf8.js'
 export * from './native-permissions.js'
 export * from './native-user-input.js'
 export * from './native-fork.js'
@@ -39,7 +41,6 @@ export {
   MESSAGE_ANCHOR_TEXT_BASIS,
   messageCommentAnchorSchema,
   storedCommentAnchor,
-  unavailableCommentAnchorSchema,
   type AnchoredComment,
   type CommentAnchor,
   type CommentDraftRemoveInput,
@@ -74,6 +75,7 @@ export {
   type RunProgressStepStatus,
 } from './agent-events.js'
 export * from './ipc-and-health.js'
+export * from './ipc-traffic.js'
 export * from './roles.js'
 export * from './orchestration.js'
 export * from './task-control.js'

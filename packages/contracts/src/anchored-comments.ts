@@ -24,7 +24,7 @@ export const messageCommentAnchorSchema = z
       })
       .optional(),
     contentHash: z.string().regex(/^[a-f\d]{64}$/iu),
-    textBasis: z.enum(['markdown-visible-v1', MESSAGE_ANCHOR_TEXT_BASIS, 'plain-visible-v1']),
+    textBasis: z.enum([MESSAGE_ANCHOR_TEXT_BASIS, 'plain-visible-v1']),
     startOffset: z.number().int().nonnegative(),
     endOffset: z.number().int().positive(),
     quote: quoteSchema,
@@ -319,9 +319,7 @@ export const cutoffMessageCommentAnchorSchema = z
     sourceSessionId: z.string().uuid(),
     cutoffId: z.string().uuid(),
     messageId: z.string().uuid(),
-    textBasis: z
-      .enum(['markdown-visible-v1', MESSAGE_ANCHOR_TEXT_BASIS, 'plain-visible-v1'])
-      .optional(),
+    textBasis: z.enum([MESSAGE_ANCHOR_TEXT_BASIS, 'plain-visible-v1']).optional(),
     quote: quoteSchema,
     startOffset: z.number().int().nonnegative(),
     endOffset: z.number().int().positive(),
@@ -332,43 +330,22 @@ export const cutoffMessageCommentAnchorSchema = z
     path: ['endOffset'],
   })
 export type CutoffMessageCommentAnchor = z.infer<typeof cutoffMessageCommentAnchorSchema>
-export const unavailableCommentAnchorSchema = z.strictObject({
-  type: z.literal('unavailable'),
-  quote: z.string().max(MAX_COMMENT_QUOTE_LENGTH),
-  reason: z.string().min(1).max(512),
-})
 export const commentAnchorSchema = z.discriminatedUnion('type', [
   messageCommentAnchorSchema,
   fileCommentAnchorSchema,
   cutoffMessageCommentAnchorSchema,
-  unavailableCommentAnchorSchema,
 ])
 export type CommentAnchor = z.infer<typeof commentAnchorSchema>
 
-/** Retired sources remain readable snapshots; this does not restore their capabilities. */
 export function storedCommentAnchor(value: unknown): CommentAnchor {
-  const current = commentAnchorSchema.safeParse(value)
-  if (current.success) return current.data
-  const quote =
-    value && typeof value === 'object' && 'quote' in value && typeof value.quote === 'string'
-      ? value.quote
-      : ''
-  return unavailableCommentAnchorSchema.parse({
-    type: 'unavailable',
-    quote,
-    reason: 'This saved source cannot be opened in this version. Its original record is preserved.',
-  })
+  return commentAnchorSchema.parse(value)
 }
 
 function refineAnchoredCommentBody(
   value: { body: string; anchor: CommentAnchor },
   context: z.RefinementCtx,
 ): void {
-  if (
-    value.anchor.type !== 'cutoff_message' &&
-    value.anchor.type !== 'unavailable' &&
-    value.body.length === 0
-  ) {
+  if (value.anchor.type !== 'cutoff_message' && value.body.length === 0) {
     context.addIssue({
       code: 'custom',
       message: 'Comment body is required.',

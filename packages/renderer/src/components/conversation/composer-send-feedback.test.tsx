@@ -138,7 +138,6 @@ function makeComposerProps(
     decisionTakeover: false,
     decisionSource: undefined,
     decisionKey: undefined,
-    decisionMessageId: undefined,
     decisionReply: undefined,
     decisionAnswersReady: false,
     inputGateState: 'open',

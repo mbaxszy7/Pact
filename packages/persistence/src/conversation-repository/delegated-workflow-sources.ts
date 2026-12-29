@@ -143,7 +143,7 @@ export function delegatedDocumentAuthorized(
       LEFT JOIN conversation_input_batch_members member ON member.batch_id=b.id AND member.state<>'withdrawn'
       WHERE b.run_id=${owner} AND b.task_id=${scope.taskId} AND b.sequence<=${scope.inputSequence} AND b.body_state<>'withdrawn'
       AND ${scopedWorkflowInput(sql`b`)}
-      AND ${documentId} IN (json_extract(b.body_document_json,'$.id'),json_extract(b.user_information_document_json,'$.id'),
+      AND ${documentId} IN (json_extract(b.body_document_json,'$.id'),
         json_extract(member.body_document_json,'$.id'),json_extract(member.anchor_document_json,'$.id')) LIMIT 1`),
     )
   )

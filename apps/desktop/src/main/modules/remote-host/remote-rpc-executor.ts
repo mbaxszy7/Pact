@@ -15,7 +15,6 @@ import type {
 import {
   auditRemoteRpcRequest,
   collaborationActionInputSchema,
-  commentDraftRemoveInputSchema,
   commentDraftSaveInputSchema,
   CONVERSATION_INPUT_WRITE_BYTES,
   conversationGetInputSchema,
@@ -23,88 +22,47 @@ import {
   conversationInterestsSchema,
   conversationMentionPreviewInputSchema,
   conversationMentionSearchInputSchema,
-  conversationQueueActionInputSchema,
-  conversationQueueEnabledInputSchema,
-  conversationQueueReturnInputSchema,
-  conversationReturnedInputActionSchema,
   conversationSendInputSchema,
-  conversationStopInputSchema,
   recoverOccupiedContextInputSchema,
-  createSideChatInputSchema,
-  createSessionGroupInputSchema,
   defaultSessionSettingsGetInputSchema,
-  discardEmptySideChatInputSchema,
-  dissolveSessionGroupInputSchema,
   imageReadInputSchema,
   remoteImageWriteInputSchema,
-  listSideChatsInputSchema,
-  locateSessionNavigationInputSchema,
   loopBreakerActionInputSchema,
-  moveSessionGroupInputSchema,
-  nativeInputReadSchema,
-  nativeInputRespondSchema,
-  nativePermissionRespondInputSchema,
-  nativeSessionResolveInputSchema,
-  projectArchiveInputSchema,
-  projectContextInputSchema,
   projectFileReadInputSchema,
   projectImageReadInputSchema,
   remoteProjectImageChunkInputSchema,
-  projectNameChangeSchema,
   projectScriptRunInputSchema,
   projectScriptsListInputSchema,
   projectSessionDefaultsGetInputSchema,
   projectSessionDefaultsResetInputSchema,
   projectSessionDefaultsSaveInputSchema,
   projectWorktreeListInputSchema,
-  providerUsageReadInputSchema,
-  providerUsageUtilityCancelInputSchema,
-  providerUsageUtilityRefreshInputSchema,
-  readSideChatReceiptInputSchema,
   REMOTE_HOST_MAX_UPLOAD_BYTES,
   REMOTE_HOST_MAX_UPLOAD_IMAGES,
-  resolveLeadHandoffProposalInputSchema,
-  revokeDelegationPolicyInputSchema,
-  roleDelegationRespondInputSchema,
   runtimePreparationGetInputSchema,
   sessionRestoreInputSchema,
-  sessionArchiveInputSchema,
-  sessionCatalogPageInputSchema,
   sessionCheckpointRestoreAndForkInputSchema,
   sessionCheckpointRestoreInputSchema,
   sessionCheckpointRestorePreviewInputSchema,
   sessionCheckpointsListInputSchema,
   sessionCreateInputSchema,
   sessionCreationPrepareInputSchema,
-  sessionCreationStateInputSchema,
   sessionDeleteConfirmInputSchema,
   sessionDeletePrepareInputSchema,
   sessionDiffFileReadInputSchema,
   sessionDiffReadInputSchema,
-  sessionChangeStepsListInputSchema,
   sessionLineOriginsReadInputSchema,
-  sessionForkInputSchema,
-  sessionGroupDetailInputSchema,
-  sessionGroupPageInputSchema,
-  sessionMarkReadInputSchema,
-  sessionMembershipInputSchema,
-  sessionPageInputSchema,
-  sessionPermissionSaveInputSchema,
-  sessionPinInputSchema,
-  sessionRenameInputSchema,
   sessionSettingsInputSchema,
   sessionSettingsSaveInputSchema,
-  sessionSidebarHiddenInputSchema,
-  sessionSpeedSaveInputSchema,
-  sessionLeadModelSaveInputSchema,
   sessionUsageGetInputSchema,
   sessionWorktreeInspectMainInputSchema,
   sessionWorktreeInspectExitInputSchema,
   sessionWorktreeBindInputSchema,
   sessionWorktreeRecreateInputSchema,
-  setSessionGroupInputSchema,
   sideChatSyncMainInputSchema,
   listUniversalSkillsInputSchema,
+  readSkillChangeProposalInputSchema,
+  resolveSkillChangeProposalInputSchema,
   readUniversalSkillPreviewInputSchema,
   skillCatalogReadSchema,
   skillDocumentReadSchema,
@@ -116,13 +74,9 @@ import {
   terminalResizeInputSchema,
   terminalTailReadInputSchema,
   terminalWriteInputSchema,
-  updateSessionGroupInputSchema,
   workingTreeDiffFileReadInputSchema,
   workingTreeDiffReadInputSchema,
-  workspaceArchiveOperationInputSchema,
-  workspaceArchivePrepareInputSchema,
   workspaceChangeFileReadInputSchema,
-  workspaceChangesReadInputSchema,
   workspaceChangesUndoInputSchema,
   workspaceFileSearchInputSchema,
   workspaceSearchInputSchema,
@@ -136,6 +90,7 @@ import type { UtilityProcessClient } from '../../utility-process/client'
 
 import { dispatchRemoteCodeReviewRpc, withoutSensitiveCodeTrails } from './remote-code-review-rpc'
 import { RemoteProjectImageStreamHost } from './remote-project-image-streams'
+import { dispatchSimpleRemoteRpc } from './remote-simple-rpc'
 
 const MAX_ACTIVE_BODY_INPUTS = 32
 const BODY_INPUT_IDLE_TTL_MS = 10 * 60_000
@@ -199,6 +154,7 @@ const REMOTE_WORKSPACE_LEASE_OR_TRANSIENT_RPC_METHODS = new Set<string>([
   'project-image.read.request',
   'project-image.chunk.request',
   'universal-skill-preview.read.request',
+  'universal-skill-proposal.read.request',
   'skill-document.read.request',
   'provider-usage.refresh.request',
   'project-scripts.run.request',
@@ -488,17 +444,10 @@ function sanitizeMessageWrapperTerminalAttachments(rawMessages: unknown): unknow
   return changed ? mapped : undefined
 }
 
-function withoutLocalSkillProposals<T extends object>(value: T): T {
-  if (!Object.hasOwn(value, 'skillChangeProposals')) return value
-  const copy = { ...value }
-  Reflect.deleteProperty(copy, 'skillChangeProposals')
-  return copy
-}
-
 export function sanitizeConversationPatchTerminalAttachmentsForRemoteWire<T>(patch: T): T {
   if (!patch || typeof patch !== 'object') return patch
   const nextMessages = sanitizeMessageWrapperTerminalAttachments(Reflect.get(patch, 'messages'))
-  const safe = withoutSensitiveCodeTrails(withoutLocalSkillProposals(patch))
+  const safe = withoutSensitiveCodeTrails(patch)
   return nextMessages ? { ...safe, messages: nextMessages } : safe
 }
 
@@ -601,7 +550,7 @@ export function sanitizeConversationPageTerminalAttachmentsForRemoteWire(value: 
   const scope = Reflect.get(value, 'scope')
   if (scope === 'messages') {
     const nextMessages = sanitizeMessageWrapperTerminalAttachments(Reflect.get(value, 'messages'))
-    const safe = withoutSensitiveCodeTrails(withoutLocalSkillProposals(value))
+    const safe = withoutSensitiveCodeTrails(value)
     return nextMessages ? { ...safe, messages: nextMessages } : safe
   }
   if (scope === 'queued-input' || scope === 'rebuild-input') {
@@ -896,11 +845,6 @@ export class RemoteRpcExecutor {
     rawPayload: Record<string, unknown> | undefined,
     quota: RemoteConnectionQuotaState,
   ): Promise<RpcResult<unknown>> {
-    if (
-      method === 'universal-skill-proposal.read.request' ||
-      method === 'universal-skill-proposal.resolve.request'
-    )
-      return forbidden('Skill proposals require the local host.')
     if (method === 'universal-skill-import.inspect-remote.request')
       return forbidden('Skill imports require the local host.')
     const audited = auditRemoteRpcRequest(method, rawPayload, quota.connOwnerKey)
@@ -925,6 +869,9 @@ export class RemoteRpcExecutor {
       }
       return result
     }
+
+    const simple = dispatchSimpleRemoteRpc(this.utilityClient, method, inputRaw)
+    if (simple) return simple
 
     switch (method) {
       case 'runtime-preparation.get.request': {
@@ -981,54 +928,6 @@ export class RemoteRpcExecutor {
       }
       case 'project-catalog.get.request':
         return this.utilityClient.getProjectCatalog()
-      case 'project-context.read.request': {
-        const parsed = projectContextInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.readProjectContext(parsed.data)
-          : invalid('Invalid project context input.')
-      }
-      case 'project-catalog.rename.request': {
-        const parsed = projectNameChangeSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.renameProject(parsed.data)
-          : invalid('Invalid project rename input.')
-      }
-      case 'project-catalog.archive.request': {
-        const parsed = projectArchiveInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.archiveProject(parsed.data)
-          : invalid('Invalid project archive input.')
-      }
-      case 'project-catalog.restore.request': {
-        const parsed = projectArchiveInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.restoreProject(parsed.data)
-          : invalid('Invalid project restore input.')
-      }
-      case 'workspace-archive.prepare.request': {
-        const parsed = workspaceArchivePrepareInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.prepareWorkspaceArchive(parsed.data)
-          : invalid('Invalid workspace archive prepare input.')
-      }
-      case 'workspace-archive.read.request': {
-        const parsed = workspaceArchiveOperationInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.readWorkspaceArchive(parsed.data)
-          : invalid('Invalid workspace archive read input.')
-      }
-      case 'workspace-archive.cancel.request': {
-        const parsed = workspaceArchiveOperationInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.cancelWorkspaceArchive(parsed.data)
-          : invalid('Invalid workspace archive cancel input.')
-      }
-      case 'native-session.resolve.request': {
-        const parsed = nativeSessionResolveInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.resolveNativeSession(parsed.data)
-          : invalid('Invalid native session resolve input.')
-      }
       case 'project-worktrees.list.request': {
         const parsed = projectWorktreeListInputSchema.safeParse(inputRaw)
         if (!parsed.success) return invalid('Invalid worktree list input.')
@@ -1037,107 +936,17 @@ export class RemoteRpcExecutor {
           unavailable('Project worktrees are unavailable.')
         )
       }
-      case 'session-catalog.get.request': {
-        const parsed = sessionCatalogPageInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.getSessionCatalog(parsed.data)
-          : invalid('Invalid session catalog input.')
-      }
-      case 'session-page.get.request': {
-        const parsed = sessionPageInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.getSessionPage(parsed.data)
-          : invalid('Invalid session page input.')
-      }
-      case 'session-groups.get.request': {
-        const parsed = sessionGroupPageInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.getSessionGroups(parsed.data)
-          : invalid('Invalid session groups input.')
-      }
-      case 'session-group.get.request': {
-        const parsed = sessionGroupDetailInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.getSessionGroup(parsed.data)
-          : invalid('Invalid session group input.')
-      }
-      case 'session-membership.get.request': {
-        const parsed = sessionMembershipInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.getSessionMembership(parsed.data)
-          : invalid('Invalid session membership input.')
-      }
-      case 'session-navigation.locate.request': {
-        const parsed = locateSessionNavigationInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.locateSessionNavigation(parsed.data)
-          : invalid('Invalid locate session input.')
-      }
-      case 'session-creation.state.request': {
-        const parsed = sessionCreationStateInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.getSessionCreationState(parsed.data)
-          : invalid('Invalid session creation state input.')
-      }
       case 'session-creation.prepare.request': {
         const parsed = sessionCreationPrepareInputSchema.safeParse(inputRaw)
         if (!parsed.success) return invalid('Invalid session creation prepare input.')
         const res = await this.utilityClient.prepareSessionCreation(parsed.data)
         return res.ok ? { ok: true, value: sanitizeModelCatalogsForRemote(res.value) } : res
       }
-      case 'session-group.create.request': {
-        const parsed = createSessionGroupInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.createSessionGroup(parsed.data)
-          : invalid('Invalid create session group input.')
-      }
-      case 'session-group.update.request': {
-        const parsed = updateSessionGroupInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.updateSessionGroup(parsed.data)
-          : invalid('Invalid update session group input.')
-      }
-      case 'session-group.move.request': {
-        const parsed = moveSessionGroupInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.moveSessionGroup(parsed.data)
-          : invalid('Invalid move session group input.')
-      }
-      case 'session-group.dissolve.request': {
-        const parsed = dissolveSessionGroupInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.dissolveSessionGroup(parsed.data)
-          : invalid('Invalid dissolve session group input.')
-      }
-      case 'session-group.set.request': {
-        const parsed = setSessionGroupInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.setSessionGroup(parsed.data)
-          : invalid('Invalid set session group input.')
-      }
       case 'session.create.request': {
         const parsed = sessionCreateInputSchema.safeParse(inputRaw)
         if (!parsed.success) return invalid('Invalid create session input.')
         const result = await this.utilityClient.createSession(parsed.data)
         return result.ok ? { ok: true, value: withoutEnvNames(result.value) } : result
-      }
-      case 'session.rename.request': {
-        const parsed = sessionRenameInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.renameSession(parsed.data)
-          : invalid('Invalid rename session input.')
-      }
-      case 'session.mark-read.request': {
-        const parsed = sessionMarkReadInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.markSessionRead(parsed.data)
-          : invalid('Invalid mark read input.')
-      }
-      case 'session.archive.request': {
-        const parsed = sessionArchiveInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.archiveSession(parsed.data)
-          : invalid('Invalid archive session input.')
       }
       case 'session.restore.request': {
         const parsed = sessionRestoreInputSchema.safeParse(inputRaw)
@@ -1161,18 +970,6 @@ export class RemoteRpcExecutor {
           unavailable('Delete session confirmation is unavailable.')
         )
       }
-      case 'session-sidebar-hidden.set.request': {
-        const parsed = sessionSidebarHiddenInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.setSessionSidebarHidden(parsed.data)
-          : invalid('Invalid sidebar hidden input.')
-      }
-      case 'session-pin.set.request': {
-        const parsed = sessionPinInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.setSessionPinned(parsed.data)
-          : invalid('Invalid session pin input.')
-      }
       case 'session-settings.get.request': {
         const parsed = sessionSettingsInputSchema.safeParse(inputRaw)
         if (!parsed.success) return invalid('Invalid session settings input.')
@@ -1184,29 +981,6 @@ export class RemoteRpcExecutor {
         if (!parsed.success) return invalid('Invalid save session settings input.')
         const res = await this.utilityClient.saveSessionSettings(parsed.data)
         return res.ok ? { ok: true, value: sanitizeModelCatalogsForRemote(res.value) } : res
-      }
-      case 'session-permission.save.request': {
-        const parsed = sessionPermissionSaveInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.saveSessionPermission(parsed.data)
-          : invalid('Invalid save session permission input.')
-      }
-      case 'session-speed.save.request': {
-        const parsed = sessionSpeedSaveInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.saveSessionSpeed(parsed.data)
-          : invalid('Invalid save session speed input.')
-      }
-      case 'session-lead-model.save.request': {
-        const parsed = sessionLeadModelSaveInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.saveSessionLeadModel(parsed.data)
-          : invalid('Invalid save session Lead model input.')
-      }
-      case 'session.fork.request': {
-        const parsed = sessionForkInputSchema.safeParse(inputRaw)
-        if (!parsed.success) return invalid('Invalid fork session input.')
-        return this.utilityClient.forkSession(parsed.data)
       }
       case 'conversation.interests.request': {
         const parsed = conversationInterestsSchema.safeParse(inputRaw)
@@ -1253,7 +1027,6 @@ export class RemoteRpcExecutor {
           const res = await this.utilityClient.sendConversationMessage(
             parsed.data,
             quota.connOwnerKey,
-            true,
           )
           if (res.ok) {
             reclaimCommittedSendQuota(quota, parsed.data)
@@ -1496,23 +1269,11 @@ export class RemoteRpcExecutor {
           ? this.utilityClient.readConversationImage(parsed.data, quota.connOwnerKey)
           : invalid('Invalid conversation image read input.')
       }
-      case 'conversation.stop.request': {
-        const parsed = conversationStopInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.stopConversation(parsed.data)
-          : invalid('Invalid conversation stop input.')
-      }
       case 'conversation.recover-occupied-context.request': {
         const parsed = recoverOccupiedContextInputSchema.safeParse(inputRaw)
         return parsed.success && this.utilityClient.recoverOccupiedNativeContext
           ? this.utilityClient.recoverOccupiedNativeContext(parsed.data)
           : invalid('Invalid occupied context recovery input.')
-      }
-      case 'conversation.returned-input.request': {
-        const parsed = conversationReturnedInputActionSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.resolveReturnedInput(parsed.data)
-          : invalid('Invalid returned input action.')
       }
       case 'conversation.usage.get.request': {
         const parsed = sessionUsageGetInputSchema.safeParse(inputRaw)
@@ -1530,95 +1291,17 @@ export class RemoteRpcExecutor {
           unavailable('Loop breaker is unavailable.')
         )
       }
-      case 'conversation.queue.steer.request': {
-        const parsed = conversationQueueActionInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.steerQueuedConversationMessage(parsed.data)
-          : invalid('Invalid queue steer input.')
-      }
-      case 'conversation.queue.return.request': {
-        const parsed = conversationQueueReturnInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.returnQueuedConversationMessage(parsed.data)
-          : invalid('Invalid queue return input.')
-      }
-      case 'conversation.queue.remove.request': {
-        const parsed = conversationQueueActionInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.removeQueuedConversationMessage(parsed.data)
-          : invalid('Invalid queue remove input.')
-      }
-      case 'conversation.queue.resume.request': {
-        const parsed = conversationQueueActionInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.resumeConversationQueue(parsed.data)
-          : invalid('Invalid queue resume input.')
-      }
-      case 'conversation.queue.enabled.request': {
-        const parsed = conversationQueueEnabledInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.setConversationQueueEnabled(parsed.data)
-          : invalid('Invalid queue enabled input.')
-      }
-      case 'conversation.resolve-lead-handoff.request': {
-        const parsed = resolveLeadHandoffProposalInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.resolveLeadHandoffProposal(parsed.data)
-          : invalid('Invalid lead handoff input.')
-      }
       case 'collaboration.action.request': {
         const parsed = collaborationActionInputSchema.safeParse(inputRaw)
         return parsed.success
-          ? this.utilityClient.actOnCollaboration(parsed.data, true)
+          ? this.utilityClient.actOnCollaboration(parsed.data)
           : invalid('Invalid collaboration action input.')
-      }
-      case 'delegation.respond.request': {
-        const parsed = roleDelegationRespondInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.respondRoleDelegation(parsed.data)
-          : invalid('Invalid delegation respond input.')
-      }
-      case 'delegation.policy.revoke.request': {
-        const parsed = revokeDelegationPolicyInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.revokeDelegationPolicy(parsed.data)
-          : invalid('Invalid delegation revoke input.')
-      }
-      case 'native-permission.respond.request': {
-        const parsed = nativePermissionRespondInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.respondNativePermission(parsed.data)
-          : invalid('Invalid native permission input.')
-      }
-      case 'native-input.read.request': {
-        const parsed = nativeInputReadSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.readNativeInput(parsed.data)
-          : invalid('Invalid native input read.')
-      }
-      case 'native-input.respond.request': {
-        const parsed = nativeInputRespondSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.respondNativeInput(parsed.data)
-          : invalid('Invalid native input respond.')
-      }
-      case 'native-input.opened.request': {
-        const parsed = nativeInputReadSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.confirmNativeInputURL(parsed.data)
-          : invalid('Invalid native input opened.')
       }
       case 'comment-draft.save.request': {
         const parsed = commentDraftSaveInputSchema.safeParse(inputRaw)
         return parsed.success
           ? this.utilityClient.saveCommentDraft(parsed.data, true)
           : invalid('Invalid comment draft save.')
-      }
-      case 'comment-draft.remove.request': {
-        const parsed = commentDraftRemoveInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.removeCommentDraft(parsed.data)
-          : invalid('Invalid comment draft remove.')
       }
       case 'comment-source.resolve.request': {
         const inputObj =
@@ -1630,6 +1313,18 @@ export class RemoteRpcExecutor {
         return sessionId && commentId
           ? this.utilityClient.resolveCommentSource(sessionId, commentId, true)
           : invalid('Invalid comment source resolve.')
+      }
+      case 'universal-skill-proposal.read.request': {
+        const parsed = readSkillChangeProposalInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid Skill proposal read input.')
+        const { targetHostKey: _target, ...input } = parsed.data
+        return this.utilityClient.readSkillChangeProposal(input, true)
+      }
+      case 'universal-skill-proposal.resolve.request': {
+        const parsed = resolveSkillChangeProposalInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid Skill proposal resolution input.')
+        const { targetHostKey: _target, ...input } = parsed.data
+        return this.utilityClient.resolveSkillChangeProposal(input, true)
       }
       case 'universal-skills.list.request': {
         const parsed = listUniversalSkillsInputSchema.safeParse(inputRaw)
@@ -1700,30 +1395,6 @@ export class RemoteRpcExecutor {
           'remote:' + quota.connOwnerKey,
         )
       }
-      case 'side-chat.create.request': {
-        const parsed = createSideChatInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.createSideChat(parsed.data)
-          : invalid('Invalid side chat create input.')
-      }
-      case 'side-chat.create-receipt.request': {
-        const parsed = readSideChatReceiptInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.readCreateSideChatReceipt(parsed.data)
-          : invalid('Invalid side chat receipt input.')
-      }
-      case 'side-chat.list.request': {
-        const parsed = listSideChatsInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.listSideChats(parsed.data)
-          : invalid('Invalid side chat list input.')
-      }
-      case 'side-chat.discard-empty.request': {
-        const parsed = discardEmptySideChatInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.discardEmptySideChat(parsed.data)
-          : invalid('Invalid side chat discard input.')
-      }
       case 'side-chat.sync-main.request': {
         const parsed = sideChatSyncMainInputSchema.safeParse(inputRaw)
         if (!parsed.success) return invalid('Invalid side chat sync input.')
@@ -1739,11 +1410,7 @@ export class RemoteRpcExecutor {
         }
         quota.pendingBytes += inlinePayloadBytes
         try {
-          const res = await this.utilityClient.syncSideChatToMain(
-            parsed.data,
-            quota.connOwnerKey,
-            true,
-          )
+          const res = await this.utilityClient.syncSideChatToMain(parsed.data, quota.connOwnerKey)
           if (res.ok) {
             reclaimCommittedSendQuota(quota, parsed.data)
           }
@@ -1751,12 +1418,6 @@ export class RemoteRpcExecutor {
         } finally {
           quota.pendingBytes -= inlinePayloadBytes
         }
-      }
-      case 'side-chat.sync-main-receipt.request': {
-        const parsed = readSideChatReceiptInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.readSyncSideChatReceipt(parsed.data)
-          : invalid('Invalid side chat sync receipt input.')
       }
       case 'project-file.read.request': {
         const parsed = projectFileReadInputSchema.safeParse(inputRaw)
@@ -1927,12 +1588,6 @@ export class RemoteRpcExecutor {
         if (!parsed.success) return invalid('Invalid project image chunk input.')
         return this.remoteImageStreams.readChunk(quota.connOwnerKey, parsed.data)
       }
-      case 'workspace-changes.read.request': {
-        const parsed = workspaceChangesReadInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.readWorkspaceChanges(parsed.data)
-          : invalid('Invalid workspace changes read input.')
-      }
       case 'workspace-changes.file-read.request': {
         const parsed = workspaceChangeFileReadInputSchema.safeParse(inputRaw)
         return parsed.success
@@ -1976,12 +1631,6 @@ export class RemoteRpcExecutor {
           this.utilityClient.restoreAndForkSessionCheckpoint?.(parsed.data, true) ??
           unavailable('Session checkpoints are unavailable.')
         )
-      }
-      case 'session-change-steps.list.request': {
-        const parsed = sessionChangeStepsListInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.listSessionChangeSteps(parsed.data)
-          : invalid('Invalid change steps request.')
       }
       case 'workspace-changes.read-line-origins.request': {
         const parsed = sessionLineOriginsReadInputSchema.safeParse(inputRaw)
@@ -2114,24 +1763,6 @@ export class RemoteRpcExecutor {
           this.utilityClient.readConversationMentionPreview?.(parsed.data) ??
           unavailable('Conversation preview is unavailable.')
         )
-      }
-      case 'provider-usage.get.request': {
-        const parsed = providerUsageReadInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.getProviderUsage(parsed.data)
-          : invalid('Invalid provider usage input.')
-      }
-      case 'provider-usage.refresh.request': {
-        const parsed = providerUsageUtilityRefreshInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.refreshProviderUsage(parsed.data)
-          : invalid('Invalid provider usage refresh input.')
-      }
-      case 'provider-usage.cancel.request': {
-        const parsed = providerUsageUtilityCancelInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.cancelProviderUsage(parsed.data)
-          : invalid('Invalid provider usage cancel input.')
       }
       case 'terminal.capabilities.request': {
         const access = this.observeTerminalAccess()

@@ -466,13 +466,6 @@ async function bootstrap(
         (sessionId && sessionWorktrees.isSessionWorkspaceBusy(sessionId)) ||
         (worktreeId && sessionWorktrees.isWorktreeBusy(worktreeId)),
       ),
-    onOutputEvent: (event) => {
-      try {
-        parentPort.postMessage(utilityEventSchema.parse({ type: 'terminal.output.event', event }))
-      } catch {
-        // Ignore oversized/late output events during teardown.
-      }
-    },
     onStateEvent: (event) => {
       try {
         parentPort.postMessage(utilityEventSchema.parse({ type: 'terminal.state.event', event }))

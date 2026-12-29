@@ -15,6 +15,7 @@ import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 import { recordDiagnostic } from '../../../diagnostics/utility-log'
 import { CodexAgentAdapter } from '../codex-agent-adapter'
 import { CodexWriterReleaseTracker } from '../codex/writer-release-tracker'
+import { patchReply } from '../conversation-patch-budget'
 import { persistentRoleSuffix } from '../conversation-types'
 import { resolveSessionRoleConfig } from '../conversation-types'
 
@@ -40,7 +41,9 @@ export function createCodexWriterReleaseTrackerForCore(
 }
 
 export function createCommitOccupiedForkRebind(
-  core: Pick<ConversationRuntimeCore, 'conversations' | 'disposed' | 'publish'>,
+  core: Pick<ConversationRuntimeCore, 'conversations' | 'disposed'> & {
+    publish(patch: ConversationPatch): void
+  },
   run: AgentRun,
   signal: AbortSignal,
   ownsUndeliveredRun: () => boolean,
@@ -275,8 +278,7 @@ export async function executeRecoverOccupiedNativeContext(
           occupiedRecoveryMode: 'carryover_detach',
         },
       })
-      core.publish(detached.patch)
-      return { ok: true, value: detached.patch }
+      return patchReply(core.publish(detached.patch))
     }
 
     if (input.agentId !== 'codex') {
@@ -415,8 +417,7 @@ export async function executeRecoverOccupiedNativeContext(
           },
         })
         const patch = rebound.patch ?? core.conversations.contextPatch(input.sessionId)
-        core.publish(patch)
-        return { ok: true, value: patch }
+        return patchReply(core.publish(patch))
       } finally {
         if (uncommittedForkedThreadId) {
           let ownedByPersistence = false

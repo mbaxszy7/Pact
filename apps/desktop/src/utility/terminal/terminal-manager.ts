@@ -136,8 +136,6 @@ interface ManagedTerminalEntry {
   startupAbort?: AbortController | undefined
   closingPromise?: Promise<boolean> | undefined
   visible: boolean
-  legacyVisible: boolean
-  legacyBackpressurePaused: boolean
   explicitRetained: boolean
   rendererRetained: boolean
   rendererBackpressurePaused: boolean
@@ -171,7 +169,6 @@ export interface TerminalManagerOptions {
   helperExecutablePath?: string | undefined
   traffic?: LogicalIpcTrafficCollector | undefined
   directSubscriptionStallMs?: number | undefined
-  onOutputEvent: (event: TerminalOutputEvent) => void
   onStateEvent: (event: TerminalStateEvent) => void
   onPortControlMessage?: (message: TerminalPortAttachResponse | TerminalPortRevokedEvent) => void
   isQuitSealed: () => boolean
@@ -624,8 +621,6 @@ export class TerminalManager {
       resolveWorkerReady,
       startupAbort,
       visible: false,
-      legacyVisible: false,
-      legacyBackpressurePaused: false,
       explicitRetained: true,
       rendererRetained: true,
       rendererBackpressurePaused: false,
@@ -1003,7 +998,7 @@ export class TerminalManager {
       // detach(rendererRetained: false), still apply the retention release when no active views remain.
       if (input.terminalId && input.rendererRetained === false) {
         const entry = this.terminals.get(input.terminalId)
-        if (entry && entry.directSubscriptions.size === 0 && !entry.legacyVisible) {
+        if (entry && entry.directSubscriptions.size === 0) {
           entry.explicitRetained = false
           this.syncEntryVisibilityAndPressure(entry)
         }
@@ -1018,11 +1013,7 @@ export class TerminalManager {
     if (entry && sub) {
       entry.directSubscriptions.delete(input.subscriptionId)
       this.closeDirectSubscription(sub)
-      if (
-        input.rendererRetained !== undefined &&
-        entry.directSubscriptions.size === 0 &&
-        !entry.legacyVisible
-      ) {
+      if (input.rendererRetained !== undefined && entry.directSubscriptions.size === 0) {
         entry.explicitRetained = input.rendererRetained
       }
       this.syncEntryVisibilityAndPressure(entry)
@@ -1034,15 +1025,7 @@ export class TerminalManager {
     if (!entry) {
       return { ok: true, value: { updated: true } }
     }
-    entry.legacyVisible = input.visible
-    if (input.rendererRetained !== undefined) {
-      entry.explicitRetained = input.rendererRetained
-    }
-    if (!input.visible) {
-      entry.legacyBackpressurePaused = false
-    } else if (input.backpressurePaused !== undefined) {
-      entry.legacyBackpressurePaused = input.backpressurePaused
-    }
+    entry.explicitRetained = input.rendererRetained
     this.recomputeEntryVisibilityAndPressure(entry)
     if (entry.workerCreated) {
       entry.lastWorkerVisible = entry.visible
@@ -1064,8 +1047,6 @@ export class TerminalManager {
     await Promise.all(
       projectEntries.map(async (entry) => {
         this.closeEntryDirectSubscriptions(entry)
-        entry.legacyVisible = false
-        entry.legacyBackpressurePaused = false
         entry.explicitRetained = false
         this.recomputeEntryVisibilityAndPressure(entry)
         if (entry.workerCreated) {
@@ -1689,8 +1670,6 @@ export class TerminalManager {
     // so paused backpressure can never block helper.stdout from delivering FRAME_EXIT.
     for (const entry of entries) {
       entry.suppressOutputPump = true
-      entry.legacyVisible = false
-      entry.legacyBackpressurePaused = false
       this.closeEntryDirectSubscriptions(entry)
       this.recomputeEntryVisibilityAndPressure(entry)
     }
@@ -1793,7 +1772,7 @@ export class TerminalManager {
   }
 
   private recomputeEntryVisibilityAndPressure(entry: ManagedTerminalEntry): void {
-    const nextVisible = entry.legacyVisible || entry.directSubscriptions.size > 0
+    const nextVisible = entry.directSubscriptions.size > 0
     let anyDirectPaused = false
     for (const sub of entry.directSubscriptions.values()) {
       if (sub.backpressurePaused) {
@@ -1802,10 +1781,8 @@ export class TerminalManager {
       }
     }
     entry.visible = nextVisible
-    entry.rendererRetained =
-      entry.directSubscriptions.size > 0 || entry.legacyVisible || entry.explicitRetained
-    entry.rendererBackpressurePaused =
-      (entry.legacyVisible && entry.legacyBackpressurePaused) || anyDirectPaused
+    entry.rendererRetained = nextVisible || entry.explicitRetained
+    entry.rendererBackpressurePaused = anyDirectPaused
     this.updateHelperBackpressure(entry)
   }
 
@@ -2111,9 +2088,6 @@ export class TerminalManager {
               }
             }
           }
-          if (entry.legacyVisible) {
-            this.options.onOutputEvent(outputEvent)
-          }
         }
         return
       }
@@ -2174,7 +2148,6 @@ export class TerminalManager {
           }),
         )
       }
-      entry.legacyBackpressurePaused = false
       this.recomputeEntryVisibilityAndPressure(entry)
       if (willRunRecovery) {
         let resolveRecoveryReady!: () => void

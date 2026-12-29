@@ -49,7 +49,6 @@ import {
   AGY_PHYSICAL_SETTLEMENT_GRACE_MS,
   asString,
   awaitPhysicalCompletionBounded,
-  buildAgyPactMcpServerName,
   buildAgyTieredMcpServerName,
   isPlainObject,
   type ActiveAgyRun,
@@ -75,7 +74,6 @@ import { NativeWorkingMemory, type NativeMemoryReservation } from './native-work
 
 export {
   agyElicitationRequest,
-  buildAgyPactMcpServerName,
   buildAgyTieredMcpServerName,
   type AgyAgentAdapterOptions,
   type AgyCompletedPactPublishPlanCall,

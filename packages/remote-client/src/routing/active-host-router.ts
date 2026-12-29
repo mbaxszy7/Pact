@@ -28,21 +28,13 @@ import type {
 import type { WorkspaceTarget, RemoteHostConnectionState, ConversationImage } from '@pact/contracts'
 import type { DiagnosticEvent } from '@pact/contracts/diagnostics'
 
-import {
-  isConfirmedHardRuntimeFailure,
-  projectCatalogStateSchema,
-  REMOTE_RPC_TIMEOUT_MS,
-  remoteProjectImageChunkResultSchema,
-  runtimePreparationSchema,
-  sessionGroupPageSchema,
-  sessionPageSchema,
-  sessionSettingsEditorStateSchema,
-} from '@pact/contracts'
+import { isConfirmedHardRuntimeFailure, REMOTE_RPC_TIMEOUT_MS } from '@pact/contracts'
 import { imageWriteInputSchema, REMOTE_IMAGE_UPLOAD_BATCH_MAX_CHUNKS } from '@pact/contracts/images'
 
 import type { RelayAuthMode, RelayWebSocketFactory } from '../transport/relay-socket.js'
 import type {
   ClientIdentityInput,
+  RemoteClientTransportOptions,
   RelayControlError,
 } from '../transport/remote-client-transport.js'
 import type { WorkspaceRpcClient } from './workspace-rpc-client.js'
@@ -57,7 +49,6 @@ import {
   IMAGE_UPLOAD_BUFFER_TTL_MS,
   IMAGE_UPLOAD_STEP_TIMEOUT_MS,
   MAX_REMOTE_IMAGE_SESSIONS,
-  parseImageWriteStateReply,
   validateSealedImageWriteReply,
   type RemoteImageSession,
 } from '../transport/remote-image-upload.js'
@@ -184,11 +175,28 @@ function skewConflict(): RpcResult<never> {
   }
 }
 
+// These methods choose a different implementation depending on the current workspace.
+const DYNAMIC_WORKSPACE_METHODS = new Set<string>([
+  'getRemoteTerminalCapabilities',
+  'getSessionSettings',
+  'readProjectFile',
+  'readProjectImage',
+  'recoverSessionOrganization',
+  'releaseConversationInputs',
+  'releaseProviderUsageOwner',
+  'getDefaultSessionSettingsEditorState',
+  'setConversationInterests',
+  'readConversationImage',
+  'chooseConversationImages',
+  'writeConversationImage',
+  'resolveCommentSource',
+  'cancelSkillCatalog',
+  'cancelProjectPreviewRead',
+])
+
 const UNSUPPORTED_REMOTELY_METHODS = new Set<string>([
   'setUniversalSkillEnabled',
   'approveUniversalSkill',
-  'readSkillChangeProposal',
-  'resolveSkillChangeProposal',
   'deleteUniversalSkill',
   'createBlankUniversalSkill',
   'inspectRemoteSkillUrl',
@@ -225,6 +233,7 @@ const WORKSPACE_TRANSIENT_RPC_KEYS = new Set<string>([
   'claimTerminalControl',
   'readSkillDocument',
   'readUniversalSkillPreview',
+  'readSkillChangeProposal',
   'findWorkspaceSymbolDefinitions',
   'refreshProviderUsage',
 ])
@@ -314,6 +323,7 @@ export interface ActiveHostRouterOptions {
   readonly hostService: RemoteHostDirectory
   readonly localWorkspace?: WorkspaceRpcClient | undefined
   readonly authMode?: RelayAuthMode | undefined
+  readonly createAeadChannel?: RemoteClientTransportOptions['createAeadChannel']
   readonly webSocketFactory?: RelayWebSocketFactory | undefined
   readonly uploadLocalImageFiles?:
     | ((
@@ -498,18 +508,7 @@ export class ActiveHostRouter implements RemoteClientController {
     )
     if (!raw.ok) return raw
     if (this.getRemoteInterestSyncEpoch() !== expectedSyncEpoch) return superseded()
-    const parsed = remoteProjectImageChunkResultSchema.safeParse(raw.value)
-    if (!parsed.success) {
-      return {
-        ok: false,
-        error: {
-          code: 'INTERNAL',
-          message: 'Remote host returned an invalid image chunk response.',
-          remoteFailure: 'invalid_response',
-        },
-      }
-    }
-    return { ok: true, value: parsed.data }
+    return raw
   }
 
   subscribeRemoteHostCatalog(listener: (event: RemoteHostCatalogEvent) => void): () => void {
@@ -681,20 +680,13 @@ export class ActiveHostRouter implements RemoteClientController {
     ])
     if (!isStillCurrent()) return superseded()
     if (!projectsRes.ok) return projectsRes
-    const parsedProjects = projectCatalogStateSchema.safeParse(projectsRes.value)
-    if (!parsedProjects.success) return invalidResponse('Invalid remote project catalog.')
-
-    let readyAgents: RuntimeAgentId[] | undefined
-    if (prepRes.ok) {
-      const parsedPrep = runtimePreparationSchema.safeParse(prepRes.value)
-      if (parsedPrep.success) {
-        readyAgents = parsedPrep.data.agents
+    const readyAgents = prepRes.ok
+      ? prepRes.value.agents
           .filter((a) => a.enabled !== false && !isConfirmedHardRuntimeFailure(a))
           .map((a) => a.agentId)
-      }
-    }
+      : undefined
 
-    const projects = parsedProjects.data.projects.slice(0, 64)
+    const projects = projectsRes.value.projects.slice(0, 64)
     const MAX_TOTAL_SESSIONS = 256
     const MAX_TOTAL_GROUPS = 256
     const INITIAL_GROUP_PAGES_PER_PROJECT = 4
@@ -747,19 +739,15 @@ export class ActiveHostRouter implements RemoteClientController {
           if (groupsRes.error.code === 'CONFLICT') return 'skew'
           return groupsRes
         }
-        const parsedGroups = sessionGroupPageSchema.safeParse(groupsRes.value)
-        if (!parsedGroups.success || parsedGroups.data.projectId !== projectId) {
+        if (groupsRes.value.projectId !== projectId) {
           return invalidResponse('Invalid remote session groups page.')
         }
-        if (
-          stage.groupRevision !== undefined &&
-          parsedGroups.data.revision !== stage.groupRevision
-        ) {
+        if (stage.groupRevision !== undefined && groupsRes.value.revision !== stage.groupRevision) {
           return 'skew'
         }
-        stage.groupRevision = parsedGroups.data.revision
+        stage.groupRevision = groupsRes.value.revision
         let stoppedAtSlotCap = false
-        for (const g of parsedGroups.data.groups) {
+        for (const g of groupsRes.value.groups) {
           if (stage.groups.length >= maxGroupSlots) {
             stoppedAtSlotCap = true
             break
@@ -782,7 +770,7 @@ export class ActiveHostRouter implements RemoteClientController {
           }
           break
         }
-        const nextGroupCursor = parsedGroups.data.nextCursor
+        const nextGroupCursor = groupsRes.value.nextCursor
         const nextGroupKey = nextGroupCursor ? JSON.stringify(nextGroupCursor) : undefined
         if (!nextGroupCursor || nextGroupKey === lastGroupKey) break
         if (stage.groups.length >= maxGroupSlots || gPage === INITIAL_GROUP_PAGES_PER_PROJECT - 1) {
@@ -816,25 +804,20 @@ export class ActiveHostRouter implements RemoteClientController {
           if (res.error.code === 'CONFLICT') return 'skew'
           return res
         }
-        const parsed = sessionPageSchema.safeParse(res.value)
-        if (
-          !parsed.success ||
-          parsed.data.projectId !== projectId ||
-          !samePageScope(parsed.data.scope, pinnedScope)
-        ) {
+
+        if (res.value.projectId !== projectId || !samePageScope(res.value.scope, pinnedScope)) {
           return invalidResponse('Invalid remote session page.')
         }
         if (
-          (stage.groupRevision !== undefined &&
-            parsed.data.groupRevision !== stage.groupRevision) ||
-          (stage.catalogRevision !== undefined && parsed.data.revision !== stage.catalogRevision)
+          (stage.groupRevision !== undefined && res.value.groupRevision !== stage.groupRevision) ||
+          (stage.catalogRevision !== undefined && res.value.revision !== stage.catalogRevision)
         ) {
           return 'skew'
         }
-        stage.groupRevision = parsed.data.groupRevision
-        stage.catalogRevision = parsed.data.revision
+        stage.groupRevision = res.value.groupRevision
+        stage.catalogRevision = res.value.revision
         let stoppedMidPage = false
-        for (const item of parsed.data.sessions) {
+        for (const item of res.value.sessions) {
           if (stage.pinnedSessions.length >= maxPinnedSlots) {
             stoppedMidPage = true
             break
@@ -848,7 +831,7 @@ export class ActiveHostRouter implements RemoteClientController {
           stage.unloadedScopes.push({ projectId, scope: pinnedScope })
           break
         }
-        const nextCursor = parsed.data.nextCursor
+        const nextCursor = res.value.nextCursor
         const nextKey = nextCursor ? JSON.stringify(nextCursor) : undefined
         if (!nextCursor || nextKey === lastPinnedKey) break
         if (
@@ -899,25 +882,21 @@ export class ActiveHostRouter implements RemoteClientController {
             if (res.error.code === 'CONFLICT') return 'skew'
             return res
           }
-          const parsed = sessionPageSchema.safeParse(res.value)
-          if (
-            !parsed.success ||
-            parsed.data.projectId !== stage.projectId ||
-            !samePageScope(parsed.data.scope, scope)
-          ) {
+
+          if (res.value.projectId !== stage.projectId || !samePageScope(res.value.scope, scope)) {
             return invalidResponse('Invalid remote session page.')
           }
           if (
             (stage.groupRevision !== undefined &&
-              parsed.data.groupRevision !== stage.groupRevision) ||
-            (stage.catalogRevision !== undefined && parsed.data.revision !== stage.catalogRevision)
+              res.value.groupRevision !== stage.groupRevision) ||
+            (stage.catalogRevision !== undefined && res.value.revision !== stage.catalogRevision)
           ) {
             return 'skew'
           }
-          stage.groupRevision = parsed.data.groupRevision
-          stage.catalogRevision = parsed.data.revision
+          stage.groupRevision = res.value.groupRevision
+          stage.catalogRevision = res.value.revision
           let stoppedMidPage = false
-          for (const item of parsed.data.sessions) {
+          for (const item of res.value.sessions) {
             if (stage.bodySessions.length >= maxBodySlots) {
               stoppedMidPage = true
               break
@@ -932,7 +911,7 @@ export class ActiveHostRouter implements RemoteClientController {
             else stage.unloadedScopes.push({ projectId: stage.projectId, scope })
             break
           }
-          const nextCursor = parsed.data.nextCursor
+          const nextCursor = res.value.nextCursor
           const nextKey = nextCursor ? JSON.stringify(nextCursor) : undefined
           if (!nextCursor || nextKey === lastKey) break
           if (stage.bodySessions.length >= maxBodySlots || page === INITIAL_SCOPE_PAGES - 1) {
@@ -946,6 +925,7 @@ export class ActiveHostRouter implements RemoteClientController {
       return 'ok'
     }
 
+    // Host Utility's NavigationReadBarrier admits only one group/session page at a time.
     const stages: ProjectReadStage[] = []
     for (const project of projects) {
       let stageResult: ProjectReadStage | 'skew' | RpcResult<never> = 'skew'
@@ -1059,15 +1039,10 @@ export class ActiveHostRouter implements RemoteClientController {
     transport: RemoteClientTransport,
     forwardedInput?: Parameters<WorkspaceRpcClient['getRuntimePreparation']>[0],
   ): ReturnType<WorkspaceRpcClient['getRuntimePreparation']> {
-    const remoteRes = await transport.call(
+    return transport.call(
       'runtime-preparation.get.request',
       forwardedInput ? { input: forwardedInput } : undefined,
     )
-    if (!remoteRes.ok) return remoteRes
-    const parsedPrep = runtimePreparationSchema.safeParse(remoteRes.value)
-    return parsedPrep.success
-      ? { ok: true, value: parsedPrep.data }
-      : invalidResponse('Invalid remote runtime preparation response.')
   }
 
   private ensureHostConnected(hostId: string, retryHalted = false): RpcResult<HostTransportEntry> {
@@ -1279,16 +1254,9 @@ export class ActiveHostRouter implements RemoteClientController {
   private async readRemoteSessionSettings(
     input: SessionSettingsInput,
   ): Promise<RpcResult<SessionSettingsEditorState>> {
-    const res = await this.withWorkspace(this.activeTransport, (transport) =>
+    return this.withWorkspace(this.activeTransport, (transport) =>
       transport.call('session-settings.get.request', { input }),
     )
-    if (!res.ok) return res
-    const parsedEditor = sessionSettingsEditorStateSchema.safeParse(res.value)
-    return parsedEditor.success
-      ? { ok: true, value: parsedEditor.data }
-      : invalidResponse(
-          'Remote host returned an invalid response for session-settings.get.request.',
-        )
   }
 
   /**
@@ -1304,411 +1272,283 @@ export class ActiveHostRouter implements RemoteClientController {
 
   protected routeWorkspace<T extends Partial<WorkspaceRpcClient>>(base: T): T {
     const noLocal = () => Promise.resolve(unavailable('Local workspace is unavailable.'))
-    return new Proxy(base, {
-      get: (target, prop, receiver) => {
-        if (prop === 'subscribeConversation') {
-          return (listener: (patch: ConversationPatch, progress: boolean) => void) => {
-            this.conversationListeners.add(listener)
-            return () => {
-              this.conversationListeners.delete(listener)
-            }
+    const methods = new Map<string, unknown>()
+    const resolve = (target: T, prop: string, receiver: unknown): unknown => {
+      if (prop === 'subscribeConversation') {
+        return (listener: (patch: ConversationPatch, progress: boolean) => void) => {
+          this.conversationListeners.add(listener)
+          return () => {
+            this.conversationListeners.delete(listener)
           }
         }
-        if (prop === 'subscribeSessionCatalogPush') {
-          return (listener: (event: SessionCatalogPushEvent) => void) => {
-            this.catalogPushListeners.add(listener)
-            return () => {
-              this.catalogPushListeners.delete(listener)
-            }
+      }
+      if (prop === 'subscribeSessionCatalogPush') {
+        return (listener: (event: SessionCatalogPushEvent) => void) => {
+          this.catalogPushListeners.add(listener)
+          return () => {
+            this.catalogPushListeners.delete(listener)
           }
         }
-        if (prop === 'subscribeRuntimePreparationInvalidated') {
-          return (listener: (event: RuntimePreparationInvalidatedEvent) => void) => {
-            this.runtimePreparationInvalidatedListeners.add(listener)
-            return () => {
-              this.runtimePreparationInvalidatedListeners.delete(listener)
-            }
+      }
+      if (prop === 'subscribeRuntimePreparationInvalidated') {
+        return (listener: (event: RuntimePreparationInvalidatedEvent) => void) => {
+          this.runtimePreparationInvalidatedListeners.add(listener)
+          return () => {
+            this.runtimePreparationInvalidatedListeners.delete(listener)
           }
         }
+      }
 
-        if (prop === 'then') return undefined
-        const key = typeof prop === 'string' ? prop : ''
+      const key = prop
 
-        if (key === 'getRemoteTerminalCapabilities') {
-          if (!this.localWorkspace && this.activeHostId === null) return noLocal
-          if (this.activeHostId === null) {
-            return async () => ({
-              ok: true as const,
-              value: {
-                version: 1 as const,
-                access: 'interactive' as const,
-                canView: true,
-                canControl: true,
-                canRunSavedScripts: true,
+      if (key === 'getRemoteTerminalCapabilities') {
+        if (!this.localWorkspace && this.activeHostId === null) return noLocal
+        if (this.activeHostId === null) {
+          return async () => ({
+            ok: true as const,
+            value: {
+              version: 1 as const,
+              access: 'interactive' as const,
+              canView: true,
+              canControl: true,
+              canRunSavedScripts: true,
+            },
+          })
+        }
+        const transport = this.activeTransport
+        if (!transport) {
+          return async (): Promise<RpcResult<never>> => connectionUnavailable()
+        }
+        return () =>
+          this.withWorkspace(transport, () => transport.call('terminal.capabilities.request'))
+      }
+
+      if (key === 'getRuntimePreparation') {
+        return async (
+          input?: Parameters<WorkspaceRpcClient['getRuntimePreparation']>[0],
+        ): ReturnType<WorkspaceRpcClient['getRuntimePreparation']> => {
+          const targetHostKey = input?.targetHostKey
+          if (targetHostKey !== undefined) {
+            const {
+              targetHostKey: _omittedTarget,
+              expectedHostKey: _omittedExpected,
+              ...rest
+            } = input ?? {}
+            const forwardedInput = Object.keys(rest).length > 0 ? rest : undefined
+            if (targetHostKey === 'local') {
+              return target.getRuntimePreparation?.(forwardedInput) ?? noLocal()
+            }
+            if (!REMOTE_TARGET_HOST_KEY_RE.test(targetHostKey)) {
+              return {
+                ok: false,
+                error: { code: 'VALIDATION', message: 'Invalid runtime target host.' },
+              }
+            }
+            const targetHostId = targetHostKey.slice('remote:'.length)
+            return this.readRemoteRuntimePreparation(targetHostId, forwardedInput)
+          }
+          const expectedHostKey = input?.expectedHostKey
+          const startHostKey = this.activeHostId === null ? 'local' : `remote:${this.activeHostId}`
+          const startWorkspaceEpoch = this.workspaceActivationEpoch
+          const startTransport = this.activeHostId === null ? undefined : this.activeTransport
+          if (expectedHostKey !== undefined && expectedHostKey !== startHostKey) {
+            return {
+              ok: false,
+              error: {
+                code: 'CONFLICT',
+                message: 'Active host changed before readiness read started.',
               },
-            })
-          }
-          const transport = this.activeTransport
-          if (!transport) {
-            return async (): Promise<RpcResult<never>> => connectionUnavailable()
-          }
-          return () =>
-            this.withWorkspace(transport, () => transport.call('terminal.capabilities.request'))
-        }
-
-        if (key === 'getRuntimePreparation') {
-          return async (
-            input?: Parameters<WorkspaceRpcClient['getRuntimePreparation']>[0],
-          ): ReturnType<WorkspaceRpcClient['getRuntimePreparation']> => {
-            const targetHostKey = input?.targetHostKey
-            if (targetHostKey !== undefined) {
-              const {
-                targetHostKey: _omittedTarget,
-                expectedHostKey: _omittedExpected,
-                ...rest
-              } = input ?? {}
-              const forwardedInput = Object.keys(rest).length > 0 ? rest : undefined
-              if (targetHostKey === 'local') {
-                return target.getRuntimePreparation?.(forwardedInput) ?? noLocal()
-              }
-              if (!REMOTE_TARGET_HOST_KEY_RE.test(targetHostKey)) {
-                return {
-                  ok: false,
-                  error: { code: 'VALIDATION', message: 'Invalid runtime target host.' },
-                }
-              }
-              const targetHostId = targetHostKey.slice('remote:'.length)
-              return this.readRemoteRuntimePreparation(targetHostId, forwardedInput)
             }
-            const expectedHostKey = input?.expectedHostKey
-            const startHostKey =
-              this.activeHostId === null ? 'local' : `remote:${this.activeHostId}`
-            const startWorkspaceEpoch = this.workspaceActivationEpoch
-            const startTransport = this.activeHostId === null ? undefined : this.activeTransport
-            if (expectedHostKey !== undefined && expectedHostKey !== startHostKey) {
+          }
+          const { expectedHostKey: _omittedExpectedHostKey, ...rest } = input ?? {}
+          const forwardedInput = Object.keys(rest).length > 0 ? rest : undefined
+          let result: Awaited<ReturnType<WorkspaceRpcClient['getRuntimePreparation']>>
+          if (this.activeHostId === null) {
+            result = await (target.getRuntimePreparation?.(forwardedInput) ?? noLocal())
+          } else {
+            const transport = startTransport
+            if (!transport) return connectionUnavailable()
+            result = await this.withWorkspace(transport, () =>
+              this.callRemoteRuntimePreparation(transport, forwardedInput),
+            )
+          }
+          if (expectedHostKey !== undefined) {
+            const endHostKey = this.activeHostId === null ? 'local' : `remote:${this.activeHostId}`
+            const transportChanged =
+              startHostKey !== 'local' && this.activeTransport !== startTransport
+            if (
+              endHostKey !== startHostKey ||
+              this.workspaceActivationEpoch !== startWorkspaceEpoch ||
+              transportChanged
+            ) {
               return {
                 ok: false,
                 error: {
                   code: 'CONFLICT',
-                  message: 'Active host changed before readiness read started.',
+                  message: 'Active host changed during readiness read.',
                 },
               }
             }
-            const { expectedHostKey: _omittedExpectedHostKey, ...rest } = input ?? {}
-            const forwardedInput = Object.keys(rest).length > 0 ? rest : undefined
-            let result: Awaited<ReturnType<WorkspaceRpcClient['getRuntimePreparation']>>
-            if (this.activeHostId === null) {
-              result = await (target.getRuntimePreparation?.(forwardedInput) ?? noLocal())
-            } else {
-              const transport = startTransport
-              if (!transport) return connectionUnavailable()
-              result = await this.withWorkspace(transport, () =>
-                this.callRemoteRuntimePreparation(transport, forwardedInput),
+          }
+          return result
+        }
+      }
+
+      if (key === 'getSessionSettings' && this.activeHostId !== null) {
+        return (input: SessionSettingsInput) => this.readRemoteSessionSettings(input)
+      }
+
+      if (key === 'readProjectFile' && this.activeHostId !== null) {
+        return (input: ProjectFileReadInput) =>
+          this.withWorkspace(this.activeTransport, () => this.callRemoteProjectFile(input))
+      }
+
+      if (key === 'readProjectImage' && this.activeHostId !== null) {
+        return (input: ProjectImageReadInput) =>
+          this.withWorkspace(this.activeTransport, () => this.callRemoteProjectImage(input))
+      }
+
+      // Local sidebar catalog queries ALWAYS run against local Utility unless an explicit
+      // `targetHostKey` ('local' | 'remote:<hostId>') directs the call to a specific owning host.
+      const mapped = Object.hasOwn(REMOTE_WORKSPACE_RPC_METHODS, key)
+        ? REMOTE_WORKSPACE_RPC_METHODS[key]
+        : undefined
+      if (mapped) {
+        const skill = key === 'readSkillDocument' || key === 'readUniversalSkillPreview'
+        const callLocal = (args: unknown[]) => {
+          const localFn: unknown = Reflect.get(target, prop, receiver)
+          const call = (): unknown =>
+            typeof localFn === 'function' ? Reflect.apply(localFn, target, args) : noLocal()
+          return skill ? this.readSkill(args[0], mapped.rpc, undefined, call) : call()
+        }
+        const dispatchActive = (input: unknown) =>
+          skill
+            ? this.readSkill(input, mapped.rpc)
+            : this.withWorkspace(
+                this.activeTransport,
+                (transport) =>
+                  transport.call(
+                    mapped.rpc,
+                    mapped.wrapInput && input !== undefined ? { input } : undefined,
+                    undefined,
+                    WORKSPACE_TRANSIENT_RPC_KEYS.has(key)
+                      ? this.workspaceAbortController.signal
+                      : undefined,
+                  ),
+                {
+                  rejectStaleOk:
+                    WORKSPACE_TRANSIENT_RPC_KEYS.has(key) ||
+                    !REMOTE_MUTATION_METHODS.has(mapped.rpc),
+                },
               )
-            }
-            if (expectedHostKey !== undefined) {
-              const endHostKey =
-                this.activeHostId === null ? 'local' : `remote:${this.activeHostId}`
-              const transportChanged =
-                startHostKey !== 'local' && this.activeTransport !== startTransport
-              if (
-                endHostKey !== startHostKey ||
-                this.workspaceActivationEpoch !== startWorkspaceEpoch ||
-                transportChanged
-              ) {
-                return {
-                  ok: false,
-                  error: {
-                    code: 'CONFLICT',
-                    message: 'Active host changed during readiness read.',
-                  },
+        return (...args: unknown[]) => {
+          const [firstArg, ...restArgs] = args
+          if (
+            firstArg &&
+            typeof firstArg === 'object' &&
+            !Array.isArray(firstArg) &&
+            'targetHostKey' in firstArg
+          ) {
+            const record: Record<string, unknown> = { ...firstArg }
+            const targetHostKey = record.targetHostKey
+            if (targetHostKey !== undefined) {
+              delete record.targetHostKey
+              if (targetHostKey === 'local') {
+                if (
+                  this.activeHostId !== null &&
+                  !skill &&
+                  !defaultsToLocal(key) &&
+                  !SIDEBAR_TARGETABLE_RPC_KEYS.has(key)
+                ) {
+                  return Promise.resolve({
+                    ok: false,
+                    error: { code: 'CONFLICT', message: 'Active workspace is remote.' },
+                  })
                 }
+                return callLocal([record, ...restArgs])
               }
-            }
-            return result
-          }
-        }
-
-        if (key === 'getSessionSettings' && this.activeHostId !== null) {
-          return (input: SessionSettingsInput) => this.readRemoteSessionSettings(input)
-        }
-
-        if (key === 'readProjectFile' && this.activeHostId !== null) {
-          return (input: ProjectFileReadInput) =>
-            this.withWorkspace(this.activeTransport, () => this.callRemoteProjectFile(input))
-        }
-
-        if (key === 'readProjectImage' && this.activeHostId !== null) {
-          return (input: ProjectImageReadInput) =>
-            this.withWorkspace(this.activeTransport, () => this.callRemoteProjectImage(input))
-        }
-
-        // Local sidebar catalog queries ALWAYS run against local Utility unless an explicit
-        // `targetHostKey` ('local' | 'remote:<hostId>') directs the call to a specific owning host.
-        const localFn: unknown = Reflect.get(target, prop, receiver)
-        const mapped = Object.hasOwn(REMOTE_WORKSPACE_RPC_METHODS, key)
-          ? REMOTE_WORKSPACE_RPC_METHODS[key]
-          : undefined
-        if (mapped) {
-          const skill = key === 'readSkillDocument' || key === 'readUniversalSkillPreview'
-          const callLocal = (args: unknown[]) => {
-            const call = (): unknown =>
-              typeof localFn === 'function' ? Reflect.apply(localFn, target, args) : noLocal()
-            return skill ? this.readSkill(args[0], mapped.rpc, undefined, call) : call()
-          }
-          const dispatchActive = (input: unknown) =>
-            skill
-              ? this.readSkill(input, mapped.rpc)
-              : this.withWorkspace(
-                  this.activeTransport,
-                  (transport) =>
-                    transport.call(
-                      mapped.rpc,
-                      mapped.wrapInput && input !== undefined ? { input } : undefined,
-                      undefined,
-                      WORKSPACE_TRANSIENT_RPC_KEYS.has(key)
-                        ? this.workspaceAbortController.signal
-                        : undefined,
-                    ),
-                  {
-                    rejectStaleOk:
-                      WORKSPACE_TRANSIENT_RPC_KEYS.has(key) ||
-                      !REMOTE_MUTATION_METHODS.has(mapped.rpc),
-                  },
-                )
-          return (...args: unknown[]) => {
-            const [firstArg, ...restArgs] = args
-            if (
-              firstArg &&
-              typeof firstArg === 'object' &&
-              !Array.isArray(firstArg) &&
-              'targetHostKey' in firstArg
-            ) {
-              const record: Record<string, unknown> = { ...firstArg }
-              const targetHostKey = record.targetHostKey
-              if (targetHostKey !== undefined) {
-                delete record.targetHostKey
-                if (targetHostKey === 'local') {
-                  if (
-                    this.activeHostId !== null &&
-                    !skill &&
-                    !defaultsToLocal(key) &&
-                    !SIDEBAR_TARGETABLE_RPC_KEYS.has(key)
-                  ) {
+              if (
+                typeof targetHostKey === 'string' &&
+                REMOTE_TARGET_HOST_KEY_RE.test(targetHostKey)
+              ) {
+                const targetHostId = targetHostKey.slice('remote:'.length)
+                if (!SIDEBAR_TARGETABLE_RPC_KEYS.has(key)) {
+                  if (this.activeHostId !== targetHostId) {
                     return Promise.resolve({
                       ok: false,
-                      error: { code: 'CONFLICT', message: 'Active workspace is remote.' },
+                      error: {
+                        code: 'CONFLICT',
+                        message: 'Active host changed before the request started.',
+                      },
                     })
                   }
-                  return callLocal([record, ...restArgs])
+                  return dispatchActive(record)
                 }
-                if (
-                  typeof targetHostKey === 'string' &&
-                  REMOTE_TARGET_HOST_KEY_RE.test(targetHostKey)
-                ) {
-                  const targetHostId = targetHostKey.slice('remote:'.length)
-                  if (!SIDEBAR_TARGETABLE_RPC_KEYS.has(key)) {
-                    if (this.activeHostId !== targetHostId) {
-                      return Promise.resolve({
-                        ok: false,
-                        error: {
-                          code: 'CONFLICT',
-                          message: 'Active host changed before the request started.',
-                        },
-                      })
-                    }
-                    return dispatchActive(record)
-                  }
-                  if (skill) return this.readSkill(record, mapped.rpc, targetHostId)
-                  return this.callRemoteHostMethod(
-                    targetHostId,
-                    mapped.rpc,
-                    mapped.wrapInput ? { input: record } : undefined,
-                  )
-                }
-                return Promise.resolve({
-                  ok: false,
-                  error: { code: 'VALIDATION', message: 'Invalid target host.' },
-                })
+                if (skill) return this.readSkill(record, mapped.rpc, targetHostId)
+                return this.callRemoteHostMethod(
+                  targetHostId,
+                  mapped.rpc,
+                  mapped.wrapInput ? { input: record } : undefined,
+                )
               }
+              return Promise.resolve({
+                ok: false,
+                error: { code: 'VALIDATION', message: 'Invalid target host.' },
+              })
             }
-            if (this.activeHostId === null || (this.localWorkspace && defaultsToLocal(key))) {
-              return callLocal(args)
-            }
-            return dispatchActive(firstArg)
           }
-        }
-
-        if (key === 'cancelSkillDocument') {
-          return (requestId: string) => {
-            const owner = this.skillReads.get(requestId)
-            if (owner?.kind === 'local')
-              return this.localWorkspace?.cancelSkillDocument(requestId) ?? noLocal()
-            const ready = { ok: true, value: { ready: true } } as const
-            if (!owner || owner.abort.signal.aborted) return Promise.resolve(ready)
-            owner.abort.abort()
-            const entry = this.transports.get(owner.hostId)
-            if (
-              !entry ||
-              owner.connectionEpoch === undefined ||
-              entry.connectionEpoch !== owner.connectionEpoch
-            )
-              return Promise.resolve(ready)
-            return entry.transport.call('skill-document.cancel.request', { input: { requestId } })
+          if (this.activeHostId === null || (this.localWorkspace && defaultsToLocal(key))) {
+            return callLocal(args)
           }
+          return dispatchActive(firstArg)
         }
+      }
 
-        if (this.activeHostId === null || (this.localWorkspace && defaultsToLocal(key))) {
-          return typeof localFn === 'function'
-            ? localFn.bind(target)
-            : !this.localWorkspace && key
-              ? noLocal
-              : localFn
+      if (key === 'cancelSkillDocument') {
+        return (requestId: string) => {
+          const owner = this.skillReads.get(requestId)
+          if (owner?.kind === 'local')
+            return this.localWorkspace?.cancelSkillDocument(requestId) ?? noLocal()
+          const ready = { ok: true, value: { ready: true } } as const
+          if (!owner || owner.abort.signal.aborted) return Promise.resolve(ready)
+          owner.abort.abort()
+          const entry = this.transports.get(owner.hostId)
+          if (
+            !entry ||
+            owner.connectionEpoch === undefined ||
+            entry.connectionEpoch !== owner.connectionEpoch
+          )
+            return Promise.resolve(ready)
+          return entry.transport.call('skill-document.cancel.request', { input: { requestId } })
         }
+      }
 
-        // CRITICAL INVARIANT: remote disconnect/errors MUST NEVER restart local Utility or recover local organization.
-        if (key === 'recoverSessionOrganization') {
-          return async (): Promise<RpcResult<{ ready: true }>> => ({
-            ok: true,
-            value: { ready: true },
-          })
-        }
+      if (this.activeHostId === null || (this.localWorkspace && defaultsToLocal(key))) {
+        const localFn: unknown = Reflect.get(target, prop, receiver)
+        return typeof localFn === 'function'
+          ? localFn.bind(target)
+          : !this.localWorkspace && key
+            ? noLocal
+            : localFn
+      }
 
-        // Owner release calls ALWAYS release on local Utility so closing/navigating windows while
-        // viewing a remote session never leaks local draft/usage ownership.
-        if (key === 'releaseConversationInputs' || key === 'releaseProviderUsageOwner') {
-          if (!this.localWorkspace) return noLocal
-          const val: unknown = Reflect.get(target, prop, receiver)
-          return typeof val === 'function' ? val.bind(target) : val
-        }
+      // CRITICAL INVARIANT: remote disconnect/errors MUST NEVER restart local Utility or recover local organization.
+      if (key === 'recoverSessionOrganization') {
+        return async (): Promise<RpcResult<{ ready: true }>> => ({
+          ok: true,
+          value: { ready: true },
+        })
+      }
 
-        if (UNSUPPORTED_REMOTELY_METHODS.has(key)) {
-          this.recordDiagnostic?.({
-            operation: 'ipc',
-            phase: 'blocked',
-            level: 'warn',
-            code: 'PERMISSION_DENIED',
-          })
-          return async (): Promise<RpcResult<never>> => ({
-            ok: false,
-            error: {
-              code: 'PERMISSION_DENIED',
-              message: 'This action is only available on the local computer.',
-            },
-          })
-        }
+      // Owner release calls ALWAYS release on local Utility so closing/navigating windows while
+      // viewing a remote session never leaks local draft/usage ownership.
+      if (key === 'releaseConversationInputs' || key === 'releaseProviderUsageOwner') {
+        if (!this.localWorkspace) return noLocal
+        const val: unknown = Reflect.get(target, prop, receiver)
+        return typeof val === 'function' ? val.bind(target) : val
+      }
 
-        const transport = this.activeTransport
-        if (!transport) return async () => connectionUnavailable()
-
-        const workspaceEpoch = this.workspaceActivationEpoch
-        const connectionEpoch = this.transportConnectionEpoch
-        const dispatch = <Result>(operation: () => Promise<RpcResult<Result>>) =>
-          this.workspaceActivationEpoch === workspaceEpoch &&
-          this.transportConnectionEpoch === connectionEpoch
-            ? this.withWorkspace(transport, operation)
-            : Promise.resolve(superseded())
-
-        if (key === 'getDefaultSessionSettingsEditorState') {
-          return (requestedAgents?: RuntimeAgentId[]) =>
-            dispatch(() =>
-              transport.call('default-session-settings.get.request', {
-                input: requestedAgents ? { requestedAgents } : {},
-              }),
-            )
-        }
-
-        if (key === 'setConversationInterests') {
-          if (!this.localWorkspace)
-            return (ids: string[], timeoutMs?: number) =>
-              this.activeTransport === transport &&
-              this.workspaceActivationEpoch === workspaceEpoch &&
-              this.transportConnectionEpoch === connectionEpoch
-                ? this.interests.setConversationInterests(ids, timeoutMs)
-                : Promise.resolve(superseded())
-          return (sessionIds: string[], timeoutMs?: number) =>
-            dispatch(() =>
-              transport.call(
-                'conversation.interests.request',
-                { input: { sessionIds } },
-                timeoutMs,
-                this.workspaceAbortController.signal,
-              ),
-            )
-        }
-
-        if (key === 'readConversationImage') {
-          const signal = this.workspaceAbortController.signal
-          return (input: Parameters<WorkspaceRpcClient['readConversationImage']>[0]) =>
-            dispatch(() => transport.readConversationImage(input, signal))
-        }
-
-        if (key === 'chooseConversationImages') {
-          const uploadLocalImageFiles = this.options.uploadLocalImageFiles
-          if (!uploadLocalImageFiles) return noLocal
-          return (sessionId: string, filePaths: string[]) =>
-            dispatch(() => {
-              const epoch = this.transportConnectionEpoch
-              const wsEpoch = this.workspaceActivationEpoch
-              const expectedHostId = this.activeHostId
-              const signal = this.workspaceAbortController.signal
-              const isEpochAlive = (): boolean =>
-                !this.disposed &&
-                expectedHostId !== null &&
-                this.activeTransport === transport &&
-                this.transportConnectionEpoch === epoch &&
-                this.activeHostId === expectedHostId &&
-                this.workspaceActivationEpoch === wsEpoch
-              return uploadLocalImageFiles(
-                transport,
-                sessionId,
-                filePaths,
-                isEpochAlive,
-                (imageId) => {
-                  if (isEpochAlive()) {
-                    this.recordSealedRemoteImage(sessionId, imageId, transport, epoch, wsEpoch)
-                  }
-                },
-                (imageId) => {
-                  if (isEpochAlive()) this.deleteRemoteImageSession(`${sessionId}:${imageId}`)
-                },
-                signal,
-              )
-            })
-        }
-
-        if (key === 'writeConversationImage') {
-          return (input: ImageWriteInput) =>
-            dispatch(() => this.writeRemoteConversationImage(transport, input))
-        }
-
-        if (key === 'resolveCommentSource') {
-          return (sessionId: string, commentId: string) =>
-            dispatch(() =>
-              transport.call('comment-source.resolve.request', {
-                input: { sessionId, commentId },
-              }),
-            )
-        }
-
-        if (key === 'cancelSkillCatalog') {
-          return (sessionId: string) =>
-            dispatch(() => transport.call('skills.cancel.request', { input: { sessionId } }))
-        }
-
-        if (key === 'cancelProjectPreviewRead') {
-          return (requestId: string) =>
-            dispatch(() => {
-              const controller = this.activeRemotePreviewAborts.get(requestId)
-              if (controller) {
-                this.activeRemotePreviewAborts.delete(requestId)
-                controller.abort()
-              }
-              return transport.call('project-preview.cancel.request', { input: { requestId } })
-            })
-        }
-
-        // Fail closed for any unrecognized non-whitelisted method while remote is active.
+      if (UNSUPPORTED_REMOTELY_METHODS.has(key)) {
         this.recordDiagnostic?.({
           operation: 'ipc',
           phase: 'blocked',
@@ -1719,9 +1559,169 @@ export class ActiveHostRouter implements RemoteClientController {
           ok: false,
           error: {
             code: 'PERMISSION_DENIED',
-            message: 'Operation is not supported for remote hosts.',
+            message: 'This action is only available on the local computer.',
           },
         })
+      }
+
+      const transport = this.activeTransport
+      if (!transport) return async () => connectionUnavailable()
+
+      const workspaceEpoch = this.workspaceActivationEpoch
+      const connectionEpoch = this.transportConnectionEpoch
+      const dispatch = <Result>(operation: () => Promise<RpcResult<Result>>) =>
+        this.workspaceActivationEpoch === workspaceEpoch &&
+        this.transportConnectionEpoch === connectionEpoch
+          ? this.withWorkspace(transport, operation)
+          : Promise.resolve(superseded())
+
+      if (key === 'getDefaultSessionSettingsEditorState') {
+        return (requestedAgents?: RuntimeAgentId[]) =>
+          dispatch(() =>
+            transport.call('default-session-settings.get.request', {
+              input: requestedAgents ? { requestedAgents } : {},
+            }),
+          )
+      }
+
+      if (key === 'setConversationInterests') {
+        if (!this.localWorkspace)
+          return (ids: string[], timeoutMs?: number) =>
+            this.activeTransport === transport &&
+            this.workspaceActivationEpoch === workspaceEpoch &&
+            this.transportConnectionEpoch === connectionEpoch
+              ? this.interests.setConversationInterests(ids, timeoutMs)
+              : Promise.resolve(superseded())
+        return (sessionIds: string[], timeoutMs?: number) =>
+          dispatch(() =>
+            transport.call(
+              'conversation.interests.request',
+              { input: { sessionIds } },
+              timeoutMs,
+              this.workspaceAbortController.signal,
+            ),
+          )
+      }
+
+      if (key === 'readConversationImage') {
+        const signal = this.workspaceAbortController.signal
+        return (input: Parameters<WorkspaceRpcClient['readConversationImage']>[0]) =>
+          dispatch(() => transport.readConversationImage(input, signal))
+      }
+
+      if (key === 'chooseConversationImages') {
+        const uploadLocalImageFiles = this.options.uploadLocalImageFiles
+        if (!uploadLocalImageFiles) return noLocal
+        return (sessionId: string, filePaths: string[]) =>
+          dispatch(() => {
+            const epoch = this.transportConnectionEpoch
+            const wsEpoch = this.workspaceActivationEpoch
+            const expectedHostId = this.activeHostId
+            const signal = this.workspaceAbortController.signal
+            const isEpochAlive = (): boolean =>
+              !this.disposed &&
+              expectedHostId !== null &&
+              this.activeTransport === transport &&
+              this.transportConnectionEpoch === epoch &&
+              this.activeHostId === expectedHostId &&
+              this.workspaceActivationEpoch === wsEpoch
+            return uploadLocalImageFiles(
+              transport,
+              sessionId,
+              filePaths,
+              isEpochAlive,
+              (imageId) => {
+                if (isEpochAlive()) {
+                  this.recordSealedRemoteImage(sessionId, imageId, transport, epoch, wsEpoch)
+                }
+              },
+              (imageId) => {
+                if (isEpochAlive()) this.deleteRemoteImageSession(`${sessionId}:${imageId}`)
+              },
+              signal,
+            )
+          })
+      }
+
+      if (key === 'writeConversationImage') {
+        return (input: ImageWriteInput) =>
+          dispatch(() => this.writeRemoteConversationImage(transport, input))
+      }
+
+      if (key === 'resolveCommentSource') {
+        return (sessionId: string, commentId: string) =>
+          dispatch(() =>
+            transport.call('comment-source.resolve.request', {
+              input: { sessionId, commentId },
+            }),
+          )
+      }
+
+      if (key === 'cancelSkillCatalog') {
+        return (sessionId: string) =>
+          dispatch(() => transport.call('skills.cancel.request', { input: { sessionId } }))
+      }
+
+      if (key === 'cancelProjectPreviewRead') {
+        return (requestId: string) =>
+          dispatch(() => {
+            const controller = this.activeRemotePreviewAborts.get(requestId)
+            if (controller) {
+              this.activeRemotePreviewAborts.delete(requestId)
+              controller.abort()
+            }
+            return transport.call('project-preview.cancel.request', { input: { requestId } })
+          })
+      }
+
+      // Fail closed for any unrecognized non-whitelisted method while remote is active.
+      this.recordDiagnostic?.({
+        operation: 'ipc',
+        phase: 'blocked',
+        level: 'warn',
+        code: 'PERMISSION_DENIED',
+      })
+      return async (): Promise<RpcResult<never>> => ({
+        ok: false,
+        error: {
+          code: 'PERMISSION_DENIED',
+          message: 'Operation is not supported for remote hosts.',
+        },
+      })
+    }
+    return new Proxy(base, {
+      get: (target, prop, receiver) => {
+        if (prop === 'then') return undefined
+        if (typeof prop !== 'string')
+          return this.activeHostId === null ? Reflect.get(target, prop, receiver) : undefined
+        if (methods.has(prop)) return methods.get(prop)
+        // Mapped RPCs, readiness and subscriptions already resolve the owner inside the call.
+        // Special methods must also choose local vs remote before capturing the invocation epoch.
+        const dynamic =
+          DYNAMIC_WORKSPACE_METHODS.has(prop) || UNSUPPORTED_REMOTELY_METHODS.has(prop)
+        const known =
+          dynamic ||
+          Object.hasOwn(REMOTE_WORKSPACE_RPC_METHODS, prop) ||
+          prop === 'getRuntimePreparation' ||
+          prop === 'cancelSkillDocument' ||
+          prop === 'subscribeConversation' ||
+          prop === 'subscribeSessionCatalogPush' ||
+          prop === 'subscribeRuntimePreparationInvalidated'
+        if (
+          !known &&
+          this.activeHostId === null &&
+          typeof Reflect.get(target, prop, receiver) !== 'function'
+        )
+          return resolve(target, prop, receiver)
+        const method =
+          dynamic || !known
+            ? (...args: unknown[]) => {
+                const fn = resolve(target, prop, receiver)
+                return typeof fn === 'function' ? Reflect.apply(fn, target, args) : noLocal()
+              }
+            : resolve(target, prop, receiver)
+        if (known) methods.set(prop, method)
+        return method
       },
     })
   }
@@ -1818,6 +1818,7 @@ export class ActiveHostRouter implements RemoteClientController {
       clientIdentity,
       authMode: this.options.authMode,
       webSocketFactory: this.options.webSocketFactory,
+      createAeadChannel: this.options.createAeadChannel,
       recordDiagnostic: this.recordDiagnostic,
       onRelayControlError: publishStatus,
       onStateChange: (state) => {
@@ -2074,12 +2075,11 @@ export class ActiveHostRouter implements RemoteClientController {
         IMAGE_UPLOAD_STEP_TIMEOUT_MS,
         signal,
       )
-      const checked = parseImageWriteStateReply(res, 'Invalid remote image write reply.')
-      if (!checked.ok) return checked
+      if (!res.ok) return res
       if (!isEpochAlive()) {
         return connectionUnavailable('Remote host connection changed.')
       }
-      const key = `${data.sessionId}:${checked.value.imageId}`
+      const key = `${data.sessionId}:${res.value.imageId}`
       this.deleteRemoteImageSession(key)
       this.evictOldestRemoteImageSessions()
       const session: RemoteImageSession = {
@@ -2087,15 +2087,15 @@ export class ActiveHostRouter implements RemoteClientController {
         connectionEpoch: epoch,
         workspaceEpoch: wsEpoch,
         sessionId: data.sessionId,
-        imageId: checked.value.imageId,
+        imageId: res.value.imageId,
         phase: 'uploading',
-        startOffset: checked.value.offset,
-        nextOffset: checked.value.offset,
+        startOffset: res.value.offset,
+        nextOffset: res.value.offset,
         chunks: [],
       }
       this.remoteImageSessions.set(key, session)
       this.armRemoteImageSessionTimer(session, key)
-      return checked
+      return res
     }
 
     const bufferKey = `${data.sessionId}:${data.imageId}`
@@ -2118,15 +2118,14 @@ export class ActiveHostRouter implements RemoteClientController {
         IMAGE_UPLOAD_STEP_TIMEOUT_MS,
         signal,
       )
-      const checked = parseImageWriteStateReply(res, 'Invalid remote image write reply.')
-      if (checked.ok || !isEpochAlive()) {
+      if (res.ok || !isEpochAlive()) {
         if (this.remoteImageSessions.get(bufferKey) === session) {
           this.deleteRemoteImageSession(bufferKey)
         }
       } else {
         this.markRemoteImageSessionFailed(session, bufferKey)
       }
-      return checked
+      return res
     }
 
     if (session && !sessionMatchesEpoch) {

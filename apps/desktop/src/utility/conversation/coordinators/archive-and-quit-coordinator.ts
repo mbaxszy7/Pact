@@ -849,7 +849,6 @@ export class ArchiveAndQuitCoordinator {
       this.core.skills.cancelUniversalReads(sid)
       this.core.interestedSessionIds.delete(sid)
       this.core.clearSessionBreaker(sid)
-      this.core.recentCompactions.delete(sid)
       const prefix = `${sid}:`
       for (const key of this.core.skillCatalogs.keys()) {
         if (key === sid || key.startsWith(prefix)) this.core.skillCatalogs.delete(key)

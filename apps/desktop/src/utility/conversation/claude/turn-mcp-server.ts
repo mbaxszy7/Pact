@@ -1,5 +1,3 @@
-import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk'
-
 import type { AgentCollaborationSourceReader, AgentRunInput } from '@pact/agent-runtime'
 import type {
   CollaborationInputObservation,
@@ -82,6 +80,7 @@ import { BoundedSourceReadQueue } from '../source-read-queue'
 import { resolveSourceToolResult, SourceResponseDrains } from '../source-tool-result'
 import { invokeTaskTool, taskToolCatalog } from '../task-control-mcp'
 import { claudeTurnInstructions } from './permissions-and-settings'
+import { claudeMcpTools } from './sdk'
 
 interface ClaudeOpenPlanPublishState {
   chunks: Buffer[]
@@ -197,6 +196,7 @@ function delegationToolResult(payload: Record<string, unknown>, isError: boolean
  * `delegate_role` is physically registered and callable ONLY on `pact_lead` for Lead root turns.
  */
 export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
+  const { createSdkMcpServer, tool } = claudeMcpTools()
   const {
     serverName,
     input,

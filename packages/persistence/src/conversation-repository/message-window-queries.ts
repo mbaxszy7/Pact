@@ -1,4 +1,5 @@
 import {
+  getTableColumns,
   and,
   asc,
   desc,
@@ -21,7 +22,6 @@ import {
   activeUnresolvedReview,
   agentDisplayName,
   collaborationActor,
-  collaborationMarkdownNodeSchema,
   collaborationNextStage,
   collaborationPlanAccepted,
   collaborationStageLabel,
@@ -66,6 +66,7 @@ import {
   segmentMetadataBatch,
   type OutputTimelineItem,
 } from '../conversation-output-snapshots.js'
+import { decodeMarkdownTree } from '../markdown-tree-codec.js'
 import { listSkillProposalSummaries } from '../pact-skills-repository.js'
 import {
   agentEventJournal,
@@ -75,7 +76,6 @@ import {
   collaborationInputs,
   collaborationMarkdownPages,
   collaborationTasks,
-  conversationInputBatches,
   conversationMessages,
   nativeAgentContexts,
   sessionRoles,
@@ -101,6 +101,8 @@ import {
   CONTEXT_CARRYOVER_MARKER,
   CONTINUED_IN_NEW_THREAD_MARKER,
   fitsPage,
+  listPageBudget,
+  messagePageBudget,
   liveOriginSideChatTitles,
   liveProtectiveCheckpointIds,
   readProgressStepRunsForUsers,
@@ -115,9 +117,11 @@ import {
   toTerminalAttachments,
   toWorkspaceRestore,
 } from './helpers.js'
+import { readActivityBody } from './message-queries.js'
 import { pageMessageQuery, toMessage } from './message-queries.js'
 import { projectNativeContext, projectPageMessage, toRun } from './message-window-projections.js'
 import { readDelegationBrief } from './role-delegation-queries.js'
+import { messageText, messageBytes, activityText, activityBytes } from './stream-chunks.js'
 import { readConversationTimelinePage } from './timeline-queries.js'
 import {
   activeRunStatuses,
@@ -309,7 +313,7 @@ export function read(repo: ConversationRepositoryHost, sessionId: string): Conve
     .all()
     .map((run) => toRun(repo, run))
   const messages = repo.database
-    .select()
+    .select({ ...getTableColumns(conversationMessages), content: messageText })
     .from(conversationMessages)
     .where(eq(conversationMessages.sessionId, sessionId))
     .orderBy(asc(conversationMessages.sequence))
@@ -363,7 +367,7 @@ export function read(repo: ConversationRepositoryHost, sessionId: string): Conve
       .map((comment) => toComment(comment)),
     commentsRevision: session.commentsRevision,
     activities: repo.database
-      .select()
+      .select({ ...getTableColumns(agentRunActivities), detail: activityText })
       .from(agentRunActivities)
       .where(eq(agentRunActivities.sessionId, sessionId))
       .orderBy(asc(agentRunActivities.sequence))
@@ -562,6 +566,7 @@ export function readPage(
       .where(
         and(
           eq(collaborationMarkdownPages.documentId, row.id),
+          sql`typeof(tree_blob)='blob' AND length(tree_blob) BETWEEN 1 AND 40960`,
           input.aroundOffset !== undefined
             ? and(
                 lte(collaborationMarkdownPages.visibleStart, input.aroundOffset),
@@ -582,7 +587,7 @@ export function readPage(
       offset: page.ordinal,
       visibleStart: page.visibleStart,
       visibleEnd: page.visibleEnd,
-      tree: collaborationMarkdownNodeSchema.parse(JSON.parse(page.treeJson)),
+      tree: decodeMarkdownTree(page.treeBlob),
       previousOffset: page.ordinal ? page.ordinal - 1 : null,
       nextOffset: page.ordinal + 1 < row.projectionPages ? page.ordinal + 1 : null,
     }
@@ -693,7 +698,7 @@ export function readPage(
         ...(stage
           ? {
               nextStep:
-                collaborationStageLabel(stage, task!.kind) +
+                collaborationStageLabel(stage) +
                 ' with ' +
                 agentDisplayName(collaborationActor(task!, stage)),
             }
@@ -1057,15 +1062,16 @@ export function readPage(
       list.push(runRow)
       progressStepRunsByUser.set(runRow.userMessageId, list)
     }
+    const artifactIds = [...new Set(candidateArtifacts.map((group) => group.latestRunId))]
     const artifactRuns = new Map(
-      candidateArtifacts.map((group) => {
-        const row = repo.database
-          .select(publicRunColumns)
-          .from(agentRuns)
-          .where(eq(agentRuns.id, group.latestRunId))
-          .get()
-        return [group.latestRunId, row] as const
-      }),
+      (artifactIds.length
+        ? repo.database
+            .select(publicRunColumns)
+            .from(agentRuns)
+            .where(inArray(agentRuns.id, artifactIds))
+            .all()
+        : []
+      ).map((row) => [row.id, row]),
     )
     const candidateImages = repo.imagesForMessages(candidates.map((row) => row.id))
     const segmentMetas = segmentMetadataBatch(
@@ -1228,15 +1234,40 @@ export function readPage(
     const admittedPreStartDelegationIds = new Set<string>()
     const admittedPageDelegationIds = new Set<string>()
     const admittedFanoutBatchIds = new Set<string>()
+    const budget = messagePageBudget(page)
+    const fitsMessages = budget.fits
     const projectedBatchCache = new Map<
       string,
-      ReturnType<typeof projectFanoutBatchesForIds>[number] | null
+      ReturnType<typeof projectFanoutBatchesForIds>[number] | undefined
     >()
+    if (activeFanoutBatch) projectedBatchCache.set(activeFanoutBatch.batchId, activeFanoutBatch)
+    const pendingBatchIds = new Set(
+      [
+        ...batchIds,
+        ...liveFanoutBatchIds,
+        ...zeroRuns.map((row) => row.batchId),
+        ...[
+          ...artifactRuns.values(),
+          ...liveSupplementRuns,
+          ...candidatePageDelegationsById.values(),
+          ...Array.from(progressStepRunsByUser.values()).flat(),
+        ].map((row) => row.fanoutBatchId),
+      ].filter((id): id is string => Boolean(id) && id !== activeFanoutBatch?.batchId),
+    )
     const getProjectedBatch = (batchId: string) => {
-      if (projectedBatchCache.has(batchId)) return projectedBatchCache.get(batchId) ?? undefined
-      const projected = projectFanoutBatchesForIds(repo, input.sessionId, [batchId])[0] ?? null
-      projectedBatchCache.set(batchId, projected)
-      return projected ?? undefined
+      if (!projectedBatchCache.has(batchId)) {
+        const ids = [batchId]
+        pendingBatchIds.delete(batchId)
+        for (const id of pendingBatchIds) {
+          if (ids.length >= MAX_PAGE_FANOUT_BATCHES) break
+          ids.push(id)
+          pendingBatchIds.delete(id)
+        }
+        for (const id of ids) projectedBatchCache.set(id, undefined)
+        for (const batch of projectFanoutBatchesForIds(repo, input.sessionId, ids))
+          projectedBatchCache.set(batch.batchId, batch)
+      }
+      return projectedBatchCache.get(batchId)
     }
     const admitted: OutputTimelineItem[] = []
     for (const item of timelineItems.slice(0, CONVERSATION_PAGE_ITEMS)) {
@@ -1424,7 +1455,7 @@ export function readPage(
         if (projected) {
           const prior = page.fanoutBatches
           page.fanoutBatches = [...(prior ?? []), projected]
-          if (!admitted.length && !fitsPage(page)) {
+          if (!admitted.length && !fitsMessages()) {
             if (prior) page.fanoutBatches = prior
             else delete page.fanoutBatches
             continue
@@ -1439,7 +1470,7 @@ export function readPage(
         admitted.length === 0 &&
         page.terminalPreStartDelegations?.length &&
         page.fanoutBatches?.length &&
-        (page.terminalPreStartDelegations.length > CONVERSATION_PAGE_ITEMS || !fitsPage(page))
+        (page.terminalPreStartDelegations.length > CONVERSATION_PAGE_ITEMS || !fitsMessages())
       ) {
         const projectedIds = new Set(page.fanoutBatches.map((batch) => batch.batchId))
         const compacted = page.terminalPreStartDelegations.filter(
@@ -1479,7 +1510,7 @@ export function readPage(
         const full =
           page.runs.length > CONVERSATION_PAGE_ITEMS ||
           (page.pageDelegations?.length ?? 0) > CONVERSATION_PAGE_ITEMS
-        if (!admitted.length && (full || !fitsPage(page))) {
+        if (!admitted.length && (full || !fitsMessages())) {
           page.runs.pop()
           if (prior) page.pageDelegations = prior
           else delete page.pageDelegations
@@ -1494,7 +1525,7 @@ export function readPage(
         page.runs.length > CONVERSATION_PAGE_ITEMS ||
         (page.terminalPreStartDelegations?.length ?? 0) > CONVERSATION_PAGE_ITEMS ||
         (page.pageDelegations?.length ?? 0) > CONVERSATION_PAGE_ITEMS ||
-        !fitsPage(page)
+        !fitsMessages()
       ) {
         // A rejected candidate is not passed by the cursor. The caller can retry it on
         // the next page, and a first-item failure is visible instead of an empty loop.
@@ -1535,6 +1566,7 @@ export function readPage(
       for (const delegation of newlyMatchedPageDelegations) {
         admittedPageDelegationIds.add(delegation.id)
       }
+      budget.commit()
       admitted.push(item)
     }
     if (!goingNewer) {
@@ -1548,21 +1580,24 @@ export function readPage(
       : input.afterDisplay
         ? beforeOutputOrder(input.afterDisplay, true)
         : undefined
+    const moreInDirection = timelineItems.length > CONVERSATION_PAGE_ITEMS
     page.hasOlder =
-      olderProbe !== undefined &&
-      Boolean(
-        repo.database.get(
-          sql`${timelineFor(olderProbe, false)} SELECT id FROM timeline WHERE ${olderProbe} LIMIT 1`,
-        ),
-      )
+      (!goingNewer && moreInDirection) ||
+      (olderProbe !== undefined &&
+        Boolean(
+          repo.database.get(
+            sql`${timelineFor(olderProbe, false)} SELECT id FROM timeline WHERE ${olderProbe} LIMIT 1`,
+          ),
+        ))
     page.hasNewer =
-      last !== undefined &&
-      Boolean(
-        repo.database.get(
-          sql`${timelineFor(afterOutputOrder(last), true)} SELECT id FROM timeline WHERE ${afterOutputOrder(last)} LIMIT 1`,
-        ),
-      )
-    if (!fitsPage(page)) throw new OversizedConversationEntityError()
+      (goingNewer && moreInDirection) ||
+      (last !== undefined &&
+        Boolean(
+          repo.database.get(
+            sql`${timelineFor(afterOutputOrder(last), true)} SELECT id FROM timeline WHERE ${afterOutputOrder(last)} LIMIT 1`,
+          ),
+        ))
+    if (!fitsMessages()) throw new OversizedConversationEntityError()
     const timelineBatchIds = page.runs.flatMap((run) =>
       run.fanoutBatchId ? [run.fanoutBatchId] : [],
     )
@@ -1589,7 +1624,7 @@ export function readPage(
           addedDelegationId = delegationSummary.id
         }
       }
-      if (!fitsPage(page)) {
+      if (!fitsMessages()) {
         page.runs.pop()
         if (previousPageDelegations) {
           page.pageDelegations = previousPageDelegations
@@ -1598,9 +1633,11 @@ export function readPage(
         }
         continue
       }
+      budget.commit()
       runIds.add(liveRow.id)
       if (addedDelegationId) admittedPageDelegationIds.add(addedDelegationId)
     }
+    budget.allowDelegationReplacement()
     attachFittedActiveBatchPageDelegations(repo.database, input.sessionId, page, {
       activeFanoutBatchId: activeFanoutBatch?.batchId,
       isOlderHistoryPage:
@@ -1610,9 +1647,9 @@ export function readPage(
       timelineBatchIds,
       headerDelegationIds,
       admittedPageDelegationIds,
-      fitsPage,
+      fitsPage: fitsMessages,
     })
-    attachFittedSessionControlActions(repo.database, input.sessionId, page, fitsPage)
+    attachFittedSessionControlActions(repo.database, input.sessionId, page, fitsMessages)
     const supplementalBatchIds = [
       ...new Set([
         ...page.runs.flatMap((run) => (run.fanoutBatchId ? [run.fanoutBatchId] : [])),
@@ -1628,7 +1665,7 @@ export function readPage(
       if (!batch) continue
       const prior = page.fanoutBatches ? [...page.fanoutBatches] : undefined
       page.fanoutBatches = [...(prior ?? []), batch]
-      if (!fitsPage(page)) {
+      if (!fitsMessages()) {
         if (prior) page.fanoutBatches = prior
         else delete page.fanoutBatches
         break
@@ -1636,27 +1673,11 @@ export function readPage(
       admittedFanoutBatchIds.add(batchId)
     }
     if (target && input.includeHistoricalSource && !target.visible) page.hasNewer = true
+    if (!fitsPage(page)) throw new OversizedConversationEntityError()
     return page
   }
   if (input.scope === 'activity-body') {
-    const source = repo.database
-      .select({
-        revision: agentRunActivities.detailRevision,
-        chars: sql<number>`length(${agentRunActivities.detail})`,
-        text: sql<string>`substr(${agentRunActivities.detail}, ${input.offset + 1}, ${BODY_CHUNK_CHARS})`,
-      })
-      .from(agentRunActivities)
-      .where(
-        and(
-          eq(agentRunActivities.id, input.activityId),
-          eq(agentRunActivities.sessionId, input.sessionId),
-        ),
-      )
-      .get()
-    if (!source) throw new Error('The selected Conversation item is unavailable.')
-    if (source.revision !== input.detailRevision) throw new StaleConversationCursorError()
-    if (input.offset > (source.chars ?? 0)) throw new Error('Body offset is invalid.')
-    const nextOffset = input.offset + Array.from(source.text ?? '').length
+    const source = readActivityBody(repo.database, input, BODY_CHUNK_CHARS)
     const page: Extract<ConversationPage, { scope: 'activity-body' }> = {
       scope: 'activity-body',
       sessionId: input.sessionId,
@@ -1665,7 +1686,7 @@ export function readPage(
       detailRevision: input.detailRevision,
       offset: input.offset,
       text: source.text ?? '',
-      ...(nextOffset < (source.chars ?? 0) ? { nextOffset } : {}),
+      ...(source.nextOffset !== undefined ? { nextOffset: source.nextOffset } : {}),
     }
     if (!fitsPage(page)) throw new OversizedConversationEntityError()
     return page
@@ -1712,15 +1733,18 @@ export function readPage(
             comments: [],
             hasMore: false,
           }
+    const admitComment = listPageBudget(page)
     for (const row of rows.slice(0, CONVERSATION_PAGE_ITEMS)) {
-      page.comments.push(toComment(row))
-      if (!fitsPage(page)) {
+      const comment = toComment(row)
+      page.comments.push(comment)
+      if (!admitComment(comment, page.comments.length)) {
         page.comments.pop()
         if (page.comments.length === 0) throw new OversizedConversationEntityError()
         break
       }
     }
     page.hasMore = rows.length > page.comments.length
+    if (!fitsPage(page)) throw new OversizedConversationEntityError()
     return page
   }
   const rows = repo.database
@@ -1739,10 +1763,11 @@ export function readPage(
       createdAt: agentRunActivities.createdAt,
       updatedAt: agentRunActivities.updatedAt,
       detailRevision: agentRunActivities.detailRevision,
-      detailBytes: sql<number>`length(CAST(${agentRunActivities.detail} AS BLOB))`,
+      detailBytes: activityBytes,
+      detailChars: agentRunActivities.detailChars,
       detail: sql<
         string | null
-      >`CASE WHEN length(CAST(${agentRunActivities.detail} AS BLOB)) <= ${INLINE_CONTENT_BYTES} THEN ${agentRunActivities.detail} ELSE substr(${agentRunActivities.detail}, 1, ${BODY_PREVIEW_CHARS}) END`,
+      >`CASE WHEN ${activityBytes} <= ${INLINE_CONTENT_BYTES} THEN ${activityText} ELSE substr(${agentRunActivities.detail}, 1, ${BODY_PREVIEW_CHARS}) END`,
     })
     .from(agentRunActivities)
     .where(
@@ -1815,6 +1840,7 @@ export function readPage(
       }
     }
   }
+  let admitActivity = listPageBudget(page)
   for (const row of rows.slice(0, CONVERSATION_WORK_LOG_ITEMS)) {
     const activity = toActivity({ ...row, detail: row.detail })
     const activityWithoutDetail = { ...activity }
@@ -1830,11 +1856,13 @@ export function readPage(
           }
         : { kind: 'complete', activity },
     )
-    if (page.activities.length === 1 && page.run && !fitsPage(page)) {
+    if (admitActivity(page.activities.at(-1)!, page.activities.length)) continue
+    if (page.activities.length === 1 && page.run) {
       delete page.responseMessage
       if (!fitsPage(page)) delete page.run.failureMessage
       if (!fitsPage(page)) delete page.delegation
       if (!fitsPage(page)) delete page.run
+      admitActivity = listPageBudget(page)
     }
     if (!fitsPage(page)) {
       page.activities.pop()
@@ -1844,6 +1872,7 @@ export function readPage(
   }
   page.activities.reverse()
   page.truncated = rows.length > page.activities.length
+  if (!fitsPage(page)) throw new OversizedConversationEntityError()
   return page
 }
 
@@ -1929,14 +1958,14 @@ export function messageChange(
       sequence: conversationMessages.sequence,
       createdAt: conversationMessages.createdAt,
       updatedAt: conversationMessages.updatedAt,
-      contentBytes: sql<number>`length(CAST(${conversationMessages.content} AS BLOB))`,
+      contentBytes: messageBytes,
       systemKindMarker: sql<string | null>`CASE
         WHEN ${conversationMessages.role} = 'system' AND ${conversationMessages.content} = ${CONTEXT_CARRYOVER_MARKER} THEN 'context_carryover'
         WHEN ${conversationMessages.role} = 'system' AND ${conversationMessages.content} = ${CONTINUED_IN_NEW_THREAD_MARKER} THEN 'continued_in_new_thread'
         ELSE NULL END`,
       replacementText: sql<string | null>`CASE WHEN ${readReplacement ? 1 : 0} = 1 AND
-          length(CAST(${conversationMessages.content} AS BLOB)) <= ${CONVERSATION_PATCH_TEXT_BYTES}
-          THEN ${conversationMessages.content} ELSE NULL END`,
+          ${messageBytes} <= ${CONVERSATION_PATCH_TEXT_BYTES}
+          THEN ${messageText} ELSE NULL END`,
       hasComments: sql<number>`EXISTS (SELECT 1 FROM anchored_comments c WHERE c.sent_with_message_id = "conversation_messages"."id" LIMIT 1)`,
     })
     .from(conversationMessages)
@@ -2023,7 +2052,11 @@ export function activityChange(
   previousRevision?: number,
 ): ConversationActivityChange {
   const row = repo.database
-    .select()
+    .select({
+      ...getTableColumns(agentRunActivities),
+      detail: sql<null>`NULL`,
+      detailBytes: activityBytes,
+    })
     .from(agentRunActivities)
     .where(eq(agentRunActivities.id, activityId))
     .get()
@@ -2043,7 +2076,7 @@ export function activityChange(
     ...((mode === 'append' || mode === 'advance') && previousRevision !== undefined
       ? { previousRevision }
       : {}),
-    detailBytes: row.detail ? Buffer.byteLength(row.detail, 'utf8') : 0,
+    detailBytes: row.detailBytes,
   }
 }
 
@@ -2060,8 +2093,18 @@ export function createPatch(
     sessionId,
     latestRunRow ? toRun(repo, latestRunRow) : undefined,
   )
+  return projectPatch(repo, sessionId, input, observation, latestRun)
+}
+
+function projectPatch(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  input: PatchInput,
+  observation: ConversationPatch['observation'],
+  latestRun: AgentRun | undefined,
+): ConversationPatch {
   const latestRunId = latestRun?.id
-  const deltaOnly = Boolean(input.streamDeltaOnly)
+  const deltaOnly = Boolean(input.streamDeltaOnly && !input.resync)
   const received = deltaOnly
     ? undefined
     : repo.database
@@ -2124,6 +2167,15 @@ export function createPatch(
   if (Buffer.byteLength(JSON.stringify(patch), 'utf8') <= CONVERSATION_PATCH_BYTES) {
     return conversationPatchSchema.parse(patch)
   }
+  // Oversized appends must carry the ordinary resync metadata without advancing observation twice.
+  if (deltaOnly)
+    return projectPatch(
+      repo,
+      sessionId,
+      { ...input, streamDeltaOnly: false },
+      observation,
+      latestRun,
+    )
   let receivedInputIds = patch.receivedInputIds
   if (!receivedInputIds?.length) {
     for (let i = patch.messages.length - 1; i >= 0; i -= 1) {
@@ -2363,16 +2415,6 @@ export function submittedRunReceipt(
     throw new RunOperationConflictError('This message ID has a different review thread target.')
   const batch = repo.inputBatchForMessage(input.sessionId, existingMessage.id)
   if (!batch) throw new RunOperationConflictError('The original input Batch is unavailable.')
-  const batchRow = repo.database
-    .select()
-    .from(conversationInputBatches)
-    .where(eq(conversationInputBatches.id, batch.id))
-    .get()!
-  if (
-    !rawResendReplay &&
-    !isDeepStrictEqual(repo.userInformation(batchRow)?.declaration, input.userInformation)
-  )
-    throw new RunOperationConflictError('This message ID has a different user declaration.')
   const requestedFreeze = input.receivedInputId
     ? (storedReceivedMetadata(
         repo.database

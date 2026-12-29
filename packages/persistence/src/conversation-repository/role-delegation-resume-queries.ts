@@ -1492,32 +1492,7 @@ function isDelegationBatchBreakerPausedTx(
   `)
   const pausedRowId = latestPaused?.maxRowId ?? 0
   const retriedRowId = latestRetried?.maxRowId ?? 0
-  if (pausedRowId > retriedRowId) return true
-  if (retriedRowId > 0) return false
-  // Legacy fallback before `delegation.breaker_paused` journal events existed: check only active
-  // unsettled failure markers on non-cancelled rows (never cancelled rows' historical declineReason).
-  const scopeFilter = target.fanoutBatchId
-    ? eq(roleDelegations.fanoutBatchId, target.fanoutBatchId)
-    : eq(roleDelegations.id, target.delegationId!)
-  const rows = transaction
-    .select({
-      status: roleDelegations.status,
-      capability: roleDelegations.capability,
-      declineCode: roleDelegations.declineCode,
-      resumeFailedAt: roleDelegations.resumeFailedAt,
-      resumeLeadRunId: roleDelegations.resumeLeadRunId,
-      resumeFailureReason: roleDelegations.resumeFailureReason,
-    })
-    .from(roleDelegations)
-    .where(and(eq(roleDelegations.sessionId, sessionId), scopeFilter))
-    .all()
-  return rows.some(
-    (entry) =>
-      isDelegationResult(entry) &&
-      entry.resumeFailedAt !== null &&
-      entry.resumeLeadRunId === null &&
-      decodeDelegationResumeFailure(entry.resumeFailureReason).code === 'loop_breaker_paused',
-  )
+  return pausedRowId > retriedRowId
 }
 
 export function isDelegationBatchBreakerPaused(

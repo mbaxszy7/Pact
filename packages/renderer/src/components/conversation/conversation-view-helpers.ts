@@ -38,7 +38,7 @@ import {
   resolveAdvisorRole,
   USER_SKIPPED_QUEUED_REASON,
 } from '@pact/contracts'
-import { getCachedDateTimeFormat } from '@pact/i18n'
+import { getCachedDateTimeFormat } from '@pact/i18n/renderer'
 
 import type { ComposerDocument } from './composer-document'
 import type { ComposerEditorHandle } from './ComposerEditor'
@@ -500,47 +500,43 @@ export function commentSourceLabel(
   currentSession?: Pick<CollaborationSession, 'id' | 'parentSessionId'>,
   t?: I18nRuntime['t'],
 ): string {
-  return anchor.type === 'unavailable'
-    ? t
-      ? t('conversation.comment_source.unavailable')
-      : 'Source unavailable'
-    : anchor.type === 'file'
-      ? anchor.trail?.stepNumber !== undefined &&
-        anchor.trail.totalSteps !== undefined &&
-        anchor.trail.stepTitle
+  return anchor.type === 'file'
+    ? anchor.trail?.stepNumber !== undefined &&
+      anchor.trail.totalSteps !== undefined &&
+      anchor.trail.stepTitle
+      ? t
+        ? t('code_trail.comment_source_step', {
+            current: anchor.trail.stepNumber,
+            total: anchor.trail.totalSteps,
+            title: anchor.trail.stepTitle,
+          })
+        : `Trail ${anchor.trail.stepNumber}/${anchor.trail.totalSteps} · ${anchor.trail.stepTitle}`
+      : anchor.trail?.trailTitle
         ? t
-          ? t('code_trail.comment_source_step', {
-              current: anchor.trail.stepNumber,
-              total: anchor.trail.totalSteps,
-              title: anchor.trail.stepTitle,
-            })
-          : `Trail ${anchor.trail.stepNumber}/${anchor.trail.totalSteps} · ${anchor.trail.stepTitle}`
-        : anchor.trail?.trailTitle
+          ? t('code_trail.comment_source_trail', { title: anchor.trail.trailTitle })
+          : `Trail · ${anchor.trail.trailTitle}`
+        : anchor.path
+    : anchor.type === 'cutoff_message'
+      ? (currentSession?.parentSessionId &&
+          anchor.sourceSessionId === currentSession.parentSessionId) ||
+        anchor.sourceSessionId === currentSession?.id
+        ? t
+          ? t('conversation.role.main_chat')
+          : 'Main chat'
+        : t
+          ? t('conversation.role.side_chat')
+          : 'Side chat'
+      : anchor.plan
+        ? t
+          ? t('conversation.comment_source.plan_version', { version: anchor.plan.version })
+          : `Plan v${anchor.plan.version}`
+        : anchor.report
           ? t
-            ? t('code_trail.comment_source_trail', { title: anchor.trail.trailTitle })
-            : `Trail · ${anchor.trail.trailTitle}`
-          : anchor.path
-      : anchor.type === 'cutoff_message'
-        ? (currentSession?.parentSessionId &&
-            anchor.sourceSessionId === currentSession.parentSessionId) ||
-          anchor.sourceSessionId === currentSession?.id
-          ? t
-            ? t('conversation.role.main_chat')
-            : 'Main chat'
+            ? t('conversation.comment_source.review')
+            : 'Review'
           : t
-            ? t('conversation.role.side_chat')
-            : 'Side chat'
-        : anchor.plan
-          ? t
-            ? t('conversation.comment_source.plan_version', { version: anchor.plan.version })
-            : `Plan v${anchor.plan.version}`
-          : anchor.report
-            ? t
-              ? t('conversation.comment_source.review')
-              : 'Review'
-            : t
-              ? t('conversation.comment_source.message')
-              : 'Message'
+            ? t('conversation.comment_source.message')
+            : 'Message'
 }
 
 export function hasVisibleChanges(run: AgentRun | undefined): boolean {

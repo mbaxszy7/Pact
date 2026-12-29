@@ -171,7 +171,6 @@ export interface QuickCreateSessionOptions {
 
 export type SessionQuickCreateFailureReason =
   | 'busy'
-  | 'legacy_remote_protocol'
   | 'host_switched'
   | 'conflict'
   | 'uncertain'
@@ -1176,14 +1175,6 @@ export function useSessionWorkspace(
         }
         if (originHostKey !== currentHostKey()) {
           return { ok: false, reason: 'host_switched' }
-        }
-        if (
-          mode.kind === 'quick' &&
-          isRemoteTarget &&
-          result.error.code === 'VALIDATION' &&
-          result.error.message === 'Invalid create session input.'
-        ) {
-          return { ok: false, reason: 'legacy_remote_protocol', error: result.error }
         }
         if (result.error.code !== 'UNCERTAIN' && result.error.code !== 'CONFLICT') {
           failureReason = 'error'

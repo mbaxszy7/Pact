@@ -203,6 +203,7 @@ export function useConversationTranscriptVirtualizer(
   const virtualRowsRef = useRef<readonly VirtualItem[]>([])
   const isPrependCommittingRef = useRef(false)
   const diagVirtualizerRef = useRef<{ scrollOffset: number | null } | null>(null)
+  const lastListOffsetMeasureSigRef = useRef('')
   const prevWindowBoundsRef = useRef<{
     sessionId: string | undefined
     oldestSeq: number
@@ -1365,18 +1366,23 @@ export function useConversationTranscriptVirtualizer(
     const activeSessionId = sessionIdRef.current
     const prevCommitted = committedLayoutRef.current
 
-    const hasLaidOutViewport =
-      transcript !== null &&
-      list !== null &&
-      transcript.getBoundingClientRect().height > 0 &&
-      (list.getBoundingClientRect().width > 0 || list.getBoundingClientRect().height > 0)
-    const liveListOffset = hasLaidOutViewport
-      ? Math.round(
+    const listOffsetMeasureSig = `${scopeKey}|${visible ? 1 : 0}|${rows.length > 0 ? 1 : 0}|${containerWidthRef.current}|${list ? 1 : 0}|${transcript ? 1 : 0}`
+    let liveListOffset = listOffsetRef.current
+    if (lastListOffsetMeasureSigRef.current !== listOffsetMeasureSig) {
+      const hasLaidOutViewport =
+        transcript !== null &&
+        list !== null &&
+        transcript.getBoundingClientRect().height > 0 &&
+        (list.getBoundingClientRect().width > 0 || list.getBoundingClientRect().height > 0)
+      if (hasLaidOutViewport) {
+        lastListOffsetMeasureSigRef.current = listOffsetMeasureSig
+        liveListOffset = Math.round(
           list.getBoundingClientRect().top -
             transcript.getBoundingClientRect().top +
             transcript.scrollTop,
         )
-      : listOffset
+      }
+    }
     listOffsetRef.current = liveListOffset
     if (Math.abs(liveListOffset - listOffset) >= 1) {
       setListOffset(liveListOffset)

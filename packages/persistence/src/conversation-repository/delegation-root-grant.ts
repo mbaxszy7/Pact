@@ -40,7 +40,7 @@ function mergeStoredDocumentEntries(
 
 /**
  * Ensures delegated specialist and resumed Lead runs hold a complete frozen batch grant
- * (including `user_information` and sealed message documents) for their shared `rootUserMessageId`
+ * (including sealed message documents) for their shared `rootUserMessageId`
  * whenever that user message created an input batch, even if the persistent role synced past it.
  */
 export function ensureRootUserBatchGrantTx(
@@ -93,19 +93,12 @@ export function ensureRootUserBatchGrantTx(
     const batchRow = transaction
       .select({
         bodyDocumentJson: conversationInputBatches.bodyDocumentJson,
-        userInformationDocumentJson: conversationInputBatches.userInformationDocumentJson,
       })
       .from(conversationInputBatches)
       .where(eq(conversationInputBatches.id, rootBatch.id))
       .get()
     if (batchRow?.bodyDocumentJson) {
       quotedDocs.push({ key: 'message', source: JSON.parse(batchRow.bodyDocumentJson) })
-    }
-    if (batchRow?.userInformationDocumentJson) {
-      quotedDocs.push({
-        key: 'user_information',
-        source: JSON.parse(batchRow.userInformationDocumentJson),
-      })
     }
   }
 

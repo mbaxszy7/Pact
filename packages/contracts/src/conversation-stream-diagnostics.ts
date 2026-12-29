@@ -1,5 +1,7 @@
 import { z } from 'zod'
 
+import { jsonUtf8WithinBytes } from './utf8.js'
+
 export const STREAM_TRACE_BYTES = 2048
 export const STREAM_TRACE_TTL_MS = 600_000
 const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER)
@@ -68,7 +70,7 @@ export const conversationStreamTraceSchema = z
       .nullable(),
   })
   .refine(
-    (value) => new TextEncoder().encode(JSON.stringify(value)).byteLength <= STREAM_TRACE_BYTES,
+    (value) => jsonUtf8WithinBytes(value, STREAM_TRACE_BYTES),
     'The complete stream diagnostic exceeds its serialized budget.',
   )
 export type ConversationStreamTrace = z.infer<typeof conversationStreamTraceSchema>

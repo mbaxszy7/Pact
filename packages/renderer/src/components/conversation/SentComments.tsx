@@ -42,7 +42,6 @@ export function SentComments({
           <p className="text-caption font-medium text-tertiary">{commentsLabel}</p>
           <div className="mt-1.5 space-y-2">
             {comments.map((comment) => {
-              const unavailable = comment.anchor.type === 'unavailable'
               const hasBody = Boolean(comment.body.trim())
               const trailStep =
                 comment.anchor.type === 'file' &&
@@ -55,8 +54,13 @@ export function SentComments({
                       title: comment.anchor.trail.stepTitle,
                     }
                   : undefined
-              const content = (
-                <>
+              return (
+                <button
+                  key={comment.id}
+                  className="block w-full rounded-control border border-border/75 bg-surface-raised/20 px-2.5 py-2 text-left text-caption text-secondary transition-colors duration-150 hover:border-border-strong hover:bg-surface-raised/40 focus-visible:outline-2 focus-visible:outline-focus"
+                  type="button"
+                  onClick={() => onOpenComment(comment)}
+                >
                   {trailStep ? (
                     <span
                       data-pact-sent-comment-trail-badge
@@ -69,7 +73,7 @@ export function SentComments({
                     </span>
                   ) : null}
                   <span
-                    className={`block ${hasBody ? 'text-tertiary' : 'text-secondary'} ${unavailable ? 'whitespace-pre-wrap break-words' : 'line-clamp-2'}`}
+                    className={`block line-clamp-2 ${hasBody ? 'text-tertiary' : 'text-secondary'}`}
                   >
                     “{comment.anchor.quote}”
                   </span>
@@ -78,31 +82,6 @@ export function SentComments({
                       {comment.body}
                     </span>
                   ) : null}
-                  {comment.anchor.type === 'unavailable' ? (
-                    <span className="mt-1.5 block text-secondary">
-                      <span className="font-medium">
-                        {t('conversation.comment_source.unavailable')}
-                      </span>{' '}
-                      · {comment.anchor.reason}
-                    </span>
-                  ) : null}
-                </>
-              )
-              return unavailable ? (
-                <div
-                  key={comment.id}
-                  className="block w-full rounded-control border border-border/75 bg-surface-raised/20 px-2.5 py-2 text-left text-caption text-secondary"
-                >
-                  {content}
-                </div>
-              ) : (
-                <button
-                  key={comment.id}
-                  className="block w-full rounded-control border border-border/75 bg-surface-raised/20 px-2.5 py-2 text-left text-caption text-secondary transition-colors duration-150 hover:border-border-strong hover:bg-surface-raised/40 focus-visible:outline-2 focus-visible:outline-focus"
-                  type="button"
-                  onClick={() => onOpenComment(comment)}
-                >
-                  {content}
                 </button>
               )
             })}

@@ -215,6 +215,17 @@ export class ProjectFileReader {
     }))
   }
 
+  isExternalPreviewPathDenied(sessionId: string, candidatePath: string): boolean {
+    const session = this.sessions.find(sessionId)
+    const project = session && this.projects.find(session.projectId)
+    if (!session || !project || project.archivedAt) return true
+    const workspace = this.resolveSessionWorkspaceRoot(session, project)
+    // Only this Project's verified worktrees can be exceptions to blocked roots.
+    return this.previewRoots.denies(candidatePath, false, workspace, () =>
+      this.getProjectWorktrees(project.id),
+    )
+  }
+
   read(
     input: ProjectFileReadInput,
     purpose: 'preview' | 'code-trail' = 'preview',

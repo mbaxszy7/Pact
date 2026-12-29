@@ -7,7 +7,6 @@ import test from 'node:test'
 import {
   checkArchitectureBudgets,
   countLines,
-  LEGACY_FILE_LINE_RATCHET,
   MAX_PRODUCTION_FILE_LINES,
 } from './check-architecture-budgets.mjs'
 import pactPlugin from './oxlint-pact-plugin.mjs'
@@ -37,10 +36,7 @@ void test('checkArchitectureBudgets rejects new files exceeding MAX_PRODUCTION_F
       result.problems.some((problem) => problem.includes('packages/too-big.ts')),
       `Expected packages/too-big.ts violation, got: ${result.problems.join('\n')}`,
     )
-    assert.equal(
-      result.problems.filter((problem) => problem.includes('no longer exists')).length,
-      Object.keys(LEGACY_FILE_LINE_RATCHET).length,
-    )
+    assert.equal(result.problems.length, 1)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

@@ -748,7 +748,7 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
                   type: 'message' as const,
                   messageId: msgId,
                   contentHash: 'a'.repeat(64),
-                  textBasis: 'markdown-visible-v1' as const,
+                  textBasis: 'markdown-visible-v2' as const,
                   quote: 'Anchor',
                   startOffset: 0,
                   endOffset: 6,
@@ -1045,7 +1045,7 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
                   type: 'message',
                   messageId: msgId,
                   contentHash: 'a'.repeat(64),
-                  textBasis: 'markdown-visible-v1',
+                  textBasis: 'markdown-visible-v2',
                   quote: 'with',
                   startOffset: 0,
                   endOffset: 4,
@@ -1097,7 +1097,7 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
               type: 'message',
               messageId: msgId,
               contentHash: 'a'.repeat(64),
-              textBasis: 'markdown-visible-v1',
+              textBasis: 'markdown-visible-v2',
               quote: 'with',
               startOffset: 0,
               endOffset: 4,
@@ -1867,7 +1867,7 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
             type: 'message',
             messageId: msgA1,
             contentHash: 'a'.repeat(64),
-            textBasis: 'markdown-visible-v1',
+            textBasis: 'markdown-visible-v2',
             quote: hugeQuote,
             startOffset: 0,
             endOffset: 10,
@@ -4673,5 +4673,126 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
       messageKey: 'conversation.work_log.unexpected_page',
     })
     ctrl.dispose()
+  })
+
+  it('W6: coalesces pure streaming append bursts via leading+trailing rAF and flushes synchronously on terminal complete patch', async () => {
+    const h = createHarness()
+    const sid = crypto.randomUUID()
+    const inc = crypto.randomUUID()
+    const userMsg = {
+      id: crypto.randomUUID(),
+      sessionId: sid,
+      role: 'user' as const,
+      content: 'Stream please',
+      contentRevision: 1,
+      state: 'complete' as const,
+      sequence: 1,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    }
+    const streamMsgMeta = {
+      id: crypto.randomUUID(),
+      sessionId: sid,
+      role: 'assistant' as const,
+      agentId: 'codex' as const,
+      replyToMessageId: userMsg.id,
+      contentRevision: 1,
+      state: 'streaming' as const,
+      sequence: 2,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    }
+    const streamMsg = {
+      ...streamMsgMeta,
+      content: 'A',
+    }
+    const initPage: Extract<ConversationPage, { scope: 'messages' }> = createMessagePage(
+      sid,
+      inc,
+      2,
+      {
+        messages: [
+          { kind: 'complete', message: userMsg, hasComments: false },
+          { kind: 'complete', message: streamMsg, hasComments: false },
+        ],
+      },
+    )
+    h.getConversation.mockResolvedValue({ ok: true, value: initPage })
+
+    const rafQueue: Array<() => void> = []
+    const origRaf = globalThis.requestAnimationFrame
+    const origCancelRaf = globalThis.cancelAnimationFrame
+    globalThis.requestAnimationFrame = (cb: FrameRequestCallback) => {
+      rafQueue.push(() => cb(16))
+      return rafQueue.length
+    }
+    globalThis.cancelAnimationFrame = vi.fn<(id: number) => void>()
+
+    try {
+      const ctrl = new ConversationProjectionController({
+        sessionId: sid,
+        visible: true,
+        projectionActive: true,
+        disableAutoInterest: false,
+        onNotice: h.onNotice,
+        onErrorNotice: h.onErrorNotice,
+        transport: h.transport,
+      })
+      ctrl.startListening()
+      await ctrl.loadInitial()
+
+      let emits = 0
+      const unsub = ctrl.subscribe(() => {
+        emits += 1
+      })
+
+      const makeStreamPatch = (seq: number, prevRev: number, text: string, complete = false) => ({
+        version: 'conversation-patch-v1' as const,
+        sessionId: sid,
+        observation: { incarnation: inc, sequence: seq },
+        session: createSession(sid),
+        messages: [
+          {
+            mode: 'append' as const,
+            previousRevision: prevRev,
+            text,
+            hasComments: false,
+            message: {
+              ...streamMsgMeta,
+              contentRevision: prevRev + 1,
+              state: complete ? ('complete' as const) : ('streaming' as const),
+            },
+          },
+        ],
+        runs: [],
+        activities: [],
+        activityStates: [],
+      })
+
+      // 4 rapid streaming deltas: leading emit (1) + coalesced into 1 pending rAF.
+      h.emit(makeStreamPatch(3, 1, 'B'))
+      h.emit(makeStreamPatch(4, 2, 'C'))
+      h.emit(makeStreamPatch(5, 3, 'D'))
+      h.emit(makeStreamPatch(6, 4, 'E'))
+      expect(emits).toBe(1)
+      expect(rafQueue).toHaveLength(1)
+
+      // Trailing rAF flush delivers coalesced ABCDE in 1 extra emit (2 total instead of 4).
+      rafQueue.shift()!()
+      expect(emits).toBe(2)
+      expect(ctrl.getSnapshot().window?.view.messages[1]?.content).toBe('ABCDE')
+
+      // Burst followed by terminal complete patch flushes synchronously without waiting for rAF.
+      h.emit(makeStreamPatch(7, 5, 'F'))
+      h.emit(makeStreamPatch(8, 6, 'G', true))
+      expect(ctrl.getSnapshot().window?.view.messages[1]?.content).toBe('ABCDEFG')
+      expect(ctrl.getSnapshot().window?.view.messages[1]?.state).toBe('complete')
+
+      unsub()
+      ctrl.dispose()
+    } finally {
+      globalThis.requestAnimationFrame = origRaf
+      globalThis.cancelAnimationFrame = origCancelRaf
+    }
   })
 })

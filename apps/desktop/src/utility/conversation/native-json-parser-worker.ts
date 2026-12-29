@@ -1,6 +1,6 @@
 import { parentPort, workerData } from 'node:worker_threads'
 
-import { freezeNativeJsonFrame, measureNativeWorkerReply } from './native-json-encoder'
+import { measureNativeJsonFrame } from './native-json-frame'
 
 if (!parentPort) throw new Error('Native JSON parser has no owner.')
 const measured =
@@ -11,12 +11,13 @@ async function parse(): Promise<void> {
     const bytes: unknown = measured ? workerData.bytes : workerData
     if (!(bytes instanceof Uint8Array)) throw new Error('Invalid Native parser bytes.')
     const message: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
-    const heldBytes = freezeNativeJsonFrame(message)
+    const heldBytes = measureNativeJsonFrame(message)
     result = { message, heldBytes }
   } catch {
     result = { error: 'Native returned invalid JSON, UTF-8 or an unsupported DTO.' }
   }
   if (measured) {
+    const { measureNativeWorkerReply } = await import('./native-json-worker-measurement')
     const ipcMeasurement = await measureNativeWorkerReply(result)
     parentPort!.postMessage({ ...result, ipcMeasurement })
   } else parentPort!.postMessage(result)

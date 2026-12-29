@@ -1,5 +1,6 @@
 import { useQueryClient } from '@tanstack/react-query'
 import {
+  Suspense,
   useCallback,
   useEffect,
   useEffectEvent,
@@ -19,13 +20,9 @@ import type {
 import {
   isConfirmedHardRuntimeFailure,
   isRuntimeAgentEnabled,
-  type AppearanceConversationWidth,
-  type AppearanceTextSize,
-  type AppearanceTheme,
   type ProjectCatalogState,
   type RuntimeAgentId,
   type SessionCatalogChange,
-  type WindowMaterial,
 } from '@pact/contracts'
 
 import type { WorkspaceChangesPanelState } from './components/project-file/WorkspaceChangesPanel'
@@ -33,7 +30,17 @@ import type { ContextInspectorTab } from './components/workspace/ContextInspecto
 import type { SessionCatalogCache } from './components/workspace/session-catalog-cache'
 import type { SettingsPage } from './components/workspace/SettingsNavigation'
 
+import { AppSettingsSurface } from './app/AppSettingsSurface'
 import { clampSettingsPageForClient, isWebClientEnvironment } from './app/client-environment'
+import {
+  ArchiveConfirmation,
+  DefaultSessionOnboardingView,
+  DeleteSessionConfirmation,
+  LAZY_MODAL_FALLBACK,
+  LAZY_SURFACE_FALLBACK,
+  NativeAttentionView,
+  ProjectDefaultsView,
+} from './app/lazy-views'
 import { openCrossSessionFromWorkspace } from './app/open-cross-session'
 import {
   deriveRuntimeRecoveryState,
@@ -56,7 +63,6 @@ import { isStableIdleWarmWindow } from './components/conversation/conversation-d
 import { useConversation } from './components/conversation/useConversation'
 import { LocalTelemetryOverlay } from './components/local-telemetry/LocalTelemetryOverlay'
 import { useLocalTelemetry } from './components/local-telemetry/useLocalTelemetry'
-import { NativeAttentionView } from './components/native-presence/NativeAttentionView'
 import { NativeQuitConfirmation } from './components/native-presence/NativeQuitConfirmation'
 import {
   StartupLoadErrorView,
@@ -68,22 +74,9 @@ import {
   RuntimeInlineRecoveryBar,
   RuntimePreparationView,
 } from './components/runtime-preparation/RuntimePreparationView'
-import { AgentClisSettingsView } from './components/settings/agent-clis/AgentClisSettingsView'
-import { AppearanceSettingsView } from './components/settings/appearance/AppearanceSettingsView'
-import { LocalTelemetrySettingsView } from './components/settings/local-telemetry/LocalTelemetrySettingsView'
-import { RemoteControlSettingsView } from './components/settings/remote-control/RemoteControlSettingsView'
-import {
-  DefaultSessionOnboardingView,
-  DefaultSessionSettingsView,
-} from './components/settings/session/DefaultSessionSettingsView'
-import { SkillsSettingsView } from './components/settings/skills/SkillsSettingsView'
-import { AboutUpdatesView } from './components/settings/updates/AboutUpdatesView'
 import { useAppUpdates } from './components/settings/updates/useAppUpdates'
 import { AppToast } from './components/workspace/AppToast'
-import { ArchiveConfirmation } from './components/workspace/ArchiveConfirmation'
 import { ArchiveNotice } from './components/workspace/ArchiveNotice'
-import { DeleteSessionConfirmation } from './components/workspace/DeleteSessionConfirmation'
-import { ProjectDefaultsView } from './components/workspace/ProjectDefaultsView'
 import {
   acceptSessionCatalogChange,
   sessionScope,
@@ -1731,19 +1724,21 @@ function App(): React.JSX.Element {
   ) {
     return renderWithLocalTelemetry(
       <>
-        <DefaultSessionOnboardingView
-          editorState={runtime.defaultSessionSettings.editorState}
-          runtimePreparation={preparation}
-          loading={runtime.defaultSessionSettings.loading}
-          saving={runtime.defaultSessionSettings.saving}
-          saveError={runtime.defaultSessionSettings.saveError}
-          loadError={runtime.defaultSessionSettings.loadError}
-          onRetry={() => runtime.defaultSessionSettings.retry()}
-          onBackToRuntimeSetup={() => runtime.setShowFirstUseDefaults(false)}
-          onSave={(nextSettings, options) =>
-            void runtime.saveDefaultSessionSettings(nextSettings, options)
-          }
-        />
+        <Suspense fallback={LAZY_SURFACE_FALLBACK}>
+          <DefaultSessionOnboardingView
+            editorState={runtime.defaultSessionSettings.editorState}
+            runtimePreparation={preparation}
+            loading={runtime.defaultSessionSettings.loading}
+            saving={runtime.defaultSessionSettings.saving}
+            saveError={runtime.defaultSessionSettings.saveError}
+            loadError={runtime.defaultSessionSettings.loadError}
+            onRetry={() => runtime.defaultSessionSettings.retry()}
+            onBackToRuntimeSetup={() => runtime.setShowFirstUseDefaults(false)}
+            onSave={(nextSettings, options) =>
+              void runtime.saveDefaultSessionSettings(nextSettings, options)
+            }
+          />
+        </Suspense>
         {toastNotice}
         {quitConfirmation}
       </>,
@@ -1897,7 +1892,9 @@ function App(): React.JSX.Element {
       quitConfirmation={quitConfirmation}
       nativeAttention={
         presence.nativeAttentionOpen ? (
-          <NativeAttentionView onBack={backToWorkspace} onOpenSession={openAttentionSession} />
+          <Suspense fallback={LAZY_SURFACE_FALLBACK}>
+            <NativeAttentionView onBack={backToWorkspace} onOpenSession={openAttentionSession} />
+          </Suspense>
         ) : null
       }
     >
@@ -2135,7 +2132,6 @@ function App(): React.JSX.Element {
         conversationComposerMention={conversation.composerMention}
         conversationComposerRoute={conversation.composerRoute}
         conversationComposerReturnedInputOperationId={conversation.composerReturnedInputOperationId}
-        conversationComposerUserInformation={conversation.composerUserInformation}
         conversationComposerRevision={conversation.composerRevision}
         onClearSubmittedConversationDraft={(expectedRevision) => {
           if (selectedSessionId) {
@@ -2267,40 +2263,44 @@ function App(): React.JSX.Element {
             {archive.archivePreview &&
             !presence.nativeQuitState &&
             !presence.nativeAttentionOpen ? (
-              <ArchiveConfirmation
-                preview={archive.archivePreview}
-                busy={archive.archiveStopping}
-                {...(archive.archiveDefaultWorktreeDisposition
-                  ? { defaultWorktreeDisposition: archive.archiveDefaultWorktreeDisposition }
-                  : {})}
-                {...(archive.archiveReceipt ? { receipt: archive.archiveReceipt } : {})}
-                {...(archive.archiveError ? { error: archive.archiveError } : {})}
-                uncertain={archive.archiveResults.some(
-                  (result) =>
-                    result.id === archive.archiveResultId && result.state === 'unresolved',
-                )}
-                onCancel={archive.closeArchive}
-                onConfirm={(worktreeDisposition) =>
-                  void archive.confirmArchive(worktreeDisposition)
-                }
-                onCheck={() => void archive.checkArchive()}
-                onReview={archive.reviewArchive}
-                {...(archive.archivePreview.scope.kind === 'session'
-                  ? { onRemove: () => void archive.removeFromSidebar() }
-                  : {})}
-                removing={archive.archiveAction?.kind === 'removing'}
-              />
+              <Suspense fallback={LAZY_MODAL_FALLBACK}>
+                <ArchiveConfirmation
+                  preview={archive.archivePreview}
+                  busy={archive.archiveStopping}
+                  {...(archive.archiveDefaultWorktreeDisposition
+                    ? { defaultWorktreeDisposition: archive.archiveDefaultWorktreeDisposition }
+                    : {})}
+                  {...(archive.archiveReceipt ? { receipt: archive.archiveReceipt } : {})}
+                  {...(archive.archiveError ? { error: archive.archiveError } : {})}
+                  uncertain={archive.archiveResults.some(
+                    (result) =>
+                      result.id === archive.archiveResultId && result.state === 'unresolved',
+                  )}
+                  onCancel={archive.closeArchive}
+                  onConfirm={(worktreeDisposition) =>
+                    void archive.confirmArchive(worktreeDisposition)
+                  }
+                  onCheck={() => void archive.checkArchive()}
+                  onReview={archive.reviewArchive}
+                  {...(archive.archivePreview.scope.kind === 'session'
+                    ? { onRemove: () => void archive.removeFromSidebar() }
+                    : {})}
+                  removing={archive.archiveAction?.kind === 'removing'}
+                />
+              </Suspense>
             ) : null}
             {archive.deletePreview && !presence.nativeQuitState && !presence.nativeAttentionOpen ? (
-              <DeleteSessionConfirmation
-                preview={archive.deletePreview}
-                busy={archive.deleteBusy}
-                error={archive.deleteError}
-                onCancel={archive.closeDeleteSession}
-                onConfirm={(worktreeDisposition) =>
-                  void archive.confirmDeleteSession(worktreeDisposition)
-                }
-              />
+              <Suspense fallback={LAZY_MODAL_FALLBACK}>
+                <DeleteSessionConfirmation
+                  preview={archive.deletePreview}
+                  busy={archive.deleteBusy}
+                  error={archive.deleteError}
+                  onCancel={archive.closeDeleteSession}
+                  onConfirm={(worktreeDisposition) =>
+                    void archive.confirmDeleteSession(worktreeDisposition)
+                  }
+                />
+              </Suspense>
             ) : null}
           </>
         }
@@ -2338,47 +2338,49 @@ function App(): React.JSX.Element {
         runtimeRecoveryAuthAgentIds={runtimeRecoveryAuthAgentIds}
         projectDefaultsView={
           editingProjectDefaults ? (
-            <ProjectDefaultsView
-              key={`${projectDefaults.editingTargetHostKey}:${editingProjectDefaults.id}:${projectDefaults.editorState?.mode ?? 'loading'}:${projectDefaults.editorState?.projectOverride?.updatedAt ?? ''}`}
-              project={editingProjectDefaults}
-              targetHostKey={projectDefaults.editingTargetHostKey}
-              isRemoteActive={remoteControl.isRemoteActive}
-              editorState={projectDefaults.editorState}
-              runtimePreparation={
-                projectDefaults.editingTargetHostKey === 'local'
-                  ? runtime.localPreparation
-                  : (projectDefaults.targetRuntimePreparation ??
-                    (remoteControl.activeHostKey === projectDefaults.editingTargetHostKey
-                      ? preparation
-                      : undefined))
-              }
-              loading={projectDefaults.loading}
-              saving={projectDefaults.saving}
-              resetting={projectDefaults.resetting}
-              loadError={projectDefaults.loadError}
-              saveError={projectDefaults.saveError}
-              onBack={closeProjectDefaults}
-              onRetry={projectDefaults.retry}
-              onOpenAppDefaults={
-                projectDefaults.editingTargetHostKey === 'local'
-                  ? () => {
-                      projectDefaults.clear()
-                      setSettingsPage('session-defaults')
-                    }
-                  : undefined
-              }
-              onSave={(nextSettings, options) =>
-                void projectDefaults.save(
-                  editingProjectDefaults.id,
-                  editingProjectDefaults.name,
-                  nextSettings,
-                  options,
-                )
-              }
-              onReset={() =>
-                void projectDefaults.reset(editingProjectDefaults.id, editingProjectDefaults.name)
-              }
-            />
+            <Suspense fallback={LAZY_SURFACE_FALLBACK}>
+              <ProjectDefaultsView
+                key={`${projectDefaults.editingTargetHostKey}:${editingProjectDefaults.id}:${projectDefaults.editorState?.mode ?? 'loading'}:${projectDefaults.editorState?.projectOverride?.updatedAt ?? ''}`}
+                project={editingProjectDefaults}
+                targetHostKey={projectDefaults.editingTargetHostKey}
+                isRemoteActive={remoteControl.isRemoteActive}
+                editorState={projectDefaults.editorState}
+                runtimePreparation={
+                  projectDefaults.editingTargetHostKey === 'local'
+                    ? runtime.localPreparation
+                    : (projectDefaults.targetRuntimePreparation ??
+                      (remoteControl.activeHostKey === projectDefaults.editingTargetHostKey
+                        ? preparation
+                        : undefined))
+                }
+                loading={projectDefaults.loading}
+                saving={projectDefaults.saving}
+                resetting={projectDefaults.resetting}
+                loadError={projectDefaults.loadError}
+                saveError={projectDefaults.saveError}
+                onBack={closeProjectDefaults}
+                onRetry={projectDefaults.retry}
+                onOpenAppDefaults={
+                  projectDefaults.editingTargetHostKey === 'local'
+                    ? () => {
+                        projectDefaults.clear()
+                        setSettingsPage('session-defaults')
+                      }
+                    : undefined
+                }
+                onSave={(nextSettings, options) =>
+                  void projectDefaults.save(
+                    editingProjectDefaults.id,
+                    editingProjectDefaults.name,
+                    nextSettings,
+                    options,
+                  )
+                }
+                onReset={() =>
+                  void projectDefaults.reset(editingProjectDefaults.id, editingProjectDefaults.name)
+                }
+              />
+            </Suspense>
           ) : isWebClient && !remoteControl.isRemoteActive && !effectiveSettingsPage ? (
             <WebNoHostOnboardingView
               remoteControl={remoteControl}
@@ -2387,101 +2389,15 @@ function App(): React.JSX.Element {
           ) : undefined
         }
         settingsView={
-          effectiveSettingsPage === 'updates' ? (
-            <AboutUpdatesView
-              appInfo={runtime.appInfo}
-              state={updates.state}
-              busy={updates.busy}
-              error={updates.error}
-              onCheck={() => void updates.check()}
-              onRetry={() => void updates.retry()}
-              onAutoCheckChange={(value) => void updates.setAutoCheck(value)}
-            />
-          ) : effectiveSettingsPage === 'appearance' ? (
-            <AppearanceSettingsView
-              settings={appearance.settings}
-              effective={appearance.snapshot?.effective}
-              loading={appearance.loading}
-              saving={appearance.saving}
-              loadError={appearance.loadError}
-              saveError={appearance.saveError}
-              onThemeChange={(theme: AppearanceTheme) => void appearance.save('update', { theme })}
-              onTextSizeChange={(textSize: AppearanceTextSize) =>
-                void appearance.save('update', { textSize })
-              }
-              onConversationWidthChange={(conversationWidth: AppearanceConversationWidth) =>
-                void appearance.save('update', { conversationWidth })
-              }
-              onMaterialChange={(windowMaterial: WindowMaterial) =>
-                void appearance.save('update', { windowMaterial })
-              }
-              onMaterialOpacityPreview={(materialOpacity) =>
-                appearance.setPreview({ materialOpacity })
-              }
-              onMaterialOpacityCommit={appearance.saveMaterialOpacity}
-              onReset={() => void appearance.save('reset')}
-              onRetry={appearance.retry}
-              platform={runtime.appInfo?.platform}
-            />
-          ) : effectiveSettingsPage === 'remote-control' ? (
-            <RemoteControlSettingsView flow={remoteControl} />
-          ) : effectiveSettingsPage === 'local-telemetry' && localTelemetry.enabled ? (
-            <LocalTelemetrySettingsView
-              telemetry={localTelemetry}
+          effectiveSettingsPage ? (
+            <AppSettingsSurface
+              page={effectiveSettingsPage}
+              runtime={runtime}
+              updates={updates}
+              appearance={appearance}
+              remoteControl={remoteControl}
+              localTelemetry={localTelemetry}
               diagnosticsUnavailable={notifications.diagnosticsUnavailable}
-            />
-          ) : effectiveSettingsPage === 'skills' ? (
-            <SkillsSettingsView isRemoteActive={remoteControl.isRemoteActive} />
-          ) : effectiveSettingsPage === 'agent-clis' ? (
-            <AgentClisSettingsView
-              localPreparation={runtime.localPreparation}
-              localLoading={runtime.localLoading}
-              localLoadError={runtime.localLoadError}
-              activeHostKey={remoteControl.activeHostKey}
-              activeRemotePreparation={
-                remoteControl.isRemoteActive ? runtime.preparation : undefined
-              }
-              activeRemoteLoading={runtime.activeRemoteLoading}
-              activeRemoteLoadError={runtime.activeRemoteLoadError}
-              addedHosts={
-                remoteControl.status?.relayConfigured ? remoteControl.status.addedHosts : []
-              }
-              choosingAgent={runtime.choosingAgent}
-              togglingAgent={runtime.togglingAgent}
-              resettingAgent={runtime.resettingAgent}
-              checkingAgents={runtime.checkingAgents}
-              refreshingAll={runtime.refreshingAll}
-              actionError={runtime.actionError}
-              onClearActionError={runtime.clearActionError}
-              onRetryLocalHydration={runtime.retryLocalHydration}
-              onRetryActiveRemote={runtime.refetchRuntimePreparation}
-              onCheckAllLocal={() => runtime.recheckLocalAgents({ refreshShellPath: true })}
-              onCheckOneLocal={(agentId) =>
-                runtime.recheckLocalAgents({ agentIds: [agentId], refreshShellPath: true })
-              }
-              onSetAgentEnabled={(agentId, enabled) =>
-                runtime.setRuntimeAgentEnabled(agentId, enabled)
-              }
-              onChooseExecutable={(agentId) => runtime.chooseRuntimeExecutable(agentId)}
-              onResetExecutablePath={(agentId) => runtime.resetRuntimeExecutablePath(agentId)}
-            />
-          ) : effectiveSettingsPage === 'session-defaults' ? (
-            <DefaultSessionSettingsView
-              key={
-                runtime.defaultSessionSettings.editorState?.current?.updatedAt ??
-                'default-session-new'
-              }
-              editorState={runtime.defaultSessionSettings.editorState}
-              runtimePreparation={runtime.localPreparation}
-              loading={runtime.defaultSessionSettings.loading}
-              saving={runtime.defaultSessionSettings.saving}
-              saveError={runtime.defaultSessionSettings.saveError}
-              loadError={runtime.defaultSessionSettings.loadError}
-              firstUse={false}
-              onRetry={() => runtime.defaultSessionSettings.retry()}
-              onSave={(nextSettings, options) =>
-                void runtime.saveDefaultSessionSettings(nextSettings, options)
-              }
             />
           ) : undefined
         }

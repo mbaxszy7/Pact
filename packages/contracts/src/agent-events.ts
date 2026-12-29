@@ -1,5 +1,7 @@
 import { z } from 'zod'
 
+import { utf8ByteLength } from './utf8.js'
+
 /** Only the title is supplied by the Model; Session and Run identity remain host-owned. */
 export const sessionTitleInputShape = {
   title: z
@@ -36,12 +38,6 @@ export function isLeadProgressEligible(input: {
     (input.subagentDepth ?? 0) === 0 &&
     (input.roleId ?? 'lead') === 'lead'
   )
-}
-
-const utf8Encoder = new TextEncoder()
-
-function utf8ByteLength(text: string): number {
-  return utf8Encoder.encode(text).length
 }
 
 function sanitizeAndBoundStepTitle(raw: string): string {

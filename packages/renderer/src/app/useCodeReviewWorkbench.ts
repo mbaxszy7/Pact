@@ -1682,18 +1682,7 @@ export function useCodeReviewWorkbench({
   }
 }
 
-const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
-const FILE_BUSY_RETRY_DELAYS_MS = [25, 60, 120] as const
-
-interface InFlightFileRead {
-  readonly key: string
-  readonly requestId: string
-  readonly promise: Promise<RpcResult<ProjectFile>>
-  consumers: number
-  cancelled: boolean
-}
-
-let activeFileRead: InFlightFileRead | null = null
+import { readProjectFileShared } from './project-file-read-scheduler'
 const inFlightDiffSideReads = new Map<
   string,
   Promise<RpcResult<WorkspaceChangeFilePreview> | undefined>
@@ -1734,125 +1723,23 @@ export function makeEmptySidePreview(
   }
 }
 
-export async function readProjectFileSerialized(
+const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+
+export function readProjectFileSerialized(
   hostKey: string,
   sessionId: string,
   path: string,
   isCancelled: () => boolean,
   onRegisterRelease: (release: () => void) => void,
 ): Promise<RpcResult<ProjectFile> | undefined> {
-  const readKey = `${hostKey}\0${sessionId}\0${path}`
-  let busyRetries = 0
-  let lastResult: RpcResult<ProjectFile> | undefined
-
-  for (let step = 0; step < 32; step += 1) {
-    if (isCancelled()) return undefined
-    if (activeFileRead && activeFileRead.key === readKey && !activeFileRead.cancelled) {
-      const shared = activeFileRead
-      shared.consumers += 1
-      let released = false
-      const release = (): void => {
-        if (released) return
-        released = true
-        shared.consumers = Math.max(0, shared.consumers - 1)
-        if (shared.consumers === 0) {
-          queueMicrotask(() => {
-            if (shared.consumers === 0 && activeFileRead === shared) {
-              shared.cancelled = true
-              void window.pact.cancelProjectPreviewRead?.(shared.requestId)?.catch(() => undefined)
-            }
-          })
-        }
-      }
-      onRegisterRelease(release)
-      try {
-        // oxlint-disable-next-line no-await-in-loop -- Sequential single-flight retry loop.
-        const res = await shared.promise
-        lastResult = res
-        if (isCancelled()) return undefined
-        if (
-          !res.ok &&
-          res.error.code === 'RUNTIME_UNAVAILABLE' &&
-          busyRetries < FILE_BUSY_RETRY_DELAYS_MS.length
-        ) {
-          const delayMs = FILE_BUSY_RETRY_DELAYS_MS[busyRetries]!
-          busyRetries += 1
-          // oxlint-disable-next-line no-await-in-loop -- Bounded short retry for transient cross-panel slot contention.
-          await new Promise((resolve) => window.setTimeout(resolve, delayMs))
-          continue
-        }
-        return res
-      } finally {
-        release()
-      }
-    }
-
-    if (activeFileRead && (activeFileRead.key !== readKey || activeFileRead.cancelled)) {
-      const prev = activeFileRead
-      prev.cancelled = true
-      void window.pact.cancelProjectPreviewRead?.(prev.requestId)?.catch(() => undefined)
-      // oxlint-disable-next-line no-await-in-loop -- Wait for superseded/cancelled Utility 1-slot read to release before dispatching.
-      await prev.promise.catch(() => undefined)
-      continue
-    }
-
-    const requestId = crypto.randomUUID()
-    const rawPromise = window.pact.readProjectFile({
-      sessionId,
-      path,
-      allowBinaryFallback: true,
-      requestId,
-    })
-    const entry: InFlightFileRead = {
-      key: readKey,
-      requestId,
-      promise: rawPromise,
-      consumers: 1,
-      cancelled: false,
-    }
-    activeFileRead = entry
-    const clearActive = (): void => {
-      if (activeFileRead === entry) activeFileRead = null
-    }
-    void rawPromise.then(clearActive, clearActive)
-
-    let released = false
-    const release = (): void => {
-      if (released) return
-      released = true
-      entry.consumers = Math.max(0, entry.consumers - 1)
-      if (entry.consumers === 0) {
-        queueMicrotask(() => {
-          if (entry.consumers === 0 && activeFileRead === entry) {
-            entry.cancelled = true
-            void window.pact.cancelProjectPreviewRead?.(entry.requestId)?.catch(() => undefined)
-          }
-        })
-      }
-    }
-    onRegisterRelease(release)
-    try {
-      // oxlint-disable-next-line no-await-in-loop -- Sequential single-flight retry loop.
-      const res = await rawPromise
-      lastResult = res
-      if (isCancelled()) return undefined
-      if (
-        !res.ok &&
-        res.error.code === 'RUNTIME_UNAVAILABLE' &&
-        busyRetries < FILE_BUSY_RETRY_DELAYS_MS.length
-      ) {
-        const delayMs = FILE_BUSY_RETRY_DELAYS_MS[busyRetries]!
-        busyRetries += 1
-        // oxlint-disable-next-line no-await-in-loop -- Bounded short retry for transient cross-panel slot contention.
-        await new Promise((resolve) => window.setTimeout(resolve, delayMs))
-        continue
-      }
-      return res
-    } finally {
-      release()
-    }
-  }
-  return isCancelled() ? undefined : lastResult
+  return readProjectFileShared({
+    hostKey,
+    sessionId,
+    path,
+    priority: 'foreground',
+    isCancelled,
+    onRegisterRelease,
+  })
 }
 
 export const MAX_PREVIEW_CACHE_ENTRIES = 16
@@ -2011,98 +1898,21 @@ export function upsertPreviewCache(
  * an active foreground read for another file. Foreground `readProjectFileSerialized` callers can
  * coalesce onto an in-flight prefetch of the same file or preempt a prefetch of a different file.
  */
-export async function prefetchProjectFileIfIdle(
+export function prefetchProjectFileIfIdle(
   hostKey: string,
   sessionId: string,
   path: string,
   isCancelled: () => boolean,
   onRegisterRelease: (release: () => void) => void,
 ): Promise<RpcResult<ProjectFile> | undefined> {
-  if (!window.pact.readProjectFile) return undefined
-  const readKey = `${hostKey}\0${sessionId}\0${path}`
-
-  for (let step = 0; step < 12; step += 1) {
-    if (isCancelled()) return undefined
-    if (activeFileRead) {
-      if (activeFileRead.key === readKey && !activeFileRead.cancelled) {
-        const shared = activeFileRead
-        shared.consumers += 1
-        let released = false
-        const release = (): void => {
-          if (released) return
-          released = true
-          shared.consumers = Math.max(0, shared.consumers - 1)
-          if (shared.consumers === 0) {
-            queueMicrotask(() => {
-              if (shared.consumers === 0 && activeFileRead === shared) {
-                shared.cancelled = true
-                void window.pact
-                  .cancelProjectPreviewRead?.(shared.requestId)
-                  ?.catch(() => undefined)
-              }
-            })
-          }
-        }
-        onRegisterRelease(release)
-        try {
-          // oxlint-disable-next-line no-await-in-loop -- Piggyback on matching in-flight file read.
-          const res = await shared.promise
-          return isCancelled() ? undefined : res
-        } finally {
-          release()
-        }
-      }
-      // Never cancel another file's foreground read; wait for the Utility slot to become idle.
-      const pending = activeFileRead.promise
-      // oxlint-disable-next-line no-await-in-loop -- Wait for foreground read to finish before prefetching.
-      await pending.catch(() => undefined)
-      continue
-    }
-
-    const requestId = crypto.randomUUID()
-    const rawPromise = window.pact.readProjectFile({
-      sessionId,
-      path,
-      allowBinaryFallback: true,
-      requestId,
-    })
-    const entry: InFlightFileRead = {
-      key: readKey,
-      requestId,
-      promise: rawPromise,
-      consumers: 1,
-      cancelled: false,
-    }
-    activeFileRead = entry
-    const clearActive = (): void => {
-      if (activeFileRead === entry) activeFileRead = null
-    }
-    void rawPromise.then(clearActive, clearActive)
-
-    let released = false
-    const release = (): void => {
-      if (released) return
-      released = true
-      entry.consumers = Math.max(0, entry.consumers - 1)
-      if (entry.consumers === 0) {
-        queueMicrotask(() => {
-          if (entry.consumers === 0 && activeFileRead === entry) {
-            entry.cancelled = true
-            void window.pact.cancelProjectPreviewRead?.(entry.requestId)?.catch(() => undefined)
-          }
-        })
-      }
-    }
-    onRegisterRelease(release)
-    try {
-      // oxlint-disable-next-line no-await-in-loop -- Single-attempt background prefetch.
-      const res = await rawPromise
-      return isCancelled() ? undefined : res
-    } finally {
-      release()
-    }
-  }
-  return undefined
+  return readProjectFileShared({
+    hostKey,
+    sessionId,
+    path,
+    priority: 'background',
+    isCancelled,
+    onRegisterRelease,
+  })
 }
 
 export async function readDiffPreviewSides(input: {

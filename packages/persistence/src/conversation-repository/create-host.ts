@@ -5,7 +5,7 @@ import type { ConversationRepositoryHost } from './context.js'
 import * as collaborationQueries from './collaboration-queries.js'
 import * as eventStreamQueries from './event-stream-queries.js'
 import * as handoffSourceQueries from './handoff-source-queries.js'
-import { createSourceQueries } from './helpers.js'
+import { createSourceQueries, createStreamQueries } from './helpers.js'
 import * as mediaAndBodyQueries from './media-and-body-queries.js'
 import * as messageWindowQueries from './message-window-queries.js'
 import * as nativeControlQueries from './native-control-queries.js'
@@ -34,6 +34,7 @@ export function createConversationRepositoryHost(
       activity: { queries: 0, returnedRows: 0 },
     },
     sourceQueries: createSourceQueries(database),
+    streamQueries: createStreamQueries(database),
     nativeIssueMetadata: (...args) => nativeControlQueries.nativeIssueMetadata(host, ...args),
     nativeMetadataTransaction: (...args) =>
       nativeControlQueries.nativeMetadataTransaction(host, ...args),
@@ -55,8 +56,6 @@ export function createConversationRepositoryHost(
     sessionHasNativeWork: (...args) => mediaAndBodyQueries.sessionHasNativeWork(host, ...args),
     inputBatchForMessage: (...args) => handoffSourceQueries.inputBatchForMessage(host, ...args),
     inputBatchForRun: (...args) => handoffSourceQueries.inputBatchForRun(host, ...args),
-    userInformation: (...args) => handoffSourceQueries.userInformation(host, ...args),
-    freezeUserInformation: (...args) => handoffSourceQueries.freezeUserInformation(host, ...args),
     freezeInputBatch: (...args) => handoffSourceQueries.freezeInputBatch(host, ...args),
     freezeCollaborationAuthorization: (...args) =>
       handoffSourceQueries.freezeCollaborationAuthorization(host, ...args),
@@ -169,8 +168,6 @@ export function createConversationRepositoryHost(
     collaborationActionReceipt: (...args) =>
       collaborationQueries.collaborationActionReceipt(host, ...args),
     unfinishedWriteSource: (...args) => collaborationQueries.unfinishedWriteSource(host, ...args),
-    originalWriteAuthority: (...args) => collaborationQueries.originalWriteAuthority(host, ...args),
-    originalWriteReceipt: (...args) => collaborationQueries.originalWriteReceipt(host, ...args),
     cancelPreparedCollaborationAction: (...args) =>
       collaborationQueries.cancelPreparedCollaborationAction(host, ...args),
     admitCollaborationAction: (...args) =>

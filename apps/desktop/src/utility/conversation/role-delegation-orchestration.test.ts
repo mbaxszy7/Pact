@@ -652,7 +652,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
           expect(promptEnvelope.inputBatchRef).toBeUndefined()
           expect(promptEnvelope.delegatedWorkflowSources?.stage).toBe('plan')
           const reader = host!.workflow!.sourceReader!
-          const request = reader.navigation({ source: 'inputs' }, 'legacy')
+          const request = reader.navigation({ source: 'inputs' }, 'explicitGrant')
           const body = reader.read(request).page.items?.[0]?.bodyRead
           expect(reader.read(body).page.text).toContain('/plan')
         },
@@ -1338,64 +1338,12 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     },
     25_000,
   )
-  it('scopes offline legacy leases to their roots and normalizes them on remount', async () => {
-    const f = await createDelegationFixture({ gitRepo: true })
-    const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
-    const offline = join(f.directory + '-offline', 'sub')
-    const id = randomUUID()
-    const externalSessionId = randomUUID()
-    const store = f.db.conversationRepository.writes
-    f.db.drizzle
-      .run(sql`INSERT INTO workspace_write_leases(token,session_id,checkout_id,canonical_root,run_id,recording,created_at)
-      VALUES(${'legacy:' + id},${externalSessionId},${'legacy:' + id},${offline},${id},0,'2026-12-01')`)
-    store.recover(workspaceIdentity, new Set([id]), undefined, overlaps)
-    expect(core.writes.checkoutWriterActive(f.sessionId)).toBe(false)
-    expect(core.writes.sessionWriteBlocked(f.sessionId)).toBe(false)
-    expect(store.owners(join(offline, 'nested'))).toHaveLength(1)
-    expect(store.owner(id)?.checkoutId).toBe('legacy:' + id)
-    await mkdir(f.directory + '-offline')
-    cleanups.push(() => rm(f.directory + '-offline', { recursive: true, force: true }))
-    await symlink(f.directory, offline, 'dir')
-    expect(core.writes.checkoutWriterActive(f.sessionId)).toBe(true)
-    expect(core.writes.workspaceMutationBlocked(f.sessionId)).toBe(true)
-    expect(store.owner(id)?.checkoutId).toBe(workspaceIdentity(f.directory).checkoutId)
-  })
-  it('normalizes multiple legacy fences and excludes sibling checkout operations both ways', async () => {
+  it('excludes sibling checkout operations both ways and keeps linked worktrees separate', async () => {
     const f = await createDelegationFixture({ gitRepo: true, recorder: true })
-    const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
     const a = join(f.directory, 'packages/a'),
       b = join(f.directory, 'packages/b')
     await Promise.all([mkdir(a, { recursive: true }), mkdir(b, { recursive: true })])
-    const alias = join(f.directory, 'alias')
-    await symlink(a, alias, 'dir')
-    const ids = [randomUUID(), randomUUID()]
-    for (const id of ids)
-      f.db.drizzle
-        .run(sql`INSERT INTO workspace_write_leases(token,session_id,checkout_id,canonical_root,run_id,recording,created_at)
-      VALUES(${'legacy:' + id},${f.sessionId},${'legacy:' + id},${alias},${id},1,'2026-12-01')`)
-    f.db.conversationRepository.writes.recover(workspaceIdentity, new Set(ids), undefined, overlaps)
     const identity = workspaceIdentity(b)
-    const store = f.db.conversationRepository.writes
-    expect(store.owners(b, identity.checkoutId).map((o) => o.canonicalRoot)).toEqual([a, a])
-    // Same Session is occupied by its own legacy fences; another Session can still acquire concurrently.
-    expect(
-      store.acquire(
-        { ...identity, sessionId: f.sessionId, recording: true },
-        overlaps,
-        5,
-        () => false,
-      ).kind,
-    ).toBe('occupied')
-    const concurrentOther = store.acquire(
-      { ...identity, sessionId: randomUUID(), recording: true },
-      overlaps,
-      5,
-      () => false,
-    )
-    expect(concurrentOther.kind).toBe('acquired')
-    if (concurrentOther.kind === 'acquired') store.abandonPreparation(concurrentOther.token)
-    expect(core.gate.workspaceRootHasNativeWork(f.projectId, b)).toBe(true)
-    f.db.drizzle.run(sql`DELETE FROM workspace_write_leases`)
     const ops: Set<unknown> = Reflect.get(f.recorder!, 'activeWriteOps')
     ops.add({ ...workspaceIdentity(a), phase: 'applying' })
     expect(f.recorder!.mutationActive(b)).toBe(true)
@@ -2021,7 +1969,16 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         })
         expect(await f.flow.send(f.makeSendInput('Status?'))).toMatchObject({ ok: true })
         expect(f.db.conversationRepository.queueState(f.sessionId).input).toBeNull()
-        await vi.waitFor(() => expect(harness.runs).toHaveLength(2), { timeout: 10_000 })
+        await vi.waitFor(
+          () => {
+            expect(harness.runs).toHaveLength(2)
+            expect(f.db.conversationRepository.findRun(harness.runs[1]!.runId)).toMatchObject({
+              status: 'running',
+              dispatchPhase: 'accepted',
+            })
+          },
+          { timeout: 10_000 },
+        )
         const second = harness.runs[1]!
         expect(second).toMatchObject({
           turnWriteAccess: 'read_only',
@@ -2286,37 +2243,6 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     expect(harness.runs).toHaveLength(3)
   }, 25_000)
 
-  it('M4 preserves a declared field when a non-Lead follow-up would queue', async () => {
-    const f = await createDelegationFixture()
-    const hold = Promise.withResolvers<void>()
-    harness.queue.push(
-      { delegate: { roleSlug: 'advisor', goal: 'Review', doneCriteria: 'Report' } },
-      { hold: hold.promise },
-    )
-    try {
-      expect(await f.flow.send(f.makeSendInput('Review'))).toMatchObject({ ok: true })
-      await vi.waitFor(() => expect(harness.runs).toHaveLength(2), { timeout: 10_000 })
-      expect(
-        await f.flow.send({
-          ...f.makeSendInput('@advisor More detail'),
-          userInformation: {
-            version: 'user-information-v1',
-            id: randomUUID(),
-            kind: 'user_supplied_value',
-            question: 'Target?',
-            input: 'text',
-            options: [],
-            state: { status: 'answered', value: 'Desktop' },
-          },
-        }),
-      ).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
-      expect(f.db.conversationRepository.queueState(f.sessionId).input).toBeNull()
-    } finally {
-      hold.resolve()
-    }
-    await f.waitForIdle()
-  }, 25_000)
-
   it('defers archive-only formal results through settled effects until T1 completes', async () => {
     const f = await createDelegationFixture({ gitRepo: true })
     const repo = f.db.conversationRepository
@@ -2417,20 +2343,9 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
             liveReaderIds: core.gate.liveReaderIds(f.sessionId),
           }),
         ).toBe(false)
-        expect(
-          await f.flow.send({
-            ...f.makeSendInput('Edit concurrently'),
-            userInformation: {
-              version: 'user-information-v1',
-              id: randomUUID(),
-              kind: 'user_supplied_value',
-              question: 'Which target?',
-              input: 'text',
-              options: [],
-              state: { status: 'answered', value: 'Desktop' },
-            },
-          }),
-        ).toMatchObject({ ok: true })
+        expect(await f.flow.send(f.makeSendInput('Edit concurrently'))).toMatchObject({
+          ok: true,
+        })
         const task = () =>
           repo.listDelegationsForSession(f.sessionId).find((d) => d.capability === 'write')
         await vi.waitFor(() => expect(task()?.status).toBe('awaiting_approval'), { timeout: 4000 })
@@ -2677,7 +2592,16 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         const writerId = harness.runs[1]!.runId
         await writeFile(join(f.directory, 'README.md'), 'Partial work\n')
         expect(await f.flow.send(f.makeSendInput('Stop this edit'))).toMatchObject({ ok: true })
-        await vi.waitFor(() => expect(harness.runs).toHaveLength(3), { timeout: 5000 })
+        await vi.waitFor(
+          () => {
+            expect(harness.runs).toHaveLength(3)
+            expect(repo.findRun(harness.runs[2]!.runId)).toMatchObject({
+              status: 'running',
+              dispatchPhase: 'accepted',
+            })
+          },
+          { timeout: 5000 },
+        )
         const lead = harness.runs[2]!
         const port = lead.host!.taskControl!
         const item = port.listActiveTasks({}).tasks[0]!
@@ -2896,7 +2820,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     expect(repo.receivedCollaborationInput(sessionId)).toBeUndefined()
     expect(harness.runs[1]!.promptEnvelope.supersededDelegations).toEqual(supersededFrontend)
 
-    // 2. With queue enabled and idle awaiting_approval write delegation, Send with userInformation succeeds directly.
+    // 2. With queue enabled and idle awaiting_approval write delegation, Send succeeds directly.
     const secondDelegation = repo
       .listDelegationsForSession(sessionId)
       .find((entry) => entry.id !== firstDelegation.id)!
@@ -2909,19 +2833,8 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         operationId: randomUUID(),
       }),
     ).toMatchObject({ ok: true })
-    const sendWithInfo = await flow.send({
-      ...f.makeSendInput('Override with reserved userInformation'),
-      userInformation: {
-        version: 'user-information-v1',
-        id: randomUUID(),
-        kind: 'user_supplied_value',
-        question: 'Which build flag?',
-        input: 'text',
-        options: [],
-        state: { status: 'unanswered' },
-      },
-    })
-    expect(sendWithInfo).toMatchObject({ ok: true })
+    const sendOverride = await flow.send(f.makeSendInput('Override awaiting_approval directly'))
+    expect(sendOverride).toMatchObject({ ok: true })
     await f.waitForIdle()
     expect(repo.getRoleDelegation(secondDelegation.id)).toMatchObject({
       status: 'cancelled',
@@ -3566,12 +3479,13 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
           expect(promptEnvelope.message.content).not.toContain('Polish button')
           const reader = host!.workflow!.sourceReader!
           expect(
-            reader.read(reader.navigation({ source: 'session_history', part: 'catalog' }, 'legacy'))
-              .page.text,
+            reader.read(
+              reader.navigation({ source: 'session_history', part: 'catalog' }, 'explicitGrant'),
+            ).page.text,
           ).toContain('Polish button')
           expect(
-            reader.read(reader.navigation({ source: 'search', query: 'Polish' }, 'legacy')).page
-              .text,
+            reader.read(reader.navigation({ source: 'search', query: 'Polish' }, 'explicitGrant'))
+              .page.text,
           ).toContain('Polish button')
         },
       },

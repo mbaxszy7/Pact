@@ -264,7 +264,7 @@ const sourceCheckSchema = z.enum(['passed', 'rejected', 'not_checked'])
 export const sourceReadDiagnosticSchema = z
   .strictObject({
     version: z.enum(['source-read-failure-v1', 'source-read-vision-v1']),
-    form: z.enum(['nativeRoot', 'sourceReference', 'legacy', 'unknown']),
+    form: z.enum(['nativeRoot', 'sourceReference', 'explicitGrant', 'unknown']),
     source: z.enum([
       'document',
       'batch',
@@ -302,7 +302,6 @@ export const sourceReadDiagnosticSchema = z
         'images',
         'message',
         'catalog',
-        'user_information',
         'clarification_answer',
       ])
       .optional(),

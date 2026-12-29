@@ -22,6 +22,7 @@ import { RunOperationConflictError } from '@pact/persistence'
 
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 
+import { patchReply } from '../conversation-patch-budget'
 import { MAX_AGENT_OPERATIONS, type AdmissionClass } from '../conversation-types'
 import { observeLocalTelemetrySettledFanoutBatches } from '../local-telemetry-tracker'
 import {
@@ -759,7 +760,7 @@ export class RoleDelegationCoordinator {
     let patch = failed.patch
     if (!patch && input.publishFallbackPatch) {
       patch = this.core.conversations.metadataPatch(input.delegation.sessionId)
-      this.core.publish(patch)
+      patch = this.core.publish(patch)
     }
     if (failed.autoPaused) {
       if (input.viaQueue) {
@@ -1129,13 +1130,7 @@ export class RoleDelegationCoordinator {
     readonly patch: ConversationPatch | undefined
   } {
     const settled = settleDelegatedSpecialistRun(this.core, input)
-    if (settled.patch) {
-      if (options?.swallowPublishError) {
-        this.core.publish(settled.patch)
-      } else {
-        this.core.publish(settled.patch)
-      }
-    }
+    const published = settled.patch && this.core.publish(settled.patch)
     let autoPaused = false
     if (
       settled.updated &&
@@ -1161,7 +1156,7 @@ export class RoleDelegationCoordinator {
         },
       )
     }
-    return { updated: settled.updated, autoPaused, patch: settled.patch }
+    return { updated: settled.updated, autoPaused, patch: published }
   }
 
   settleAfterWorkspaceRecordFailure(run: AgentRun, reason: string): void {
@@ -1338,7 +1333,7 @@ export class RoleDelegationCoordinator {
             : { optionIndex: input.answer.optionIndex }),
           resolvedBy: 'user',
         })
-        this.core.publish(resolved.patch)
+        const published = this.core.publish(resolved.patch)
         if (resolved.delegation.status === 'cancelled') {
           this.core.collaboration.schedulePendingRoutedContinuations()
           return this.core.sendFailure(
@@ -1348,7 +1343,7 @@ export class RoleDelegationCoordinator {
         if (!resolved.alreadyResolved) {
           this.core.collaboration.schedulePendingRoutedContinuations()
         }
-        return { ok: true, value: resolved.patch }
+        return patchReply(published)
       } catch (error) {
         return this.core.sendFailure(error)
       }
@@ -1504,9 +1499,9 @@ export class RoleDelegationCoordinator {
           this.breakerPauses.deleteSnapshot(pauseKey)
           this.breakerPauses.deleteBatchPaused(pauseKey)
         }
-        this.core.publish(outcome.patch)
+        const published = this.core.publish(outcome.patch)
         if (parked && outcome.delegation.clarification?.status === 'pending_user')
-          return { ok: true, value: outcome.patch }
+          return patchReply(published)
         if (parked || outcome.action === 'retried' || outcome.action === 'already_pending') {
           recordDelegationDiagnostic(this.core, {
             phase: 'started',
@@ -1542,7 +1537,7 @@ export class RoleDelegationCoordinator {
             },
           )
         }
-        return { ok: true, value: outcome.patch }
+        return patchReply(published)
       } catch (error) {
         return this.core.sendFailure(error)
       } finally {
@@ -1556,9 +1551,9 @@ export class RoleDelegationCoordinator {
           input.delegationId,
         )
         this.abortCancelledPreparation(input.sessionId, input.delegationId)
-        this.core.publish(patch)
+        const published = this.core.publish(patch)
         this.core.collaboration.schedulePendingRoutedContinuations()
-        return { ok: true, value: patch }
+        return patchReply(published)
       } catch (error) {
         return this.core.sendFailure(error)
       }
@@ -1574,7 +1569,7 @@ export class RoleDelegationCoordinator {
           input.delegationId,
           DELEGATION_USER_STOP_REASON,
         )
-        this.core.publish(outcome.patch)
+        const published = this.core.publish(outcome.patch)
         if (outcome.action === 'skipped') {
           recordDelegationDiagnostic(this.core, {
             phase: 'started',
@@ -1588,7 +1583,7 @@ export class RoleDelegationCoordinator {
           })
           void this.advanceAfterDelegationSettlement(outcome.delegation, { viaQueue: true })
         }
-        return { ok: true, value: outcome.patch }
+        return patchReply(published)
       } catch (error) {
         return this.core.sendFailure(error)
       }
@@ -1657,7 +1652,7 @@ export class RoleDelegationCoordinator {
         isGitRepo,
         expectedPromptId: input.expectedPromptId,
       })
-      this.core.publish(outcome.patch)
+      const published = this.core.publish(outcome.patch)
 
       if (outcome.action === 'declined') {
         void this.advanceAfterDelegationSettlement(outcome.delegation, { viaQueue: true })
@@ -1673,7 +1668,7 @@ export class RoleDelegationCoordinator {
         }
         this.core.collaboration.schedulePendingRoutedContinuations()
       }
-      return { ok: true, value: outcome.patch }
+      return patchReply(published)
     } catch (error) {
       return this.core.sendFailure(error)
     }
@@ -1684,8 +1679,7 @@ export class RoleDelegationCoordinator {
     if (this.core.gate.nativeQuitSealed()) return this.core.quitPrepared()
     try {
       const patch = this.core.conversations.revokeDelegationPolicy(input)
-      this.core.publish(patch)
-      return { ok: true, value: patch }
+      return patchReply(this.core.publish(patch))
     } catch (error) {
       return this.core.sendFailure(error)
     }

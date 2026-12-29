@@ -1,9 +1,7 @@
-import Database from 'better-sqlite3'
 import { and, eq, sql } from 'drizzle-orm'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { rm } from 'node:fs/promises'
+import { resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import {
@@ -15,7 +13,6 @@ import {
   defaultBuiltInAdvisorRole,
 } from '@pact/contracts'
 
-import { copyLegacyDatabase } from './legacy-database.test-support.js'
 import { updateSessionNativeMetadata } from './native-presence-metadata.js'
 import { PactDatabase } from './pact-database.js'
 import {
@@ -1801,88 +1798,27 @@ describe('side-chat persistence', () => {
     })
   })
 
-  describe('0106_side_chats_and_cutoffs.sql migration compatibility', () => {
-    it('upgrades a pre-0106 legacy database, backfills next_message_sequence, installs triggers, and supports side chats immediately', async () => {
-      const directory = await mkdtemp(join(tmpdir(), 'pact-side-chat-migration-'))
-      directories.push(directory)
-      const legacyPath = join(directory, 'legacy-0105.sqlite')
-
-      // Build a current DB with representative legacy rows, then downgrade copy to migration index 105 (pre-0106)
-      const staging = await PactDatabase.open({ filePath: ':memory:', migrationsFolder })
-      const projectId = randomUUID()
-      const sessionId = randomUUID()
-      const msg0Id = randomUUID()
-      const msg2Id = randomUUID()
+  describe('baseline side-chat triggers and sequence allocation', () => {
+    it('provisions side-chat triggers, preserves cutoff tombstones on direct delete, and allocates message sequences monotonically', async () => {
+      const { db, parentId: sessionId } = await openMemoryDb()
       const createdAt = '2026-11-18T00:00:00.000Z'
-      try {
-        staging.projectCatalogRepository.add({
-          id: projectId,
-          name: 'Legacy Project',
-          directoryPath: join(directory, 'project'),
-          kind: 'git',
-          createdAt,
-        })
-        staging.sessionRepository.create(
-          { id: sessionId, projectId, title: 'Legacy Session', createdAt },
-          DEFAULT_SETTINGS,
-        )
-        insertMessage(staging, {
-          id: msg0Id,
-          sessionId,
-          role: 'user',
-          content: 'Legacy prompt',
-          sequence: 0,
-          createdAt,
-        })
-        insertMessage(staging, {
-          id: msg2Id,
-          sessionId,
-          role: 'assistant',
-          agentId: 'codex',
-          content: 'Legacy assistant answer',
-          sequence: 2,
-          createdAt,
-        })
-        copyLegacyDatabase(staging, legacyPath, migrationsFolder, 105)
-      } finally {
-        staging.close()
-      }
-
-      // Verify pre-0106 legacy DB lacks 0106 tables/columns
-      const inspectBefore = new Database(legacyPath, { readonly: true })
-      try {
-        expect(
-          inspectBefore
-            .prepare(
-              "SELECT name FROM sqlite_master WHERE type='table' AND name='conversation_cutoffs'",
-            )
-            .get(),
-        ).toBeUndefined()
-      } finally {
-        inspectBefore.close()
-      }
-
-      // Open through PactDatabase.open — applies 0106_side_chats_and_cutoffs.sql
-      const upgraded = await PactDatabase.open({ filePath: legacyPath, migrationsFolder })
-      databases.push(upgraded)
-
-      const sessionRow = upgraded.drizzle
-        .select({
-          nextMessageSequence: sessions.nextMessageSequence,
-          mutationSeq: sessions.mutationSeq,
-          parentSessionId: sessions.parentSessionId,
-        })
-        .from(sessions)
-        .where(eq(sessions.id, sessionId))
-        .get()
-      expect(sessionRow).toEqual({
-        nextMessageSequence: 3,
-        mutationSeq: 0,
-        parentSessionId: null,
+      const msg0Id = insertMessage(db, {
+        sessionId,
+        role: 'user',
+        content: 'Baseline prompt',
+        sequence: 0,
+        createdAt,
+      })
+      const msg2Id = insertMessage(db, {
+        sessionId,
+        role: 'assistant',
+        agentId: 'codex',
+        content: 'Baseline assistant answer',
+        sequence: 2,
+        createdAt,
       })
 
-      // Triggers from 0106 are installed
-      const triggerNames = upgraded.drizzle
+      const triggerNames = db.drizzle
         .all<{ name: string }>(
           sql`SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name ASC`,
         )
@@ -1896,29 +1832,25 @@ describe('side-chat persistence', () => {
         ]),
       )
 
-      // Side chat creation and cutoff reads work immediately on the upgraded legacy session
-      const sideChat = upgraded.conversationRepository.createSideChat({
+      const sideChat = db.conversationRepository.createSideChat({
         origin: 'selection',
         operationId: randomUUID(),
         parentSessionId: sessionId,
         messageId: msg2Id,
-        quote: 'Legacy assistant',
+        quote: 'Baseline assistant',
         startOffset: 0,
-        endOffset: 16,
+        endOffset: 18,
       })
       expect(sideChat.maxMessageSequence).toBe(2)
 
-      // Deleting a legacy message after cutoff fires trigger and preserves tombstone
-      upgraded.drizzle.delete(conversationMessages).where(eq(conversationMessages.id, msg0Id)).run()
-      const catalog = upgraded.conversationRepository.readCutoffSource({
+      db.drizzle.delete(conversationMessages).where(eq(conversationMessages.id, msg0Id)).run()
+      const catalog = db.conversationRepository.readCutoffSource({
         cutoffId: sideChat.cutoffId,
         part: 'catalog',
         offset: 0,
       })
       expect(catalog.items?.map((item) => item.messageId)).toEqual([msg0Id, msg2Id])
-
-      // Sequence allocation continues monotonically after 2
-      expect(allocateSessionMessageSequence(upgraded.drizzle, sessionId)).toBe(3)
+      expect(allocateSessionMessageSequence(db.drizzle, sessionId)).toBe(3)
     })
   })
 

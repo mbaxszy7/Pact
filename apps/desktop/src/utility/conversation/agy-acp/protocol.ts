@@ -48,7 +48,6 @@ export const AGY_PARSE_WORKSPACE_MULTIPLIER = 8
 export const AGY_FRAME_WORKSPACE_BYTES = 4 * NATIVE_FRAME_WRITE_CHUNK_BYTES
 
 export type AgyPermissionScope = 'standard' | 'full'
-export type AgyLegacyRequestPhysicalCompletion = 'reply' | 'not_sent' | 'connection_closed'
 export type AgyRequestPhysicalCompletion =
   | 'reply'
   | 'invalid_reply'
@@ -215,10 +214,6 @@ export function classifyAgySessionCloseResponse(response: unknown): AgySessionCl
 export interface AgyRequestOperation {
   readonly requestId: number
   result: Promise<object>
-  /** Resolves strictly to `not_sent` only when zero bytes of this frame entered NativeFrameWriter.
-   * Maps `invalid_reply` to `connection_closed` for Wave-2 caller compatibility; inspect `physicalOutcome` for exact settlement.
-   */
-  physicalCompletion: Promise<AgyLegacyRequestPhysicalCompletion>
   /** Exact physical settlement including `invalid_reply` when a dispatched request receives a malformed reply. */
   physicalOutcome: Promise<AgyRequestPhysicalCompletion>
 }
@@ -233,14 +228,6 @@ export interface AgyConnectionDiagnostics {
   waitingForNotification: boolean
   stdoutPaused: boolean
   open: boolean
-}
-
-export interface AgySessionNotificationStream {
-  readonly sessionId: string
-  shift(): object | undefined
-  next(timeoutMs?: number, signal?: AbortSignal): Promise<object>
-  close(): void
-  abandon(): void
 }
 
 export interface AgyOrderedSessionStream extends AsyncIterableIterator<AgyIngress> {
@@ -311,11 +298,9 @@ export interface IngressWaiter {
 
 export interface SessionNotificationConsumer {
   readonly sessionId: string
-  readonly ordered: boolean
   readonly queue: Array<QueuedIngressItem | undefined>
   head: number
   latestEnqueuedSeq: number
-  waiter: NotificationWaiter | undefined
   ingressWaiter: IngressWaiter | undefined
   producerSealed: boolean
   endItem: Extract<AgyIngress, { kind: 'end' }> | undefined

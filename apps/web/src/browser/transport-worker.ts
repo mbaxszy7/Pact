@@ -32,7 +32,6 @@ import {
   remoteControlPairWithHostInputSchema,
   remoteControlSidebarOrderInputSchema,
   remoteRelaySettingsInputSchema,
-  utilityProjectImageSchema,
   validateRemoteRelayUrl,
 } from '@pact/contracts'
 import { IMAGE_IO_BYTES } from '@pact/contracts/images'
@@ -441,16 +440,18 @@ async function streamRemoteProjectImage(input: ProjectImageReadInput): Promise<{
     }
     if (!rawRes.ok) return { result: rawRes }
 
-    const parsed = utilityProjectImageSchema.safeParse(rawRes.value)
-    if (!parsed.success) {
-      return {
-        result: {
-          ok: false,
-          error: { code: 'INTERNAL', message: 'Remote host returned an invalid image preview.' },
-        },
-      }
+    // `RemoteClientTransport` already validated `project-image.read.request` against
+    // `remoteProjectImageWireSchema`; strip host-internal stream fields before exposing to the UI.
+    const image = rawRes.value as {
+      readonly remoteStreamId?: string | undefined
+      readonly streamGrantMeta?: unknown
+      readonly mediaUrl?: unknown
+      readonly metadataOnly?: boolean | undefined
+      readonly dataUrl?: string | undefined
+      readonly byteLength: number
+      readonly mimeType: ProjectImageMimeType
+      readonly [key: string]: unknown
     }
-    const image = parsed.data
     const {
       remoteStreamId,
       streamGrantMeta: _ignoredGrant,

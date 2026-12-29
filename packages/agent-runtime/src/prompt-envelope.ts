@@ -23,7 +23,7 @@ import type {
   WorkspaceStateSyncEvent,
 } from '@pact/contracts'
 
-import { SESSION_CONTROL_MAX_HOP_DEPTH } from '@pact/contracts'
+import { SESSION_CONTROL_MAX_HOP_DEPTH } from '@pact/contracts/execution-limits'
 
 import type { AgentSourceNavigation } from './source-capability.js'
 import type { AgentId, AgentPromptImage } from './types.js'
@@ -568,8 +568,6 @@ function formatCommentLocation(anchor: AnchoredComment['anchor']): string {
       }`
     case 'cutoff_message':
       return `cutoff:${anchor.cutoffId}/message:${anchor.messageId}`
-    case 'unavailable':
-      return `unavailable (${anchor.reason})`
     default:
       return 'anchor'
   }
@@ -825,7 +823,7 @@ export function serializeAgentPromptEnvelope(
     ...visibleAuthorization
   } = envelope.collaborationAuthorization ?? {}
   // Keep each batch report beside its result. A second navigation list would
-  // duplicate the full document identity (and, for legacy readers, the grant).
+  // duplicate the full document identity (and, for explicit-grant readers, the grant).
   const batch =
     envelope.delegationResolutions && envelope.delegationResolutions.length > 1
       ? envelope.delegationResolutions.map((entry) => {
@@ -935,9 +933,6 @@ export function serializeAgentPromptEnvelope(
             actor: envelope.collaboration.actor,
             owner: envelope.collaboration.owner,
             reviewer: envelope.collaboration.reviewer,
-            ...(envelope.collaboration.stageRoles
-              ? { stageRoles: envelope.collaboration.stageRoles }
-              : {}),
             task: envelope.collaboration.taskDocument ?? envelope.collaboration.task,
             plan: envelope.collaboration.planReference,
             planVersion: envelope.collaboration.planVersion,

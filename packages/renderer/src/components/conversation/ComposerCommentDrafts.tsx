@@ -61,9 +61,6 @@ export function CommentEditorCard({
             >
               {commentSourceLabel(editor.anchor, session, t)} · “{editor.quote}”
             </p>
-            {editor.anchor.type === 'unavailable' ? (
-              <p className="mt-1 text-caption text-secondary">{editor.anchor.reason}</p>
-            ) : null}
           </div>
         </div>
         <button
@@ -163,28 +160,22 @@ export function CommentDraftChips({
                 <button
                   className="cursor-pointer truncate text-left"
                   type="button"
-                  title={
-                    comment.anchor.type === 'unavailable'
-                      ? `${comment.anchor.reason}${comment.body ? `\n${comment.body}` : ''}`
-                      : comment.body.trim() || comment.anchor.quote
-                  }
+                  title={comment.body.trim() || comment.anchor.quote}
                   disabled={recoveryLocked}
                   onClick={() => onEditComment(comment)}
                 >
                   {commentSourceLabel(comment.anchor, session, t)} · {draftLabel}
                 </button>
-                {comment.anchor.type !== 'unavailable' ? (
-                  <button
-                    type="button"
-                    aria-label={t('conversation.comment_editor.return_source_aria')}
-                    title={t('conversation.comment_editor.return_source_title')}
-                    disabled={recoveryLocked}
-                    onClick={() => onOpenComment(comment)}
-                    className="grid size-6 shrink-0 cursor-pointer place-items-center rounded-control hover:bg-status-info/15 focus-visible:outline-2 focus-visible:outline-focus"
-                  >
-                    <CornerUpLeft aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-                  </button>
-                ) : null}
+                <button
+                  type="button"
+                  aria-label={t('conversation.comment_editor.return_source_aria')}
+                  title={t('conversation.comment_editor.return_source_title')}
+                  disabled={recoveryLocked}
+                  onClick={() => onOpenComment(comment)}
+                  className="grid size-6 shrink-0 cursor-pointer place-items-center rounded-control hover:bg-status-info/15 focus-visible:outline-2 focus-visible:outline-focus"
+                >
+                  <CornerUpLeft aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                </button>
                 <button
                   className="grid size-4 shrink-0 cursor-pointer place-items-center rounded-full hover:bg-status-info/15"
                   type="button"

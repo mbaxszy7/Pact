@@ -564,15 +564,15 @@ describe('M4a Progressive-Disclosure Index, Read MCP Tools & Quiet Work Log Fact
     expect(loadedActivities[0]!.detail).not.toContain('# Docs guide')
   })
 
-  it('strictly excludes Global skills from index and rejects Global MCP calls when remoteRestricted (R10)', async () => {
+  it('exposes Host Global + approved Project skills with Pinned ordering and Project shadowing without local/remote split (R03)', async () => {
     const { db, conversation, projectDir, sessionId } = await createFixture()
 
     unwrapOk(
       await conversation.createBlankUniversalSkill({
         scope: 'global',
-        name: 'host-secret-skill',
-        description: 'Personal global host skill.',
-        body: '# Host Only',
+        name: 'host-global-skill',
+        description: 'Host global skill available in remote sessions.',
+        body: '# Host Global',
       }),
     )
 
@@ -581,6 +581,13 @@ describe('M4a Progressive-Disclosure Index, Read MCP Tools & Quiet Work Log Fact
     writeFileSync(
       join(projDir, 'SKILL.md'),
       '---\nname: shared-proj\ndescription: Approved shared project skill.\n---\n# Shared\n',
+      'utf8',
+    )
+    const unapprovedDir = join(projectDir, '.agents', 'skills', 'unapproved-proj')
+    mkdirSync(unapprovedDir, { recursive: true })
+    writeFileSync(
+      join(unapprovedDir, 'SKILL.md'),
+      '---\nname: unapproved-proj\ndescription: Must stay excluded until approved.\n---\n# Unapproved\n',
       'utf8',
     )
     const projList = unwrapOk(
@@ -596,13 +603,13 @@ describe('M4a Progressive-Disclosure Index, Read MCP Tools & Quiet Work Log Fact
       }),
     )
 
-    // Pin the Global skill on Lead! Remote run MUST STILL exclude it.
+    // Pin the Global skill on Lead -> pinned Global + approved Project appear, unapproved stays excluded!
     const current = db.sessionRepository.find(sessionId)!
     db.sessionRepository.saveSettings(sessionId, {
       ...current.settings,
       lead: {
         ...current.settings.lead,
-        pinnedSkills: [{ scope: 'global', name: 'host-secret-skill' }],
+        pinnedSkills: [{ scope: 'global', name: 'host-global-skill' }],
       },
     })
 
@@ -613,35 +620,33 @@ describe('M4a Progressive-Disclosure Index, Read MCP Tools & Quiet Work Log Fact
       readGlobalExplicit?: ReadPactSkillToolResult | SessionControlToolError
       checkGlobal?: CheckPactSkillToolResult | SessionControlToolError
       readProject?: ReadPactSkillToolResult | SessionControlToolError
+      readUnapproved?: ReadPactSkillToolResult | SessionControlToolError
     } = {}
     runtime.onRun = async (input) => {
       const sc = input.host!.sessionControl!
       mcpOutcomes.listAll = await sc.listPactSkills!({ scope: 'all', offset: 0 })
       mcpOutcomes.listGlobal = await sc.listPactSkills!({ scope: 'global', offset: 0 })
-      mcpOutcomes.readGlobal = await sc.readPactSkill!({ name: 'host-secret-skill' })
+      mcpOutcomes.readGlobal = await sc.readPactSkill!({ name: 'host-global-skill' })
       mcpOutcomes.readGlobalExplicit = await sc.readPactSkill!({
-        name: 'host-secret-skill',
+        name: 'host-global-skill',
         scope: 'global',
       })
       mcpOutcomes.checkGlobal = await sc.checkPactSkill!({
-        name: 'host-secret-skill',
+        name: 'host-global-skill',
         scope: 'global',
       })
       mcpOutcomes.readProject = await sc.readPactSkill!({ name: 'shared-proj' })
+      mcpOutcomes.readUnapproved = await sc.readPactSkill!({ name: 'unapproved-proj' })
     }
 
     unwrapOk(
-      await conversation.send(
-        {
-          sessionId,
-          clientMessageId: randomUUID(),
-          content: 'Remote turn checking skills',
-          expectedCommentsRevision: 0,
-          commentIds: [],
-        },
-        undefined,
-        { remoteRestricted: true },
-      ),
+      await conversation.send({
+        sessionId,
+        clientMessageId: randomUUID(),
+        content: 'Session turn checking Host Global + Project skills',
+        expectedCommentsRevision: 0,
+        commentIds: [],
+      }),
     )
     await waitFor(() => runtime.inputs.length === 1)
     await waitFor(() => {
@@ -649,17 +654,22 @@ describe('M4a Progressive-Disclosure Index, Read MCP Tools & Quiet Work Log Fact
       return runs.length === 1 && runs[0]!.status === 'completed'
     })
 
-    const remoteIndex = runtime.inputs[0]!.promptEnvelope.availablePactSkills ?? ''
-    expect(remoteIndex).toContain('shared-proj')
-    expect(remoteIndex).not.toContain('host-secret-skill')
+    const skillIndex = runtime.inputs[0]!.promptEnvelope.availablePactSkills ?? ''
+    expect(skillIndex).toContain('host-global-skill')
+    expect(skillIndex).toContain('shared-proj')
+    expect(skillIndex).not.toContain('unapproved-proj')
+    expect(skillIndex.indexOf('host-global-skill')).toBeLessThan(skillIndex.indexOf('shared-proj'))
 
     const listAll = expectToolOk(mcpOutcomes.listAll)
-    expect(listAll.skills.map((s) => s.name)).toEqual(['shared-proj'])
-    expect(expectToolErr(mcpOutcomes.listGlobal).code).toBe('PERMISSION_DENIED')
-    expect(expectToolErr(mcpOutcomes.readGlobal).code).toBe('PERMISSION_DENIED')
-    expect(expectToolErr(mcpOutcomes.readGlobalExplicit).code).toBe('PERMISSION_DENIED')
-    expect(expectToolErr(mcpOutcomes.checkGlobal).code).toBe('PERMISSION_DENIED')
+    expect(listAll.skills.map((s) => s.name)).toEqual(['host-global-skill', 'shared-proj'])
+    expect(expectToolOk(mcpOutcomes.listGlobal).skills.map((s) => s.name)).toEqual([
+      'host-global-skill',
+    ])
+    expect(expectToolOk(mcpOutcomes.readGlobal).content).toContain('# Host Global')
+    expect(expectToolOk(mcpOutcomes.readGlobalExplicit).content).toContain('# Host Global')
+    expect(expectToolOk(mcpOutcomes.checkGlobal).valid).toBe(true)
     expect(expectToolOk(mcpOutcomes.readProject).content).toContain('# Shared')
+    expect(expectToolErr(mcpOutcomes.readUnapproved).code).toBe('PERMISSION_DENIED')
   })
 
   it('serializes parallel read_pact_skill calls without colliding with UI preview, caps draft check at 32 KiB, and truncates long index descriptions (M4a Review Triggers #2, #4, #5)', async () => {

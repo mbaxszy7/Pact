@@ -107,6 +107,7 @@ async function resolveHeadTreeOid(
 }
 
 export interface LiveTreeContext {
+  initialHeadCommitOid?: string | null
   verifiedRoot: VerifiedGitRoot
   storageRoot: string
   protectedDb: ProtectedLiveDbScope
@@ -114,12 +115,14 @@ export interface LiveTreeContext {
 }
 
 export function captureLiveTree({
+  initialHeadCommitOid,
   verifiedRoot,
   storageRoot,
   protectedDb,
   signal,
 }: LiveTreeContext) {
   return captureTreeSnapshot(verifiedRoot.scopeRoot, storageRoot, signal, {
+    ...(initialHeadCommitOid !== undefined ? { initialHeadCommitOid } : {}),
     topLevel: verifiedRoot.topLevel,
     repoPrefix: verifiedRoot.repoPrefix,
     gitDir: verifiedRoot.gitDir,

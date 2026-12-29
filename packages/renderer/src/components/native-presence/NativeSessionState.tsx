@@ -10,7 +10,7 @@ import {
 import type { NativeQuitSessionRow } from '@pact/contracts'
 import type { I18nRuntime } from '@pact/i18n'
 
-import { createI18n } from '@pact/i18n'
+import { createI18n } from '@pact/i18n/renderer'
 
 import { useI18n } from '../../i18n/LocaleProvider'
 

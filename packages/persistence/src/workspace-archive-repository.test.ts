@@ -51,7 +51,24 @@ const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
 const createdAt = '2026-10-14T00:00:00.000Z'
 const settings: DefaultSessionSettings = {
   lead: { agentId: 'codex', model: null, effort: null },
-  roles: [defaultBuiltInAdvisorRole('claude')],
+  roles: [
+    defaultBuiltInAdvisorRole('claude'),
+    {
+      id: '00000000-0000-4000-8000-0000000000c1',
+      slug: 'claude-writer',
+      isBuiltin: false,
+      displayName: 'Claude Writer',
+      specialty: 'Implementation',
+      capability: 'write',
+      writeScope: null,
+      agentId: 'claude',
+      model: null,
+      effort: null,
+      speed: 'native',
+      instructions: '',
+      position: 1,
+    },
+  ],
 }
 const databases = new Set<PactDatabase>()
 const directories = new Set<string>()
@@ -196,11 +213,18 @@ function settledRebuildCandidate(f: Fixture, agentId: RuntimeAgentId) {
   const id = randomUUID()
   const executorId = randomUUID()
   const nativeSessionId = `archive-candidate-${agentId}`
+  const targetRoleId =
+    agentId === 'codex'
+      ? 'lead'
+      : f.db.sessionRepository
+          .find(f.sessionId)!
+          .settings.roles.find((role) => role.agentId === agentId && role.capability === 'write')!
+          .id
   f.db.drizzle
     .insert(nativeAgentContexts)
     .values({
       sessionId: f.sessionId,
-      roleId: agentId === 'codex' ? 'lead' : `legacy:${agentId}`,
+      roleId: targetRoleId,
       agentId,
       nativeSessionId: `archive-original-${agentId}`,
       bindingGeneration: 7,

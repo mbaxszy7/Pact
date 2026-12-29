@@ -6,7 +6,8 @@ import { dirname, isAbsolute, join } from 'node:path'
 import {
   diagnosticPacketSchema,
   NATIVE_METADATA_TIMEOUT_MS,
-  rpcResultSchema,
+  diagnosticLogReadMessageSchema,
+  directoryFileOperationMessageSchema,
   runtimeStartupFailureAckSchema,
   terminalPortAttachMessageSchema,
   terminalPortAttachResponseSchema,
@@ -21,7 +22,6 @@ import {
   type ConversationPatch,
   type DiagnosticEvent,
   type NativePresenceVersion,
-  type NativeResultSchema,
   type NativeSessionRow,
   type RpcResult,
   type RuntimeHealth,
@@ -29,7 +29,6 @@ import {
   type RuntimePreparationInvalidatedEvent,
   type SessionCatalogPushEvent,
   type SessionNotificationEvent,
-  type TerminalOutputEvent,
   type TerminalPortRevokedEvent,
   type TerminalStateEvent,
   type UtilityRequest,
@@ -52,6 +51,17 @@ import {
   type NavigationReadState,
 } from './session-organization-recovery'
 
+function messageTypes(
+  options: readonly { shape: { type: { value: string } } }[],
+): ReadonlySet<string> {
+  return new Set(options.map((option) => option.shape.type.value))
+}
+const diagnosticTypes = messageTypes(diagnosticPacketSchema.options)
+const directoryTypes = messageTypes(directoryFileOperationMessageSchema.options)
+const logReadTypes = messageTypes(diagnosticLogReadMessageSchema.options)
+const eventTypes = messageTypes(utilityEventSchema.options)
+const responseTypes = messageTypes(utilityResponseSchema.options)
+
 const REQUEST_TIMEOUT_MS = 2_000
 const STARTUP_TIMEOUT_MS = 10_000
 const SHUTDOWN_TIMEOUT_MS = 5_000
@@ -71,7 +81,7 @@ export interface UtilityProcessStartOptions {
   localTelemetryEnabled?: boolean
   onExit?: () => void
   diagnostics?: Pick<DiagnosticLogs, 'identity' | 'record' | 'attachUtility' | 'acceptUtility'> &
-    Partial<Pick<DiagnosticLogs, 'directory'>>
+    Partial<Pick<DiagnosticLogs, 'directory' | 'isDebugEnabled'>>
   onStartupFailed?: (failure: RuntimeStartupFailure) => void
 }
 
@@ -114,7 +124,11 @@ interface InFlightRequest {
   readonly timeout: ReturnType<typeof setTimeout>
   sent: boolean
   startedAt: number
-  diagnostic: DiagnosticEvent
+  requestType: UtilityRequestPayload['type']
+  operation: DiagnosticEvent['operation']
+  sessionId: string | undefined
+  runId: string | undefined
+  logSuccess: boolean
 }
 
 export interface UtilityTransportCoreOptions {
@@ -178,7 +192,6 @@ export class UtilityTransportCore {
   private readonly nativeQuitRecentListeners = new Set<
     (version: NativePresenceVersion, sessions: NativeSessionRow[]) => void
   >()
-  private readonly terminalOutputListeners = new Set<(event: TerminalOutputEvent) => void>()
   private readonly terminalStateListeners = new Set<(event: TerminalStateEvent) => void>()
   private readonly terminalPortRevokedListeners = new Set<
     (event: TerminalPortRevokedEvent) => void
@@ -207,11 +220,10 @@ export class UtilityTransportCore {
     return { code: 'TIMEOUT', message: 'Pact background service request timed out.' }
   }
 
-  static toNativeResult<Value>(
+  static toNativeResult<T extends ResultUtilityResponse['type']>(
     result: UtilityTransportResult,
-    responseType: UtilityResponse['type'],
-    schema: NativeResultSchema<Value>,
-  ): RpcResult<Value> {
+    responseType: T,
+  ): RpcResult<ResultValueMap[T]> {
     if (result.kind !== 'response') {
       return {
         ok: false,
@@ -221,16 +233,12 @@ export class UtilityTransportCore {
         },
       }
     }
-    if (result.response.type !== responseType || !('result' in result.response)) {
-      return {
+    return (
+      extractResponseResult(result.response, responseType) ?? {
         ok: false,
         error: { code: 'INTERNAL', message: 'Invalid native metadata response.' },
       }
-    }
-    const parsed = rpcResultSchema(schema).safeParse(result.response.result)
-    return parsed.success
-      ? parsed.data
-      : { ok: false, error: { code: 'INTERNAL', message: 'Invalid native metadata response.' } }
+    )
   }
 
   isRunning(): boolean {
@@ -497,6 +505,29 @@ export class UtilityTransportCore {
       })
     }
 
+    const type = payload.type
+    const operation =
+      type === 'runtime.shutdown.request'
+        ? 'shutdown'
+        : type === 'conversation.send.request'
+          ? 'send'
+          : type === 'conversation.stop.request'
+            ? 'stop'
+            : type === 'session.fork.request'
+              ? 'fork'
+              : type.includes('undo')
+                ? 'undo'
+                : type.includes('runtime-preparation')
+                  ? 'readiness'
+                  : 'ipc'
+    const input = 'input' in payload ? payload.input : undefined
+    const sessionId =
+      input && typeof input === 'object'
+        ? Reflect.get(input, 'sessionId')
+        : 'sessionId' in payload
+          ? payload.sessionId
+          : undefined
+    const runId = input && typeof input === 'object' ? Reflect.get(input, 'runId') : undefined
     const requestId = randomUUID()
     return new Promise((resolve) => {
       const timeout = setTimeout(() => {
@@ -515,10 +546,15 @@ export class UtilityTransportCore {
         timeout,
         sent: false,
         startedAt: Date.now(),
-        diagnostic: UtilityTransportCore.requestDiagnostic(payload, requestId),
+        requestType: type,
+        operation,
+        sessionId: diagnosticUuid(sessionId) ? sessionId : undefined,
+        runId: diagnosticUuid(runId) ? runId : undefined,
+        logSuccess: operation !== 'ipc' || (this.diagnostics?.isDebugEnabled?.() ?? true),
       }
       this.inFlightRequests.set(requestId, request)
-      this.diagnostics?.record(request.diagnostic)
+      if (request.logSuccess)
+        this.diagnostics?.record(UtilityTransportCore.requestDiagnostic(request, requestId))
 
       try {
         const packet = { ...payload, requestId }
@@ -613,13 +649,12 @@ export class UtilityTransportCore {
     )
   }
 
-  async callNative<Value>(
+  async callNative<T extends ResultUtilityResponse['type']>(
     payload: UtilityRequestPayload,
-    responseType: UtilityResponse['type'],
-    schema: NativeResultSchema<Value>,
-  ): Promise<RpcResult<Value>> {
+    responseType: T,
+  ): Promise<RpcResult<ResultValueMap[T]>> {
     const result = await this.request(payload, responseType, NATIVE_METADATA_TIMEOUT_MS)
-    return UtilityTransportCore.toNativeResult(result, responseType, schema)
+    return UtilityTransportCore.toNativeResult(result, responseType)
   }
 
   async getHealth(): Promise<RpcResult<RuntimeHealth>> {
@@ -694,11 +729,6 @@ export class UtilityTransportCore {
   ): () => void {
     this.runtimePreparationInvalidatedListeners.add(listener)
     return () => this.runtimePreparationInvalidatedListeners.delete(listener)
-  }
-
-  subscribeTerminalOutput(listener: (event: TerminalOutputEvent) => void): () => void {
-    this.terminalOutputListeners.add(listener)
-    return () => this.terminalOutputListeners.delete(listener)
   }
 
   subscribeTerminalState(listener: (event: TerminalStateEvent) => void): () => void {
@@ -885,7 +915,6 @@ export class UtilityTransportCore {
     this.runtimePreparationInvalidatedListeners.clear()
     this.nativePresenceListeners.clear()
     this.nativeQuitRecentListeners.clear()
-    this.terminalOutputListeners.clear()
     this.terminalStateListeners.clear()
     this.terminalPortRevokedListeners.clear()
     this.utilityExitListeners.clear()
@@ -940,14 +969,17 @@ export class UtilityTransportCore {
       result.kind === 'response' ? Reflect.get(result.response, 'result') : undefined
     const failed = result.kind !== 'response' || resultBody?.ok === false
     const candidateCode = result.kind !== 'response' ? result.error.code : resultBody?.error?.code
-    this.diagnostics?.record({
-      ...request.diagnostic,
-      phase:
-        result.kind === 'unknown-delivery' ? 'unknown_delivery' : failed ? 'failed' : 'completed',
-      level: failed ? 'warn' : request.diagnostic.level,
-      durationMs: Date.now() - request.startedAt,
-      ...(candidateCode ? { code: candidateCode } : {}),
-    })
+    if (this.diagnostics && (failed || request.logSuccess)) {
+      const diagnostic = UtilityTransportCore.requestDiagnostic(request, requestId)
+      this.diagnostics.record({
+        ...diagnostic,
+        phase:
+          result.kind === 'unknown-delivery' ? 'unknown_delivery' : failed ? 'failed' : 'completed',
+        level: failed ? 'warn' : diagnostic.level,
+        durationMs: Date.now() - request.startedAt,
+        ...(candidateCode ? { code: candidateCode } : {}),
+      })
+    }
     this.inFlightRequests.delete(requestId)
     request.resolve(result)
   }
@@ -966,14 +998,15 @@ export class UtilityTransportCore {
   }
 
   private receiveResponse(source: UtilityProcess, message: unknown): void {
+    const type =
+      typeof message === 'object' && message !== null ? Reflect.get(message, 'type') : undefined
+    const invalid = (): void => this.traffic?.invalidate('unvalidated_message')
+    if (typeof type !== 'string') return invalid()
     if (
-      typeof message === 'object' &&
-      message !== null &&
-      'type' in message &&
-      (message.type === 'terminal.port.attach.response' ||
-        message.type === 'terminal.port.revoked.event')
+      type === terminalPortAttachResponseSchema.shape.type.value ||
+      type === terminalPortRevokedEventSchema.shape.type.value
     ) {
-      if (message.type === 'terminal.port.attach.response') {
+      if (type === terminalPortAttachResponseSchema.shape.type.value) {
         const parsed = terminalPortAttachResponseSchema.safeParse(message)
         if (!parsed.success) {
           this.traffic?.invalidate('unvalidated_message')
@@ -1010,45 +1043,48 @@ export class UtilityTransportCore {
       return
     }
 
-    if (
+    if (type.startsWith('agy-storage.')) {
       this.reverseChannels.receivePreDiagnostic(
         source,
         message,
         () => source === this.child && !this.terminatingChild,
       )
-    )
       return
-
-    let diagnosticAccepted = false
-    if (this.traffic) {
-      const diagnostic = diagnosticPacketSchema.safeParse(message)
-      if (diagnostic.success) {
-        this.traffic.record('utility-main.control', 'control', message)
-        diagnosticAccepted = true
-      }
     }
-    if (this.diagnostics?.acceptUtility(source, message)) return
-    if (
-      this.reverseChannels.receiveDirectoryOperation(
-        source,
-        message,
-        () => source === this.child,
-        this.traffic,
-      )
-    )
+    if (diagnosticTypes.has(type)) {
+      const diagnostic = diagnosticPacketSchema.safeParse(message)
+      if (!diagnostic.success) return invalid()
+      this.traffic?.record('utility-main.control', 'control', message)
+      this.diagnostics?.acceptUtility(source, diagnostic.data)
       return
-    if (
-      this.reverseChannels.receiveDiagnosticLogRead(
-        source,
-        message,
-        () => source === this.child,
-        this.traffic,
+    }
+    if (directoryTypes.has(type)) {
+      if (
+        !this.reverseChannels.receiveDirectoryOperation(
+          source,
+          message,
+          () => source === this.child,
+          this.traffic,
+        )
       )
-    )
+        invalid()
       return
-
-    const event = utilityEventSchema.safeParse(message)
-    if (event.success) {
+    }
+    if (logReadTypes.has(type)) {
+      if (
+        !this.reverseChannels.receiveDiagnosticLogRead(
+          source,
+          message,
+          () => source === this.child,
+          this.traffic,
+        )
+      )
+        invalid()
+      return
+    }
+    if (eventTypes.has(type)) {
+      const event = utilityEventSchema.safeParse(message)
+      if (!event.success) return invalid()
       this.traffic?.record(
         'utility-main.event',
         event.data.type === 'runtime.startup-failed.event' ||
@@ -1123,9 +1159,6 @@ export class UtilityTransportCore {
           listener(event.data.event)
         }
       }
-      if (event.data.type === 'terminal.output.event') {
-        for (const listener of this.terminalOutputListeners) listener(event.data.event)
-      }
       if (event.data.type === 'terminal.state.event') {
         const stateEvent = event.data.event
         this.terminalMirror.applyStateEvent(stateEvent)
@@ -1134,9 +1167,10 @@ export class UtilityTransportCore {
       return
     }
 
+    if (!responseTypes.has(type)) return invalid()
     const parsed = utilityResponseSchema.safeParse(message)
     if (!parsed.success) {
-      if (!diagnosticAccepted) this.traffic?.invalidate('unvalidated_message')
+      invalid()
       return
     }
     this.traffic?.record(
@@ -1169,40 +1203,16 @@ export class UtilityTransportCore {
     return request.sent ? { kind: 'unknown-delivery', error } : { kind: 'not-sent', error }
   }
 
-  private static requestDiagnostic(
-    payload: UtilityRequestPayload,
-    operationId: string,
-  ): DiagnosticEvent {
-    const type = payload.type
-    const operation =
-      type === 'conversation.send.request'
-        ? 'send'
-        : type === 'conversation.stop.request'
-          ? 'stop'
-          : type === 'session.fork.request'
-            ? 'fork'
-            : type.includes('undo')
-              ? 'undo'
-              : type.includes('runtime-preparation')
-                ? 'readiness'
-                : 'ipc'
-    const input = 'input' in payload ? payload.input : undefined
-    const sessionId =
-      input && typeof input === 'object'
-        ? Reflect.get(input, 'sessionId')
-        : 'sessionId' in payload
-          ? payload.sessionId
-          : undefined
-    const runId = input && typeof input === 'object' ? Reflect.get(input, 'runId') : undefined
+  private static requestDiagnostic(request: InFlightRequest, operationId: string): DiagnosticEvent {
     return {
-      operation,
+      operation: request.operation,
       operationId,
-      requestType: type,
+      requestType: request.requestType,
       phase: 'started',
       scope: 'request',
-      level: operation === 'ipc' ? 'debug' : 'info',
-      ...(diagnosticUuid(sessionId) ? { sessionId } : {}),
-      ...(diagnosticUuid(runId) ? { runId } : {}),
+      level: request.operation === 'ipc' ? 'debug' : 'info',
+      ...(request.sessionId ? { sessionId: request.sessionId } : {}),
+      ...(request.runId ? { runId: request.runId } : {}),
     }
   }
 }

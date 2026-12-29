@@ -118,7 +118,6 @@ async function createTerminalManagerHarness(options?: {
   const manager = new TerminalManager({
     projectCatalog,
     directSubscriptionStallMs: options?.directSubscriptionStallMs ?? 50,
-    onOutputEvent: (evt) => outputEvents.push(evt),
     onStateEvent: (evt) => stateEvents.push(evt),
     onPortControlMessage: (msg) => portControlMessages.push(msg),
     isQuitSealed: () => false,
@@ -407,13 +406,12 @@ describe('TerminalManager direct MessagePort data plane & backpressure', () => {
     })
     expect(fx.entry.rendererRetained).toBe(false)
 
-    // Active Window B subscription stays retained even if Window A sends setVisibility(false, false).
+    // Active Window B subscription stays retained even if Window A sends setVisibility(rendererRetained: false).
     const subB = randomUUID()
     const portB = new FakeUtilityPort()
     fx.manager.attachSubscriptionPort({ subscriptionId: subB, terminalId: fx.terminalId }, portB)
     await fx.manager.setVisibility({
       terminalId: fx.terminalId,
-      visible: false,
       rendererRetained: false,
     })
     expect(fx.entry.visible).toBe(true)
@@ -726,7 +724,6 @@ describe('TerminalManager direct MessagePort data plane & backpressure', () => {
 
     const manager = new TerminalManager({
       projectCatalog,
-      onOutputEvent: () => undefined,
       onStateEvent: (evt) => {
         if (evt.kind === 'upsert' && evt.terminal.state === 'starting' && !earlySnapshotPromise) {
           earlySnapshotPromise = manager.readSnapshot({
@@ -772,7 +769,6 @@ describe('TerminalManager direct MessagePort data plane & backpressure', () => {
 
     const manager = new TerminalManager({
       projectCatalog,
-      onOutputEvent: () => undefined,
       onStateEvent: (evt) => {
         if (evt.kind === 'upsert' && evt.terminal.state === 'starting' && !startedTerminalId) {
           startedTerminalId = evt.terminal.id

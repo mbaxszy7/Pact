@@ -3542,15 +3542,6 @@ describe('Read-only delegation resume via resumeDelegationId', () => {
       sessionId,
       clientMessageId: randomUUID(),
       content: '@sec-audit Check declared constraints',
-      userInformation: {
-        version: 'user-information-v1',
-        id: randomUUID(),
-        kind: 'user_supplied_value',
-        question: 'Which deployment region applies?',
-        input: 'text',
-        options: [],
-        state: { status: 'answered', value: 'Deploy targets EU-west only.' },
-      },
       expectedCommentsRevision: commentsRev(),
       commentIds: [],
       freezeDrafts: false,
@@ -3604,10 +3595,6 @@ describe('Read-only delegation resume via resumeDelegationId', () => {
     })
     const resentBatch = repo.inputBatchForRun(resentUserInfoRunId!)
     expect(resentBatch).toBeDefined()
-    const storedUserInfo = db.drizzle.all<{ user_information_document_json: string | null }>(
-      sql`SELECT user_information_document_json FROM conversation_input_batches WHERE id = ${resentBatch!.id}`,
-    )[0]
-    expect(storedUserInfo?.user_information_document_json).toBeTruthy()
     expect(serializeAgentPromptEnvelope(codexSeenEnvelopes.at(-1)!)).toContain(
       'Check declared constraints',
     )

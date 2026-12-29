@@ -1,5 +1,13 @@
 import { sql } from 'drizzle-orm'
-import { index, integer, primaryKey, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core'
+import {
+  check,
+  index,
+  integer,
+  primaryKey,
+  sqliteTable,
+  text,
+  uniqueIndex,
+} from 'drizzle-orm/sqlite-core'
 
 import { agentRuns } from './conversation-and-runs.js'
 import { projects, sessions } from './projects-and-sessions.js'
@@ -33,6 +41,8 @@ export const sessionCheckpoints = sqliteTable(
     workspaceGeneration: integer('workspace_generation').notNull().default(0),
   },
   (table) => [
+    index('session_checkpoints_run_id_idx').on(table.runId),
+
     index('session_checkpoints_generation_idx').on(
       table.sessionId,
       table.workspaceGeneration,
@@ -79,6 +89,8 @@ export const workspaceChangeSets = sqliteTable(
     additions: integer('additions').notNull().default(0),
     deletions: integer('deletions').notNull().default(0),
     undoUnavailableReason: text('undo_unavailable_reason'),
+    undoUnavailableCode:
+      text('undo_unavailable_code').$type<import('@pact/contracts').WorkspaceUndoUnavailableCode>(),
     effectsUncertain: integer('effects_uncertain', { mode: 'boolean' }).notNull().default(false),
     createdAt: text('created_at').notNull(),
     finalizedAt: text('finalized_at'),
@@ -87,6 +99,19 @@ export const workspaceChangeSets = sqliteTable(
     workspaceGeneration: integer('workspace_generation').notNull().default(0),
   },
   (table) => [
+    index('workspace_change_sets_pre_checkpoint_id_idx').on(table.preCheckpointId),
+    index('workspace_change_sets_post_checkpoint_id_idx').on(table.postCheckpointId),
+    check(
+      'workspace_change_sets_undo_code_check',
+      sql.raw(
+        "undo_unavailable_code IS NULL OR undo_unavailable_code IN ('concurrent_write_overlap','inherited_history','earlier_workspace','file_limit_exceeded','recording_interrupted','snapshot_aged_out','snapshot_unavailable')",
+      ),
+    ),
+    check(
+      'workspace_change_sets_undo_parity_check',
+      sql.raw('(undo_unavailable_reason IS NULL) = (undo_unavailable_code IS NULL)'),
+    ),
+
     index('workspace_change_sets_root_state_idx').on(table.root, table.state),
     index('workspace_change_sets_root_finalized_idx')
       .on(table.root, table.finalizedAt)
@@ -177,6 +202,12 @@ export const workspaceRestoreOps = sqliteTable(
     updatedAt: text('updated_at').notNull(),
   },
   (table) => [
+    index('workspace_restore_ops_session_id_idx').on(table.sessionId),
+    index('workspace_restore_ops_project_id_idx').on(table.projectId),
+    index('workspace_restore_ops_change_set_id_idx').on(table.changeSetId),
+    index('workspace_restore_ops_target_checkpoint_id_idx').on(table.targetCheckpointId),
+    index('workspace_restore_ops_protective_checkpoint_id_idx').on(table.protectiveCheckpointId),
+
     index('workspace_restore_ops_root_status_idx').on(table.root, table.status),
     index('workspace_restore_ops_root_completed_idx')
       .on(table.root, table.updatedAt)
@@ -203,6 +234,5 @@ export const workspaceReviewDecisions = sqliteTable(
     primaryKey({
       columns: [table.sessionId, table.scopeKey, table.filePath, table.hunkKey],
     }),
-    index('workspace_review_decisions_session_scope_idx').on(table.sessionId, table.scopeKey),
   ],
 )

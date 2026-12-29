@@ -438,7 +438,6 @@
 
 .pact-code-trail-callout-enter {
   animation: pact-code-trail-callout-arrive 180ms var(--ease-silk-out) both;
-  will-change: transform, opacity;
 }
 
 .pact-code-trail-spotlight-line,

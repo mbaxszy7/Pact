@@ -231,3 +231,8 @@ export {
   WorktreePromotionRepository,
   type WorktreePromotion,
 } from './worktree-promotion-repository.js'
+export { encodeMarkdownTree, decodeMarkdownTree } from './markdown-tree-codec.js'
+export {
+  computeSchemaFingerprint,
+  EXPECTED_BASELINE_SCHEMA_FINGERPRINT,
+} from './baseline-schema-fingerprint.js'

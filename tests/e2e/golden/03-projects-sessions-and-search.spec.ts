@@ -661,9 +661,7 @@ test('references past conversations across projects via @ -> Conversations with 
           id: planTask.id,
           sessionId: refAuthSessionId,
           stateJson: JSON.stringify(planTask),
-          ledgerRevision: 2,
           inputSequence: 2,
-          processedWatermark: 2,
           active: false,
           updatedAt: earlierIso,
         })

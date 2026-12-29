@@ -172,7 +172,6 @@ export interface ComposerIslandProps {
       }
     | undefined
   decisionKey?: string | undefined
-  decisionMessageId?: string | undefined
   decisionReply?: DecisionReplyContext | undefined
   decisionAnswersReady: boolean
   inputGateState?: string | undefined
@@ -466,7 +465,6 @@ function InteractiveComposerIsland({
   decisionTakeover,
   decisionSource,
   decisionKey,
-  decisionMessageId,
   decisionReply,
   decisionAnswersReady,
   inputGateState,
@@ -1066,9 +1064,6 @@ function InteractiveComposerIsland({
                           ) : null}
                           <CollaborationQuestionCard
                             key={decisionKey}
-                            sessionId={session.id}
-                            runId={decisionSource.runId}
-                            messageId={decisionMessageId}
                             actor={
                               decisionSource.actor ?? runsById.get(decisionSource.runId)?.agentId
                             }
@@ -1093,7 +1088,6 @@ function InteractiveComposerIsland({
                             onSubmit={() => void onSubmitAnswers()}
                             canSubmit={decisionAnswersReady}
                             disabled={questionDisabled}
-                            onOpenProjectFile={onOpenProjectFile}
                           />
                         </div>
                       ) : (
@@ -1726,16 +1720,14 @@ function InteractiveComposerIsland({
                         ) {
                           event.preventDefault()
                           const direction = event.key === 'ArrowDown' ? 1 : -1
-                          onActiveMentionIndexChange((index) => {
-                            const base = Math.min(index, totalMentionItems - 1)
-                            const next = (base + direction + totalMentionItems) % totalMentionItems
-                            window.requestAnimationFrame(() => {
-                              const el = mentionMenuRef.current?.querySelector<HTMLElement>(
-                                `[data-mention-index="${next}"]`,
-                              )
-                              el?.scrollIntoView?.({ block: 'nearest' })
-                            })
-                            return next
+                          const base = Math.min(activeMentionIndex, totalMentionItems - 1)
+                          const next = (base + direction + totalMentionItems) % totalMentionItems
+                          onActiveMentionIndexChange(next)
+                          window.requestAnimationFrame(() => {
+                            const el = mentionMenuRef.current?.querySelector<HTMLElement>(
+                              `[data-mention-index="${next}"]`,
+                            )
+                            el?.scrollIntoView?.({ block: 'nearest' })
                           })
                           return
                         }

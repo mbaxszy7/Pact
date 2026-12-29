@@ -14,9 +14,7 @@ import type {
   UpdateState,
 } from '@pact/contracts'
 
-import { appearanceSettingsSchema } from '@pact/contracts'
-import { IMAGE_ORIGINAL_WORK_BYTES } from '@pact/contracts/images'
-import { createI18n, resolveLocale } from '@pact/i18n'
+import { createI18n, resolveLocale } from '@pact/i18n/renderer'
 
 import type { WebMediaResourcePool } from './media-pool.js'
 import type { WorkerTransportClient } from './worker-client.js'
@@ -25,7 +23,8 @@ import type { BrowserImageUploadItem } from './worker-protocol.js'
 const APPEARANCE_STORAGE_KEY = 'pact-web:appearance'
 const LOCALE_STORAGE_KEY = 'pact-web:locale'
 const MAX_UPLOAD_IMAGES_PER_PICK = 16
-const MAX_UPLOAD_BATCH_BYTES = IMAGE_ORIGINAL_WORK_BYTES
+// Matches IMAGE_ORIGINAL_WORK_BYTES in @pact/contracts/images without pulling Zod into the Web Sign-In bundle.
+const MAX_UPLOAD_BATCH_BYTES = 64 * 1024 * 1024
 const SUPPORTED_UPLOAD_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp'])
 
 export type WebSessionBridgeApi = NonNullable<DesktopBridge['webSession']>
@@ -138,17 +137,35 @@ const DEFAULT_APPEARANCE: AppearanceSettings = {
   revision: 0,
 }
 
+function parseStoredAppearance(raw: unknown): AppearanceSettings | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const theme = Reflect.get(raw, 'theme')
+  const textSize = Reflect.get(raw, 'textSize')
+  const conversationWidth = Reflect.get(raw, 'conversationWidth')
+  const revision = Reflect.get(raw, 'revision')
+  if (theme !== 'system' && theme !== 'light' && theme !== 'dark') return null
+  if (textSize !== 'small' && textSize !== 'default' && textSize !== 'large' && textSize !== 'xl') {
+    return null
+  }
+  if (conversationWidth !== 'standard' && conversationWidth !== 'wide') {
+    return null
+  }
+  if (typeof revision !== 'number' || !Number.isInteger(revision) || revision < 0) return null
+  return {
+    theme,
+    windowMaterial: 'solid',
+    materialOpacity: 100,
+    textSize,
+    conversationWidth,
+    revision,
+  }
+}
+
 export function loadStoredAppearance(): AppearanceSettings {
   try {
     const raw = localStorage.getItem(APPEARANCE_STORAGE_KEY)
     if (!raw) return DEFAULT_APPEARANCE
-    const parsed = appearanceSettingsSchema.safeParse(JSON.parse(raw))
-    if (!parsed.success) return DEFAULT_APPEARANCE
-    return {
-      ...parsed.data,
-      windowMaterial: 'solid',
-      materialOpacity: 100,
-    }
+    return parseStoredAppearance(JSON.parse(raw)) ?? DEFAULT_APPEARANCE
   } catch {
     return DEFAULT_APPEARANCE
   }
@@ -185,16 +202,38 @@ function pickBrowserImageFiles(): Promise<File[]> {
     input.multiple = true
     input.style.display = 'none'
     let settled = false
+    let focusFallbackTimer: ReturnType<typeof setTimeout> | undefined
     const finish = (files: File[]) => {
       if (settled) return
       settled = true
+      if (focusFallbackTimer !== undefined) {
+        clearTimeout(focusFallbackTimer)
+        focusFallbackTimer = undefined
+      }
+      window.removeEventListener('focus', onWindowFocus)
+      input.removeEventListener('change', onChange)
+      input.removeEventListener('cancel', onCancel)
       input.remove()
       resolve(files)
     }
-    input.addEventListener('change', () => {
+    const onChange = () => {
       finish(Array.from(input.files ?? []))
-    })
-    input.addEventListener('cancel', () => finish([]))
+    }
+    const onCancel = () => {
+      finish([])
+    }
+    // Fallback for browsers (e.g. older WebKit/Safari) where dismissing the native file dialog
+    // restores window focus without dispatching a `cancel` event on the detached input.
+    const onWindowFocus = () => {
+      if (focusFallbackTimer !== undefined) clearTimeout(focusFallbackTimer)
+      focusFallbackTimer = setTimeout(() => {
+        focusFallbackTimer = undefined
+        finish(Array.from(input.files ?? []))
+      }, 300)
+    }
+    input.addEventListener('change', onChange)
+    input.addEventListener('cancel', onCancel)
+    window.addEventListener('focus', onWindowFocus)
     document.body.append(input)
     input.click()
   })
@@ -491,8 +530,8 @@ export function createWebBridge(options: {
     readUniversalSkillPreview: (input) => worker.call('readUniversalSkillPreview', input),
     setUniversalSkillEnabled: () => unsupportedOnWeb(),
     approveUniversalSkill: () => unsupportedOnWeb(),
-    readSkillChangeProposal: () => unsupportedOnWeb(),
-    resolveSkillChangeProposal: () => unsupportedOnWeb(),
+    readSkillChangeProposal: (input) => worker.call('readSkillChangeProposal', input),
+    resolveSkillChangeProposal: (input) => worker.call('resolveSkillChangeProposal', input),
     deleteUniversalSkill: () => unsupportedOnWeb(),
     createBlankUniversalSkill: () => unsupportedOnWeb(),
     inspectRemoteSkillUrl: () => unsupportedOnWeb(),
@@ -564,7 +603,7 @@ export function createWebBridge(options: {
             },
           }
         }
-        if (file.size <= 0 || file.size > IMAGE_ORIGINAL_WORK_BYTES) {
+        if (file.size <= 0 || file.size > MAX_UPLOAD_BATCH_BYTES) {
           return {
             ok: false,
             error: { code: 'VALIDATION', message: t('web.upload.too_large') },
@@ -715,6 +754,7 @@ export function createWebBridge(options: {
         appearanceListeners.delete(listener)
       }
     },
+    initialLocale: getCurrentLocaleSnapshot().effective.locale,
     getLocaleSettings: async () => ({ ok: true, value: getCurrentLocaleSnapshot() }),
     updateLocaleSettings: async (input: LocaleUpdateInput) => {
       if (!saveStoredLocalePreference(input.preference)) {

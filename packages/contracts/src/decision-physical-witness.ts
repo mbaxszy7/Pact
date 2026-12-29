@@ -1,5 +1,7 @@
 import { z } from 'zod'
 
+import { jsonUtf8WithinBytes } from './utf8.js'
+
 const processBirthSchema = z.strictObject({
   pid: z.number().int().positive().max(0x7fffffff),
   started: z.string().min(1).max(64),
@@ -25,7 +27,7 @@ const darwinPhysicalWitnessSchema = z
       value.members.some(
         (member) => member.pid === value.root.pid && member.started === value.root.started,
       ) &&
-      new TextEncoder().encode(JSON.stringify(value)).byteLength <= 2 * 1024,
+      jsonUtf8WithinBytes(value, 2 * 1024),
   )
 const windowsProcessBirthSchema = z.strictObject({
   pid: z.number().int().positive().max(0x7fffffff),
@@ -65,7 +67,7 @@ const windowsPhysicalWitnessSchema = z.discriminatedUnion('phase', [
 /** Versioned physical identities; Windows Job ownership is never represented as a POSIX group. */
 export const decisionPhysicalWitnessSchema = z
   .union([darwinPhysicalWitnessSchema, windowsPhysicalWitnessSchema])
-  .refine((value) => new TextEncoder().encode(JSON.stringify(value)).byteLength <= 2 * 1024)
+  .refine((value) => jsonUtf8WithinBytes(value, 2 * 1024))
 export type DecisionDarwinPhysicalWitness = z.infer<typeof darwinPhysicalWitnessSchema>
 export type DecisionWindowsPhysicalWitness = z.infer<typeof windowsPhysicalWitnessSchema>
 export type DecisionPhysicalWitness = z.infer<typeof decisionPhysicalWitnessSchema>

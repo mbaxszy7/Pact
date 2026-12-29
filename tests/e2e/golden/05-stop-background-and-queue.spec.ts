@@ -357,10 +357,11 @@ test('Full access Claude Lead stays continuously writable across multi-turn live
 
     // Verify all 3 runs stayed writable + Full access on one continuous Claude nativeSessionId.
     await expect
-      .poll(() => observer!.conversationRepository.read(sessionId).runs.length, { timeout: 15_000 })
-      .toBe(3)
+      .poll(() => observer!.conversationRepository.read(sessionId).runs.map((run) => run.status), {
+        timeout: 15_000,
+      })
+      .toEqual(['completed', 'completed', 'completed'])
     const runs = observer.conversationRepository.read(sessionId).runs
-    expect(runs.map((run) => run.status)).toEqual(['completed', 'completed', 'completed'])
     expect(runs.map((run) => run.turnWriteAccess)).toEqual(['write', 'write', 'write'])
     expect(runs.map((run) => run.permissionMode)).toEqual(['full', 'full', 'full'])
     expect(new Set(runs.map((run) => run.nativeSessionId)).size).toBe(1)

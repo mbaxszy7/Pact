@@ -25,8 +25,6 @@ export {
   collaborationActionProjection,
   collaborationActionReceipt,
   unfinishedWriteSource,
-  originalWriteAuthority,
-  originalWriteReceipt,
   prepareCollaborationAction,
   cancelPreparedCollaborationAction,
   admitCollaborationAction,

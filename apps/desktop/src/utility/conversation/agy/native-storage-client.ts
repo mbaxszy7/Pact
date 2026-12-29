@@ -103,7 +103,6 @@ export interface AgyCapableForkFiles {
           planUnavailable?: true | undefined
           hasCompletedPactPublishPlan?: boolean | undefined
           completedPactPublishPlanCalls?: readonly AgyCompletedPactPublishPlanCall[] | undefined
-          completedPactPublishPlanTokens?: readonly string[] | undefined
         }
       | undefined
   }>
@@ -138,7 +137,6 @@ export type AgyColdOpenPlanResolver = (
     status: 'completed' | 'failed' | 'canceled' | 'running'
     hasCompletedPactPublishPlan?: boolean | undefined
     completedPactPublishPlanCalls?: readonly AgyCompletedPactPublishPlanCall[] | undefined
-    completedPactPublishPlanTokens?: readonly string[] | undefined
   },
   nativeSessionId?: string,
 ) => { plan: { nativeId: string; text: string } } | { planUnavailable: true } | undefined

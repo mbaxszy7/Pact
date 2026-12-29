@@ -16,6 +16,12 @@ import {
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
+import {
+  materializeStream,
+  messageBytes,
+  messageText,
+} from './conversation-repository/stream-chunks.js'
+import { BODY_INTERNAL_READ_BYTES } from './conversation-repository/types.js'
 import { historyAllowed } from './live-predicates.js'
 import {
   anchoredComments,
@@ -246,8 +252,24 @@ export function trimToUtf8ByteLimit(text: string, maxBytes: number): string {
  * Copy a >64 KiB canonical message content into immutable 8 KiB body segments
  * excluded from temporary input expiry cleanup (purpose='cutoff', committedMessageId=null).
  */
+function readBoundedMessageBytes(
+  database: Pick<PactDrizzleDatabase, 'select'>,
+  messageId: string,
+  totalBytes: number,
+) {
+  if (totalBytes > BODY_INTERNAL_READ_BYTES) return undefined
+  const row = database
+    .select({ bytes: sql<Buffer>`CAST(${messageText} AS BLOB)` })
+    .from(conversationMessages)
+    .where(and(eq(conversationMessages.id, messageId), sql`${messageBytes}=${totalBytes}`))
+    .get()
+  if (!row || row.bytes.length !== totalBytes)
+    throw new SideChatPersistenceError('Source message changed while reading.')
+  return row.bytes
+}
+
 function writeImmutableCutoffSegments(
-  database: Pick<PactDrizzleDatabase, 'select' | 'insert' | 'update'>,
+  database: Pick<PactDrizzleDatabase, 'select' | 'insert' | 'update' | 'run'>,
   message: { id: string; sessionId: string; contentBytes: number },
   now: string,
 ): string {
@@ -276,18 +298,30 @@ function writeImmutableCutoffSegments(
   let totalBytes = 0
   let partCount = 0
 
+  // Copy-on-write admits one bounded column. Larger sources retain bounded windows.
+  const content = readBoundedMessageBytes(database, message.id, message.contentBytes)
+  let window = content ?? Buffer.alloc(0)
+  let start = 0
   while (byteOffset < message.contentBytes) {
-    const row = database
-      .select({
-        slice: sql<Buffer>`substr(CAST(${conversationMessages.content} AS BLOB), ${byteOffset + 1}, ${CUTOFF_BODY_PART_BYTES})`,
-      })
-      .from(conversationMessages)
-      .where(eq(conversationMessages.id, message.id))
-      .get()
-    if (!row?.slice.length) {
+    if (
+      !content &&
+      start + window.length < Math.min(message.contentBytes, byteOffset + CUTOFF_BODY_PART_BYTES)
+    ) {
+      start = byteOffset
+      window =
+        database
+          .select({
+            bytes: sql<Buffer>`substr(CAST(${conversationMessages.content} AS BLOB),${start + 1},${CUTOFF_READ_BUFFER_BYTES})`,
+          })
+          .from(conversationMessages)
+          .where(eq(conversationMessages.id, message.id))
+          .get()?.bytes ?? Buffer.alloc(0)
+    }
+    const slice = window.subarray(byteOffset - start, byteOffset - start + CUTOFF_BODY_PART_BYTES)
+    if (!slice.length) {
       throw new SideChatPersistenceError('Source message changed while freezing cutoff snapshot.')
     }
-    const { leadSkip, text } = sliceValidUtf8Window(row.slice, byteOffset, message.contentBytes)
+    const { leadSkip, text } = sliceValidUtf8Window(slice, byteOffset, message.contentBytes)
     if (!text.length && byteOffset + leadSkip >= message.contentBytes) break
     if (!text.length) {
       throw new SideChatPersistenceError('Source message contains an unreadable UTF-8 boundary.')
@@ -326,7 +360,7 @@ function writeImmutableCutoffSegments(
 }
 
 function persistRevisionForMessage(
-  database: Pick<PactDrizzleDatabase, 'select' | 'insert' | 'update'>,
+  database: Pick<PactDrizzleDatabase, 'select' | 'insert' | 'update' | 'run'>,
   message: {
     id: string
     sessionId: string
@@ -353,6 +387,7 @@ function persistRevisionForMessage(
     .limit(1)
     .get()
   if (existing) return
+  materializeStream(database, 'message', message.id, 'item')
 
   const now = new Date().toISOString()
   let contentInline: string | null = null
@@ -490,7 +525,7 @@ export function captureCutoffInTransaction(
  * Preserves pre-mutation state for all cutoffs covering message.sequence unless already snapshotted.
  */
 export function preserveMessagesBeforeCutoffMutation(
-  database: Pick<PactDrizzleDatabase, 'select' | 'insert' | 'update'>,
+  database: Pick<PactDrizzleDatabase, 'select' | 'insert' | 'update' | 'run'>,
   messageIds: string[],
 ): void {
   const uniqueIds = [...new Set(messageIds)]
@@ -518,7 +553,7 @@ export function preserveMessagesBeforeCutoffMutation(
         createdAt: conversationMessages.createdAt,
         state: conversationMessages.state,
         isVisible: conversationMessages.isVisible,
-        contentBytes: sql<number>`length(CAST(${conversationMessages.content} AS BLOB))`,
+        contentBytes: messageBytes,
       })
       .from(conversationMessages)
       .where(inArray(conversationMessages.id, chunk))
@@ -574,7 +609,7 @@ const cutoffRevisionMetaColumns = {
   hasInline: sql<number>`CASE WHEN ${conversationCutoffRevisions.contentInline} IS NOT NULL THEN 1 ELSE 0 END`,
   inlineBytes: sql<
     number | null
-  >`CASE WHEN ${conversationCutoffRevisions.contentInline} IS NOT NULL THEN length(CAST(${conversationCutoffRevisions.contentInline} AS BLOB)) ELSE NULL END`,
+  >`CASE WHEN ${conversationCutoffRevisions.contentInline} IS NOT NULL THEN octet_length(${conversationCutoffRevisions.contentInline}) ELSE NULL END`,
   inlinePreviewRaw: sql<
     string | null
   >`CASE WHEN ${conversationCutoffRevisions.contentInline} IS NOT NULL THEN substr(${conversationCutoffRevisions.contentInline}, 1, 240) ELSE NULL END`,
@@ -611,7 +646,7 @@ export function readFrozenMessageByteInfo(
   if (!revision) {
     const row = database
       .select({
-        totalBytes: sql<number>`length(CAST(${conversationMessages.content} AS BLOB))`,
+        totalBytes: messageBytes,
       })
       .from(conversationMessages)
       .where(eq(conversationMessages.id, messageId))
@@ -649,14 +684,15 @@ function readFrozenBufferWindow(
   if (windowSize === 0) return Buffer.alloc(0)
 
   if (!revision) {
-    const row = database
-      .select({
-        slice: sql<Buffer>`substr(CAST(${conversationMessages.content} AS BLOB), ${byteOffset + 1}, ${windowSize})`,
-      })
-      .from(conversationMessages)
-      .where(eq(conversationMessages.id, messageId))
-      .get()
-    return row?.slice ?? Buffer.alloc(0)
+    const prefix = database.get<{ slice: Buffer }>(sql`
+      SELECT substr(CAST(content AS BLOB),${byteOffset + 1},${windowSize}) slice
+      FROM conversation_messages WHERE id=${messageId}`)
+    if (!prefix || prefix.slice.length === windowSize) return prefix?.slice ?? Buffer.alloc(0)
+    const parts = database.all<{ text: string; endBytes: number }>(sql`
+      SELECT text,end_bytes endBytes FROM conversation_message_chunks
+      WHERE message_id=${messageId} AND end_bytes>${byteOffset}
+      ORDER BY end_bytes LIMIT 6`)
+    return collectWindow(parts, byteOffset, windowSize, prefix.slice)
   }
 
   if (revision.hasInline) {
@@ -687,9 +723,17 @@ function readFrozenBufferWindow(
     .limit(Math.floor(CUTOFF_READ_BUFFER_BYTES / CUTOFF_BODY_PART_BYTES))
     .all()
 
-  const chunks: Buffer[] = []
-  let collected = 0
-  let cursor = byteOffset
+  return collectWindow(parts, byteOffset, windowSize)
+}
+function collectWindow(
+  parts: { text: string; endBytes: number }[],
+  byteOffset: number,
+  windowSize: number,
+  prefix: Buffer = Buffer.alloc(0),
+) {
+  const chunks: Buffer[] = [prefix]
+  let collected = prefix.length
+  let cursor = byteOffset + collected
   for (const part of parts) {
     const partBuf = Buffer.from(part.text, 'utf8')
     const partStartByte = part.endBytes - partBuf.length
@@ -720,6 +764,9 @@ export function readCutoffMessageSha256(
     if (body?.hash) return body.hash
   }
   const digest = createHash('sha256')
+  const bytes =
+    !revision && totalBytes ? readBoundedMessageBytes(database, messageId, totalBytes) : undefined
+  if (bytes) return digest.update(bytes).digest('hex')
   let offset = 0
   while (offset < totalBytes) {
     const chunk = readFrozenBufferWindow(database, messageId, revision, offset, totalBytes)
@@ -736,6 +783,8 @@ export function readCutoffMessageBoundedText(
   revision: CutoffRevisionMeta | undefined,
   totalBytes: number,
 ): string {
+  if (!revision && totalBytes <= CUTOFF_READ_BUFFER_BYTES && totalBytes > 0)
+    return readBoundedMessageBytes(database, messageId, totalBytes)!.toString('utf8')
   const chunks: Buffer[] = []
   let offset = 0
   while (offset < totalBytes) {
@@ -871,7 +920,7 @@ function listCutoffVisibleCandidates(
       state: conversationMessages.state,
       isVisible: conversationMessages.isVisible,
       originSideChatJson: conversationMessages.originSideChatJson,
-      contentBytes: sql<number>`length(CAST(${conversationMessages.content} AS BLOB))`,
+      contentBytes: messageBytes,
       previewRaw: sql<string>`substr(${conversationMessages.content}, 1, 240)`,
       hasComments: sql<number>`EXISTS (SELECT 1 FROM anchored_comments c WHERE c.sent_with_message_id = "conversation_messages"."id" LIMIT 1)`,
     })

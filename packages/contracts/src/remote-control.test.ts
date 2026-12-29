@@ -108,13 +108,15 @@ describe('pairing code formatting & parsing', () => {
 
 describe('remote protocol version separation & error codes', () => {
   it('separates relay wire version checks from peer E2EE protocol version checks', () => {
-    expect(REMOTE_RELAY_WIRE_VERSION).toBe(2)
-    expect(REMOTE_PROTOCOL_VERSION).toBe(5)
+    expect(REMOTE_RELAY_WIRE_VERSION).toBe(3)
+    expect(REMOTE_PROTOCOL_VERSION).toBe(6)
+    expect(remoteVersionMismatch({ version: 5 })).toBe(true)
     expect(remoteVersionMismatch({ version: 4 })).toBe(true)
     expect(remoteVersionMismatch({ version: 3 })).toBe(true)
     expect(
       remoteRelayVersionMismatch({ type: 'relay.challenge', version: REMOTE_RELAY_WIRE_VERSION }),
     ).toBe(false)
+    expect(remoteRelayVersionMismatch({ type: 'relay.challenge', version: 2 })).toBe(true)
     expect(
       remoteRelayVersionMismatch({ type: 'relay.challenge', version: REMOTE_PROTOCOL_VERSION }),
     ).toBe(true)
@@ -174,6 +176,15 @@ describe('auditRemoteRpcRequest & path security guards', () => {
       'appearance.update.request',
       'locale.update.request',
       'updates.check.request',
+      'universal-skills.read.request',
+      'universal-skills.save.request',
+      'universal-skills.delete.request',
+      'universal-skills.set-enabled.request',
+      'universal-skills.approve.request',
+      'universal-skills.import.scan.request',
+      'universal-skills.import.execute.request',
+      'universal-skills.import.preview.request',
+      'universal-skills.import.apply.request',
     ]
     for (const method of blocked) {
       expect(REMOTE_ALLOWED_RPC_METHODS.has(method)).toBe(false)
@@ -194,10 +205,49 @@ describe('auditRemoteRpcRequest & path security guards', () => {
       'workspace-archive.read.request',
       'workspace-archive.cancel.request',
       'native-session.resolve.request',
+      'universal-skills.list.request',
+      'universal-skill-preview.read.request',
+      'universal-skill-proposal.read.request',
+      'universal-skill-proposal.resolve.request',
     ]
     for (const method of allowedSidebarParity) {
       expect(REMOTE_ALLOWED_RPC_METHODS.has(method)).toBe(true)
     }
+
+    expect(
+      auditRemoteRpcRequest(
+        'universal-skill-proposal.read.request',
+        { input: { sessionId, proposalId: '44444444-4444-4444-8444-444444444444' } },
+        connOwnerKey,
+      ),
+    ).toEqual({
+      ok: true,
+      payload: {
+        input: { sessionId, proposalId: '44444444-4444-4444-8444-444444444444' },
+      },
+    })
+    expect(
+      auditRemoteRpcRequest(
+        'universal-skill-proposal.resolve.request',
+        {
+          input: {
+            sessionId,
+            proposalId: '44444444-4444-4444-8444-444444444444',
+            decision: 'confirm',
+          },
+        },
+        connOwnerKey,
+      ),
+    ).toEqual({
+      ok: true,
+      payload: {
+        input: {
+          sessionId,
+          proposalId: '44444444-4444-4444-8444-444444444444',
+          decision: 'confirm',
+        },
+      },
+    })
 
     expect(
       auditRemoteRpcRequest(

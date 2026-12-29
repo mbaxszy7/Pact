@@ -1,6 +1,7 @@
 import { z } from 'zod'
 
 import { errorMessageKeySchema, errorMessageParamsSchema } from './locale.js'
+import { jsonUtf8WithinBytes } from './utf8.js'
 
 export const PROVIDER_USAGE_SNAPSHOT_BYTES = 8 * 1024
 export const MAX_PROVIDER_USAGE_POOLS = 4
@@ -76,8 +77,7 @@ export const providerUsageSnapshotSchema = z
     messageParams: errorMessageParamsSchema.optional(),
   })
   .refine(
-    (value) =>
-      new TextEncoder().encode(JSON.stringify(value)).byteLength <= PROVIDER_USAGE_SNAPSHOT_BYTES,
+    (value) => jsonUtf8WithinBytes(value, PROVIDER_USAGE_SNAPSHOT_BYTES),
     'Provider usage snapshot exceeds its byte limit.',
   )
 export type ProviderUsageSnapshot = z.infer<typeof providerUsageSnapshotSchema>

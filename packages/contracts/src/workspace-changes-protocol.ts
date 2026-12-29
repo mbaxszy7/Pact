@@ -30,18 +30,18 @@ import {
 } from './workspace-changes.js'
 
 export const workspaceChangeRequests = [
-  z.object({
+  z.strictObject({
     type: z.literal('workspace-changes.read.request'),
     requestId: z.string().uuid(),
     input: workspaceChangesReadInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('workspace-changes.file-read.request'),
     requestId: z.string().uuid(),
     input: workspaceChangeFileReadInputSchema,
     remoteRestricted: z.boolean().optional(),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('workspace-changes.undo.request'),
     requestId: z.string().uuid(),
     input: workspaceChangesUndoInputSchema,
@@ -105,12 +105,12 @@ export const workspaceChangeRequests = [
 ] as const
 
 export const workspaceChangeResponses = [
-  z.object({
+  z.strictObject({
     type: z.literal('workspace-changes.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(workspaceChangesPageSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('workspace-changes.file-response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(workspaceChangeFilePreviewSchema),

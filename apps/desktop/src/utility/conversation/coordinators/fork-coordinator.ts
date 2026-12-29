@@ -1048,7 +1048,6 @@ export class ForkCoordinator {
       prepared.session.settings,
       agentId,
       agentId === prepared.session.settings.lead.agentId ? LEAD_ROLE_ID : undefined,
-      { allowLegacyFallback: true },
     )
     return {
       operationId,

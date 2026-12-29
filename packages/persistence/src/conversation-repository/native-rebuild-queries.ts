@@ -98,6 +98,7 @@ import {
 } from './native-control-queries.js'
 import { restoreUnsentOrdinaryClaimReadyDeliveriesTx } from './result-delivery.js'
 import { supersedeUnstartedDelegationsForParentRun } from './role-delegation-queries.js'
+import { inlineMessage, materializeRun } from './stream-chunks.js'
 import {
   activeRunStatuses,
   BODY_INTERNAL_READ_BYTES,
@@ -379,13 +380,14 @@ export function beginNativeRebuild(
       'Ephemeral cold runs do not own persistent native contexts and cannot be rebuilt.',
     )
   }
-  const targetRoleId =
-    resolvePersistentRoleId(
-      repo.database,
-      input.sessionId,
-      input.agentId,
-      input.roleId ?? expectedRun?.roleId,
-    ) ?? `legacy:${input.agentId}`
+  const targetRoleId = resolvePersistentRoleId(
+    repo.database,
+    input.sessionId,
+    input.agentId,
+    input.roleId ?? expectedRun?.roleId,
+  )
+  if (!targetRoleId)
+    throw new RunOperationConflictError('The active role for this CLI is unavailable.')
   const existing = nativeRebuildOperation(repo, input.id)
   if (existing) {
     verifyRebuildReceipt(
@@ -408,38 +410,34 @@ export function beginNativeRebuild(
         'The recovery CLI does not match the role’s persistent native binding.',
       )
     }
-    if (!targetRoleId.startsWith('legacy:')) {
-      if (targetRoleId === LEAD_ROLE_ID) {
-        const leadRow = repo.database
-          .select({ leadAgentId: sessionSettingsRevisions.leadAgentId })
-          .from(sessions)
-          .innerJoin(
-            sessionSettingsRevisions,
-            and(
-              eq(sessionSettingsRevisions.sessionId, sessions.id),
-              eq(sessionSettingsRevisions.revision, sessions.settingsRevision),
-            ),
-          )
-          .where(eq(sessions.id, input.sessionId))
-          .get()
-        if (leadRow && leadRow.leadAgentId !== input.agentId) {
-          throw new RunOperationConflictError('The recovery CLI does not match the Session Lead.')
-        }
-      } else {
-        const roleRow = repo.database
-          .select({
-            agentId: sessionRoles.agentId,
-            capability: sessionRoles.capability,
-            retiredAt: sessionRoles.retiredAt,
-          })
-          .from(sessionRoles)
-          .where(
-            and(eq(sessionRoles.sessionId, input.sessionId), eq(sessionRoles.id, targetRoleId)),
-          )
-          .get()
-        if (!roleRow || roleRow.retiredAt !== null || roleRow.agentId !== input.agentId) {
-          throw new RunOperationConflictError('The recovery CLI does not match an active role.')
-        }
+    if (targetRoleId === LEAD_ROLE_ID) {
+      const leadRow = repo.database
+        .select({ leadAgentId: sessionSettingsRevisions.leadAgentId })
+        .from(sessions)
+        .innerJoin(
+          sessionSettingsRevisions,
+          and(
+            eq(sessionSettingsRevisions.sessionId, sessions.id),
+            eq(sessionSettingsRevisions.revision, sessions.settingsRevision),
+          ),
+        )
+        .where(eq(sessions.id, input.sessionId))
+        .get()
+      if (leadRow && leadRow.leadAgentId !== input.agentId) {
+        throw new RunOperationConflictError('The recovery CLI does not match the Session Lead.')
+      }
+    } else {
+      const roleRow = repo.database
+        .select({
+          agentId: sessionRoles.agentId,
+          capability: sessionRoles.capability,
+          retiredAt: sessionRoles.retiredAt,
+        })
+        .from(sessionRoles)
+        .where(and(eq(sessionRoles.sessionId, input.sessionId), eq(sessionRoles.id, targetRoleId)))
+        .get()
+      if (!roleRow || roleRow.retiredAt !== null || roleRow.agentId !== input.agentId) {
+        throw new RunOperationConflictError('The recovery CLI does not match an active role.')
       }
     }
     const context = nativeContext(repo, input.sessionId, input.agentId, targetRoleId)
@@ -1487,6 +1485,7 @@ export function completeNativeRebuild(
     const now = new Date().toISOString()
     const oldRun = row.oldRunId ? repo.findRun(row.oldRunId) : undefined
     if (row.abandon && oldRun && oldRun.bindingGeneration === row.oldGeneration) {
+      materializeRun(repo.database, oldRun.id)
       repo.database
         .update(agentRuns)
         .set({ controlDisposition: 'abandoned' })
@@ -1598,7 +1597,7 @@ export function completeNativeRebuild(
         agentId: row.agentId,
         roleId: row.roleId,
         role: 'system',
-        content: `${agentDisplayName(row.agentId)} native session rebuilt`,
+        ...inlineMessage(`${agentDisplayName(row.agentId)} native session rebuilt`),
         state: 'complete',
         sequence,
         createdAt: now,
@@ -1851,7 +1850,6 @@ export function nativeContexts(
         or(
           isNull(sessionRoles.retiredAt),
           eq(context.roleId, LEAD_ROLE_ID),
-          sql`${context.roleId} GLOB 'legacy:*'`,
           ne(context.state, 'superseded'),
           isNotNull(context.nativeSessionId),
           ne(context.continuationState, 'ready'),

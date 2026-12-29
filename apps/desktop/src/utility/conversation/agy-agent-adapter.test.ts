@@ -244,7 +244,7 @@ function legacySourceReader(
 ): LegacySourceWrapper {
   const wrapper: LegacySourceWrapper = {
     identity,
-    supportedForms: ['legacy'],
+    supportedForms: ['explicitGrant'],
     navigation: (target) => ({ ...wrapper.identity, ...target, offset: 0 }),
     read: (raw) => {
       const request = collaborationSourceAnyReadSchema.parse(raw)
@@ -253,12 +253,12 @@ function legacySourceReader(
       }
       const page = collaborationSourceReadResultSchema.parse(readFn(raw))
       return {
-        submitted: 'legacy',
+        submitted: 'explicitGrant',
         request,
         page: {
           ...page,
           binding: {
-            submitted: 'legacy',
+            submitted: 'explicitGrant',
             callerRunId: wrapper.identity.runId,
             grantSha256: createHash('sha256').update(wrapper.identity.grant).digest('hex'),
             referenceSha256: null,
@@ -341,6 +341,7 @@ function makeCollaborationTask(
     discussionRounds: 0,
     reviewCycles: 0,
     repairAttempts: 0,
+    ...(stage === 'implement' || stage === 'collaborate' ? { openMode: true } : {}),
   }
   return { task, authorization }
 }
@@ -6868,7 +6869,7 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
         pactSessionId,
         runId,
         'implement',
-        'build',
+        'plan',
       )
       const adapter = new AgyAgentAdapter({ appDataDir, processFactory: () => harness.child })
       try {
@@ -8265,12 +8266,7 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
     configureDefaultAgyStorageTransport(gatedTransport)
 
     const publishedLargePlans: string[] = []
-    const { task, authorization } = makeCollaborationTask(
-      pactSession1,
-      runId1,
-      'implement',
-      'build',
-    )
+    const { task, authorization } = makeCollaborationTask(pactSession1, runId1, 'implement', 'plan')
     const baselineChargedBytes = nativeWorkingMemoryDiagnostics().chargedBytes ?? 0
     const adapter1 = new AgyAgentAdapter({
       appDataDir,
@@ -9820,12 +9816,7 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
 
     const publishedPlans: Array<{ nativeId: string; text: string }> = []
     const recordedEvidence: unknown[] = []
-    const { task, authorization } = makeCollaborationTask(
-      pactSessionId,
-      runId,
-      'implement',
-      'build',
-    )
+    const { task, authorization } = makeCollaborationTask(pactSessionId, runId, 'implement', 'plan')
     const adapter = new AgyAgentAdapter({ appDataDir, processFactory: () => harness.child })
     try {
       const events = await collectEvents(
@@ -11943,7 +11934,7 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
         isoSessionId,
         isoRunId,
         'collaborate',
-        'build',
+        'plan',
       )
       const mixedUnicodePlan = `# Mixed Plan 中\n${'A'.repeat(42 * 1024)}`
       expect(Buffer.byteLength(mixedUnicodePlan, 'utf8')).toBeLessThan(45 * 1024)
@@ -14379,12 +14370,7 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
       await createDbFixture(appDataDir, sid, traj, 1)
       const sessionId = randomUUID()
       const runId = randomUUID()
-      const { task, authorization } = makeCollaborationTask(
-        sessionId,
-        runId,
-        'collaborate',
-        'build',
-      )
+      const { task, authorization } = makeCollaborationTask(sessionId, runId, 'collaborate', 'plan')
       let mcpUrl = ''
       let mcpName = ''
       let finalChunkHttpResult: { isError?: boolean; content: Array<{ text: string }> } | undefined
@@ -14518,12 +14504,7 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
       const traj = randomUUID()
       const sessionId = randomUUID()
       const runId = randomUUID()
-      const { task, authorization } = makeCollaborationTask(
-        sessionId,
-        runId,
-        'collaborate',
-        'build',
-      )
+      const { task, authorization } = makeCollaborationTask(sessionId, runId, 'collaborate', 'plan')
       let mcpUrl = ''
       let mcpName = ''
       const baseline = nativeWorkingMemoryDiagnostics().chargedBytes ?? 0
@@ -17798,7 +17779,7 @@ describe('AgyAgentAdapter Round-4 final review regressions', () => {
                   read: () => {
                     sourceReadCalls += 1
                     return {
-                      submitted: 'legacy',
+                      submitted: 'explicitGrant',
                       request: { runId, grant: grantId, source: 'inputs', offset: 0 },
                       page: {
                         source: 'inputs',
@@ -17806,7 +17787,7 @@ describe('AgyAgentAdapter Round-4 final review regressions', () => {
                         nextOffset: null,
                         text: 'native',
                         binding: {
-                          submitted: 'legacy',
+                          submitted: 'explicitGrant',
                           callerRunId: runId,
                           grantSha256: 'a'.repeat(64),
                           referenceSha256: null,
@@ -17825,7 +17806,7 @@ describe('AgyAgentAdapter Round-4 final review regressions', () => {
                         nextOffset: null,
                         text: 'native',
                         binding: {
-                          submitted: 'legacy',
+                          submitted: 'nativeRoot',
                           callerRunId: runId,
                           grantSha256: 'a'.repeat(64),
                           referenceSha256: null,
@@ -18153,7 +18134,7 @@ describe('AgyAgentAdapter Wave-3 converged Run & Open-mode regressions', () => {
       pactSessionId,
       runId,
       'collaborate',
-      'build',
+      'plan',
     )
     const adapter = new AgyAgentAdapter({
       appDataDir,
@@ -18456,7 +18437,7 @@ describe('AgyAgentAdapter Round-5 audit regressions', () => {
     expect(capRestricted).toEqual({
       nativeRoot: false,
       sourceReference: true,
-      legacy: false,
+      explicitGrant: false,
       forms: ['sourceReference'],
       tier: 'sourceReference',
     })
@@ -18478,7 +18459,7 @@ describe('AgyAgentAdapter Round-5 audit regressions', () => {
     expect(capNoMethod).toEqual({
       nativeRoot: false,
       sourceReference: false,
-      legacy: false,
+      explicitGrant: false,
       forms: [],
       tier: 'none',
     })
@@ -20550,6 +20531,8 @@ describe('AgyAgentAdapter Wave-6 audit regressions', () => {
       let mcpName = ''
       let sourceToolProps: string[] = []
       let sourceReadResp: { isError?: boolean; content?: Array<{ text?: string }> } | undefined
+      let promptPayloadText = ''
+      const navigationForms: string[] = []
 
       harness.onClientFrame(async (frame) => {
         if (frame.method === 'initialize') {
@@ -20579,6 +20562,9 @@ describe('AgyAgentAdapter Wave-6 audit regressions', () => {
             },
           })
         } else if (frame.method === 'session/prompt') {
+          const promptBlocks = (frame.params as { prompt?: Array<{ text?: string }> } | undefined)
+            ?.prompt
+          promptPayloadText = (promptBlocks ?? []).map((block) => block.text ?? '').join('\n')
           const listRes = (await fetch(mcpUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -20672,15 +20658,18 @@ describe('AgyAgentAdapter Wave-6 audit regressions', () => {
                   // Legacy-only AgentCollaborationSourceReader (`supportedForms: ['legacy']`, no `readCollaborationSourcePart`)!
                   sourceReader: {
                     identity: { runId, grant: grantId },
-                    supportedForms: ['legacy'],
-                    navigation: () => ({
-                      runId,
-                      grant: grantId,
-                      source: 'inputs',
-                      offset: 0,
-                    }),
+                    supportedForms: ['explicitGrant'],
+                    navigation: (_target, form) => {
+                      navigationForms.push(form)
+                      return {
+                        runId,
+                        grant: grantId,
+                        source: 'inputs',
+                        offset: 0,
+                      }
+                    },
                     read: () => ({
-                      submitted: 'legacy',
+                      submitted: 'explicitGrant',
                       request: { runId, grant: grantId, source: 'inputs', offset: 0 },
                       page: {
                         source: 'inputs',
@@ -20688,7 +20677,7 @@ describe('AgyAgentAdapter Wave-6 audit regressions', () => {
                         nextOffset: null,
                         text: 'LEGACY_ONLY_PLAN_BODY',
                         binding: {
-                          submitted: 'legacy',
+                          submitted: 'explicitGrant',
                           callerRunId: runId,
                           grantSha256: createHash('sha256').update(grantId).digest('hex'),
                           referenceSha256: 'a'.repeat(64),
@@ -20706,6 +20695,9 @@ describe('AgyAgentAdapter Wave-6 audit regressions', () => {
         expect(sourceToolProps).toContain('source')
         expect(sourceToolProps).not.toContain('handle')
         expect(sourceToolProps).not.toContain('path')
+        expect(navigationForms).toContain('explicitGrant')
+        expect(promptPayloadText).toContain(grantId)
+        expect(promptPayloadText).toContain('"source":"inputs"')
         expect(sourceReadResp?.content?.[0]?.text).toContain('LEGACY_ONLY_PLAN_BODY')
         expect(sourceReadResp?.isError).toBeUndefined()
       } finally {

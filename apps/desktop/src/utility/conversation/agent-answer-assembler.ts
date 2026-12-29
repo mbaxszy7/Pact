@@ -1,4 +1,4 @@
-import { projectAssistantDisplayText } from '@pact/contracts'
+import { projectAssistantDisplayText } from '@pact/contracts/roles'
 
 import { AgentExecutionError } from './agent-execution-error'
 import {

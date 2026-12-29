@@ -2005,18 +2005,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
           const stopped = f.flow.stop({ sessionId: f.sessionId, runId })
           if (!stopped.ok) throw Error(stopped.error.message)
         }
-        const result = await f.flow.send({
-          ...f.makeSendInput('My decision'),
-          userInformation: {
-            version: 'user-information-v1',
-            id: randomUUID(),
-            kind: 'user_supplied_value',
-            question: 'Which target?',
-            input: 'text',
-            options: [],
-            state: { status: 'answered', value: 'desktop' },
-          },
-        })
+        const result = await f.flow.send(f.makeSendInput('My decision'))
         expect(result).toMatchObject({ ok: true })
         expect(f.db.conversationRepository.queueState(f.sessionId).input).toBeNull()
         await vi.waitFor(() => expect(turns).toBe(2))
@@ -2357,7 +2346,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
           onRun: () => {
             const reader = input.host!.workflow!.sourceReader!
             serializedBatch = serializeAgentPromptEnvelope(input.promptEnvelope, (target) => {
-              const read = reader.navigation(target, 'legacy')
+              const read = reader.navigation(target, 'explicitGrant')
               if (target.source === 'document' && target.document) {
                 readArguments.push(JSON.stringify(read))
                 reports.set(target.document.id, reader.read(read).page.text)

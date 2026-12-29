@@ -27,19 +27,20 @@ import {
 import { diagnosticEventSchema, type DiagnosticEvent } from '@pact/contracts/diagnostics'
 import { PactDatabase } from '@pact/persistence'
 import { createRemoteRelayServer } from '@pact/remote-relay'
-import {
-  computeSessionTranscriptHash,
-  createEphemeralX25519KeyPair,
-  generateDeviceIdentity,
-  randomNonce32,
-  signRelayHostAuth,
-  signTranscript,
-} from '@pact/remote-relay/crypto'
 
 import type { DefaultSessionSettings } from '../../../utility/default-session-settings/default-session-settings'
 import type { UtilityProcessClient } from '../../utility-process/client'
 
 import { SessionWorkspace } from '../../../utility/session-workspace/session-workspace'
+import {
+  computeSessionTranscriptHash,
+  createEphemeralX25519KeyPair,
+  encodeBinaryRelayFrame,
+  generateDeviceIdentity,
+  randomNonce32,
+  signRelayHostAuth,
+  signTranscript,
+} from '../remote-host/crypto'
 import { type SecretStorageAdapter } from '../remote-host/remote-control-store'
 import { RemoteHostService } from '../remote-host/remote-host-service'
 import { sanitizeRuntimePreparationForRemote } from '../remote-host/remote-rpc-executor'
@@ -1399,7 +1400,7 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
     const runId = '33333333-3333-4333-8333-333333333333'
     const msgId = '44444444-4444-4444-8444-444444444444'
     const now = '2026-12-12T10:00:00.000Z'
-    const legacyDelegation = {
+    const doneDelegation = {
       id: '55555555-5555-4555-8555-555555555555',
       sessionId,
       rootUserMessageId: msgId,
@@ -1416,10 +1417,11 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       goal: 'Inspect logs',
       doneCriteria: 'Summarize findings',
       status: 'completed',
-      outcomeKind: 'verified',
+      outcomeKind: 'done',
       createdAt: now,
       updatedAt: now,
     }
+    const retiredVerifiedDelegation = { ...doneDelegation, outcomeKind: 'verified' }
 
     const pendingRpcs: unknown = Reflect.get(transport, 'pendingRpcs')
     const handleMsg: unknown = Reflect.get(transport, 'handleEncryptedAppMessage')
@@ -1437,15 +1439,15 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
         ])
       })
 
-    // 1. conversation.get.request (ConversationPage) normalizes legacy 'verified' -> 'done'
-    const pageRes = await resolveRpc('conversation.get.request', {
+    // 1. conversation.get.request accepts canonical 'done' and rejects retired 'verified'
+    const pageBase = {
       scope: 'messages',
       sessionId,
       observation: { incarnation: runId, sequence: 1 },
       header: {
         session: {
           id: sessionId,
-          title: 'Legacy',
+          title: 'Current',
           titleSource: 'user',
           status: 'idle',
           activity: { state: 'idle' },
@@ -1453,15 +1455,16 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
           updatedAt: now,
         },
         commentsRevision: 0,
-        delegations: [legacyDelegation],
+        delegations: [doneDelegation],
       },
       messages: [],
       runs: [],
-      pageDelegations: [legacyDelegation],
-      terminalPreStartDelegations: [legacyDelegation],
+      pageDelegations: [doneDelegation],
+      terminalPreStartDelegations: [doneDelegation],
       hasOlder: false,
       hasNewer: false,
-    })
+    }
+    const pageRes = await resolveRpc('conversation.get.request', pageBase)
     expect(pageRes.ok).toBe(true)
     expect(pageRes.value).toMatchObject({
       scope: 'messages',
@@ -1469,15 +1472,20 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       pageDelegations: [{ outcomeKind: 'done' }],
       terminalPreStartDelegations: [{ outcomeKind: 'done' }],
     })
+    const rejectedPage = await resolveRpc('conversation.get.request', {
+      ...pageBase,
+      header: { ...pageBase.header, delegations: [retiredVerifiedDelegation] },
+    })
+    expect(rejectedPage.ok).toBe(false)
 
-    // 2. Patch-returning RPCs (conversation.send.request & delegation.respond.request) normalize 'verified' -> 'done'
+    // 2. Patch-returning RPCs accept canonical 'done' and reject retired 'verified' / invalid payloads
     const rawPatch = {
       version: 'conversation-patch-v1',
       observation: { incarnation: runId, sequence: 2 },
       sessionId,
       session: {
         id: sessionId,
-        title: 'Legacy',
+        title: 'Current',
         titleSource: 'user',
         status: 'idle',
         activity: { state: 'idle' },
@@ -1488,8 +1496,8 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       runs: [],
       activities: [],
       activityStates: [],
-      delegations: [legacyDelegation],
-      terminalPreStartDelegations: [legacyDelegation],
+      delegations: [doneDelegation],
+      terminalPreStartDelegations: [doneDelegation],
     }
     const writer = await resolveRpc('conversation.send.request', {
       ...rawPatch,
@@ -1527,7 +1535,6 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       terminalPreStartDelegations: [{ outcomeKind: 'done' }],
     })
 
-    // native-input.opened.request normalizes legacy 'verified' -> 'done' and rejects invalid payloads as UNCERTAIN.
     const openedRes = await resolveRpc('native-input.opened.request', rawPatch)
     expect(openedRes.ok).toBe(true)
     expect(openedRes.value).toMatchObject({
@@ -1540,7 +1547,7 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       error: { code: 'UNCERTAIN' },
     })
 
-    // 3. Push conversation patch envelope schema normalizes legacy 'verified' -> 'done'
+    // 3. Push conversation patch envelope accepts canonical 'done' and rejects retired 'verified'
     const parsedPush = remoteEncryptedAppMessageSchema.parse({
       kind: 'push.conversation_patch',
       patch: rawPatch,
@@ -1549,6 +1556,12 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       throw new Error('expected push.conversation_patch')
     }
     expect(parsedPush.patch.delegations?.[0]?.outcomeKind).toBe('done')
+    expect(
+      remoteEncryptedAppMessageSchema.safeParse({
+        kind: 'push.conversation_patch',
+        patch: { ...rawPatch, delegations: [retiredVerifiedDelegation] },
+      }).success,
+    ).toBe(false)
 
     transport.dispose()
   })
@@ -2445,11 +2458,7 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
         return Buffer.from(JSON.stringify({ kind: 'push.unknown' }), 'utf8')
       },
     })
-    const relayFrame = JSON.stringify({
-      type: 'relay.frame',
-      peerId: hostIdentity.deviceId,
-      payload: Buffer.from('x').toString('base64'),
-    })
+    const relayFrame = encodeBinaryRelayFrame(hostIdentity.deviceId, Buffer.from('x'))
     Reflect.apply(handleRelayMsg, transport, [relayFrame])
     expect(droppedEvents).toHaveLength(3)
     expect(closeCalls).toBe(1)
@@ -2476,15 +2485,22 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
     Reflect.apply(handleRelayMsg, transport, [relayFrame])
     expect(droppedEvents).toHaveLength(6)
 
-    // Wrong peerId on relay.frame -> dropped without closing socket.
-    const wrongPeerFrame = JSON.stringify({
-      type: 'relay.frame',
-      peerId: 'f'.repeat(32),
-      payload: Buffer.from('x').toString('base64'),
-    })
+    // Wrong peerId on binary relay frame -> dropped without closing socket.
+    const wrongPeerFrame = encodeBinaryRelayFrame('f'.repeat(32), Buffer.from('x'))
     Reflect.apply(handleRelayMsg, transport, [wrongPeerFrame])
     expect(droppedEvents).toHaveLength(7)
     expect(closeCalls).toBe(2)
+
+    // Text relay.frame after AEAD channel is active -> rejected (strict Phase-2 binary).
+    Reflect.apply(handleRelayMsg, transport, [
+      JSON.stringify({
+        type: 'relay.frame',
+        peerId: hostIdentity.deviceId,
+        payload: Buffer.from('x').toString('base64'),
+      }),
+    ])
+    expect(droppedEvents).toHaveLength(8)
+    expect(closeCalls).toBe(3)
 
     // Normal relay.peer_disconnected closes cleanly WITHOUT emitting a protocol drop.
     Reflect.apply(handleRelayMsg, transport, [
@@ -2494,8 +2510,8 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
         reason: 'host_closed',
       }),
     ])
-    expect(droppedEvents).toHaveLength(7)
-    expect(closeCalls).toBe(3)
+    expect(droppedEvents).toHaveLength(8)
+    expect(closeCalls).toBe(4)
 
     // Wrong relayOrigin on relay.challenge -> dropped + closes + halts reconnect.
     const badOriginChallenge = JSON.stringify({
@@ -2507,8 +2523,8 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       maxFrameBytes: 65_536,
     })
     Reflect.apply(handleRelayMsg, transport, [badOriginChallenge])
-    expect(droppedEvents).toHaveLength(8)
-    expect(closeCalls).toBe(4)
+    expect(droppedEvents).toHaveLength(9)
+    expect(closeCalls).toBe(5)
 
     // Handshake rejection paths (missing pendingHandshake, bad JSON, bad schema/signature) -> dropped + closes.
     Reflect.set(transport, 'channel', undefined)
@@ -2516,8 +2532,8 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
     Reflect.apply(handleRelayMsg, transport, [
       JSON.stringify({ type: 'relay.frame', peerId: hostIdentity.deviceId, payload: '{}' }),
     ])
-    expect(droppedEvents).toHaveLength(9)
-    expect(closeCalls).toBe(5)
+    expect(droppedEvents).toHaveLength(10)
+    expect(closeCalls).toBe(6)
 
     Reflect.set(transport, 'pendingHandshake', {
       relayOrigin: 'https://relay.example.invalid',
@@ -2528,8 +2544,8 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
     Reflect.apply(handleRelayMsg, transport, [
       JSON.stringify({ type: 'relay.frame', peerId: hostIdentity.deviceId, payload: '{bad-hs' }),
     ])
-    expect(droppedEvents).toHaveLength(10)
-    expect(closeCalls).toBe(6)
+    expect(droppedEvents).toHaveLength(11)
+    expect(closeCalls).toBe(7)
     Reflect.apply(handleRelayMsg, transport, [
       JSON.stringify({
         type: 'relay.frame',
@@ -2537,8 +2553,8 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
         payload: JSON.stringify({ kind: 'session.host_hello', version: REMOTE_PROTOCOL_VERSION }),
       }),
     ])
-    expect(droppedEvents).toHaveLength(11)
-    expect(closeCalls).toBe(7)
+    expect(droppedEvents).toHaveLength(12)
+    expect(closeCalls).toBe(8)
 
     // Invalid conversation.interests.request ({} and { ready: false }) and invalid session-settings.get.request
     // responses MUST be rejected and each emit one metadata-only failure diagnostic.
@@ -2563,7 +2579,7 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
         transportPending.set(badCase.id, {
           requestId: badCase.id,
           method: badCase.method,
-          sentOverWire: true,
+          delivery: { sentOverWire: true },
           startedAtMs: performance.now(),
           timer,
           resolve,
@@ -2633,7 +2649,7 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       pendingRpcs.set('req-invalid', {
         requestId: 'req-invalid',
         method: 'conversation.get.request',
-        sentOverWire: true,
+        delivery: { sentOverWire: true },
         startedAtMs: performance.now(),
         timer,
         resolve,
@@ -2651,7 +2667,7 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       pendingRpcs.set('req-read', {
         requestId: 'req-read',
         method: 'conversation.get.request',
-        sentOverWire: true,
+        delivery: { sentOverWire: true },
         startedAtMs: performance.now(),
         timer,
         resolve,
@@ -2662,7 +2678,7 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       pendingRpcs.set('req-write', {
         requestId: 'req-write',
         method: 'conversation.send.request',
-        sentOverWire: true,
+        delivery: { sentOverWire: true },
         startedAtMs: performance.now(),
         timer,
         resolve,

@@ -1,12 +1,17 @@
 import { describe, expect, it } from 'vitest'
+import { z } from 'zod'
 
 import { diagnosticEventSchema } from './diagnostics.js'
 import {
+  admitCollaborationReviewInput,
   advanceCollaboration,
   agentModelOptionSchema,
+  appErrorSchema,
   appearanceSettingsUpdateSchema,
   appearanceSnapshotSchema,
   appInfoSchema,
+  collaborationReviewObservationSchema,
+  rpcResultSchema,
   buildBoundedDelegationSummary,
   buildBoundedFanoutBatchProjection,
   buildDelegateRoleToolDescription,
@@ -598,7 +603,6 @@ import {
   providerUsageExtraUsageSchema,
   providerUsageProviderSchema,
   providerUsageSnapshotSchema,
-  resolveLegacyCompatibleTaskStageRoles,
   runEffectiveExecutionSettingsSchema,
   sessionSettingsSchema,
   unsentBoundaryMatchesProvider,
@@ -1102,11 +1106,8 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       ).toBe(false)
     }
 
-    expect(pactSessionEntryPrimary('build', ['claude', 'agy'], 'claude')).toBe('claude')
+    expect(pactSessionEntryPrimary('plan', ['claude', 'agy'], 'claude')).toBe('claude')
     expect(pactSessionEntryPrimary('review', ['claude', 'agy'], 'claude')).toBe('agy')
-    expect(
-      resolveLegacyCompatibleTaskStageRoles({ owner: 'claude', reviewer: 'claude' }).planReviewer,
-    ).toBe('codex')
 
     // Optional requestedAgents input schemas for model catalog loading (1..3 unique CLIs)
     expect(requestedAgentsInputSchema.safeParse(['claude']).success).toBe(true)
@@ -1556,9 +1557,9 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       updatedAt: '2026-12-12T00:00:00.000Z',
     }
     expect(
-      roleDelegationSummarySchema.parse({ ...legacySummaryBase, outcomeKind: 'verified' })
-        .outcomeKind,
-    ).toBe('done')
+      roleDelegationSummarySchema.safeParse({ ...legacySummaryBase, outcomeKind: 'verified' })
+        .success,
+    ).toBe(false)
     expect(
       roleDelegationSummarySchema.safeParse({ ...legacySummaryBase, outcomeKind: 'invalid_state' })
         .success,
@@ -1909,11 +1910,18 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
     expect(
       classifySpecialistOutcome({
         tailText:
-          'All checks passed.\n<pact_outcome reason="quoted status=\'blocked\' in prose" status="verified"/>',
+          'All checks passed.\n<pact_outcome reason="quoted status=\'blocked\' in prose" status="done"/>',
       }),
     ).toEqual({
       outcomeKind: 'done',
       reason: "quoted status='blocked' in prose",
+    })
+    expect(
+      classifySpecialistOutcome({
+        tailText: 'All checks passed.\n<pact_outcome reason="legacy verified" status="verified"/>',
+      }),
+    ).toEqual({
+      outcomeKind: 'done',
     })
     expect(
       classifySpecialistOutcome({
@@ -2035,12 +2043,12 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       'native_recovery_required',
       'loop_breaker_paused',
       'restart_interrupted',
-      'upgrade_backfill',
       'workspace_record_failed',
       'dispatch_not_started',
     ] as const) {
       expect(classifyCollaborationNotice(code)?.messageKey).toBeTruthy()
     }
+    expect(classifyCollaborationNotice('upgrade_backfill')).toBeUndefined()
     expect(classifyCollaborationNotice('fatal: git worktree locked by pid 1234')).toBeUndefined()
     const codeSummary = buildBoundedDelegationSummary({
       id: uuid(735),
@@ -2617,5 +2625,87 @@ describe('collaborationSessionSchema latestUserPromptPreview', () => {
         latestUserPromptPreview: 'x'.repeat(241),
       }).success,
     ).toBe(false)
+  })
+})
+
+describe('rpcResultSchema caching and appErrorSchema invariants', () => {
+  it('memoizes rpcResultSchema per value schema and keeps appErrorSchema codes unique', () => {
+    const valueSchema = z.strictObject({ count: z.number().int() })
+    const first = rpcResultSchema(valueSchema)
+    const second = rpcResultSchema(valueSchema)
+    expect(second).toBe(first)
+    expect(first.safeParse({ ok: true, value: { count: 3 } }).success).toBe(true)
+    expect(
+      first.safeParse({ ok: false, error: { code: 'VALIDATION', message: 'bad' } }).success,
+    ).toBe(true)
+    expect(
+      first.safeParse({ ok: true, error: { code: 'VALIDATION', message: 'bad' } }).success,
+    ).toBe(false)
+    const codes = appErrorSchema.shape.code.options
+    expect(new Set(codes).size).toBe(codes.length)
+  })
+
+  it('guarantees admitted collaboration review outputs always satisfy collaborationReviewObservationSchema with identical key order and trimming', () => {
+    const samples: unknown[] = [
+      { verdict: 'accepted' },
+      {
+        verdict: 'changes_requested',
+        findings: [
+          {
+            id: 'finding-1',
+            severity: 'high',
+            blocking: true,
+            title: `  ${'Long finding title '.repeat(20)}  `,
+            body: '  evictOldestDelta reads undefined after destroy.  ',
+            recommendation: '  Bail out when instance identity no longer matches.  ',
+            location: {
+              file: './apps/desktop/src/utility/terminal/terminal-worker.ts',
+              startLine: 230,
+              endLine: 249,
+            },
+          },
+          {
+            severity: 'low',
+            blocking: false,
+            title: 'Non-blocking note',
+            body: 'Keep location optional.',
+            recommendation: 'No urgent change.',
+          },
+        ],
+      },
+      {
+        verdict: 'needs_user',
+        questions: [
+          {
+            prompt: '  Keep strict WAL FULL?  ',
+            selection: 'single',
+            options: [
+              { label: '  Yes (Recommended)  ', description: '  Zero data loss  ' },
+              { label: '  No  ' },
+            ],
+          },
+        ],
+      },
+      { verdict: 'changes_requested', findings: [] },
+    ]
+    for (const sample of samples) {
+      const admitted = admitCollaborationReviewInput(sample)
+      expect(admitted.ok).toBe(true)
+      const parsed = collaborationReviewObservationSchema.safeParse(
+        admitted.ok ? admitted.data : undefined,
+      )
+      expect(parsed.success).toBe(true)
+      expect(JSON.stringify(admitted.ok ? admitted.data : null)).toBe(
+        JSON.stringify(parsed.success ? parsed.data : undefined),
+      )
+    }
+    const keptCheck = admitCollaborationReviewInput(samples[1])
+    expect(keptCheck.ok && keptCheck.data.findings?.length).toBe(2)
+    expect(keptCheck.ok && keptCheck.data.findings?.[0]?.location?.file).toBe(
+      'apps/desktop/src/utility/terminal/terminal-worker.ts',
+    )
+    expect(keptCheck.ok && (keptCheck.data.findings?.[0]?.title.length ?? 0)).toBeLessThanOrEqual(
+      240,
+    )
   })
 })

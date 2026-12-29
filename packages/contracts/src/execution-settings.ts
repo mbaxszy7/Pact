@@ -1,6 +1,7 @@
 import { z } from 'zod'
 
 import { collaborationDocumentSchema } from './collaboration-documents.js'
+import { utf8ByteLength } from './utf8.js'
 
 export const agentSpeedSchema = z.enum(['native', 'standard', 'fast'])
 export type AgentSpeed = z.infer<typeof agentSpeedSchema>
@@ -103,7 +104,7 @@ export const confirmedUnsentProofSchema = z
     effectiveSettingsSha256: digest,
     boundary: confirmedUnsentBoundarySchema,
   })
-  .refine((value) => new TextEncoder().encode(JSON.stringify(value)).byteLength < 4096)
+  .refine((value) => utf8ByteLength(JSON.stringify(value)) < 4096)
 export type ConfirmedUnsentProof = z.infer<typeof confirmedUnsentProofSchema>
 
 export const frozenExecutionInputSchema = z

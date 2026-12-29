@@ -164,14 +164,9 @@ describe('Conversation interest IPC owner', () => {
         },
       ],
     }
-    // Unknown private fields are not a valid cross-process envelope.
-    expect(() =>
-      f.publish(
-        { ...value, witness: { prefix: 'private-native-history' } } as ConversationPatch,
-        false,
-      ),
-    ).toThrow(/Unrecognized key/u)
-    expect(sender.send).not.toHaveBeenCalled()
+    // Broadcast to two non-interested windows shares one lazy background projection without transcript leakage.
+    const secondSender = f.viewer()
+    await f.select(secondSender, randomUUID(), 1)
     f.publish(value, false)
     expect(sender.send).toHaveBeenCalledExactlyOnceWith(
       IPC_CHANNELS.conversationChanged,
@@ -183,9 +178,12 @@ describe('Conversation interest IPC owner', () => {
         runs: [],
       }),
     )
+    expect(secondSender.send).toHaveBeenCalledExactlyOnceWith(
+      IPC_CHANNELS.conversationChanged,
+      sender.send.mock.calls[0]![1],
+    )
     const serialized = JSON.stringify(sender.send.mock.calls)
     expect(serialized).not.toContain('Transcript body')
-    expect(serialized).not.toContain('witness')
   })
   it('validates named Fork commands behind trusted main-frame access and releases their handler', async () => {
     const f = fixture(),
@@ -1221,5 +1219,88 @@ describe('Conversation interest IPC owner', () => {
     await Promise.resolve()
     expect(localUpdate).toHaveBeenLastCalledWith([peerSession], expect.any(Number))
     expect(remoteUpdate).toHaveBeenLastCalledWith([remoteSessionA], expect.any(Number))
+  })
+
+  it('validates all 6 side-chat RPC inputs strictly at the Main IPC trust boundary', async () => {
+    const f = fixture()
+    const sender = f.viewer()
+    const event = { sender, senderFrame: sender.mainFrame }
+    const parentSessionId = randomUUID()
+    const sideChatId = randomUUID()
+    const opId = randomUUID()
+    const invoke = (channel: string, raw: unknown) => {
+      const handler = harness.handlers.get(channel)
+      if (!handler) throw new Error(`Missing handler for ${channel}`)
+      return handler(event, raw)
+    }
+
+    await expect(
+      invoke(IPC_CHANNELS.sideChatCreate, {
+        origin: 'selection',
+        operationId: opId,
+        parentSessionId,
+        messageId: randomUUID(),
+        quote: 'quoted',
+        startOffset: 5,
+        endOffset: 5,
+      }),
+    ).resolves.toMatchObject({ ok: false, error: { code: 'VALIDATION' } })
+    await expect(
+      invoke(IPC_CHANNELS.sideChatCreateReceipt, { operationId: 'not-a-uuid' }),
+    ).resolves.toMatchObject({ ok: false, error: { code: 'VALIDATION' } })
+    await expect(
+      invoke(IPC_CHANNELS.sideChatList, { parentSessionId, direction: 'older', limit: 6 }),
+    ).resolves.toMatchObject({ ok: false, error: { code: 'VALIDATION' } })
+    await expect(
+      invoke(IPC_CHANNELS.sideChatDiscardEmpty, { sideChatId: 'not-a-uuid' }),
+    ).resolves.toMatchObject({ ok: false, error: { code: 'VALIDATION' } })
+    for (const invalidSync of [
+      {
+        operationId: opId,
+        sideChatId,
+        content: '   ',
+        imageIds: [],
+        commentIds: [],
+        skills: [],
+        expectedCommentsRevision: 0,
+      },
+      {
+        operationId: opId,
+        sideChatId,
+        content: 'a'.repeat(64 * 1024 + 1),
+        imageIds: [],
+        commentIds: [],
+        skills: [],
+        expectedCommentsRevision: 0,
+      },
+      {
+        operationId: opId,
+        sideChatId,
+        inputId: randomUUID(),
+        content: '',
+        imageIds: [],
+        commentIds: [],
+        skills: [],
+        expectedCommentsRevision: 0,
+      },
+      {
+        operationId: opId,
+        sideChatId,
+        content: 'dup comments',
+        imageIds: [],
+        commentIds: [opId, opId],
+        skills: [],
+        expectedCommentsRevision: 0,
+      },
+    ]) {
+      // oxlint-disable-next-line no-await-in-loop -- Verify each invalid side-chat sync payload at Main boundary.
+      await expect(invoke(IPC_CHANNELS.sideChatSyncMain, invalidSync)).resolves.toMatchObject({
+        ok: false,
+        error: { code: 'VALIDATION' },
+      })
+    }
+    await expect(
+      invoke(IPC_CHANNELS.sideChatSyncMainReceipt, { operationId: 'bad-id' }),
+    ).resolves.toMatchObject({ ok: false, error: { code: 'VALIDATION' } })
   })
 })

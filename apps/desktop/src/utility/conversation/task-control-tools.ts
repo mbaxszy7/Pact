@@ -186,7 +186,7 @@ export function stopSpecialist(
   target: ActiveExecution,
   alreadyCancelled: boolean,
   byLead = false,
-): ConversationPatch {
+): ConversationPatch | undefined {
   const beforeStop = core.conversations.findRun(target.run.id)
   const alreadyCompleted =
     !beforeStop ||
@@ -231,10 +231,8 @@ export function stopSpecialist(
           byLead ? 'Cancelled by Lead.' : 'Stopped by the user.',
           true,
         )
-    core.publish(patch)
-    return patch
+    return core.publish(patch)
   }
   const patch = core.conversations.metadataPatch(target.run.sessionId)
-  core.publish(patch)
-  return patch
+  return core.publish(patch)
 }

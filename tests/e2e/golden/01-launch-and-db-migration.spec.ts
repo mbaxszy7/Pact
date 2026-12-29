@@ -1,7 +1,7 @@
 import { expect, type ElectronApplication } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
-import { copyFile, mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { readdir } from 'node:fs/promises'
+import { dirname, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
 import { PactDatabase } from '../../../packages/persistence/src/index.js'
@@ -9,49 +9,6 @@ import { quitPact } from '../native-quit.js'
 import { createRuntimeFixture, test } from '../runtime-fixture.js'
 
 const migrationsFolder = resolve(import.meta.dirname, '../../../packages/persistence/drizzle')
-
-/** Build a sliced historical migrations folder (0000..0120) so Electron performs a real upgrade. */
-async function createHistoricalMigrationsFolder(
-  targetDir: string,
-  maxIdx: number,
-): Promise<number> {
-  const metaDir = join(targetDir, 'meta')
-  await mkdir(metaDir, { recursive: true })
-  const rawJournal: unknown = JSON.parse(
-    await readFile(join(migrationsFolder, 'meta/_journal.json'), 'utf8'),
-  )
-  if (
-    typeof rawJournal !== 'object' ||
-    rawJournal === null ||
-    !('entries' in rawJournal) ||
-    !Array.isArray(rawJournal.entries)
-  ) {
-    throw new Error('Migration journal has unexpected shape.')
-  }
-  const entries = rawJournal.entries.filter(
-    (
-      entry,
-    ): entry is { idx: number; version: string; when: number; tag: string; breakpoints: boolean } =>
-      typeof entry === 'object' &&
-      entry !== null &&
-      typeof entry.idx === 'number' &&
-      typeof entry.tag === 'string',
-  )
-  const slicedEntries = entries.filter((entry) => entry.idx <= maxIdx)
-  if (slicedEntries.length === 0 || slicedEntries.length >= entries.length) {
-    throw new Error('Historical migration slice must be a strict subset of current migrations.')
-  }
-  await writeFile(
-    join(metaDir, '_journal.json'),
-    JSON.stringify({ ...rawJournal, entries: slicedEntries }, null, 2),
-  )
-  await Promise.all(
-    slicedEntries.map((entry) =>
-      copyFile(join(migrationsFolder, `${entry.tag}.sql`), join(targetDir, `${entry.tag}.sql`)),
-    ),
-  )
-  return rawJournal.entries.length
-}
 
 test('starts the empty workspace and preserves light/dark appearance tokens and keyboard focus', async () => {
   const fixture = await createRuntimeFixture({ mode: 'ui' })
@@ -134,26 +91,22 @@ test('starts the empty workspace and preserves light/dark appearance tokens and 
   }
 })
 
-test('upgrades a closed historical SQLite database on Electron launch, creates a pre-migration backup, preserves data, and stays idempotent across restart', async () => {
+test('initializes the single baseline SQLite database on Electron launch, preserves data across restart, and stays idempotent', async () => {
   const fixture = await createRuntimeFixture({ mode: 'ui', skipDatabaseOpen: true })
   let app: ElectronApplication | undefined
   try {
-    const historicalDir = join(fixture.directory, 'historical-drizzle')
-    const totalCurrentMigrations = await createHistoricalMigrationsFolder(historicalDir, 120)
-    const projectDir = await fixture.createProjectDirectory('legacy-upgrade-repo', true)
+    const projectDir = await fixture.createProjectDirectory('baseline-restart-repo', true)
     const projectId = randomUUID()
     const sessionId = randomUUID()
     const messageId = randomUUID()
     const createdAt = '2026-12-08T00:00:00.000Z'
 
-    // Create a closed schema-0120 SQLite database without running newer migrations (0121..current).
-    const legacyDb = await PactDatabase.open({
+    const seededDb = await PactDatabase.open({
       filePath: fixture.databaseFile,
-      migrationsFolder: historicalDir,
+      migrationsFolder,
     })
-    legacyDb.close()
+    seededDb.close()
 
-    // Seed historical data directly into the closed 0120 schema using Node's built-in node:sqlite.
     const seedSqlite = new DatabaseSync(fixture.databaseFile)
     try {
       seedSqlite.prepare('UPDATE app_setup_state SET completed_at = ? WHERE id = 1').run(createdAt)
@@ -176,26 +129,29 @@ test('upgrades a closed historical SQLite database on Electron launch, creates a
         .prepare(
           'INSERT INTO projects (id, name, directory_path, kind, created_at) VALUES (?, ?, ?, ?, ?)',
         )
-        .run(projectId, 'Legacy Upgrade Project', projectDir, 'git', createdAt)
+        .run(projectId, 'Baseline Restart Project', projectDir, 'git', createdAt)
       seedSqlite
         .prepare(
           'INSERT INTO sessions (id, project_id, title, title_source, status, settings_revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
         )
-        .run(sessionId, projectId, 'Pre-upgrade Session', 'user', 'idle', createdAt, createdAt)
+        .run(sessionId, projectId, 'Baseline Session', 'user', 'idle', createdAt, createdAt)
       seedSqlite
         .prepare(
           'INSERT INTO session_settings_revisions (session_id, revision, lead_agent_id, lead_model, lead_effort, lead_speed, lead_permission_mode, running_message_policy, created_at, lead_capability) VALUES (?, 1, ?, NULL, NULL, ?, ?, ?, ?, ?)',
         )
         .run(sessionId, 'codex', 'native', 'native', 'next_round', createdAt, 'write')
+      const messageContent = 'Preserve this message across SQLite restart.'
       seedSqlite
         .prepare(
-          'INSERT INTO conversation_messages (id, session_id, role, agent_id, content, state, sequence, created_at, updated_at) VALUES (?, ?, ?, NULL, ?, ?, 0, ?, ?)',
+          'INSERT INTO conversation_messages (id, session_id, role, agent_id, content, content_bytes, content_chars, state, sequence, created_at, updated_at) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, 0, ?, ?)',
         )
         .run(
           messageId,
           sessionId,
           'user',
-          'Preserve this message across SQLite schema upgrade.',
+          messageContent,
+          Buffer.byteLength(messageContent),
+          messageContent.length,
           'complete',
           createdAt,
           createdAt,
@@ -204,47 +160,40 @@ test('upgrades a closed historical SQLite database on Electron launch, creates a
       seedSqlite.close()
     }
 
-    // First Electron launch must detect pending migrations, create a pre-migration backup, upgrade, and show legacy data.
     app = await fixture.launch()
     let page = await app.firstWindow()
+    await expect(page.getByRole('button', { name: 'Baseline Session', exact: true })).toBeVisible({
+      timeout: 25_000,
+    })
+    await page.getByRole('button', { name: 'Baseline Session', exact: true }).click()
     await expect(
-      page.getByRole('button', { name: 'Pre-upgrade Session', exact: true }),
-    ).toBeVisible({ timeout: 25_000 })
-    await page.getByRole('button', { name: 'Pre-upgrade Session', exact: true }).click()
-    await expect(
-      page.getByText('Preserve this message across SQLite schema upgrade.', { exact: true }),
+      page.getByText('Preserve this message across SQLite restart.', { exact: true }),
     ).toBeVisible()
 
     const dbDir = dirname(fixture.databaseFile)
-    const backupsAfterFirstLaunch = (await readdir(dbDir)).filter(
-      (name) => name.includes('.before-migrate-') && name.endsWith('.sqlite'),
+    expect((await readdir(dbDir)).filter((name) => name.includes('.before-migrate-'))).toHaveLength(
+      0,
     )
-    expect(backupsAfterFirstLaunch).toHaveLength(1)
 
     const readSqlite = new DatabaseSync(fixture.databaseFile, { readOnly: true })
     try {
       const applied = readSqlite.prepare('SELECT COUNT(*) as total FROM __drizzle_migrations').get()
       expect(typeof applied === 'object' && applied !== null && 'total' in applied).toBe(true)
-      expect(Number(Reflect.get(Object(applied), 'total'))).toBe(totalCurrentMigrations)
-      const fkViolations = readSqlite.prepare('PRAGMA foreign_key_check').all()
-      expect(fkViolations).toHaveLength(0)
+      expect(Number(Reflect.get(Object(applied), 'total'))).toBe(1)
+      expect(readSqlite.prepare('PRAGMA journal_mode').get()).toEqual({ journal_mode: 'wal' })
+      expect(readSqlite.prepare('PRAGMA foreign_key_check').all()).toHaveLength(0)
     } finally {
       readSqlite.close()
     }
 
-    // Second cold restart must NOT re-migrate or create another pre-migration backup.
+    // Second cold restart stays idempotent and keeps all persisted rows intact.
     await quitPact(app)
     app = await fixture.launch()
     page = await app.firstWindow()
-    await page.getByRole('button', { name: 'Pre-upgrade Session', exact: true }).click()
+    await page.getByRole('button', { name: 'Baseline Session', exact: true }).click()
     await expect(
-      page.getByText('Preserve this message across SQLite schema upgrade.', { exact: true }),
+      page.getByText('Preserve this message across SQLite restart.', { exact: true }),
     ).toBeVisible()
-
-    const backupsAfterSecondLaunch = (await readdir(dbDir)).filter(
-      (name) => name.includes('.before-migrate-') && name.endsWith('.sqlite'),
-    )
-    expect(backupsAfterSecondLaunch).toEqual(backupsAfterFirstLaunch)
   } finally {
     if (app) await quitPact(app)
     await fixture.dispose()

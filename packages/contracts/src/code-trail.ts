@@ -1,5 +1,6 @@
 import { z } from 'zod'
 
+import { utf8ByteLength } from './utf8.js'
 import { workspaceContentHashSchema } from './workspace-changes.js'
 
 export const CODE_TRAIL_MAX_STEPS = 12
@@ -9,8 +10,7 @@ export const CODE_TRAIL_MAX_THREADS = 64
 export const CODE_TRAIL_REPLY_EXCERPT_MAX_CHARS = 800
 export const CODE_TRAIL_READ_MAX_BYTES = 64 * 1024
 
-const encoder = new TextEncoder()
-const bytes = (value: unknown) => encoder.encode(JSON.stringify(value)).length
+const bytes = (value: unknown) => utf8ByteLength(JSON.stringify(value))
 const title = z.string().trim().min(1).max(120)
 const stepTitle = z.string().trim().min(1).max(80)
 const mode = z.enum(['explore', 'changes'])

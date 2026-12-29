@@ -1,5 +1,8 @@
 import {
-  canJoinFanout,
+  MAX_AGENT_OPERATIONS,
+  MAX_BACKGROUND_READ_ONLY_OPERATIONS,
+} from '@pact/contracts/execution-limits'
+import {
   synthesisParticipant,
   type ExecutionActor,
   isOrdinaryLeadActor,
@@ -7,12 +10,13 @@ import {
   isCoordinatingLead,
   isWorkspaceWriter,
   isDelegatedReader,
+} from '@pact/contracts/orchestration'
+import {
+  canJoinFanout,
   fanoutParticipant,
   LEAD_ROLE_ID,
-  MAX_AGENT_OPERATIONS,
   MAX_DELEGATED_READ_ONLY_CONCURRENCY,
-  MAX_BACKGROUND_READ_ONLY_OPERATIONS,
-} from '@pact/contracts'
+} from '@pact/contracts/roles'
 
 export type OperationClass = 'foreground' | 'background'
 type Actor = ExecutionActor
@@ -93,4 +97,4 @@ export function isInteractiveLead(actor: Actor): boolean {
 }
 
 // Shared with SQLite claim validation, which cannot depend on the runtime package.
-export { physicalState, workspaceEffect, protectsWorkspace } from '@pact/contracts'
+export { physicalState, workspaceEffect, protectsWorkspace } from '@pact/contracts/orchestration'

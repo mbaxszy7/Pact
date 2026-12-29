@@ -533,40 +533,6 @@ const workflowQuestions = [
 ]
 
 describe('workflow tool root capabilities', () => {
-  it.each([
-    { primary: 'codex', stage: 'plan_review', reviewer: 'claude' },
-    { primary: 'codex', stage: 'code_review', reviewer: 'codex' },
-    { primary: 'claude', stage: 'plan_review', reviewer: 'codex' },
-    { primary: 'claude', stage: 'code_review', reviewer: 'claude' },
-  ] as const)(
-    'authenticates split $stage by $reviewer for Primary $primary',
-    async ({ primary, stage, reviewer }) => {
-      const server = new PactPeerToolServer()
-      servers.push(server)
-      const url = await server.start()
-      const task = workflowTask({
-        rolePolicy: 'split-stages-v1',
-        owner: primary,
-        reviewer: primary === 'codex' ? 'claude' : 'codex',
-        stage,
-        actor: reviewer,
-      })
-      const receipt = server.beginTurn(reviewer === 'codex' ? 'claude' : 'codex', true, task)
-      expect(server.acceptReview({ verdict: 'accepted' }, receipt)).toEqual({ verdict: 'accepted' })
-      expect(
-        await workflowCall(`${url}/${receipt}`, 'submit_review', { verdict: 'accepted' }),
-      ).toMatchObject({ isError: false })
-      const foreign = server.beginTurn(reviewer, true, {
-        ...task,
-        actor: reviewer === 'codex' ? 'claude' : 'codex',
-      })
-      expect(server.acceptReview({ verdict: 'accepted' }, foreign)).toBeUndefined()
-      expect(
-        await workflowCall(`${url}/${foreign}`, 'submit_review', { verdict: 'accepted' }),
-      ).toMatchObject({ isError: true })
-    },
-  )
-
   it.each(['plan_review', 'code_review'] as const)(
     'authenticates %s against the host reviewer and rejects model-supplied authority',
     async (stage) => {
@@ -769,6 +735,7 @@ describe('workflow tool root capabilities', () => {
         priorInputSequence: 0,
         taskRevision: 0,
         askCheckpoint: {
+          runId: task.runId,
           stage: 'plan',
           actor: 'codex',
           status: 'waiting',
@@ -801,7 +768,7 @@ describe('workflow tool root capabilities', () => {
       }),
     ).toMatchObject({ isError: true })
     const openTask = workflowTask({
-      kind: 'build',
+      kind: 'plan',
       openMode: true,
       stage: 'collaborate',
       inputSequence: 1,
@@ -993,7 +960,7 @@ describe('workflow tool root capabilities', () => {
                 offset: 0,
                 nextOffset: null,
                 binding: {
-                  submitted: 'legacy',
+                  submitted: 'explicitGrant',
                   callerRunId: owner.runId,
                   grantSha256: createHash('sha256').update(owner.grant).digest('hex'),
                   referenceSha256: null,
@@ -1004,279 +971,6 @@ describe('workflow tool root capabilities', () => {
         },
       })
     }
-  })
-
-  it('enforces 4-way Antigravity root authentication, stage-filtered tools/list, exact progressToken confirmation, and immediate endTurn sourceGrant revocation', async () => {
-    const server = new PactPeerToolServer()
-    servers.push(server)
-    const url = await server.start()
-    const owner = { runId: randomUUID(), grant: randomUUID() }
-    const planTask = workflowTask({ stage: 'plan', owner: 'agy', reviewer: 'codex', actor: 'agy' })
-    let current = true
-    const receipt = server.beginTurn(
-      'codex',
-      false,
-      planTask,
-      true,
-      owner,
-      fixtureSourceReader(owner, (raw) => {
-        const parsed = collaborationSourceAnyReadSchema.parse(raw)
-        return { source: parsed.source, offset: parsed.offset, nextOffset: null, text: '[]' }
-      }),
-      planTask.authorization,
-    )
-    server.bindAgyNativeRoot(
-      owner,
-      {
-        executorId: 'agy-exec-1',
-        bindingGeneration: 1,
-        nativeSessionId: 'sid-agy-root',
-        trajectoryId: 'traj-root-1',
-      },
-      () => current,
-    )
-
-    // Stage-filtered tools/list in Phase-1 plan mode: exposes read_collaboration_source & publish_session_title, NEVER publish_plan or swap_code_roles!
-    const listRes: unknown = await fetch(`${url}/${receipt}`, {
-      method: 'POST',
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
-    }).then((r) => r.json())
-    const listResult =
-      typeof listRes === 'object' && listRes !== null ? Reflect.get(listRes, 'result') : undefined
-    const rawListTools =
-      typeof listResult === 'object' && listResult !== null
-        ? Reflect.get(listResult, 'tools')
-        : undefined
-    const toolNames = (Array.isArray(rawListTools) ? rawListTools : []).flatMap((t) =>
-      typeof t === 'object' && t !== null && typeof Reflect.get(t, 'name') === 'string'
-        ? [String(Reflect.get(t, 'name'))]
-        : [],
-    )
-    expect(toolNames).toEqual(['read_collaboration_source', 'publish_session_title'])
-    expect(toolNames).not.toContain('publish_plan')
-    expect(toolNames).not.toContain('swap_code_roles')
-
-    const callAgy = async (name: string, args: unknown, meta?: unknown) =>
-      jsonRpcResult(
-        await fetch(`${url}/${receipt}`, {
-          method: 'POST',
-          body: JSON.stringify({
-            jsonrpc: '2.0',
-            id: 2,
-            method: 'tools/call',
-            params: { name, arguments: args, ...(meta !== undefined ? { _meta: meta } : {}) },
-          }),
-        }).then((r) => r.json()),
-      )
-
-    // 1. Subagent sharing root_conversation_id MUST be rejected!
-    expect(
-      (
-        await callAgy(
-          'publish_session_title',
-          { title: 'Subagent spoof' },
-          {
-            'antigravity.google/root_conversation_id': 'sid-agy-root',
-            'antigravity.google/conversation_id': 'subagent-child-1',
-            progressToken: 'traj-root-1:0',
-          },
-        )
-      ).result.isError,
-    ).toBe(true)
-
-    // 2. Missing conversation_id MUST be rejected!
-    expect(
-      (
-        await callAgy(
-          'publish_session_title',
-          { title: 'Missing conv' },
-          {
-            'antigravity.google/root_conversation_id': 'sid-agy-root',
-            progressToken: 'traj-root-1:1',
-          },
-        )
-      ).result.isError,
-    ).toBe(true)
-
-    // 3. Wrong trajectoryId in progressToken MUST be rejected!
-    expect(
-      (
-        await callAgy(
-          'publish_session_title',
-          { title: 'Wrong trajectory' },
-          {
-            'antigravity.google/root_conversation_id': 'sid-agy-root',
-            'antigravity.google/conversation_id': 'sid-agy-root',
-            progressToken: 'foreign-traj:2',
-          },
-        )
-      ).result.isError,
-    ).toBe(true)
-
-    // 4. Valid 4-tuple stages outcome, refuses mismatched progressToken fallback, and admits ONLY after exact confirmAgyToolCallCompleted!
-    const validTitleCall = await callAgy(
-      'publish_session_title',
-      { title: 'Verified Agy Title' },
-      {
-        'antigravity.google/root_conversation_id': 'sid-agy-root',
-        'antigravity.google/conversation_id': 'sid-agy-root',
-        progressToken: 'traj-root-1:3',
-      },
-    )
-    expect(validTitleCall.result.isError).toBe(false)
-    expect(server.acceptSessionTitle({ title: 'Verified Agy Title' }, receipt)).toBeUndefined()
-    expect(server.confirmAgyToolCallCompleted('traj-root-1:999', receipt)).toBe(false)
-    expect(server.acceptSessionTitle({ title: 'Verified Agy Title' }, receipt)).toBeUndefined()
-    expect(server.confirmAgyToolCallCompleted('traj-root-1:3', receipt)).toBe(true)
-    expect(server.acceptSessionTitle({ title: 'Verified Agy Title' }, receipt)).toBe(
-      'Verified Agy Title',
-    )
-
-    // 5. Valid source read succeeds during active Turn, and endTurn immediately revokes sourceGrant!
-    const validRead: unknown = await fetch(`${url}/${receipt}`, {
-      method: 'POST',
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 3,
-        method: 'tools/call',
-        params: {
-          name: 'read_collaboration_source',
-          arguments: { ...owner, source: 'inputs', offset: 0 },
-          _meta: {
-            'antigravity.google/root_conversation_id': 'sid-agy-root',
-            'antigravity.google/conversation_id': 'sid-agy-root',
-            progressToken: 'traj-root-1:4',
-          },
-        },
-      }),
-    }).then((r) => r.json())
-    const validReadResult =
-      typeof validRead === 'object' && validRead !== null
-        ? Reflect.get(validRead, 'result')
-        : undefined
-    expect(
-      typeof validReadResult === 'object' && validReadResult !== null
-        ? Reflect.get(validReadResult, 'isError')
-        : undefined,
-    ).toBeUndefined()
-
-    server.endTurn(receipt)
-    expect(server.hasSourceGrant()).toBe(false)
-    current = false
-  })
-
-  it('rejects stale roots, legacy-only conversation_id, unformatted progressTokens, and unconfirmed peer proposals on Antigravity turns', async () => {
-    const server = new PactPeerToolServer()
-    servers.push(server)
-    server.setExpectedTarget('codex')
-    const url = await server.start()
-    const owner = { runId: randomUUID(), grant: randomUUID() }
-    let current = true
-    const receipt = server.beginTurn('codex', true, undefined, true, owner)
-    server.bindAgyNativeRoot(
-      owner,
-      {
-        executorId: 'agy-exec-2',
-        bindingGeneration: 2,
-        nativeSessionId: 'sid-agy-current',
-        trajectoryId: 'traj-current-2',
-      },
-      () => current,
-    )
-
-    const callTool = async (name: string, args: unknown, meta?: unknown) =>
-      jsonRpcResult(
-        await fetch(`${url}/${receipt}`, {
-          method: 'POST',
-          body: JSON.stringify({
-            jsonrpc: '2.0',
-            id: 10,
-            method: 'tools/call',
-            params: { name, arguments: args, ...(meta !== undefined ? { _meta: meta } : {}) },
-          }),
-        }).then((r) => r.json()),
-      )
-
-    // 1. Stale root_conversation_id rejected
-    expect(
-      (
-        await callTool(
-          'publish_session_title',
-          { title: 'Stale root' },
-          {
-            'antigravity.google/root_conversation_id': 'sid-agy-stale',
-            'antigravity.google/conversation_id': 'sid-agy-stale',
-            progressToken: 'traj-current-2:0',
-          },
-        )
-      ).result.isError,
-    ).toBe(true)
-
-    // 2. Legacy conversation_id without antigravity.google/conversation_id rejected
-    expect(
-      (
-        await callTool(
-          'publish_session_title',
-          { title: 'Legacy meta only' },
-          {
-            'antigravity.google/root_conversation_id': 'sid-agy-current',
-            conversation_id: 'sid-agy-current',
-            progressToken: 'traj-current-2:1',
-          },
-        )
-      ).result.isError,
-    ).toBe(true)
-
-    // 3. Unformatted progressToken (missing :<stepIndex>) rejected
-    expect(
-      (
-        await callTool(
-          'publish_session_title',
-          { title: 'Unformatted token' },
-          {
-            'antigravity.google/root_conversation_id': 'sid-agy-current',
-            'antigravity.google/conversation_id': 'sid-agy-current',
-            progressToken: 'traj-current-2',
-          },
-        )
-      ).result.isError,
-    ).toBe(true)
-
-    // 4. Valid 4-tuple stages session title, but missing completion token withholds acceptance
-    const stagedTitle = await callTool(
-      'publish_session_title',
-      { title: 'Check concurrency invariants' },
-      {
-        'antigravity.google/root_conversation_id': 'sid-agy-current',
-        'antigravity.google/conversation_id': 'sid-agy-current',
-        progressToken: 'traj-current-2:5',
-      },
-    )
-    expect(stagedTitle.result.isError).toBe(false)
-    expect(
-      server.acceptSessionTitle({ title: 'Check concurrency invariants' }, receipt),
-    ).toBeUndefined()
-    expect(server.confirmAgyToolCallCompleted('traj-current-2:5', receipt)).toBe(true)
-    expect(server.acceptSessionTitle({ title: 'Check concurrency invariants' }, receipt)).toBe(
-      'Check concurrency invariants',
-    )
-
-    // 5. Once root current() flips false, subsequent calls are rejected immediately
-    current = false
-    expect(
-      (
-        await callTool(
-          'publish_session_title',
-          { title: 'Late title' },
-          {
-            'antigravity.google/root_conversation_id': 'sid-agy-current',
-            'antigravity.google/conversation_id': 'sid-agy-current',
-            progressToken: 'traj-current-2:6',
-          },
-        )
-      ).result.isError,
-    ).toBe(true)
-    server.endTurn(receipt)
   })
 
   it('sanitizes submit_review findings deterministically and enforces Codex pactReview findings equality', async () => {

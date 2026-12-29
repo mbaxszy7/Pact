@@ -19,9 +19,10 @@ import type {
   SessionGroup,
   SupportedUiLocale,
 } from '@pact/contracts'
+import type { I18nRuntime } from '@pact/i18n'
 
 import { MAX_AGENT_RUN_ATTEMPTS } from '@pact/contracts'
-import { getCachedDateTimeFormat, type I18nRuntime } from '@pact/i18n'
+import { getCachedDateTimeFormat } from '@pact/i18n/renderer'
 
 import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
 import { useCoarsePointer } from './sidebar-row-primitives'

@@ -86,11 +86,12 @@ export type SendAdmission =
 interface LiveSendTarget {
   readonly sessionId: string
   readonly targetAgentId: RuntimeAgentId
-  readonly targetRoleId: string
+  readonly targetRoleId: string | undefined
   readonly allowSupersedeUnstartedWrite?: boolean | undefined
 }
 
 interface PreparedSendTarget extends LiveSendTarget {
+  readonly targetRoleId: string
   readonly controller: AbortController
   readonly adapter: AgentAdapter | undefined
   readonly cwd: string
@@ -838,9 +839,6 @@ export class ConversationAdmissionGate {
       session.settings,
       params.targetAgentId,
       params.targetRoleId,
-      {
-        allowLegacyFallback: true,
-      },
     )
     if (role.roleId !== LEAD_ROLE_ID && role.roleCapability === 'read_only') return undefined
     const owners = this.coordinationOwners(params.sessionId)

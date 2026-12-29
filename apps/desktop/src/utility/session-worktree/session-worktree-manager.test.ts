@@ -701,14 +701,26 @@ describe('SessionWorktreeManager', () => {
       { id: sV1, projectId: f.projectId, title: 'v1 compact', createdAt },
       defaultSettings,
     )
+    const canonicalV1Root = await realpath(v1Root)
+    const canonicalV1Checkout = await realpath(v1Checkout)
+    f.db.sessionWorktreeRepository.registerManagedRoot(
+      canonicalV1Root,
+      canonicalV1Root,
+      'compact-v1',
+    )
     f.db.sessionWorktreeRepository.beginCreate({
       id: v1Id,
       projectId: f.projectId,
-      canonicalPath: await realpath(v1Checkout),
+      canonicalPath: canonicalV1Checkout,
       branchName: 'feat/v1-compact',
       baseRef: 'dev',
       baseCommitOid: headOid,
       createdAt,
+      location: {
+        layoutVersion: 'compact-v1',
+        managedRoot: canonicalV1Root,
+        checkoutTopLevel: canonicalV1Checkout,
+      },
     })
     f.db.sessionWorktreeRepository.activateAndBindToSession({
       worktreeId: v1Id,

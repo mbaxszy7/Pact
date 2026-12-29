@@ -466,6 +466,44 @@ describe('Phase 0 Git worktree decoupling, locks, and driver hardening', () => {
       signal,
     )
     expect(blob.stdout.toString('utf8')).toBe('line 1\r\nline 2\r\nline 3\r\n')
+
+    // Shard C2: Git boolean synonyms (yes/on/1) and valueless `[core]\n\tautocrlf` + >64 KiB fallback MUST all preserve raw CRLF.
+    for (const synonym of ['yes', 'on', '1']) {
+      git(f.worktreeRoot, ['config', '--worktree', 'core.autocrlf', synonym])
+      // oxlint-disable-next-line no-await-in-loop -- Sequential verification per autocrlf synonym.
+      const synSnap = await captureTreeSnapshot(f.worktreeRoot, f.storageRoot, signal, {
+        gitDir: verifiedWt.gitDir,
+        gitCommonDir: verifiedWt.gitCommonDir,
+      })
+      // oxlint-disable-next-line no-await-in-loop -- Sequential cleanup.
+      await synSnap.cleanup()
+      expect(synSnap.treeOid).not.toBe(headTreeOid)
+      // oxlint-disable-next-line no-await-in-loop -- Sequential verification.
+      const synBlob = await workspaceGitBuffer(
+        ['cat-file', 'blob', `${synSnap.treeOid}:shared.txt`],
+        f.worktreeRoot,
+        signal,
+      )
+      expect(synBlob.stdout.toString('utf8')).toBe('line 1\r\nline 2\r\nline 3\r\n')
+    }
+    // Valueless boolean key (`autocrlf` with no `= value`) + >64 KiB filter value forcing fallback branch.
+    git(f.worktreeRoot, ['config', '--worktree', '--unset-all', 'core.autocrlf'])
+    git(f.worktreeRoot, ['config', '--worktree', 'filter.big.clean', 'x'.repeat(70_000)])
+    await writeFile(join(verifiedWt.gitDir, 'config.worktree'), '[core]\n\tautocrlf\n', {
+      flag: 'a',
+    })
+    const valuelessSnap = await captureTreeSnapshot(f.worktreeRoot, f.storageRoot, signal, {
+      gitDir: verifiedWt.gitDir,
+      gitCommonDir: verifiedWt.gitCommonDir,
+    })
+    await valuelessSnap.cleanup()
+    expect(valuelessSnap.treeOid).not.toBe(headTreeOid)
+    const valuelessBlob = await workspaceGitBuffer(
+      ['cat-file', 'blob', `${valuelessSnap.treeOid}:shared.txt`],
+      f.worktreeRoot,
+      signal,
+    )
+    expect(valuelessBlob.stdout.toString('utf8')).toBe('line 1\r\nline 2\r\nline 3\r\n')
   })
 
   it('neutralizes repo-configured merge.* drivers and prioritizes interactive semaphore waiters ahead of background waiters', async () => {

@@ -29,7 +29,6 @@
     border: 1px solid var(--pact-border);
     box-shadow: 0 1px 3px rgb(15 23 42 / 9%);
     pointer-events: none;
-    will-change: transform, width;
     transition:
       transform 240ms var(--ease-silk-out),
       width 240ms var(--ease-silk-out),
@@ -51,7 +50,6 @@
     pointer-events: none;
     transform: translate3d(0, 6px, 0) scale(0.99);
     transform-origin: center bottom;
-    will-change: transform, opacity;
     transition:
       opacity 160ms var(--ease-silk-out),
       transform 220ms var(--ease-silk-out),
@@ -116,6 +114,37 @@
       opacity: 1;
       transform: scale(1);
     }
+  }
+
+  @keyframes pact-skeleton-shimmer {
+    from {
+      transform: translate3d(-100%, 0, 0);
+    }
+
+    to {
+      transform: translate3d(100%, 0, 0);
+    }
+  }
+
+  .pact-skeleton-shimmer {
+    position: relative;
+    overflow: hidden;
+    background-color: var(--pact-surface-muted);
+  }
+
+  .pact-skeleton-shimmer::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      color-mix(in srgb, var(--pact-surface-raised) 70%, transparent) 50%,
+      transparent 100%
+    );
+    transform: translate3d(-100%, 0, 0);
+    animation: pact-skeleton-shimmer 1.35s ease-in-out infinite;
+    pointer-events: none;
   }
 
   @keyframes session-activity-spin {
@@ -425,14 +454,12 @@
   @keyframes pact-globe-breathe {
     0%,
     100% {
-      opacity: 0.35;
+      opacity: 0.42;
       transform: scale(0.94);
-      filter: drop-shadow(0 0 0 transparent);
     }
     50% {
       opacity: 1;
       transform: scale(1.04);
-      filter: drop-shadow(0 0 6px color-mix(in srgb, var(--pact-focus) 55%, transparent));
     }
   }
 
@@ -588,7 +615,6 @@
       transform 200ms var(--ease-silk-out),
       background-color 200ms var(--ease-silk-out),
       box-shadow 200ms var(--ease-silk-out);
-    will-change: transform;
   }
 
   .pact-timeline-dot-btn[data-hovered='true'] .pact-timeline-dot,
@@ -638,7 +664,6 @@
     pointer-events: none;
     opacity: 0;
     visibility: hidden;
-    will-change: transform, opacity;
     transition:
       opacity 140ms var(--ease-silk-out),
       transform 150ms var(--ease-silk-out),
@@ -736,6 +761,11 @@
   .animate-spin,
   .animate-pulse {
     animation: none !important;
+  }
+
+  .pact-skeleton-shimmer::after {
+    animation: none !important;
+    display: none;
   }
 
   [data-pact-comment-pulse='true'] [data-pact-message-bubble]::after {

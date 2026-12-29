@@ -95,7 +95,7 @@ export interface SyncCodexLeadInstructionsResult {
 /**
  * Synchronizes mid-session Lead instruction changes onto an existing Codex persistent Lead thread.
  * - Fresh `thread/start`: records initial SHA-256 immediately without calling `thread/inject_items`.
- * - Existing / auto-forked thread with unchanged hash (or legacy null -> empty): records baseline without injection.
+ * - Existing / auto-forked thread with unchanged hash: records baseline without injection.
  * - Existing thread with changed/cleared hash: calls `thread/inject_items` (`role: "developer"`) and
  *   immediately advances the persisted cursor on `{}` ACK; falls back to single-turn `turn/start.input`
  *   with post-ACK cursor advancement when older Codex CLIs return `-32601`/`-32602`.
@@ -153,7 +153,8 @@ export async function syncCodexLeadDeveloperInstructions(params: {
     },
     { timeoutMs, signal },
   )
-  const rpcError = Reflect.get(response, 'error')
+  const rpcError =
+    response && typeof response === 'object' ? Reflect.get(response, 'error') : undefined
   if (!rpcError) {
     lifecycle?.recordDeliveredInstructionsSha256?.(threadId, targetSha256, bindingGeneration)
     return {}

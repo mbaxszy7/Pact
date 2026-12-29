@@ -78,8 +78,8 @@ export const pactSkillWriteToolCatalog = PACT_SKILL_WRITE_TOOL_NAMES.map((name) 
   name,
   description:
     name === 'save_pact_skill'
-      ? 'Propose an open-standard, CLI-neutral SKILL.md change for local user confirmation. Write portable Markdown instructions usable across all Agent CLIs with only name and description YAML frontmatter (avoid CLI-specific macros like $ARGUMENTS or proprietary frontmatter fields). Use expectedHash null to create, or the current package contentHash to update. No files change until confirmed.'
-      : 'Propose deletion of a single-file Skill for local user confirmation. Requires its current package contentHash. No files change until confirmed.',
+      ? 'Propose an open-standard, CLI-neutral SKILL.md change for explicit user confirmation. Write portable Markdown instructions usable across all Agent CLIs with only name and description YAML frontmatter (avoid CLI-specific macros like $ARGUMENTS or proprietary frontmatter fields). Use expectedHash null to create, or the current package contentHash to update. No files change until confirmed.'
+      : 'Propose deletion of a single-file Skill for explicit user confirmation. Requires its current package contentHash. No files change until confirmed.',
   inputSchema: pactSkillInputs[name].toJSONSchema({ io: 'input' }),
   annotations: {
     readOnlyHint: false,
@@ -175,14 +175,10 @@ export async function invokePactSkillTool(
 }
 
 type AuthorizedSkill = UniversalSkill & { pinned: boolean }
-function authorizedSkills(
-  skills: readonly UniversalSkill[],
-  pins: readonly UniversalSkillRef[],
-  remote: boolean,
-) {
+function authorizedSkills(skills: readonly UniversalSkill[], pins: readonly UniversalSkillRef[]) {
   const byName = new Map<string, AuthorizedSkill>()
   for (const skill of skills) {
-    if (!isUniversalSkillEligible(skill) || (remote && skill.scope !== 'project')) continue
+    if (!isUniversalSkillEligible(skill)) continue
     const key = portableSkillPath(skill.name)
     if (byName.has(key) && skill.scope === 'global') continue
     const pinned = pins.some((pin) => pin.name === skill.name && pin.scope === skill.scope)
@@ -224,7 +220,6 @@ export interface PactSkillTurn {
   readonly runId: string
   readonly sessionId: string
   readonly availablePactSkills: string | undefined
-  readonly remoteRestricted: boolean
   readonly port: RunPactSkillPort
   readonly proposals?: Pick<
     RunPactSkillPort,
@@ -240,19 +235,18 @@ export function createPactSkillTurn(options: {
   workspace: SkillWorkspace
   skills: readonly UniversalSkill[]
   pins: readonly UniversalSkillRef[]
-  remoteRestricted: boolean
   signal: AbortSignal
   isCurrent: () => boolean
   publishProposal?: (summary: import('@pact/contracts').SkillChangeProposalSummary) => void
   proposalAllowed?: () => boolean
   onLoaded: (skill: UniversalSkill) => Promise<void>
 }): PactSkillTurn {
-  const { workspace, remoteRestricted, signal: runSignal, isCurrent, onLoaded } = options
+  const { workspace, signal: runSignal, isCurrent, onLoaded } = options
   const maxWaiting = 4
   const queue = new BoundedSourceReadQueue(1, maxWaiting)
   const reads = new Set<SkillReadOwner>()
   const settled = Promise.withResolvers<void>()
-  const authorized = authorizedSkills(options.skills, options.pins, remoteRestricted)
+  const authorized = authorizedSkills(options.skills, options.pins)
   const byName = new Map(authorized.map((skill) => [skill.name, skill]))
   const loaded = new Set<string>()
   let revoked = false
@@ -339,6 +333,10 @@ export function createPactSkillTurn(options: {
             runId: options.runId,
             sessionId: options.sessionId,
             publish: options.publishProposal!,
+            isAuthorizedExisting: ({ name, scope, expectedHash }) => {
+              const selected = byName.get(name)
+              return selected?.scope === scope && selected.contentHash === expectedHash
+            },
             current: () => current(signal) && (options.proposalAllowed?.() ?? false),
           },
           remove,
@@ -354,7 +352,6 @@ export function createPactSkillTurn(options: {
       const input = listPactSkillsToolInputSchema.safeParse(raw ?? {})
       if (!input.success) return invalid()
       const { scope: filter, offset } = input.data
-      if (remoteRestricted && filter === 'global') return denied()
       const items = filter === 'all' ? authorized : authorized.filter((s) => s.scope === filter)
       const page: ListPactSkillsToolResult = {
         ok: true,
@@ -389,7 +386,6 @@ export function createPactSkillTurn(options: {
       if (!parsed.success) return invalid()
       const { name, scope, relativePath } = parsed.data
       if (
-        (remoteRestricted && scope === 'global') ||
         !isSkillPath(relativePath) ||
         (relativePath !== 'SKILL.md' && !relativePath.startsWith('references/'))
       )
@@ -427,21 +423,16 @@ export function createPactSkillTurn(options: {
       const parsed = checkPactSkillToolInputSchema.safeParse(raw)
       if (!parsed.success) return invalid()
       const { name, scope, content } = parsed.data
-      if (remoteRestricted && scope === 'global') return denied()
       if (content !== undefined) {
         const result = validateUniversalSkill([{ path: 'SKILL.md', content }], name)
         const existing = byName.get(name ?? result.name ?? '')
         return checkPactSkillToolResultSchema.parse({
           ok: true,
           ...result,
-          ...(remoteRestricted
-            ? {}
-            : {
-                existsInScope: Boolean(existing && (!scope || scope === existing.scope)),
-                overridesGlobal:
-                  scope === 'project' &&
-                  (existing?.scope === 'global' || existing?.overridesGlobal === true),
-              }),
+          existsInScope: Boolean(existing && (!scope || scope === existing.scope)),
+          overridesGlobal:
+            scope === 'project' &&
+            (existing?.scope === 'global' || existing?.overridesGlobal === true),
         })
       }
       if (!name) return invalid()
@@ -455,13 +446,9 @@ export function createPactSkillTurn(options: {
           findings,
           hasScripts: skill.hasScripts,
           contentHash: skill.contentHash,
-          ...(remoteRestricted
-            ? {}
-            : {
-                approved: skill.approved,
-                existsInScope: true,
-                overridesGlobal: byName.get(name)?.overridesGlobal ?? false,
-              }),
+          approved: skill.approved,
+          existsInScope: true,
+          overridesGlobal: byName.get(name)?.overridesGlobal ?? false,
         })
       })
     },
@@ -469,8 +456,7 @@ export function createPactSkillTurn(options: {
   return {
     runId: options.runId,
     sessionId: options.sessionId,
-    remoteRestricted,
-    ...(!remoteRestricted && options.publishProposal
+    ...(options.publishProposal
       ? {
           proposals: {
             canProposeSkillChange: true,

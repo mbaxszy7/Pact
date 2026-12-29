@@ -74,14 +74,15 @@ describe('Composer command boundary', () => {
     ).toBeUndefined()
     expect(parseComposerCommandPrefix('@gemini/sdk explain package').error).toBeUndefined()
 
-    const retiredBuild = parseComposerCommandPrefix('/build ship settings')
-    expect(retiredBuild.error).toContain('/build has been retired')
-    expect(retiredBuild.skills).toEqual([])
-    expect(retiredBuild.pact).toBeUndefined()
+    const unknownBuild = parseComposerCommandPrefix('/build ship settings')
+    expect(unknownBuild.error).toBeUndefined()
+    expect(unknownBuild.skills).toEqual([{ name: 'build', start: 0, end: 6 }])
+    expect(unknownBuild.pact).toBeUndefined()
 
-    const retiredBuildUpper = parseComposerCommandPrefix('/BUILD ship settings')
-    expect(retiredBuildUpper.error).toContain('/build has been retired')
-    expect(retiredBuildUpper.skills).toEqual([])
+    const unknownBuildUpper = parseComposerCommandPrefix('/BUILD ship settings')
+    expect(unknownBuildUpper.error).toBeUndefined()
+    expect(unknownBuildUpper.skills).toEqual([{ name: 'BUILD', start: 0, end: 6 }])
+    expect(unknownBuildUpper.pact).toBeUndefined()
 
     const retiredAll = parseComposerCommandPrefix('@all review this')
     expect(retiredAll.error).toContain('@all has been retired')

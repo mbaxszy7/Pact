@@ -21,7 +21,6 @@ import {
   type RuntimeAgentId,
   type ComposerSkillSelection,
   type TerminalAttachmentSnapshot,
-  type UserInformationDeclaration,
 } from '@pact/contracts'
 
 import type { ConversationRepositoryHost } from './context.js'
@@ -41,6 +40,7 @@ import {
 } from '../schema/index.js'
 import { allocateSessionMessageSequence } from '../side-chat-persistence.js'
 import { CONTINUED_IN_NEW_THREAD_MARKER } from './helpers.js'
+import { inlineMessage } from './stream-chunks.js'
 import { HANDOFF_SOURCE_IDS_BYTES, HandoffTooLargeError, type HandoffSourceRef } from './types.js'
 
 const RESUMABLE_THREAD_TITLE_MAX_CHARS = 72
@@ -642,7 +642,6 @@ export interface FailedDirectResumeSource {
   readonly imageIds: string[]
   readonly terminalAttachments: TerminalAttachmentSnapshot[]
   readonly conversationAttachments: ConversationAttachmentSnapshot[]
-  readonly userInformation?: UserInformationDeclaration | undefined
   readonly role: {
     readonly id: string
     readonly slug: string
@@ -811,12 +810,6 @@ export function readFailedDirectResumeSource(
     .where(eq(conversationInputBatches.id, origBatchRef.id))
     .get()
   if (!origBatchRow) return undefined
-  let userInformation: UserInformationDeclaration | undefined
-  try {
-    userInformation = repo.userInformation(origBatchRow)?.declaration
-  } catch {
-    return undefined
-  }
 
   const imageRows = repo.database
     .select({ imageId: conversationMessageImages.imageId })
@@ -834,7 +827,6 @@ export function readFailedDirectResumeSource(
     imageIds: imageRows.map((row) => row.imageId),
     terminalAttachments,
     conversationAttachments,
-    ...(userInformation ? { userInformation } : {}),
     role: {
       id: activeRole.id,
       slug: activeRole.slug,
@@ -1105,7 +1097,7 @@ export function recordContinuedInNewThreadFallback(
         role: 'system',
         agentId: run.agentId,
         roleId: run.roleId,
-        content: CONTINUED_IN_NEW_THREAD_MARKER,
+        ...inlineMessage(CONTINUED_IN_NEW_THREAD_MARKER),
         state: 'complete',
         isVisible: true,
         sequence: markerSeq,

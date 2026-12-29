@@ -36,6 +36,7 @@ import {
   permissionOptions,
   withDeadline,
 } from './permissions-and-settings'
+import { loadClaudeSdk } from './sdk'
 import { ClaudeNativeWork, MAX_NATIVE_CLAUDE_QUERIES, type ClaudeAdapterRuntime } from './types'
 
 /**
@@ -211,6 +212,8 @@ export class ClaudeLifecycleCoordinator {
     if (inspected.kind !== 'verified')
       throw new AgentExecutionError('runtime_incompatible', inspected.reason, false)
     if (inspected.ready) return inspected.result
+    const dependencies = this.runtime.dependencies ?? (await loadClaudeSdk())
+    signal.throwIfAborted()
     if (
       this.runtime.backgroundRuns.has(input.operationId) ||
       this.runtime.forkInitializing.has(input.operationId)
@@ -321,7 +324,7 @@ export class ClaudeLifecycleCoordinator {
     }
     let session: ReturnType<typeof query> | undefined
     try {
-      session = this.runtime.dependencies.query({
+      session = dependencies.query({
         // oxlint-disable-next-line require-yield -- Closing this empty input initializes without submitting any model prompt.
         prompt: (async function* (): AsyncIterable<SDKUserMessage> {
           await inputEnded
@@ -345,7 +348,7 @@ export class ClaudeLifecycleCoordinator {
           ),
           onElicitation: elicitationHandler(input, controller.signal, permissionWait),
           spawnClaudeCodeProcess: (specification) => {
-            const spawned = (this.runtime.dependencies.spawn ?? spawn)(
+            const spawned = (this.runtime.dependencies?.spawn ?? spawn)(
               specification.command,
               specification.args,
               {
@@ -705,6 +708,9 @@ export class ClaudeLifecycleCoordinator {
   }
 
   async discoverSkills(cwd: string, signal: AbortSignal): Promise<SkillBinding[]> {
+    const dependencies = this.runtime.dependencies ?? (await loadClaudeSdk())
+    if (this.runtime.disposed)
+      throw new AgentExecutionError('agent_process_crash', 'Claude Code is shutting down.', false)
     if (this.runtime.hasActiveBackgroundWork())
       throw new Error(
         'Claude Code is busy. Its native Skill catalog can be refreshed when current work settles.',
@@ -719,7 +725,7 @@ export class ClaudeLifecycleCoordinator {
     const actorClosed: Promise<void>[] = []
     let zeroQueryResult = false
     try {
-      session = this.runtime.dependencies.query({
+      session = dependencies.query({
         prompt: (async function* () {
           // A non-command, zero-query metadata input supplies the authoritative Skill-only init list.
           yield {
@@ -738,7 +744,7 @@ export class ClaudeLifecycleCoordinator {
           settingSources: ['user', 'project', 'local'],
           persistSession: false,
           spawnClaudeCodeProcess: (options) => {
-            const child = (this.runtime.dependencies.spawn ?? spawn)(
+            const child = (this.runtime.dependencies?.spawn ?? spawn)(
               options.command,
               options.args,
               {
@@ -811,7 +817,9 @@ export class ClaudeLifecycleCoordinator {
 
   async sessionTitle(sessionId: string, cwd: string): Promise<string | undefined> {
     try {
-      const session = await this.runtime.dependencies.getSessionInfo(sessionId, { dir: cwd })
+      const dependencies = this.runtime.dependencies ?? (await loadClaudeSdk())
+      if (this.runtime.disposed) return undefined
+      const session = await dependencies.getSessionInfo(sessionId, { dir: cwd })
       if (!session) return undefined
       const customTitle = session.customTitle?.trim() || undefined
       const candidate = customTitle ?? session.summary.trim()

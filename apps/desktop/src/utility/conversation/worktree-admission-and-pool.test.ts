@@ -158,7 +158,7 @@ describe('Phase 0 admission checkout isolation and pool/adapter cwd retirement',
         5,
         () => false,
       )
-    repo.writes.recover(workspaceIdentity, new Set(), undefined, overlaps)
+    repo.writes.recover(workspaceIdentity, new Set(), overlaps)
     const mainTicket = acquire(main)
     if (mainTicket.kind !== 'acquired') throw Error('Missing main ticket')
     expect(repo.read(sideId).writerActiveReadOnly).toBe(false)

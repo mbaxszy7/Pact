@@ -720,4 +720,35 @@ describe('registerTerminalIpcHandlers (MessagePort broker & revocation)', () => 
       dispose()
     }
   })
+
+  it('returns structured VALIDATION errors instead of throwing on invalid inputs across terminal handlers', async () => {
+    const fx = createFixture()
+    try {
+      const { event } = fx.createTrustedEvent()
+      const channels = [
+        IPC_CHANNELS.terminalList,
+        IPC_CHANNELS.terminalCreate,
+        IPC_CHANNELS.terminalClose,
+        IPC_CHANNELS.terminalResize,
+        IPC_CHANNELS.terminalWrite,
+        IPC_CHANNELS.terminalReadSnapshot,
+        IPC_CHANNELS.terminalReadTail,
+        IPC_CHANNELS.terminalClaimControl,
+        IPC_CHANNELS.projectScriptsList,
+        IPC_CHANNELS.projectScriptSave,
+      ]
+      for (const channel of channels) {
+        const handler = harness.handlers.get(channel)
+        expect(handler, `Missing handler for ${channel}`).toBeDefined()
+        // oxlint-disable-next-line no-await-in-loop -- Check each IPC handler's validation contract independently.
+        const result = await handler!(event, { invalid: true })
+        expect(result, `Expected VALIDATION error for ${channel}`).toMatchObject({
+          ok: false,
+          error: { code: 'VALIDATION' },
+        })
+      }
+    } finally {
+      fx.dispose()
+    }
+  })
 })

@@ -7,6 +7,7 @@ import {
   MAX_ROLE_DISPLAY_NAME_CHARS,
   roleSlugSchema,
 } from './roles.js'
+import { jsonUtf8WithinBytes } from './utf8.js'
 
 export const TASK_CONTROL_LIMIT = 32
 export const TASK_LIST_MAX_BYTES = 48 * 1024
@@ -47,7 +48,7 @@ export const listActiveTasksResultSchema = z
     nextCursor: taskCursor.optional(),
   })
   .refine((r) => r.hasMore === !!r.nextCursor)
-  .refine((r) => new TextEncoder().encode(JSON.stringify(r)).byteLength <= TASK_LIST_MAX_BYTES)
+  .refine((r) => jsonUtf8WithinBytes(r, TASK_LIST_MAX_BYTES))
 export const taskResultStatusSchema = z.enum(['completed', 'failed', 'declined', 'cancelled'])
 const taskResultSchema = z.strictObject({
   taskId: z.uuid(),
@@ -72,7 +73,7 @@ export const listTaskResultsResultSchema = z
     nextCursor: taskCursor.optional(),
   })
   .refine((r) => r.hasMore === !!r.nextCursor && (!r.hasMore || r.results.length > 0))
-  .refine((r) => new TextEncoder().encode(JSON.stringify(r)).byteLength <= TASK_LIST_MAX_BYTES)
+  .refine((r) => jsonUtf8WithinBytes(r, TASK_LIST_MAX_BYTES))
 export type ListTaskResultsResult = z.infer<typeof listTaskResultsResultSchema>
 export const cancelTaskResultSchema = z.strictObject({
   ok: z.literal(true),
@@ -123,7 +124,7 @@ const freshnessSchema = z
       .max(16),
     diff: z.string().max(8192),
   })
-  .refine((v) => new TextEncoder().encode(JSON.stringify(v)).length <= 12288)
+  .refine((v) => jsonUtf8WithinBytes(v, 12288))
 export const readTaskResultOutputSchema = z
   .discriminatedUnion('ok', [
     z
@@ -153,7 +154,7 @@ export const readTaskResultOutputSchema = z
           : r.truncated && r.excerpt.length > 0 && r.nextOffset === r.offset + r.excerpt.length,
       ),
   ])
-  .refine((v) => new TextEncoder().encode(JSON.stringify(v)).length <= TASK_RESULT_MAX_BYTES)
+  .refine((v) => jsonUtf8WithinBytes(v, TASK_RESULT_MAX_BYTES))
 export type ReadTaskResultOutput = z.infer<typeof readTaskResultOutputSchema>
 export const taskInputSchemas = {
   list_active_tasks: listActiveTasksInputSchema,

@@ -1,10 +1,14 @@
-import { TRIAGE_LIMITS, type TriageBasis, triageDecisionSchema } from '@pact/contracts'
+import {
+  TRIAGE_LIMITS,
+  type TriageBasis,
+  triageDecisionSchema,
+} from '@pact/contracts/orchestration'
 export function orderReadySessions(ids: readonly string[], last?: string): string[] {
   const offset = last ? ids.indexOf(last) + 1 : 0
   return [...ids.slice(offset), ...ids.slice(0, offset)]
 }
 
-export { RESULT_COALESCE_MS } from '@pact/contracts'
+export { RESULT_COALESCE_MS } from '@pact/contracts/orchestration'
 export function triageDue(first: number, attempts: readonly number[]) {
   if (attempts.length >= TRIAGE_LIMITS.batch) return undefined
   return Math.max(

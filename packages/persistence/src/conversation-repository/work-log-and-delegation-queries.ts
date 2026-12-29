@@ -38,7 +38,7 @@ import {
 import { collaboration } from './collaboration-document-queries.js'
 import { storedApprovalPrompt } from './delegation-approval-prompt.js'
 import { ordinaryLiveParent } from './delegation-background.js'
-import { triageProjection } from './incremental-triage-queries.js'
+import { triageProjection, triageHistoryForBatches } from './incremental-triage-queries.js'
 import {
   delegationSummaryColumns,
   isLeadRunSupersededTx,
@@ -613,14 +613,10 @@ function normalizeClarificationStatus(
   return undefined
 }
 
-export function projectFanoutBatchById(
-  repo: ConversationRepositoryHost,
-  sessionId: string,
-  fanoutBatchId: string,
-  options?: { readonly restartPaused?: boolean | undefined },
-): FanoutBatchProjection | undefined {
-  const rows = repo.database
+function fanoutRows(repo: ConversationRepositoryHost, sessionId: string, ids: string[]) {
+  return repo.database
     .select({
+      batchId: roleDelegations.fanoutBatchId,
       id: roleDelegations.id,
       parentRunId: roleDelegations.parentRunId,
       rootUserMessageId: roleDelegations.rootUserMessageId,
@@ -641,7 +637,7 @@ export function projectFanoutBatchById(
           AND r.origin_run_id="role_delegations"."parent_run_id"
         ORDER BY r.result_revision DESC LIMIT 1)`,
       responseMessageId: sql<string | null>`CASE WHEN "role_delegations"."status"='completed'
-        AND "role_delegations"."outcome_kind" IN ('done','verified') THEN
+        AND "role_delegations"."outcome_kind" = 'done' THEN
         (SELECT m.id FROM conversation_messages m INDEXED BY conversation_messages_run_role_idx
          WHERE m.run_id="role_delegations"."specialist_run_id" AND m.session_id="role_delegations"."session_id"
            AND m.role='assistant' AND m.is_visible=1 ORDER BY m.sequence DESC LIMIT 1) END`,
@@ -660,21 +656,18 @@ export function projectFanoutBatchById(
     })
     .from(roleDelegations)
     .where(
-      and(
-        eq(roleDelegations.sessionId, sessionId),
-        eq(roleDelegations.fanoutBatchId, fanoutBatchId),
-      ),
+      and(eq(roleDelegations.sessionId, sessionId), inArray(roleDelegations.fanoutBatchId, ids)),
     )
     .orderBy(
       asc(roleDelegations.turnSequenceOrdinal),
       asc(roleDelegations.createdAt),
       asc(roleDelegations.id),
     )
-    .limit(MAX_READ_ONLY_DELEGATIONS_PER_TURN)
+    .limit(MAX_READ_ONLY_DELEGATIONS_PER_TURN * ids.length)
     .all()
-  const first = rows[0]
-  if (!first) return undefined
-  const parentRun = repo.database
+}
+function fanoutParents(repo: ConversationRepositoryHost, ids: string[]) {
+  return repo.database
     .select({
       id: agentRuns.id,
       sessionId: agentRuns.sessionId,
@@ -686,8 +679,28 @@ export function projectFanoutBatchById(
       nativeEffectsState: agentRuns.nativeEffectsState,
     })
     .from(agentRuns)
-    .where(eq(agentRuns.id, first.parentRunId))
-    .get()
+    .where(inArray(agentRuns.id, ids))
+    .all()
+}
+
+export function projectFanoutBatchById(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  fanoutBatchId: string,
+): FanoutBatchProjection | undefined {
+  return projectFanoutBatchesForIds(repo, sessionId, [fanoutBatchId])[0]
+}
+
+function projectFanoutRows(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  fanoutBatchId: string,
+  rows: ReturnType<typeof fanoutRows>,
+  parentRun: ReturnType<typeof fanoutParents>[number] | undefined,
+  restartPaused: boolean,
+  triage: ReturnType<typeof triageProjection>,
+) {
+  const first = rows[0]!
   const parentSettled =
     parentRun !== undefined &&
     parentRun.status === 'completed' &&
@@ -696,25 +709,12 @@ export function projectFanoutBatchById(
       ordinaryLiveParent(repo, sessionId, first.parentRunId)) &&
     parentRun.nativeEffectsState !== 'unknown' &&
     !isLeadRunSupersededTx(repo, repo.database, parentRun, { existingTask: true })
-  const restartPaused =
-    options?.restartPaused ??
-    (() => {
-      const task = collaboration(repo, sessionId)
-      return Boolean(
-        task &&
-        !task.ending &&
-        task.status !== 'complete' &&
-        task.automation === 'paused' &&
-        task.pauseReason === 'restart',
-      )
-    })()
-
   const held = rows.some(holdsFanoutBatch)
   return buildBoundedFanoutBatchProjection({
     batchId: fanoutBatchId,
     acceptedCount: rows.filter((row) => row.deliveryState === 'accepted').length,
     deliveryUncertain: rows.some((row) => row.deliveryState === 'unknown'),
-    incrementalTriage: triageProjection(repo.database, sessionId, fanoutBatchId, rows),
+    incrementalTriage: triage,
     parentRunId: first.parentRunId,
     rootUserMessageId: first.rootUserMessageId,
     members: rows.map((row) => {
@@ -836,9 +836,29 @@ export function projectFanoutBatchesForIds(
     task.automation === 'paused' &&
     task.pauseReason === 'restart',
   )
+  const groups = Map.groupBy(fanoutRows(repo, sessionId, unique), (row) => row.batchId)
+  if (!groups.size) return []
+  const parents = new Map(
+    fanoutParents(
+      repo,
+      Array.from(groups.values(), (rows) => rows[0]!.parentRunId),
+    ).map((row) => [row.id, row]),
+  )
+  const histories = triageHistoryForBatches(repo.database, sessionId, unique)
   const projected: FanoutBatchProjection[] = []
   for (const batchId of unique) {
-    const item = projectFanoutBatchById(repo, sessionId, batchId, { restartPaused })
+    const rows = groups.get(batchId)
+    if (!rows) continue
+    const members = rows.slice(0, MAX_READ_ONLY_DELEGATIONS_PER_TURN)
+    const item = projectFanoutRows(
+      repo,
+      sessionId,
+      batchId,
+      members,
+      parents.get(rows[0]!.parentRunId),
+      restartPaused,
+      triageProjection(repo.database, sessionId, batchId, members, histories.get(batchId)?.at(-1)),
+    )
     if (item) projected.push(item)
   }
   return projected

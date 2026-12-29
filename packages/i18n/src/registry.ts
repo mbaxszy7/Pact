@@ -7,7 +7,7 @@ import {
   type LocaleDirection,
   type LocalePreference,
   type SupportedUiLocale,
-} from '@pact/contracts'
+} from '@pact/contracts/locale-constants'
 
 export interface LocaleDescriptor {
   readonly id: SupportedUiLocale

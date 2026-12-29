@@ -131,4 +131,70 @@ describe('LocaleProvider and resolveDisplayTitle', () => {
     expect((await screen.findByRole('alert')).textContent).toBe('Database is busy.')
     expect(screen.getByTestId('locale').textContent).toBe('en')
   })
+
+  it('W6: adopts window.pact.initialLocale on frame 0 without English flash (zero FOEL)', () => {
+    vi.stubGlobal('pact', {
+      initialLocale: 'zh-Hans',
+    })
+    render(
+      <LocaleProvider>
+        <Probe />
+      </LocaleProvider>,
+    )
+    expect(screen.getByTestId('locale').textContent).toBe('zh-Hans')
+    expect(document.documentElement.lang).toBe('zh-Hans')
+    expect(screen.getByTestId('placeholder').textContent).toBe('新会话')
+  })
+
+  it('W6 R1: ignores out-of-order lower-revision updateLocaleSettings responses on rapid switching', async () => {
+    let resolveRev1!: (value: Awaited<ReturnType<DesktopBridge['updateLocaleSettings']>>) => void
+    let callNum = 0
+    vi.stubGlobal('pact', {
+      onLocaleChanged: vi.fn<DesktopBridge['onLocaleChanged']>(() => () => undefined),
+      getLocaleSettings: vi.fn<DesktopBridge['getLocaleSettings']>(async () => ({
+        ok: true,
+        value: {
+          requested: { preference: 'system', revision: 0 },
+          effective: { locale: 'en', systemLocale: 'en', direction: 'ltr', revision: 0 },
+        },
+      })),
+      updateLocaleSettings: vi.fn<DesktopBridge['updateLocaleSettings']>(async () => {
+        callNum += 1
+        if (callNum === 1) {
+          return new Promise((resolve) => {
+            resolveRev1 = resolve
+          })
+        }
+        return {
+          ok: true,
+          value: {
+            requested: { preference: 'en', revision: 2 },
+            effective: { locale: 'en', systemLocale: 'en', direction: 'ltr', revision: 2 },
+          },
+        }
+      }),
+    })
+
+    render(
+      <LocaleProvider>
+        <Probe />
+      </LocaleProvider>,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Switch zh-Hans' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Switch zh-Hans' }))
+    await waitFor(() => expect(callNum).toBe(2))
+
+    // Late rev 1 ('zh-Hans') arrives AFTER rev 2 ('en') already settled -> must NOT revert to zh-Hans!
+    await act(async () => {
+      resolveRev1({
+        ok: true,
+        value: {
+          requested: { preference: 'zh-Hans', revision: 1 },
+          effective: { locale: 'zh-Hans', systemLocale: 'en', direction: 'ltr', revision: 1 },
+        },
+      })
+    })
+    expect(screen.getByTestId('locale').textContent).toBe('en')
+  })
 })

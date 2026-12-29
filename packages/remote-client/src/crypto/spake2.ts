@@ -1,4 +1,8 @@
-import { concat, utf8, base64url, fromBase64, hkdf, fromHex } from './bytes.js'
+import { p256 } from '@noble/curves/nist.js'
+import { bytesToNumberBE } from '@noble/curves/utils.js'
+
+import { concat, utf8, base64url, fromBase64, hkdf } from './bytes.js'
+
 export interface Spake2ClientSession {
   readonly scalarX: bigint
   readonly passwordScalarW: bigint
@@ -15,154 +19,66 @@ export interface Spake2DerivedKeys {
 
 // ── Pact v1 SPAKE2-style PAKE over NIST P-256 (secp256r1, RFC 9382 M/N generators, 33-byte SEC1 shares) ──
 
-const P256_P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffffn
-const P256_B = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604bn
-const P256_N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n
-const P256_GX = 0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296n
-const P256_GY = 0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5n
-const P256_SQRT_EXP = (P256_P + 1n) >> 2n
+const Point = p256.Point
+const P256_N = Point.Fn.ORDER
 // Official RFC 9382 §4 P-256 compressed generator constants M and N
 const SPAKE2_P256_M_HEX = '02886e2f97ace46e55ba9dd7242579f2993b64e16ef3dcab95afd497333d8fa12f'
 const SPAKE2_P256_N_HEX = '03d8bbd6c639c62937b04d997f38c3770719c629d7014d49a24b4f98baa1292b49'
 
-interface P256Point {
-  readonly x: bigint
-  readonly y: bigint
-  readonly z: bigint
+const M = Point.fromHex(SPAKE2_P256_M_HEX)
+const N = Point.fromHex(SPAKE2_P256_N_HEX)
+
+export function reduceSpake2PasswordScalar(expanded48: Uint8Array): bigint {
+  if (expanded48.length !== 48) throw new Error('Expected 48 bytes of SPAKE2 scalar material.')
+  return (bytesToNumberBE(expanded48) % (P256_N - 1n)) + 1n
 }
 
-const P256_INF: P256Point = { x: 0n, y: 1n, z: 0n }
-const P256_G: P256Point = { x: P256_GX, y: P256_GY, z: 1n }
+type PointValue = typeof Point.BASE
 
-function modP(value: bigint): bigint {
-  const r = value % P256_P
-  return r >= 0n ? r : r + P256_P
-}
-
-function modPow(base: bigint, exponent: bigint, modulus: bigint): bigint {
-  let result = 1n
-  let b = ((base % modulus) + modulus) % modulus
-  let e = exponent
-  while (e > 0n) {
-    if ((e & 1n) === 1n) result = (result * b) % modulus
-    b = (b * b) % modulus
-    e >>= 1n
-  }
-  return result
-}
-
-function bigIntFromBytes(bytes: Uint8Array): bigint {
-  let out = 0n
-  for (const byte of bytes) {
-    out = (out << 8n) | BigInt(byte)
-  }
-  return out
-}
-
-function bigIntToBe32(value: bigint): Uint8Array {
-  const hex = value.toString(16).padStart(64, '0')
-  return fromHex(hex)
-}
-
-function p256Double(p: P256Point): P256Point {
-  if (p.z === 0n || p.y === 0n) return P256_INF
-  const delta = modP(p.z * p.z)
-  const gamma = modP(p.y * p.y)
-  const beta = modP(p.x * gamma)
-  const alpha = modP(3n * modP(p.x - delta) * modP(p.x + delta))
-  const x3 = modP(alpha * alpha - 8n * beta)
-  const z3 = modP(modP(p.y + p.z) * modP(p.y + p.z) - gamma - delta)
-  const y3 = modP(alpha * modP(4n * beta - x3) - 8n * gamma * gamma)
-  return { x: x3, y: y3, z: z3 }
-}
-
-function p256Add(p: P256Point, q: P256Point): P256Point {
-  if (p.z === 0n) return q
-  if (q.z === 0n) return p
-  const z1z1 = modP(p.z * p.z)
-  const z2z2 = modP(q.z * q.z)
-  const u1 = modP(p.x * z2z2)
-  const u2 = modP(q.x * z1z1)
-  const s1 = modP(p.y * q.z * z2z2)
-  const s2 = modP(q.y * p.z * z1z1)
-  if (u1 === u2) {
-    return s1 === s2 ? p256Double(p) : P256_INF
-  }
-  const h = modP(u2 - u1)
-  const i = modP(4n * h * h)
-  const j = modP(h * i)
-  const r = modP(2n * (s2 - s1))
-  const v = modP(u1 * i)
-  const x3 = modP(r * r - j - 2n * v)
-  const y3 = modP(r * modP(v - x3) - 2n * s1 * j)
-  const z3 = modP(modP(modP(p.z + q.z) * modP(p.z + q.z) - z1z1 - z2z2) * h)
-  return { x: x3, y: y3, z: z3 }
-}
-
-function p256Neg(p: P256Point): P256Point {
-  if (p.z === 0n) return P256_INF
-  return { x: p.x, y: modP(P256_P - p.y), z: p.z }
-}
-
-function p256Scale(scalar: bigint, point: P256Point): P256Point {
-  let r0: P256Point = P256_INF
-  let r1: P256Point = point
-  for (let bit = 255; bit >= 0; bit -= 1) {
-    if (((scalar >> BigInt(bit)) & 1n) === 0n) {
-      r1 = p256Add(r0, r1)
-      r0 = p256Double(r0)
-    } else {
-      r0 = p256Add(r0, r1)
-      r1 = p256Double(r1)
+function createShare(w: bigint, generator: PointValue) {
+  const mask = generator.multiply(w)
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const scalar = reduceSpake2PasswordScalar(globalThis.crypto.getRandomValues(new Uint8Array(48)))
+    const share = Point.BASE.multiply(scalar).add(mask)
+    if (!share.equals(Point.ZERO)) {
+      const shareBytes = share.toBytes(true)
+      return { scalar, shareBytes, shareBase64Url: base64url(shareBytes) }
     }
   }
-  return r0
+  throw new Error('Failed to generate non-identity SPAKE2 share.')
 }
 
-function encodeP256Compressed(point: P256Point): Uint8Array {
-  if (point.z === 0n) {
-    throw new Error('Cannot encode P-256 point at infinity.')
-  }
-  const zInv = modPow(point.z, P256_P - 2n, P256_P)
-  const zInv2 = modP(zInv * zInv)
-  const zInv3 = modP(zInv2 * zInv)
-  const x = modP(point.x * zInv2)
-  const y = modP(point.y * zInv3)
-  const prefix = (y & 1n) === 1n ? 0x03 : 0x02
-  return concat([Uint8Array.of(prefix), bigIntToBe32(x)])
-}
-
-function decodeP256Compressed(bytes: Uint8Array): P256Point {
-  if (bytes.length !== 33) {
-    throw new Error('Expected 33-byte compressed P-256 point.')
-  }
-  const prefix = bytes[0]
-  if (prefix !== 0x02 && prefix !== 0x03) {
+function unmask(value: string, w: bigint, generator: PointValue) {
+  if (!/^[A-Za-z0-9_-]{44}$/u.test(value)) throw new Error('Invalid compressed P-256 share.')
+  const bytes = fromBase64(value)
+  if (bytes.length !== 33 || (bytes[0] !== 2 && bytes[0] !== 3))
     throw new Error('Invalid compressed P-256 point prefix.')
-  }
-  const x = bigIntFromBytes(bytes.subarray(1))
-  if (x >= P256_P) {
-    throw new Error('P-256 x-coordinate out of field range.')
-  }
-  const rhs = modP(modP(modP(x * x) * x) - 3n * x + P256_B)
-  let y = modPow(rhs, P256_SQRT_EXP, P256_P)
-  if (modP(y * y) !== rhs) {
-    throw new Error('Point is not on NIST P-256 curve.')
-  }
-  const wantOdd = prefix === 0x03 ? 1n : 0n
-  if ((y & 1n) !== wantOdd) {
-    y = P256_P - y
-  }
-  return { x, y, z: 1n }
+  const share = Point.fromBytes(bytes)
+  share.assertValidity()
+  if (share.equals(Point.ZERO)) throw new Error('Invalid SPAKE2 identity point.')
+  const unmasked = share.subtract(generator.multiply(w))
+  if (unmasked.equals(Point.ZERO)) throw new Error('Rejected degenerate SPAKE2 share.')
+  return unmasked
 }
 
-const SPAKE2_M = decodeP256Compressed(fromHex(SPAKE2_P256_M_HEX))
-const SPAKE2_N = decodeP256Compressed(fromHex(SPAKE2_P256_N_HEX))
+function completeExchange(peer: PointValue, scalar: bigint, w: bigint) {
+  const shared = peer.multiply(scalar)
+  if (shared.equals(Point.ZERO)) throw new Error('Rejected degenerate SPAKE2 shared point.')
+  return { sharedPointBytes: shared.toBytes(true), passwordScalarBytes: Point.Fn.toBytes(w) }
+}
 
-function randomP256Scalar(): bigint {
-  return (
-    (bigIntFromBytes(globalThis.crypto.getRandomValues(new Uint8Array(48))) % (P256_N - 1n)) + 1n
-  )
+export function createSpake2ClientShareWithScalar(passwordScalarW: bigint): Spake2ClientSession {
+  const { scalar, ...share } = createShare(passwordScalarW, M)
+  return { ...share, scalarX: scalar, passwordScalarW }
+}
+
+export function completeSpake2HostWithScalar(
+  passwordScalarW: bigint,
+  clientShareBase64Url: string,
+) {
+  const client = unmask(clientShareBase64Url, passwordScalarW, M)
+  const { scalar, ...share } = createShare(passwordScalarW, N)
+  return { ...share, ...completeExchange(client, scalar, passwordScalarW) }
 }
 
 export async function deriveSpake2PasswordScalar(
@@ -176,7 +92,7 @@ export async function deriveSpake2PasswordScalar(
     'pact-spake2-p256-w-v1',
     48,
   )
-  return (bigIntFromBytes(expanded) % (P256_N - 1n)) + 1n
+  return reduceSpake2PasswordScalar(expanded)
 }
 
 export async function createSpake2ClientShare(
@@ -185,44 +101,12 @@ export async function createSpake2ClientShare(
   pairingSlotId: string,
 ): Promise<Spake2ClientSession> {
   const passwordScalarW = await deriveSpake2PasswordScalar(pairPin, relayOrigin, pairingSlotId)
-  const wM = p256Scale(passwordScalarW, SPAKE2_M)
-  for (let attempt = 0; attempt < 8; attempt += 1) {
-    const scalarX = randomP256Scalar()
-    const pA = p256Add(p256Scale(scalarX, P256_G), wM)
-    if (pA.z !== 0n) {
-      const shareBytes = encodeP256Compressed(pA)
-      return {
-        scalarX,
-        passwordScalarW,
-        shareBase64Url: base64url(shareBytes),
-        shareBytes,
-      }
-    }
-  }
-  throw new Error('Failed to generate non-identity SPAKE2 client share.')
+  return createSpake2ClientShareWithScalar(passwordScalarW)
 }
 
-export function completeSpake2Client(
-  session: Spake2ClientSession,
-  hostShareBase64Url: string,
-): {
-  readonly sharedPointBytes: Uint8Array
-  readonly passwordScalarBytes: Uint8Array
-} {
-  const hostShareBytes = fromBase64(hostShareBase64Url)
-  const pB = decodeP256Compressed(hostShareBytes)
-  const unmaskedB = p256Add(pB, p256Neg(p256Scale(session.passwordScalarW, SPAKE2_N)))
-  if (unmaskedB.z === 0n) {
-    throw new Error('Rejected degenerate SPAKE2 host share.')
-  }
-  const K = p256Scale(session.scalarX, unmaskedB)
-  if (K.z === 0n) {
-    throw new Error('Rejected degenerate SPAKE2 shared point.')
-  }
-  return {
-    sharedPointBytes: encodeP256Compressed(K),
-    passwordScalarBytes: bigIntToBe32(session.passwordScalarW),
-  }
+export function completeSpake2Client(session: Spake2ClientSession, hostShareBase64Url: string) {
+  const host = unmask(hostShareBase64Url, session.passwordScalarW, N)
+  return completeExchange(host, session.scalarX, session.passwordScalarW)
 }
 
 export async function deriveSpake2Keys(

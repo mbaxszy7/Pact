@@ -154,11 +154,7 @@ import {
 } from './adapter-capacity'
 import { AgentExecutionError } from './agent-execution-error'
 import { AgyAcpConnectionPool } from './agy-acp-connection'
-import {
-  AgyAgentAdapter,
-  buildAgyPactMcpServerName,
-  buildAgyTieredMcpServerName,
-} from './agy-agent-adapter'
+import { AgyAgentAdapter, buildAgyTieredMcpServerName } from './agy-agent-adapter'
 import {
   createAgyNativeStorageClient,
   resolveEffectiveAgyAppDataDir,
@@ -167,7 +163,7 @@ import {
 import { ClaudeAgentAdapter } from './claude-agent-adapter'
 import { CodexAgentAdapter } from './codex-agent-adapter'
 import { ConversationLiveProjection } from './conversation-live-projection'
-import { boundConversationPatchToBudget } from './conversation-patch-budget'
+import { boundConversationPatchToBudget, patchReply } from './conversation-patch-budget'
 import {
   AGY_PREPARATION_TIMEOUT_MS,
   canRebindIsolatedAdapterSlot,
@@ -1386,7 +1382,6 @@ export class ConversationRuntimeCore {
       status: 'completed' | 'failed' | 'canceled' | 'running'
       hasCompletedPactPublishPlan?: boolean | undefined
       completedPactPublishPlanCalls?: readonly AgyCompletedPactPublishPlanCall[] | undefined
-      completedPactPublishPlanTokens?: readonly string[] | undefined
     },
     nativeSessionId?: string,
   ): { plan: { nativeId: string; text: string } } | { planUnavailable: true } | undefined {
@@ -1410,14 +1405,9 @@ export class ConversationRuntimeCore {
 
     if (terminalState.completedPactPublishPlanCalls !== undefined) {
       const expectedRunServerName = buildAgyTieredMcpServerName(PACT_MCP_SERVER_NAMES.lead, runId)
-      const legacyServerName = buildAgyPactMcpServerName(runId)
       const serverCalls = terminalState.completedPactPublishPlanCalls.filter((call) => {
         const trimmed = call.serverName.trim()
-        return (
-          trimmed === expectedRunServerName ||
-          trimmed === PACT_MCP_SERVER_NAMES.lead ||
-          trimmed === legacyServerName
-        )
+        return trimmed === expectedRunServerName
       })
       if (serverCalls.length === 0) {
         return { planUnavailable: true }
@@ -1498,38 +1488,7 @@ export class ConversationRuntimeCore {
       return { plan: { nativeId, text } }
     }
 
-    const rawCompletedTokens = (terminalState.completedPactPublishPlanTokens ?? [])
-      .map((token) => token.trim())
-      .filter((token) => token.length > 0)
-    if (rawCompletedTokens.length === 0) {
-      return { planUnavailable: true }
-    }
-    const completedTokens = new Set<string>()
-    for (const raw of rawCompletedTokens) {
-      completedTokens.add(raw)
-      completedTokens.add(encodeBoundedOpenPlanProgressToken(raw))
-      completedTokens.add(encodeBoundedOpenPlanCallKey(`call:${raw}`))
-      completedTokens.add(encodeBoundedOpenPlanCallKey(`token:${raw}`))
-    }
-    const matchedIntents = eligibleIntents.filter((intent) => {
-      const bareCallKey = stripCallKeyPrefix(intent.callKey)
-      const callKeyMatches = completedTokens.has(intent.callKey) || completedTokens.has(bareCallKey)
-      const progressTokenMatches =
-        intent.progressToken !== undefined && completedTokens.has(intent.progressToken)
-      return callKeyMatches || progressTokenMatches
-    })
-    if (matchedIntents.length !== 1) {
-      return { planUnavailable: true }
-    }
-    const matchedIntent = matchedIntents[0]!
-    const text = this.conversations.readOpenPlanPublishIntentText(runId, matchedIntent.callKey)
-    if (!text || text.trim().length === 0) {
-      return { planUnavailable: true }
-    }
-    const bareCallKey = stripCallKeyPrefix(matchedIntent.callKey)
-    const nativeId =
-      matchedIntent.nativePlanId ?? buildBoundedNativePlanId(effectiveNativeSessionId, bareCallKey)
-    return { plan: { nativeId, text } }
+    return { planUnavailable: true }
   }
 
   async prepareMarkdown(
@@ -1890,8 +1849,7 @@ export class ConversationRuntimeCore {
         options,
       )
       const patch = this.conversations.recordWorkspaceChanges(summary)
-      this.publish(patch)
-      return { ok: true, value: patch }
+      return patchReply(this.publish(patch))
     } catch (error) {
       const run = this.conversations.findRun(input.changeSetId)
       const summary = this.workspaceChanges?.summary(input.changeSetId)
@@ -2319,8 +2277,8 @@ export class ConversationRuntimeCore {
     patch: ConversationPatch | undefined,
     progress = false,
     streamOwner?: NativeObservation,
-  ): void {
-    if (!patch || this.disposed) return
+  ): ConversationPatch | undefined {
+    if (!patch || this.disposed) return undefined
     const streamTrace = progress && streamOwner ? this.currentStreamTrace(streamOwner) : undefined
     if (streamTrace) this.bumpStreamTrace(streamTrace, streamTrace.data.publication, 'attempts')
     let notificationEvents: SessionNotificationEvent[] = []
@@ -2344,12 +2302,12 @@ export class ConversationRuntimeCore {
             this.liveProjection.notificationObserveContext(patch),
           )
         }
-        boundConversationPatchToBudget(patch)
+        patch = boundConversationPatchToBudget(patch)
       }
       this.drainPendingStreamPublications(patch.sessionId, patch.observation.sequence)
     } catch {
       // Non-authoritative projection enrichment must never abort post-commit lifecycle work.
-      return
+      return undefined
     }
     if (progress && !this.interestedSessionIds.has(patch.sessionId)) {
       if (streamTrace) {
@@ -2357,7 +2315,7 @@ export class ConversationRuntimeCore {
         streamTrace.data.publication.lastMs = streamTrace.data.capturedAfterMs
       }
       this.suppressedProgress += 1
-      return
+      return patch
     }
     if (progress) {
       if (streamTrace) {
@@ -2372,12 +2330,12 @@ export class ConversationRuntimeCore {
         this.notifyListeners(this.notificationListeners, event)
       }
     }
+    return patch
   }
 
   recoveryResult(sessionId: string): RpcResult<ConversationPatch> {
     const patch = this.conversations.contextPatch(sessionId)
-    this.publish(patch)
-    return { ok: true, value: patch }
+    return patchReply(this.publish(patch))
   }
 
   loopBreakerFor(sessionId: string): LoopCircuitBreaker {

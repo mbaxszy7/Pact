@@ -1,5 +1,3 @@
-import Database from 'better-sqlite3'
-import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -10,7 +8,6 @@ import { defaultBuiltInAdvisorRole } from '@pact/contracts'
 import { PactDatabase } from './pact-database.js'
 
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
-const allMigrations = readMigrationFiles({ migrationsFolder })
 
 const tempDirs: string[] = []
 const databases: PactDatabase[] = []
@@ -26,37 +23,17 @@ async function tempDbPath(prefix: string): Promise<string> {
   return join(dir, 'pact.sqlite')
 }
 
-describe('Migration 0130_runtime_cli_preferences_and_cache & DrizzleRuntimePreparationRepository', () => {
-  it('upgrades a populated pre-0130 database with all CLIs defaulting to enabled and empty cache', async () => {
-    const filePath = await tempDbPath('pact-0129-to-0130-')
-    const upTo0129 = allMigrations.slice(0, 130)
-    const legacyDb = new Database(filePath)
-    try {
-      legacyDb.pragma('foreign_keys = ON')
-      legacyDb.exec(
-        'CREATE TABLE IF NOT EXISTS __drizzle_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, hash text NOT NULL, created_at numeric)',
-      )
-      for (const migration of upTo0129) {
-        for (const statement of migration.sql) legacyDb.exec(statement)
-        legacyDb
-          .prepare('INSERT INTO __drizzle_migrations (hash, created_at) VALUES (?, ?)')
-          .run(migration.hash, migration.folderMillis)
-      }
-      legacyDb
-        .prepare(
-          'INSERT INTO runtime_cli_paths (agent_id, executable_path, updated_at) VALUES (?, ?, ?)',
-        )
-        .run('codex', '/opt/custom/codex', '2026-12-13T00:00:00.000Z')
-    } finally {
-      legacyDb.close()
-    }
-
+describe('DrizzleRuntimePreparationRepository', () => {
+  it('defaults all CLIs to enabled with empty cache and supports selected executable paths on baseline schema', async () => {
+    const filePath = await tempDbPath('pact-runtime-prep-defaults-')
     const db = await PactDatabase.open({ filePath, migrationsFolder })
     databases.push(db)
     const repo = db.runtimePreparationRepository
 
     expect(repo.readEnabledAgents?.()).toEqual({ claude: true, codex: true, agy: true })
     expect(repo.readCachedReadiness?.()).toEqual({})
+
+    repo.saveSelectedExecutablePath('codex', '/opt/custom/codex')
     expect(repo.readSelectedExecutablePath('codex')).toBe('/opt/custom/codex')
 
     repo.clearSelectedExecutablePath?.('codex')

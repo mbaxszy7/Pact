@@ -1,34 +1,21 @@
-import Database from 'better-sqlite3'
 import { eq, sql } from 'drizzle-orm'
-import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { BUILTIN_ADVISOR_ROLE_ID, defaultBuiltInSessionAdvisorRole } from '@pact/contracts'
+import { defaultBuiltInSessionAdvisorRole } from '@pact/contracts'
 
 import { PactDatabase } from './pact-database.js'
 import { appLocaleSettings } from './schema/index.js'
 
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
-const allMigrations = readMigrationFiles({ migrationsFolder })
 const now = '2026-12-07T00:00:00.000Z'
 
-const tempDirs: string[] = []
 const databases: PactDatabase[] = []
 
-afterEach(async () => {
+afterEach(() => {
   for (const db of databases.splice(0)) db.close()
-  await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
 })
-
-async function tempDbPath(prefix: string): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix))
-  tempDirs.push(dir)
-  return join(dir, 'pact.sqlite')
-}
 
 function expectSqliteCheckConstraint(fn: () => void): void {
   let caught: unknown
@@ -44,73 +31,12 @@ function expectSqliteCheckConstraint(fn: () => void): void {
   expect(detail).toMatch(/CHECK constraint/iu)
 }
 
-describe('Migration 0118_app_locale_settings, LocaleSettingsRepository & placeholder provenance', () => {
-  it('upgrades a populated 0117 database (preserving read-only Lead) and performs zero writes on get()', async () => {
-    const filePath = await tempDbPath('pact-0117-to-0118-')
-    const upTo0117 = allMigrations.slice(0, 118)
-    expect(upTo0117.length).toBe(118)
-
-    const raw = new Database(filePath)
-    const projectId = randomUUID()
-    const sessionId = randomUUID()
-    try {
-      raw.exec(
-        'CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY NOT NULL, hash TEXT NOT NULL, created_at NUMERIC)',
-      )
-      raw.pragma('foreign_keys = ON')
-      raw.transaction(() => {
-        for (const migration of upTo0117) {
-          for (const stmt of migration.sql) raw.exec(stmt)
-          raw
-            .prepare('INSERT INTO __drizzle_migrations (hash, created_at) VALUES (?, ?)')
-            .run(migration.hash, migration.folderMillis)
-        }
-        raw
-          .prepare(
-            `INSERT INTO default_session_settings (
-               id, lead_agent_id, lead_model, lead_effort, lead_speed, lead_capability,
-               running_message_policy, updated_at
-             ) VALUES (1, 'codex', NULL, NULL, 'native', 'read_only', 'immediate_safe_point', ?)`,
-          )
-          .run(now)
-        raw
-          .prepare(
-            'INSERT INTO projects (id, name, directory_path, kind, created_at) VALUES (?, ?, ?, ?, ?)',
-          )
-          .run(projectId, 'Upgrade 0117', '/upgrade/0117', 'git', now)
-        raw
-          .prepare(
-            `INSERT INTO sessions (id, project_id, title, title_source, status, settings_revision, last_seen_message_sequence, created_at, updated_at)
-             VALUES (?, ?, 'New session', 'placeholder', 'idle', 1, 0, ?, ?)`,
-          )
-          .run(sessionId, projectId, now, now)
-        raw
-          .prepare(
-            `INSERT INTO session_settings_revisions (
-               session_id, revision, lead_agent_id, lead_model, lead_effort, lead_speed,
-               lead_capability, lead_permission_mode, running_message_policy, created_at
-             ) VALUES (?, 1, 'codex', NULL, NULL, 'native', 'read_only', 'full', 'immediate_safe_point', ?)`,
-          )
-          .run(sessionId, now)
-        raw
-          .prepare(
-            `INSERT INTO session_roles (
-               session_id, id, slug, is_builtin, display_name, specialty, capability,
-               agent_id, model, effort, speed, instructions, position, definition_revision, created_at, updated_at
-             ) VALUES (?, ?, 'advisor', 1, 'Chief Advisor', 'Reviews plans and code', 'read_only', 'claude', NULL, NULL, 'native', '', 0, 1, ?, ?)`,
-          )
-          .run(sessionId, BUILTIN_ADVISOR_ROLE_ID, now, now)
-      })()
-    } finally {
-      raw.close()
-    }
-
-    const db = await PactDatabase.open({ filePath, migrationsFolder })
+describe('LocaleSettingsRepository & placeholder provenance', () => {
+  it('seeds system locale on baseline schema and performs zero writes on get()', async () => {
+    const db = await PactDatabase.open({ filePath: ':memory:', migrationsFolder })
     databases.push(db)
 
     expect(db.drizzle.all(sql`PRAGMA foreign_key_check`)).toEqual([])
-    expect(db.defaultSessionSettingsRepository.read()?.settings.lead.capability).toBe('read_only')
-    expect(db.sessionRepository.find(sessionId)?.settings.lead.capability).toBe('read_only')
 
     // Prove strictly zero-write SELECT under SQLite query_only=ON.
     db.drizzle.run(sql`PRAGMA query_only = ON`)

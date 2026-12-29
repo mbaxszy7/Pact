@@ -1,5 +1,9 @@
 import { z } from 'zod'
 
+import { hasWindowsReservedDeviceSegment, isUncOrDevicePath } from './path-guards.js'
+
+export { hasWindowsReservedDeviceSegment, isUncOrDevicePath } from './path-guards.js'
+
 export const PROJECT_IMAGE_MIME_TYPES = [
   'image/png',
   'image/jpeg',
@@ -35,24 +39,9 @@ export const IMAGE_EXTENSION_TO_MIME: Readonly<Record<string, ProjectImageMimeTy
   '.ico': 'image/x-icon',
 }
 
-const WINDOWS_RESERVED_DEVICE_SEGMENT_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$/iu
-
 const WINDOWS_DRIVE_PREFIX_RE = /^[a-z]:[\\/]/iu
 const LEADING_SLASH_WINDOWS_DRIVE_RE = /^\/+(?=[a-z]:[\\/])/iu
 const EXPLICIT_SCHEME_RE = /^[a-z][a-z\d+.-]*:/iu
-
-export function isUncOrDevicePath(value: string): boolean {
-  return /^(?:\\\\|\/\/|\\\?\?\\)/u.test(value)
-}
-
-export function hasWindowsReservedDeviceSegment(value: string): boolean {
-  const segments = value.split(/[\\/]/u)
-  for (const segment of segments) {
-    if (!segment) continue
-    if (WINDOWS_RESERVED_DEVICE_SEGMENT_RE.test(segment.trim())) return true
-  }
-  return false
-}
 
 function decodePathLenient(value: string): string {
   try {

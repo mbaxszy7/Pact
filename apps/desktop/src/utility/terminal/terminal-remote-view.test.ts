@@ -1,3 +1,4 @@
+import { Terminal } from '@xterm/headless'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 
 import type { TerminalWorkerMessage, TerminalWorkerRequest } from './terminal-worker.js'
@@ -303,5 +304,92 @@ describe('terminal-worker pure-observer remote-view protocol', () => {
 
     // Pure observer: invisible terminal emitted zero local output events during all remote-view reads.
     expect(workerBus.outputs).toHaveLength(0)
+  })
+
+  it('survives concurrent feed and destroy after ring eviction without crashing sibling terminals or emitting post-destroy output', async () => {
+    const victimId = '33333333-3333-4333-8333-333333333333'
+    const siblingId = '44444444-4444-4444-8444-444444444444'
+    const uncaught: unknown[] = []
+    const onUncaught = (error: unknown) => {
+      uncaught.push(error)
+    }
+    process.on('uncaughtException', onUncaught)
+    try {
+      await workerBus.request({
+        type: 'create',
+        terminalId: victimId,
+        projectId: PROJECT_ID,
+        cols: 80,
+        rows: 24,
+        visible: true,
+        rendererRetained: false,
+      })
+      await workerBus.request({
+        type: 'create',
+        terminalId: siblingId,
+        projectId: PROJECT_ID,
+        cols: 80,
+        rows: 24,
+        visible: false,
+        rendererRetained: false,
+      })
+
+      // Fill victim's delta ring well past the 256 KiB cap so ringHead > 0 and ringUtf8Bytes ≈ 256 KiB.
+      const chunk24k = `${'Z'.repeat(24 * 1024)}\r\n`
+      for (let i = 0; i < 14; i += 1) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Deterministically advance ring past eviction.
+        await workerBus.request({ type: 'feed', terminalId: victimId, data: chunk24k })
+      }
+      workerBus.outputs.length = 0
+
+      // Spy on Terminal.prototype.write to prove the write enters xterm's async WriteBuffer BEFORE destroy runs.
+      const writeSpy = vi.spyOn(Terminal.prototype, 'write')
+      try {
+        const writeCallsBefore = writeSpy.mock.calls.length
+        const feedPromise = workerBus.request({
+          type: 'feed',
+          terminalId: victimId,
+          data: `POST_DESTROY_SENTINEL_${'Q'.repeat(24 * 1024)}\r\n`,
+        })
+        // Flush microtasks so handleFeed's `instance.pending.then(...)` has synchronously invoked `terminal.write(...)`
+        // and queued xterm's async `setTimeout(_innerWrite)` callback BEFORE `destroy` executes.
+        for (let tick = 0; tick < 4; tick += 1) {
+          // oxlint-disable-next-line eslint/no-await-in-loop -- Drain pending promise chain deterministically.
+          await new Promise<void>((resolve) => queueMicrotask(resolve))
+        }
+        expect(writeSpy.mock.calls.length).toBeGreaterThan(writeCallsBefore)
+
+        const destroyPromise = workerBus.request({ type: 'destroy', terminalId: victimId })
+        await Promise.all([destroyPromise, feedPromise])
+
+        // Flush xterm WriteBuffer timers to ensure any late write callback has settled cleanly.
+        await new Promise((resolve) => setTimeout(resolve, 60))
+      } finally {
+        writeSpy.mockRestore()
+      }
+
+      expect(uncaught).toEqual([])
+      const postDestroyVictimOutputs = workerBus.outputs.filter(
+        (msg) => msg.type === 'output' && msg.chunks.some((chunk) => chunk.terminalId === victimId),
+      )
+      expect(postDestroyVictimOutputs).toEqual([])
+
+      // Sibling terminal on the exact same worker continues answering feed and snapshot cleanly.
+      await workerBus.request({
+        type: 'feed',
+        terminalId: siblingId,
+        data: 'SIBLING_ALIVE_OK\r\n',
+      })
+      const snap = await workerBus.request({
+        type: 'snapshot',
+        terminalId: siblingId,
+      })
+      expect(readField(snap, 'kind')).toBe('snapshot')
+      expect(readField(snap, 'text')).toContain('SIBLING_ALIVE_OK')
+    } finally {
+      process.off('uncaughtException', onUncaught)
+      await workerBus.request({ type: 'destroy', terminalId: victimId }).catch(() => undefined)
+      await workerBus.request({ type: 'destroy', terminalId: siblingId }).catch(() => undefined)
+    }
   })
 })

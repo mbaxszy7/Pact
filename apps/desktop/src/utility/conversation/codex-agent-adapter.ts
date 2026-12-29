@@ -700,9 +700,12 @@ export class CodexAgentAdapter implements AgentAdapter {
                           batchId: target.batchId,
                           offset: 0,
                         }
-                      : ownerSourceReader.navigation(target, owner.sourceReadForm ?? 'legacy')
+                      : ownerSourceReader.navigation(
+                          target,
+                          owner.sourceReadForm ?? 'explicitGrant',
+                        )
                 : undefined,
-              cutoffSourceNavigator(ownerSourceReader, owner.sourceReadForm ?? 'legacy'),
+              cutoffSourceNavigator(ownerSourceReader, owner.sourceReadForm ?? 'explicitGrant'),
               !canDelegate ? { omitCompactRoster: true } : undefined,
             ),
           ],

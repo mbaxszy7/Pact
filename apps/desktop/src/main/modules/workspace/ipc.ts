@@ -199,11 +199,16 @@ export function registerWorkspaceIpcHandlers(
     readonly localHtmlBrowserOpener?: LocalHtmlBrowserOpener | undefined
   },
 ): () => void {
+  const channels: string[] = []
+  const handle: typeof ipcMain.handle = (channel, listener) => {
+    ipcMain.handle(channel, listener)
+    channels.push(channel)
+  }
   const remoteRoutingEnabled = Boolean(options?.remoteRoutingEnabled)
   const utilityClient: UtilityProcessClient = remoteRoutingEnabled
     ? rawUtilityClient
     : createLocalOnlyWorkspaceClient(rawUtilityClient)
-  ipcMain.handle(IPC_CHANNELS.workspaceArchivePrepare, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.workspaceArchivePrepare, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = workspaceArchivePrepareInputSchema.safeParse(rawInput)
     return input.success
@@ -211,7 +216,7 @@ export function registerWorkspaceIpcHandlers(
       : { ok: false, error: { code: 'VALIDATION', message: 'Choose a valid item to archive.' } }
   })
   for (const channel of [IPC_CHANNELS.workspaceArchiveRead, IPC_CHANNELS.workspaceArchiveCancel]) {
-    ipcMain.handle(channel, (event, rawInput: unknown) => {
+    handle(channel, (event, rawInput: unknown) => {
       trust.assertTrustedMainFrame(event)
       const input = workspaceArchiveOperationInputSchema.safeParse(rawInput)
       return input.success
@@ -221,21 +226,21 @@ export function registerWorkspaceIpcHandlers(
         : { ok: false, error: { code: 'VALIDATION', message: 'Choose a valid archive operation.' } }
     })
   }
-  ipcMain.handle(IPC_CHANNELS.nativeInputRead, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.nativeInputRead, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const parsed = nativeInputReadSchema.safeParse(rawInput)
     return parsed.success
       ? utilityClient.readNativeInput(parsed.data)
       : { ok: false, error: { code: 'VALIDATION', message: 'Invalid native input identity.' } }
   })
-  ipcMain.handle(IPC_CHANNELS.nativeInputRespond, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.nativeInputRespond, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const parsed = nativeInputRespondSchema.safeParse(rawInput)
     return parsed.success
       ? utilityClient.respondNativeInput(parsed.data)
       : { ok: false, error: { code: 'VALIDATION', message: 'Invalid native input response.' } }
   })
-  ipcMain.handle(IPC_CHANNELS.nativeInputOpen, async (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.nativeInputOpen, async (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const parsed = nativeInputReadSchema.safeParse(rawInput)
     if (!parsed.success)
@@ -285,7 +290,7 @@ export function registerWorkspaceIpcHandlers(
       }
     }
   })
-  ipcMain.handle(IPC_CHANNELS.nativePermissionRespond, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.nativePermissionRespond, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = nativePermissionRespondInputSchema.safeParse(rawInput)
     return input.success
@@ -295,19 +300,19 @@ export function registerWorkspaceIpcHandlers(
           error: { code: 'VALIDATION' as const, message: 'This permission response is invalid.' },
         })
   })
-  ipcMain.handle(IPC_CHANNELS.projectCatalogGet, (event) => {
+  handle(IPC_CHANNELS.projectCatalogGet, (event) => {
     trust.assertTrustedMainFrame(event)
     return projectCatalog.load()
   })
 
-  ipcMain.handle(IPC_CHANNELS.projectContextRead, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.projectContextRead, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = projectContextInputSchema.safeParse(rawInput)
     return input.success
       ? utilityClient.readProjectContext(input.data)
       : { ok: false, error: { code: 'VALIDATION', message: 'Choose a valid project.' } }
   })
-  ipcMain.handle(IPC_CHANNELS.projectDirectoryOpen, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.projectDirectoryOpen, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = projectContextInputSchema.safeParse(rawInput)
     return input.success
@@ -315,13 +320,13 @@ export function registerWorkspaceIpcHandlers(
       : { ok: false, error: { code: 'VALIDATION', message: 'Choose a valid project.' } }
   })
 
-  ipcMain.handle(IPC_CHANNELS.projectCatalogChooseAndAdd, (event) => {
+  handle(IPC_CHANNELS.projectCatalogChooseAndAdd, (event) => {
     trust.assertTrustedMainFrame(event)
     const owner = BrowserWindow.fromWebContents(event.sender)
     return projectCatalog.chooseAndAdd(owner ?? undefined)
   })
 
-  ipcMain.handle(IPC_CHANNELS.projectCatalogRename, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.projectCatalogRename, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = projectNameChangeSchema.safeParse(rawInput)
     if (!input.success) {
@@ -342,7 +347,7 @@ export function registerWorkspaceIpcHandlers(
     return projectCatalog.rename(localInput)
   })
 
-  ipcMain.handle(
+  handle(
     IPC_CHANNELS.projectCatalogArchive,
     (event, projectIdInput: unknown, operationId: unknown, targetHostKey: unknown) => {
       trust.assertTrustedMainFrame(event)
@@ -366,7 +371,7 @@ export function registerWorkspaceIpcHandlers(
     },
   )
 
-  ipcMain.handle(
+  handle(
     IPC_CHANNELS.projectCatalogRestore,
     (event, projectIdInput: unknown, targetHostKey: unknown) => {
       trust.assertTrustedMainFrame(event)
@@ -389,24 +394,21 @@ export function registerWorkspaceIpcHandlers(
     },
   )
 
-  ipcMain.handle(
-    IPC_CHANNELS.sessionCatalogGet,
-    (event, projectIdInput: unknown, cursorInput: unknown) => {
-      trust.assertTrustedMainFrame(event)
-      const input = sessionCatalogPageInputSchema.safeParse({
-        projectId: projectIdInput,
-        cursor: cursorInput,
-      })
-      return input.success
-        ? utilityClient.getSessionCatalog(input.data)
-        : Promise.resolve({
-            ok: false as const,
-            error: { code: 'VALIDATION' as const, message: 'Invalid Session Catalog cursor.' },
-          })
-    },
-  )
+  handle(IPC_CHANNELS.sessionCatalogGet, (event, projectIdInput: unknown, cursorInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionCatalogPageInputSchema.safeParse({
+      projectId: projectIdInput,
+      cursor: cursorInput,
+    })
+    return input.success
+      ? utilityClient.getSessionCatalog(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Invalid Session Catalog cursor.' },
+        })
+  })
 
-  ipcMain.handle(IPC_CHANNELS.sessionPageGet, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionPageGet, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionPageInputSchema.safeParse(rawInput)
     return input.success
@@ -417,7 +419,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionGroupsGet, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionGroupsGet, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionGroupPageInputSchema.safeParse(rawInput)
     return input.success
@@ -428,7 +430,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionGroupGet, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionGroupGet, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionGroupDetailInputSchema.safeParse(rawInput)
     return input.success
@@ -439,7 +441,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionMembershipGet, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionMembershipGet, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionMembershipInputSchema.safeParse(rawInput)
     return input.success
@@ -450,7 +452,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionNavigationLocate, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionNavigationLocate, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = locateSessionNavigationInputSchema.safeParse(rawInput)
     return input.success
@@ -461,12 +463,12 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionOrganizationRecover, (event) => {
+  handle(IPC_CHANNELS.sessionOrganizationRecover, (event) => {
     trust.assertTrustedMainFrame(event)
     return utilityClient.recoverSessionOrganization()
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionCreationState, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionCreationState, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionCreationStateInputSchema.safeParse(rawInput)
     return input.success
@@ -477,7 +479,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionGroupCreate, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionGroupCreate, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = createSessionGroupInputSchema.safeParse(rawInput)
     return input.success
@@ -488,7 +490,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionGroupUpdate, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionGroupUpdate, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = updateSessionGroupInputSchema.safeParse(rawInput)
     return input.success
@@ -499,7 +501,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionGroupMove, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionGroupMove, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = moveSessionGroupInputSchema.safeParse(rawInput)
     return input.success
@@ -510,7 +512,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionGroupDissolve, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionGroupDissolve, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = dissolveSessionGroupInputSchema.safeParse(rawInput)
     return input.success
@@ -521,7 +523,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionGroupSet, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionGroupSet, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = setSessionGroupInputSchema.safeParse(rawInput)
     return input.success
@@ -532,7 +534,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(
+  handle(
     IPC_CHANNELS.sessionCreationPrepare,
     (
       event,
@@ -555,7 +557,7 @@ export function registerWorkspaceIpcHandlers(
     },
   )
 
-  ipcMain.handle(IPC_CHANNELS.sessionCreate, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionCreate, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionCreateInputSchema.safeParse(rawInput)
     return input.success
@@ -566,7 +568,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionRename, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionRename, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionRenameInputSchema.safeParse(rawInput)
     return input.success
@@ -577,7 +579,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionMarkRead, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionMarkRead, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionMarkReadInputSchema.safeParse(rawInput)
     return input.success
@@ -588,7 +590,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(
+  handle(
     IPC_CHANNELS.sessionArchive,
     (
       event,
@@ -613,7 +615,7 @@ export function registerWorkspaceIpcHandlers(
     },
   )
 
-  ipcMain.handle(
+  handle(
     IPC_CHANNELS.sessionRestore,
     (event, sessionIdInput: unknown, targetHostKey: unknown, searchCheckout: unknown) => {
       trust.assertTrustedMainFrame(event)
@@ -631,7 +633,7 @@ export function registerWorkspaceIpcHandlers(
     },
   )
 
-  ipcMain.handle(IPC_CHANNELS.sessionDeletePrepare, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionDeletePrepare, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionDeletePrepareInputSchema.safeParse(rawInput)
     return input.success && utilityClient.prepareDeleteSession
@@ -642,7 +644,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionDeleteConfirm, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionDeleteConfirm, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionDeleteConfirmInputSchema.safeParse(rawInput)
     return input.success && utilityClient.confirmDeleteSession
@@ -653,7 +655,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionSidebarHiddenSet, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionSidebarHiddenSet, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionSidebarHiddenInputSchema.safeParse(rawInput)
     return input.success
@@ -661,7 +663,7 @@ export function registerWorkspaceIpcHandlers(
       : { ok: false, error: { code: 'VALIDATION', message: 'Choose a valid Session.' } }
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionPinSet, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionPinSet, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionPinInputSchema.safeParse(rawInput)
     return input.success
@@ -672,7 +674,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.projectSessionDefaultsGet, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.projectSessionDefaultsGet, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = projectSessionDefaultsGetInputSchema.safeParse(rawInput)
     return input.success
@@ -683,7 +685,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.projectSessionDefaultsSave, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.projectSessionDefaultsSave, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = projectSessionDefaultsSaveInputSchema.safeParse(rawInput)
     return input.success
@@ -697,7 +699,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.projectSessionDefaultsReset, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.projectSessionDefaultsReset, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = projectSessionDefaultsResetInputSchema.safeParse(rawInput)
     return input.success
@@ -708,7 +710,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(
+  handle(
     IPC_CHANNELS.sessionSettingsGet,
     (event, sessionIdInput: unknown, requestedAgentsInput?: unknown) => {
       trust.assertTrustedMainFrame(event)
@@ -725,7 +727,7 @@ export function registerWorkspaceIpcHandlers(
     },
   )
 
-  ipcMain.handle(IPC_CHANNELS.sessionSettingsSave, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionSettingsSave, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionSettingsSaveInputSchema.safeParse(rawInput)
     return input.success
@@ -736,7 +738,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionPermissionSave, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionPermissionSave, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionPermissionSaveInputSchema.safeParse(rawInput)
     return input.success
@@ -750,7 +752,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionSpeedSave, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionSpeedSave, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionSpeedSaveInputSchema.safeParse(rawInput)
     return input.success
@@ -761,7 +763,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionLeadModelSave, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionLeadModelSave, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionLeadModelSaveInputSchema.safeParse(rawInput)
     return input.success
@@ -772,7 +774,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.projectPreviewCancel, (event, rawRequestId: unknown) => {
+  handle(IPC_CHANNELS.projectPreviewCancel, (event, rawRequestId: unknown) => {
     trust.assertTrustedMainFrame(event)
     if (
       typeof rawRequestId !== 'string' ||
@@ -789,7 +791,7 @@ export function registerWorkspaceIpcHandlers(
     )
   })
 
-  ipcMain.handle(IPC_CHANNELS.projectFileRead, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.projectFileRead, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = projectFileReadInputSchema.safeParse(rawInput)
     return input.success
@@ -800,7 +802,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(
+  handle(
     IPC_CHANNELS.projectImageRead,
     async (event, rawInput: unknown): Promise<RpcResult<ProjectImage>> => {
       trust.assertTrustedMainFrame(event)
@@ -993,7 +995,7 @@ export function registerWorkspaceIpcHandlers(
     },
   )
 
-  ipcMain.handle(IPC_CHANNELS.localFileReveal, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.localFileReveal, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = localFileRevealInputSchema.safeParse(rawInput)
     if (!input.success) {
@@ -1014,7 +1016,7 @@ export function registerWorkspaceIpcHandlers(
     return options.localFileRevealer.reveal(input.data, () => trust.assertTrustedMainFrame(event))
   })
 
-  ipcMain.handle(IPC_CHANNELS.localHtmlBrowserOpen, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.localHtmlBrowserOpen, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = localHtmlBrowserOpenInputSchema.safeParse(rawInput)
     if (!input.success) {
@@ -1037,7 +1039,7 @@ export function registerWorkspaceIpcHandlers(
     )
   })
 
-  ipcMain.handle(IPC_CHANNELS.workspaceChangesRead, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.workspaceChangesRead, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = workspaceChangesReadInputSchema.safeParse(rawInput)
     return input.success
@@ -1048,7 +1050,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.workspaceChangeFileRead, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.workspaceChangeFileRead, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = workspaceChangeFileReadInputSchema.safeParse(rawInput)
     return input.success
@@ -1059,7 +1061,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.workspaceChangesUndo, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.workspaceChangesUndo, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = workspaceChangesUndoInputSchema.safeParse(rawInput)
     return input.success
@@ -1070,7 +1072,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionCheckpointsList, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionCheckpointsList, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionCheckpointsListInputSchema.safeParse(rawInput)
     return input.success && utilityClient.listSessionCheckpoints
@@ -1081,7 +1083,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionCheckpointRestorePreview, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionCheckpointRestorePreview, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionCheckpointRestorePreviewInputSchema.safeParse(rawInput)
     return input.success && utilityClient.previewSessionCheckpointRestore
@@ -1092,7 +1094,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionCheckpointRestore, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionCheckpointRestore, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionCheckpointRestoreInputSchema.safeParse(rawInput)
     return input.success && utilityClient.restoreSessionCheckpoint
@@ -1103,7 +1105,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionCheckpointRestoreAndFork, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionCheckpointRestoreAndFork, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionCheckpointRestoreAndForkInputSchema.safeParse(rawInput)
     return input.success && utilityClient.restoreAndForkSessionCheckpoint
@@ -1117,7 +1119,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionLineOriginsRead, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionLineOriginsRead, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionLineOriginsReadInputSchema.safeParse(rawInput)
     if (!input.success)
@@ -1128,7 +1130,7 @@ export function registerWorkspaceIpcHandlers(
     return utilityClient.readSessionLineOrigins(input.data)
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionChangeStepsList, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionChangeStepsList, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionChangeStepsListInputSchema.safeParse(rawInput)
     return input.success
@@ -1142,7 +1144,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionDiffRead, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionDiffRead, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionDiffReadInputSchema.safeParse(rawInput)
     return input.success && utilityClient.readSessionDiff
@@ -1153,7 +1155,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionDiffFileRead, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionDiffFileRead, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionDiffFileReadInputSchema.safeParse(rawInput)
     return input.success && utilityClient.readSessionDiffFile
@@ -1164,7 +1166,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.workingTreeDiffRead, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.workingTreeDiffRead, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = workingTreeDiffReadInputSchema.safeParse(rawInput)
     if (!input.success) {
@@ -1188,7 +1190,7 @@ export function registerWorkspaceIpcHandlers(
     return utilityClient.readWorkingTreeDiff(input.data)
   })
 
-  ipcMain.handle(IPC_CHANNELS.workingTreeDiffFileRead, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.workingTreeDiffFileRead, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = workingTreeDiffFileReadInputSchema.safeParse(rawInput)
     if (!input.success) {
@@ -1209,7 +1211,7 @@ export function registerWorkspaceIpcHandlers(
     return utilityClient.readWorkingTreeDiffFile(input.data)
   })
 
-  ipcMain.handle(IPC_CHANNELS.projectDirectoryList, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.projectDirectoryList, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = projectDirectoryListInputSchema.safeParse(rawInput)
     if (!input.success) {
@@ -1233,7 +1235,7 @@ export function registerWorkspaceIpcHandlers(
     return utilityClient.listProjectDirectory(input.data)
   })
 
-  ipcMain.handle(IPC_CHANNELS.readCodeTrail, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.readCodeTrail, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = readCodeTrailInputSchema.safeParse(rawInput)
     if (!input.success) {
@@ -1254,7 +1256,7 @@ export function registerWorkspaceIpcHandlers(
     return utilityClient.readCodeTrail(input.data)
   })
 
-  ipcMain.handle(IPC_CHANNELS.codeReviewDecisionsList, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.codeReviewDecisionsList, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = codeReviewDecisionsListInputSchema.safeParse(rawInput)
     if (!input.success) {
@@ -1275,7 +1277,7 @@ export function registerWorkspaceIpcHandlers(
     return utilityClient.listCodeReviewDecisions(input.data)
   })
 
-  ipcMain.handle(IPC_CHANNELS.codeReviewDecisionSet, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.codeReviewDecisionSet, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = codeReviewDecisionSetInputSchema.safeParse(rawInput)
     if (!input.success) {
@@ -1296,7 +1298,7 @@ export function registerWorkspaceIpcHandlers(
     return utilityClient.setCodeReviewDecision(input.data)
   })
 
-  ipcMain.handle(IPC_CHANNELS.codeReviewDecisionsClear, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.codeReviewDecisionsClear, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = codeReviewDecisionsClearInputSchema.safeParse(rawInput)
     if (!input.success) {
@@ -1317,7 +1319,7 @@ export function registerWorkspaceIpcHandlers(
     return utilityClient.clearCodeReviewDecisions(input.data)
   })
 
-  ipcMain.handle(IPC_CHANNELS.workspaceHunkReject, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.workspaceHunkReject, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = workspaceHunkRejectInputSchema.safeParse(rawInput)
     if (!input.success) {
@@ -1338,7 +1340,7 @@ export function registerWorkspaceIpcHandlers(
     return utilityClient.rejectWorkspaceHunk(input.data)
   })
 
-  ipcMain.handle(IPC_CHANNELS.workspaceSymbolDefinitions, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.workspaceSymbolDefinitions, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = workspaceSymbolDefinitionsInputSchema.safeParse(rawInput)
     if (!input.success) {
@@ -1359,7 +1361,7 @@ export function registerWorkspaceIpcHandlers(
     return utilityClient.findWorkspaceSymbolDefinitions(input.data)
   })
 
-  ipcMain.handle(IPC_CHANNELS.externalEditorsList, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.externalEditorsList, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = externalEditorListInputSchema.safeParse(rawInput === undefined ? {} : rawInput)
     if (!input.success) {
@@ -1380,7 +1382,7 @@ export function registerWorkspaceIpcHandlers(
     return externalEditors.list(input.data)
   })
 
-  ipcMain.handle(IPC_CHANNELS.externalEditorOpen, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.externalEditorOpen, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = externalEditorOpenInputSchema.safeParse(rawInput)
     if (!input.success) {
@@ -1404,7 +1406,7 @@ export function registerWorkspaceIpcHandlers(
     return externalEditors.open(input.data, () => trust.assertTrustedMainFrame(event))
   })
 
-  ipcMain.handle(IPC_CHANNELS.projectWorktreesList, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.projectWorktreesList, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = projectWorktreeListInputSchema.safeParse(rawInput)
     return input.success && utilityClient.listProjectWorktrees
@@ -1415,7 +1417,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionWorktreeInspectMain, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionWorktreeInspectMain, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionWorktreeInspectMainInputSchema.safeParse(rawInput)
     return input.success && utilityClient.inspectMainForWorktreePromotion
@@ -1425,7 +1427,7 @@ export function registerWorkspaceIpcHandlers(
           error: { code: 'VALIDATION' as const, message: 'Choose a valid worktree target.' },
         })
   })
-  ipcMain.handle(IPC_CHANNELS.sessionWorktreeInspectExit, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionWorktreeInspectExit, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionWorktreeInspectExitInputSchema.safeParse(rawInput)
     return input.success && utilityClient.inspectWorktreeForExit
@@ -1436,7 +1438,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionWorktreeBind, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionWorktreeBind, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionWorktreeBindInputSchema.safeParse(rawInput)
     return input.success && utilityClient.bindSessionWorktree
@@ -1450,7 +1452,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionWorktreeRecreate, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.sessionWorktreeRecreate, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionWorktreeRecreateInputSchema.safeParse(rawInput)
     return input.success && utilityClient.recreateSessionWorktree
@@ -1461,7 +1463,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.worktreeDeliveryInspect, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.worktreeDeliveryInspect, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = worktreeDeliveryInspectInputSchema.safeParse(rawInput)
     return input.success && utilityClient.inspectWorktreeDelivery
@@ -1472,7 +1474,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.worktreeDeliveryCommit, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.worktreeDeliveryCommit, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = worktreeCommitInputSchema.safeParse(rawInput)
     return input.success && utilityClient.commitWorktree
@@ -1488,7 +1490,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.worktreeDeliverySquashMerge, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.worktreeDeliverySquashMerge, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = worktreeSquashMergeInputSchema.safeParse(rawInput)
     return input.success && utilityClient.squashMergeWorktree
@@ -1504,7 +1506,7 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.worktreeDeliveryUndoMerge, (event, rawInput: unknown) => {
+  handle(IPC_CHANNELS.worktreeDeliveryUndoMerge, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = worktreeUndoMergeInputSchema.safeParse(rawInput)
     return input.success && utilityClient.undoWorktreeMerge
@@ -1516,78 +1518,11 @@ export function registerWorkspaceIpcHandlers(
   })
 
   return () => {
-    ipcMain.removeHandler(IPC_CHANNELS.workspaceArchivePrepare)
-    ipcMain.removeHandler(IPC_CHANNELS.workspaceArchiveRead)
-    ipcMain.removeHandler(IPC_CHANNELS.workspaceArchiveCancel)
+    for (const channel of channels) ipcMain.removeHandler(channel)
+    channels.length = 0
     projectCatalog.dispose()
-    ipcMain.removeHandler(IPC_CHANNELS.projectContextRead)
-    ipcMain.removeHandler(IPC_CHANNELS.projectDirectoryOpen)
-    ipcMain.removeHandler(IPC_CHANNELS.projectWorktreesList)
-    ipcMain.removeHandler(IPC_CHANNELS.sessionWorktreeInspectMain)
-    ipcMain.removeHandler(IPC_CHANNELS.sessionWorktreeInspectExit)
-    ipcMain.removeHandler(IPC_CHANNELS.sessionWorktreeBind)
-    ipcMain.removeHandler(IPC_CHANNELS.sessionWorktreeRecreate)
-    ipcMain.removeHandler(IPC_CHANNELS.worktreeDeliveryInspect)
-    ipcMain.removeHandler(IPC_CHANNELS.worktreeDeliveryCommit)
-    ipcMain.removeHandler(IPC_CHANNELS.worktreeDeliverySquashMerge)
-    ipcMain.removeHandler(IPC_CHANNELS.worktreeDeliveryUndoMerge)
-    ipcMain.removeHandler(IPC_CHANNELS.nativeInputRead)
-    ipcMain.removeHandler(IPC_CHANNELS.nativeInputRespond)
-    ipcMain.removeHandler(IPC_CHANNELS.nativeInputOpen)
-    ipcMain.removeHandler(IPC_CHANNELS.nativePermissionRespond)
-    ipcMain.removeHandler(IPC_CHANNELS.projectCatalogGet)
-    ipcMain.removeHandler(IPC_CHANNELS.projectCatalogChooseAndAdd)
-    ipcMain.removeHandler(IPC_CHANNELS.projectCatalogArchive)
-    ipcMain.removeHandler(IPC_CHANNELS.projectCatalogRestore)
-    ipcMain.removeHandler(IPC_CHANNELS.projectCatalogRename)
-    ipcMain.removeHandler(IPC_CHANNELS.sessionCatalogGet)
-    ipcMain.removeHandler(IPC_CHANNELS.sessionCreationPrepare)
-    ipcMain.removeHandler(IPC_CHANNELS.sessionCreate)
-    ipcMain.removeHandler(IPC_CHANNELS.sessionRename)
-    ipcMain.removeHandler(IPC_CHANNELS.sessionMarkRead)
-    ipcMain.removeHandler(IPC_CHANNELS.sessionArchive)
-    ipcMain.removeHandler(IPC_CHANNELS.sessionRestore)
-    ipcMain.removeHandler(IPC_CHANNELS.sessionDeletePrepare)
-    ipcMain.removeHandler(IPC_CHANNELS.sessionDeleteConfirm)
-    ipcMain.removeHandler(IPC_CHANNELS.sessionSidebarHiddenSet)
-    ipcMain.removeHandler(IPC_CHANNELS.sessionPinSet)
-    ipcMain.removeHandler(IPC_CHANNELS.projectSessionDefaultsGet)
-    ipcMain.removeHandler(IPC_CHANNELS.projectSessionDefaultsSave)
-    ipcMain.removeHandler(IPC_CHANNELS.projectSessionDefaultsReset)
-    ipcMain.removeHandler(IPC_CHANNELS.sessionSettingsGet)
-    ipcMain.removeHandler(IPC_CHANNELS.sessionSettingsSave)
-    ipcMain.removeHandler(IPC_CHANNELS.sessionPermissionSave)
-    ipcMain.removeHandler(IPC_CHANNELS.sessionSpeedSave)
-    ipcMain.removeHandler(IPC_CHANNELS.sessionLeadModelSave)
-    ipcMain.removeHandler(IPC_CHANNELS.projectFileRead)
-    ipcMain.removeHandler(IPC_CHANNELS.projectImageRead)
-    ipcMain.removeHandler(IPC_CHANNELS.projectPreviewCancel)
-    ipcMain.removeHandler(IPC_CHANNELS.localFileReveal)
     options?.localFileRevealer?.dispose()
-    ipcMain.removeHandler(IPC_CHANNELS.localHtmlBrowserOpen)
     options?.localHtmlBrowserOpener?.dispose()
-    ipcMain.removeHandler(IPC_CHANNELS.workspaceChangesRead)
-    ipcMain.removeHandler(IPC_CHANNELS.workspaceChangeFileRead)
-    ipcMain.removeHandler(IPC_CHANNELS.workspaceChangesUndo)
-    ipcMain.removeHandler(IPC_CHANNELS.sessionCheckpointsList)
-    ipcMain.removeHandler(IPC_CHANNELS.sessionCheckpointRestorePreview)
-    ipcMain.removeHandler(IPC_CHANNELS.sessionCheckpointRestore)
-    ipcMain.removeHandler(IPC_CHANNELS.sessionCheckpointRestoreAndFork)
-    ipcMain.removeHandler(IPC_CHANNELS.sessionLineOriginsRead)
-    ipcMain.removeHandler(IPC_CHANNELS.sessionChangeStepsList)
-    ipcMain.removeHandler(IPC_CHANNELS.sessionDiffRead)
-    ipcMain.removeHandler(IPC_CHANNELS.sessionDiffFileRead)
-    ipcMain.removeHandler(IPC_CHANNELS.workingTreeDiffRead)
-    ipcMain.removeHandler(IPC_CHANNELS.workingTreeDiffFileRead)
-    ipcMain.removeHandler(IPC_CHANNELS.projectDirectoryList)
-    ipcMain.removeHandler(IPC_CHANNELS.readCodeTrail)
-    ipcMain.removeHandler(IPC_CHANNELS.codeReviewDecisionsList)
-    ipcMain.removeHandler(IPC_CHANNELS.codeReviewDecisionSet)
-    ipcMain.removeHandler(IPC_CHANNELS.codeReviewDecisionsClear)
-    ipcMain.removeHandler(IPC_CHANNELS.workspaceHunkReject)
-    ipcMain.removeHandler(IPC_CHANNELS.workspaceSymbolDefinitions)
-    ipcMain.removeHandler(IPC_CHANNELS.externalEditorsList)
-    ipcMain.removeHandler(IPC_CHANNELS.externalEditorOpen)
     externalEditors?.dispose()
   }
 }

@@ -8,7 +8,7 @@ import { ScrollArea } from '../ui/ScrollArea'
 
 interface TaskReplacementConfirmationProps {
   task: CollaborationTask
-  command: 'plan' | 'build' | 'review'
+  command: 'plan' | 'review'
   running: boolean
   actor: RuntimeAgentId
   actorLabel?: string | undefined

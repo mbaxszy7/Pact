@@ -50,6 +50,7 @@ import {
   type ClaudeTurnPolicy,
 } from './permissions-and-settings'
 import { ClaudePlanCaptureCoordinator } from './plan-capture-coordinator'
+import { loadClaudeSdk } from './sdk'
 import { ClaudeTurnRequest } from './turn-request'
 import {
   CLAUDE_WAKE_LEASE_MS,
@@ -1613,6 +1614,14 @@ export class ClaudeTurnSession {
     attempt: 0 | 1,
     persistentSignature?: ClaudeSessionReuseSignature,
   ): AsyncGenerator<NormalizedAgentEvent, boolean, void> {
+    // Load the SDK and its synchronous MCP factory before acquiring a live session.
+    const [sdk, { createClaudeTurnMcpServer }] = await Promise.all([
+      loadClaudeSdk(),
+      import('./turn-mcp-server'),
+    ])
+    if (this.runtime.disposed)
+      throw new AgentExecutionError('agent_process_crash', 'Claude Code is shutting down.', false)
+    this.abortController.signal.throwIfAborted()
     const attemptedHookBlock = this.request.usesHookOnFailureBlock()
     const attemptAbort = new AbortController()
     const forwardAbort = (): void => {
@@ -1663,9 +1672,9 @@ export class ClaudeTurnSession {
         (error) => promptFailure.reject(error),
       )
     }
-    const peerServer = this.request.createPeerServer(live)
+    const peerServer = this.request.createPeerServer(createClaudeTurnMcpServer, live)
     try {
-      this.session = this.runtime.dependencies.query({
+      this.session = (this.runtime.dependencies ?? sdk).query({
         prompt: live
           ? live.inbox.messages
           : this.request.createRootPromptStream(
@@ -1678,7 +1687,7 @@ export class ClaudeTurnSession {
           ...(this.chromeProcessEnv ? { env: this.chromeProcessEnv } : {}),
           pathToClaudeCodeExecutable: this.runtime.executablePath,
           spawnClaudeCodeProcess: (options) => {
-            const child = (this.runtime.dependencies.spawn ?? spawn)(
+            const child = (this.runtime.dependencies?.spawn ?? spawn)(
               options.command,
               options.args,
               {

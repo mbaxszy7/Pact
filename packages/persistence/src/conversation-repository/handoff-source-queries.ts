@@ -1,12 +1,11 @@
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, ne, or, sql } from 'drizzle-orm'
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import { setImmediate as yieldImmediate } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
 
 import {
   collaborationDocumentSchema,
   collaborationInputProcessing,
-  collaborationPlanAccepted,
   collaborationPlanMode,
   CONVERSATION_MARKDOWN_BYTES,
   isCollaborationOpenMode,
@@ -15,7 +14,6 @@ import {
   MAX_COMMENTS_PER_MESSAGE,
   originCrossSessionSchema,
   storedCommentAnchor,
-  userInformationDeclarationSchema,
   type CollaborationDocument,
   type CollaborationInputBatchReference,
   type CollaborationTask,
@@ -24,7 +22,6 @@ import {
   type HandoffCrossSessionOrigin,
   type RolePersistence,
   type RuntimeAgentId,
-  type UserInformationDeclaration,
 } from '@pact/contracts'
 
 import type { ConversationRepositoryHost } from './context.js'
@@ -408,46 +405,32 @@ async function readHandoffSource(
   if (quoted) return quoted
   if (row.contentBytes > BODY_INTERNAL_READ_BYTES)
     throw new HandoffTooLargeError('A required Message exceeds the context working budget.')
+  if (signal.aborted || Date.now() >= deadline)
+    throw new HandoffSourceUnavailableError('Reading the Agent context timed out.')
   if (row.contentBytes <= 128 * 1024) {
-    if (signal.aborted || Date.now() >= deadline)
-      throw new HandoffSourceUnavailableError('Reading the Agent context timed out.')
     return hydrateHandoffRows(repo, [row], undefined, Boolean(withReports), resumableHints)[0]!
   }
-  const parts: string[] = []
-  const decoder = new TextDecoder('utf-8', { fatal: true })
-  let offset = 0
-  while (offset < row.contentBytes) {
-    if (signal.aborted || Date.now() >= deadline)
-      throw new HandoffSourceUnavailableError('Reading the Agent context timed out.')
-    const part = repo.database
-      .select({
-        revision: conversationMessages.contentRevision,
-        bytes: sql<Buffer>`substr(CAST(${conversationMessages.content} AS BLOB), ${offset + 1}, 8192)`,
-      })
-      .from(conversationMessages)
-      .where(
-        and(
-          eq(conversationMessages.id, row.id),
-          eq(conversationMessages.contentRevision, row.contentRevision),
-        ),
-      )
-      .get()
-    if (
-      !part ||
-      !part.bytes.length ||
-      part.bytes.length > 8192 ||
-      parts.length >= Math.ceil(BODY_INTERNAL_READ_BYTES / 8192)
-    )
-      throw new HandoffSourceUnavailableError('A required Message changed while reading.')
-    offset += part.bytes.length
-    if (offset > row.contentBytes)
-      throw new HandoffSourceUnavailableError('A required Message changed while reading.')
-    parts.push(decoder.decode(part.bytes, { stream: true }))
-    // oxlint-disable-next-line no-await-in-loop -- Yield the Utility between finite physical body reads.
+  try {
     await yieldImmediate(undefined, { signal })
+  } catch (error) {
+    if (!signal.aborted) throw error
   }
-  const suffix = decoder.decode()
-  const body = parts.join('') + suffix
+  if (signal.aborted || Date.now() >= deadline)
+    throw new HandoffSourceUnavailableError('Reading the Agent context timed out.')
+  const source = repo.database
+    .select({ bytes: sql<Buffer>`CAST(${conversationMessages.content} AS BLOB)` })
+    .from(conversationMessages)
+    .where(
+      and(
+        eq(conversationMessages.id, row.id),
+        eq(conversationMessages.contentRevision, row.contentRevision),
+        sql`octet_length(${conversationMessages.content})=${row.contentBytes}`,
+      ),
+    )
+    .get()
+  if (!source || source.bytes.length !== row.contentBytes)
+    throw new HandoffSourceUnavailableError('A required Message changed while reading.')
+  const body = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(source.bytes)
   if (
     Buffer.byteLength(body, 'utf8') !== row.contentBytes ||
     signal.aborted ||
@@ -474,7 +457,7 @@ export async function readCollaborationSource(
       id: conversationMessages.id,
       sequence: conversationMessages.sequence,
       role: conversationMessages.role,
-      contentBytes: sql<number>`length(CAST(${conversationMessages.content} AS BLOB))`,
+      contentBytes: sql<number>`octet_length(${conversationMessages.content})`,
       attachmentBytes: sql<number>`coalesce(length(CAST(${conversationMessages.terminalAttachmentsJson} AS BLOB)), 0) + coalesce(length(CAST(${conversationMessages.conversationAttachmentsJson} AS BLOB)), 0)`,
       contentRevision: conversationMessages.contentRevision,
       handledBy: agentRuns.agentId,
@@ -551,7 +534,6 @@ export function freezeInputBatch(
     inputId?: string
     pendingReceiptId?: string
     preserveDraftComments?: boolean
-    userInformation?: UserInformationDeclaration
     batchId?: string
     check?: () => void
   },
@@ -615,10 +597,6 @@ export function freezeInputBatch(
         .set({ runId: input.runId, messageId: input.messageId ?? null })
         .where(eq(conversationInputBatches.id, existing.id))
         .run()
-    if (input.userInformation)
-      repo.freezeUserInformation(existing.id, input.userInformation, input.runId)
-    else if (existing.userInformationDocumentJson)
-      throw new RunOperationConflictError('The original user declaration must be retained.')
     return inputBatchReference(repo, existing)
   }
   const condition = and(
@@ -705,7 +683,6 @@ export function freezeInputBatch(
       .set({ inputSequence: sequence })
       .where(eq(collaborationTasks.id, task.id))
       .run()
-  if (input.userInformation) repo.freezeUserInformation(batchId, input.userInformation, input.runId)
   return {
     id: batchId,
     sessionId: input.sessionId,
@@ -715,99 +692,6 @@ export function freezeInputBatch(
     commentsRevision: input.commentsRevision,
     revision: input.commentsRevision,
   }
-}
-
-/** One immutable current-user source, bound to the same Batch before and after Run admission. */
-export function userInformation(
-  repo: ConversationRepositoryHost,
-  batch: typeof conversationInputBatches.$inferSelect,
-):
-  | { document: CollaborationDocument; declaration: UserInformationDeclaration; text: string }
-  | undefined {
-  if (!batch.userInformationDocumentJson) return undefined
-  const document = collaborationDocumentSchema.parse(JSON.parse(batch.userInformationDocumentJson))
-  const row = repo.database
-    .select()
-    .from(conversationBodyInputs)
-    .where(
-      and(
-        eq(conversationBodyInputs.id, document.id),
-        eq(conversationBodyInputs.sessionId, batch.sessionId),
-      ),
-    )
-    .get()
-  if (
-    !row?.sealed ||
-    row.hash !== document.sha256 ||
-    row.bytes !== document.bytes ||
-    row.chars !== document.chars ||
-    (row.sourceRunId
-      ? row.purpose !== 'collaboration' || row.sourceRunId !== batch.runId
-      : row.purpose !== 'answer' ||
-        row.pendingReceiptId !== batch.clientMessageId ||
-        row.ownerKey !== `user-information:${batch.id}`)
-  )
-    throw new RunOperationConflictError('The declared user information source changed.')
-  const text = repo.readBody(row, true).text
-  const declaration = userInformationDeclarationSchema.parse(JSON.parse(text))
-  return { document, declaration, text }
-}
-
-export function freezeUserInformation(
-  repo: ConversationRepositoryHost,
-  batchId: string,
-  declaration: UserInformationDeclaration,
-  runId?: string,
-): void {
-  const batch = repo.database
-    .select()
-    .from(conversationInputBatches)
-    .where(eq(conversationInputBatches.id, batchId))
-    .get()!
-  const existing = userInformation(repo, batch)
-  const parsed = userInformationDeclarationSchema.parse(declaration)
-  if (existing) {
-    if (!isDeepStrictEqual(existing.declaration, parsed))
-      throw new RunOperationConflictError('This Batch already has a different user declaration.')
-    if (runId)
-      repo.database
-        .update(conversationBodyInputs)
-        .set({ purpose: 'collaboration', sourceRunId: runId, pendingReceiptId: null })
-        .where(eq(conversationBodyInputs.id, existing.document.id))
-        .run()
-    return
-  }
-  const text = JSON.stringify(parsed)
-  let document: CollaborationDocument
-  if (runId) document = repo.saveCollaborationDocument(runId, text)
-  else {
-    const id = randomUUID()
-    const ownerKey = `user-information:${batchId}`
-    const now = new Date().toISOString()
-    repo.database
-      .insert(conversationBodyInputs)
-      .values({
-        id,
-        sessionId: batch.sessionId,
-        clientMessageId: parsed.id,
-        ownerKey,
-        purpose: 'answer',
-        pendingReceiptId: batch.clientMessageId,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .run()
-    const row = repo.bodyInput(id, batch.sessionId, ownerKey)
-    repo.appendBodyPart(row, 0, text)
-    repo.sealBody(repo.bodyInput(id, batch.sessionId, ownerKey))
-    const sealed = repo.bodyInput(id, batch.sessionId, ownerKey)
-    document = { id, sha256: sealed.hash!, bytes: sealed.bytes, chars: sealed.chars }
-  }
-  repo.database
-    .update(conversationInputBatches)
-    .set({ userInformationDocumentJson: JSON.stringify(document) })
-    .where(eq(conversationInputBatches.id, batchId))
-    .run()
 }
 
 export function freezeCollaborationAuthorization(
@@ -876,19 +760,12 @@ export function freezeCollaborationAuthorization(
     collaborationInputProcessing(task).pending?.inputId === intent.inputId &&
     (!askOnly ||
       (batch.memberCount === 0 &&
-        (intent.askCheckpoint
-          ? repo.database
-              .select({ taskId: conversationInputBatches.taskId })
-              .from(conversationInputBatches)
-              .where(eq(conversationInputBatches.id, batch.id))
-              .get()?.taskId === null
-          : collaborationPlanAccepted({
-              ...task,
-              inputProcessing: {
-                ...collaborationInputProcessing(task),
-                pending: undefined,
-              },
-            })))),
+        intent.askCheckpoint &&
+        repo.database
+          .select({ taskId: conversationInputBatches.taskId })
+          .from(conversationInputBatches)
+          .where(eq(conversationInputBatches.id, batch.id))
+          .get()?.taskId === null)),
   )
   const replyIntentBasis =
     intent &&
@@ -976,8 +853,7 @@ export function freezeCollaborationAuthorization(
             ? !previousTask || task.reviewCycles > previousTask.reviewCycles
               ? 'reviewCycles'
               : null
-            : task.stage === 'repair' &&
-                (!task.pendingWork || task.pendingWork.repairReservationReleased)
+            : task.stage === 'repair'
               ? 'repairAttempts'
               : null,
       createdAt: new Date().toISOString(),
@@ -1285,44 +1161,6 @@ export function quotedSource(
   if (body) {
     repo.collaborationDocumentRow(sessionId, body.source)
     documents.push(body)
-  }
-  if (message.role === 'user' && batchRow) {
-    const declared = repo.userInformation(batchRow)
-    if (declared) {
-      repo.collaborationDocumentRow(sessionId, declared.document)
-      documents.push({ key: 'user_information', source: declared.document })
-    }
-  } else if (message.role === 'user' && !batchRow) {
-    const legacyCommentLimit = HANDOFF_PAGE_ITEMS * MAX_COMMENTS_PER_MESSAGE
-    const legacyRows = repo.database
-      .select()
-      .from(anchoredComments)
-      .where(
-        and(
-          eq(anchoredComments.sessionId, sessionId),
-          eq(anchoredComments.sentWithMessageId, messageId),
-        ),
-      )
-      .orderBy(asc(anchoredComments.position))
-      .limit(legacyCommentLimit + 1)
-      .all()
-    if (legacyRows.length > legacyCommentLimit) {
-      throw new HandoffTooLargeError('Too many saved Comments to send safely.')
-    }
-    if (legacyRows.length > 0) {
-      const serialized = JSON.stringify(
-        legacyRows.map((row) => {
-          const comment = toComment(row)
-          return { id: comment.id, body: comment.body, anchor: comment.anchor }
-        }),
-      )
-      if (Buffer.byteLength(serialized, 'utf8') > HANDOFF_SAFETY_BYTES) {
-        throw new HandoffTooLargeError('The legacy Comments exceed the context working budget.')
-      }
-      const commentsDoc = repo.saveCollaborationDocument(message.runId, serialized)
-      repo.collaborationDocumentRow(sessionId, commentsDoc)
-      documents.push({ key: 'comments', source: commentsDoc })
-    }
   }
   if (
     message.role === 'user' &&
@@ -1778,9 +1616,6 @@ export function readFrozenInputBatch(
     body: batch.bodyDocumentJson
       ? collaborationDocumentSchema.parse(JSON.parse(batch.bodyDocumentJson))
       : undefined,
-    userInformation: batch.userInformationDocumentJson
-      ? collaborationDocumentSchema.parse(JSON.parse(batch.userInformationDocumentJson))
-      : undefined,
   }
   let bytes = 0
   for (const { member, comment } of rows.slice(0, COLLABORATION_INDEX_ITEMS)) {
@@ -1801,7 +1636,6 @@ export function readFrozenInputBatch(
       anchorDocument: collaborationDocumentSchema.parse(JSON.parse(member.anchorDocumentJson!)),
       body,
       state: member.state,
-      ...(member.answerResolver ? { answerResolver: member.answerResolver } : {}),
     }
     const itemBytes = Buffer.byteLength(JSON.stringify(item))
     const proposed = [...members, item]
@@ -2062,7 +1896,7 @@ function hydrateHandoffRows(
         ? sql<string | null>`NULL`
         : sql<
             string | null
-          >`CASE WHEN length(CAST(${conversationMessages.content} AS BLOB)) <= ${HANDOFF_PAGE_BYTES} THEN ${conversationMessages.content} ELSE NULL END`,
+          >`CASE WHEN octet_length(${conversationMessages.content}) <= ${HANDOFF_PAGE_BYTES} THEN ${conversationMessages.content} ELSE NULL END`,
       contentRevision: conversationMessages.contentRevision,
       runId: conversationMessages.runId,
       originCrossSessionJson: conversationMessages.originCrossSessionJson,
@@ -2362,14 +2196,13 @@ function freezePlanRevisionSources(
   if (!['plan', 'plan_review', 'implement', 'code_review', 'repair', 'reply'].includes(stage))
     return undefined
   const revision = task.planRevision
-  const revisedWrite = task.pendingWork?.runId ?? task.codeRunId
+  const revisedWrite = task.codeRunId
   const inherited = revisedWrite && repo.collaborationTurnAuthorization(revisedWrite)
   const priorContext = inherited && inherited.planRevisionContextRef
   if (!revision && (!priorContext || !revisedWrite)) return undefined
 
   const sourceRunId = revision?.writeRunId ?? revisedWrite!
-  const original = repo.unfinishedWriteSource(task, sourceRunId, true)
-  if (original.auth.userAuthority) repo.originalWriteReceipt(task, original, false, true)
+  const original = repo.unfinishedWriteSource(task, sourceRunId)
   const source = quotedSource(repo, task.sessionId, original.run.userMessageId)
   if (source.batchId !== original.auth.inputBatchRef?.id)
     throw new RunOperationConflictError('The prior write input Batch is unavailable.')

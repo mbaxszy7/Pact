@@ -625,4 +625,20 @@ describe('SessionNotificationController & IPC', () => {
       f.dispose()
     }
   })
+
+  it('rejects empty reminder IDs with VALIDATION at the Main IPC boundary', () => {
+    const f = createFixture()
+    try {
+      expect(f.invoke(IPC_CHANNELS.sessionReminderView, { id: '' })).toMatchObject({
+        ok: false,
+        error: { code: 'VALIDATION' },
+      })
+      expect(f.invoke(IPC_CHANNELS.sessionReminderDismiss, { id: '' })).toMatchObject({
+        ok: false,
+        error: { code: 'VALIDATION' },
+      })
+    } finally {
+      f.dispose()
+    }
+  })
 })

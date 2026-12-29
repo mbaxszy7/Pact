@@ -1,9 +1,4 @@
-import type {
-  ConversationPatch,
-  RpcResult,
-  ComposerSkillSelection,
-  UserInformationDeclaration,
-} from '@pact/contracts'
+import type { ConversationPatch, RpcResult, ComposerSkillSelection } from '@pact/contracts'
 import type { ConversationImage } from '@pact/contracts/images'
 
 import {
@@ -56,7 +51,6 @@ export interface PinnedSubmittedDraft {
   readonly content?: string | undefined
   readonly commentIds?: readonly string[] | undefined
   readonly skills?: readonly ComposerSkillSelection[] | undefined
-  readonly userInformation?: UserInformationDeclaration | undefined
   readonly expectedRevision?: number | undefined
   readonly expectedCommentsRevision?: number | undefined
 }
@@ -474,7 +468,6 @@ export class ComposerResidencyStore {
       readonly content?: string | undefined
       readonly commentIds?: readonly string[] | undefined
       readonly skills?: readonly ComposerSkillSelection[] | undefined
-      readonly userInformation?: UserInformationDeclaration | undefined
       readonly expectedRevision?: number | undefined
       readonly expectedCommentsRevision?: number | undefined
     },
@@ -487,7 +480,6 @@ export class ComposerResidencyStore {
       ...(payload?.content !== undefined ? { content: payload.content } : {}),
       ...(payload?.commentIds ? { commentIds: [...payload.commentIds] } : {}),
       ...(payload?.skills ? { skills: [...payload.skills] } : {}),
-      ...(payload?.userInformation ? { userInformation: payload.userInformation } : {}),
       ...(payload?.expectedRevision !== undefined
         ? { expectedRevision: payload.expectedRevision }
         : {}),
@@ -731,7 +723,6 @@ export class ComposerResidencyStore {
             imageIds: value.imageIds,
             commentIds: value.commentIds,
             skills: value.skills,
-            userInformation: value.userInformation,
             expectedRevision: value.expectedRevision,
             expectedCommentsRevision: value.expectedCommentsRevision,
           }),
@@ -758,7 +749,6 @@ export class ComposerResidencyStore {
             replyToDecision: value.replyToDecision,
             askOnly: value.askOnly,
             replaceTask: value.replaceTask,
-            userInformation: value.userInformation,
           }),
         ).byteLength
       if (value.content !== value.sourceDocument.text) bytes += value.content.length * 2
@@ -787,11 +777,9 @@ export class ComposerResidencyStore {
             returnedInputOperationId: value.returnedInputOperationId,
             queueReturnOperationId: value.queueReturnOperationId,
             decisionAnswers: value.decisionAnswers,
-            userInformation: value.userInformation,
           }),
         ).byteLength
       if (value.decisionAnswers) bytes += JSON.stringify(value.decisionAnswers).length * 2
-      if (value.userInformation) bytes += JSON.stringify(value.userInformation).length * 2
       if (bytes > COMPOSER_DRAFT_BYTES || items > COMPOSER_DRAFT_ITEMS) break
     }
     if (textCandidate) {
@@ -799,8 +787,6 @@ export class ComposerResidencyStore {
       bytes += textCandidate.chars * 2 + 64 * 1024 + 1024
       const answers = drafts[textCandidate.sessionId]?.decisionAnswers
       if (answers) bytes += JSON.stringify(answers).length * 3
-      const declaration = JSON.stringify(drafts[textCandidate.sessionId]?.userInformation ?? null)
-      bytes += bodyTextEncoder.encode(declaration).byteLength + declaration.length * 2
       const terminalDrafts = drafts[textCandidate.sessionId]?.terminalAttachments
       if (terminalDrafts?.length) {
         const serializedTerminals = JSON.stringify(terminalDrafts)
@@ -931,48 +917,6 @@ export class ComposerResidencyStore {
     return this.putDraft(sessionId, draft)
   }
 
-  setComposerUserInformation(
-    sessionId: string | undefined,
-    userInformation: UserInformationDeclaration | undefined,
-  ): boolean {
-    if (!sessionId || this.returnOperation?.sessionId === sessionId) return false
-    if (
-      userInformation &&
-      bodyTextEncoder.encode(JSON.stringify(userInformation)).byteLength > 4096
-    ) {
-      this.onNotice(
-        this.tr(
-          'composer.draft.info_too_long',
-          'This information is too long. Your previous draft was kept.',
-        ),
-      )
-      return false
-    }
-    const previous = this.draftsBySession[sessionId] ?? { text: '' }
-    return this.putDraft(sessionId, {
-      ...previous,
-      // Each field edit gets a fresh identity, including a change back to earlier text.
-      userInformation: userInformation ? { ...userInformation } : undefined,
-      revision: undefined,
-    })
-  }
-
-  clearCancelledInformation(ownerSessionId: string, expected: UserInformationDeclaration): boolean {
-    const previous = this.draftsBySession[ownerSessionId]
-    if (
-      !previous ||
-      expected.state.status !== 'unanswered' ||
-      previous.userInformation !== expected
-    ) {
-      return false
-    }
-    return this.putDraft(ownerSessionId, {
-      ...previous,
-      userInformation: undefined,
-      revision: undefined,
-    })
-  }
-
   setDecisionDraft(sessionId: string | undefined, decisionAnswers: DecisionAnswerDraft): boolean {
     const sending = Boolean(sessionId && this.operationsBySession[sessionId]?.sendingOperationId)
     if (!sessionId || sending || this.returnOperation?.sessionId === sessionId) return false
@@ -984,8 +928,6 @@ export class ComposerResidencyStore {
       return false
     }
     if (
-      (decisionAnswers.originalReply?.length ?? 0) > 4096 ||
-      (decisionAnswers.questions.length > 0 && Boolean(decisionAnswers.originalReply?.trim())) ||
       decisionAnswers.questions.length > 3 ||
       Object.keys(decisionAnswers.answers).length > 3 ||
       Object.entries(decisionAnswers.answers).some(([id, answer]) => {

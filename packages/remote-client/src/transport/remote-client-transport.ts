@@ -17,7 +17,6 @@ import type { DiagnosticEvent, DiagnosticFailureSource } from '@pact/contracts/d
 
 import {
   appErrorSchema,
-  imageReadPartSchema,
   REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST,
   REMOTE_HOST_AUTH_MAX_SKEW_MS,
   REMOTE_OUTBOUND_BUFFER_MAX_BYTES,
@@ -31,16 +30,23 @@ import {
   validateRemoteRelayUrl,
 } from '@pact/contracts'
 import { diagnosticRequestTypeSchema } from '@pact/contracts/diagnostics'
+import { utf8ByteLength } from '@pact/contracts/utf8'
 
 import type { EphemeralX25519KeyPair, RemoteClientIdentity } from '../crypto/index.js'
 
-import { fromBase64, toBase64, utf8 } from '../crypto/bytes.js'
+import { decodeUtf8Fatal, utf8 } from '../crypto/bytes.js'
 import {
   computeSessionTranscriptHash,
   computeX25519SharedSecret,
   createEphemeralX25519KeyPair,
   deriveSessionKeys,
   logicalMessageChunks,
+  decodeBinaryRelayFrame,
+  encodeBinaryRelayFrame,
+  encryptedChunkWireBytes,
+  CRYPTO_CHUNK_PAYLOAD_BYTES,
+  type RemoteAeadChannelLike,
+  type DerivedSessionKeys,
   importEd25519Pkcs8Identity,
   CRYPTO_MAX_MESSAGE_BYTES,
   randomNonce32,
@@ -56,7 +62,13 @@ import {
   type RelayConnectionOptions,
 } from './relay-socket.js'
 import { RemoteImageCache } from './remote-image-cache.js'
-import { responseValidatorFor } from './responses.js'
+import {
+  matchesProposalResponse,
+  proposalExpectation,
+  responseValidatorFor,
+  type ProposalExpectation,
+  type RemoteRpcResponseMap,
+} from './responses.js'
 
 const RECONNECT_BASE_DELAY_MS = 1_000
 const RECONNECT_MAX_DELAY_MS = 30_000
@@ -130,6 +142,7 @@ export const REMOTE_MEDIA_TIMEOUT_METHODS: ReadonlySet<RemoteAllowedRpcMethod> =
 ])
 
 export const REMOTE_SEND_TIMEOUT_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new Set([
+  'universal-skill-proposal.resolve.request',
   'conversation.send.request',
   'project-session-defaults.get.request',
   'project-session-defaults.save.request',
@@ -164,6 +177,7 @@ export const REMOTE_SEND_TIMEOUT_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = 
  * response MUST settle as `UNCERTAIN` so callers verify durable state rather than assuming non-delivery.
  */
 const REMOTE_MUTATION_METHOD_LIST = [
+  'universal-skill-proposal.resolve.request',
   'code-review-decisions.set.request',
   'code-review-decisions.clear.request',
   'workspace-hunk.reject.request',
@@ -234,7 +248,8 @@ interface UploadPacingWaiter {
 interface PendingRemoteRpc {
   readonly requestId: string
   readonly method: RemoteAllowedRpcMethod
-  readonly sentOverWire: boolean
+  readonly delivery: { sentOverWire: boolean }
+  readonly expectedProposal?: ProposalExpectation
   readonly startedAtMs: number
   readonly timer: ReturnType<typeof setTimeout>
   readonly cleanupAbort?: (() => void) | undefined
@@ -246,6 +261,9 @@ export type ClientIdentityInput =
   | Parameters<typeof importEd25519Pkcs8Identity>[0]
 export type RelayControlError = 'incompatible_version' | 'unauthorized' | 'monthly_limit'
 export interface RemoteClientTransportOptions extends RelayConnectionOptions {
+  readonly createAeadChannel?:
+    | ((role: 'host' | 'client', keys: DerivedSessionKeys) => RemoteAeadChannelLike)
+    | undefined
   readonly host: RemoteAddedHost
   readonly clientIdentity: ClientIdentityInput
   readonly onStateChange: (state: RemoteHostConnectionState, latencyMs?: number) => void
@@ -289,7 +307,8 @@ export class RemoteClientTransport {
   private readonly detachSocket = new WeakMap<WebSocket, () => void>()
   private state: RemoteHostConnectionState = 'connecting'
   private latencyMs: number | undefined
-  private channel: RemoteAeadChannel | undefined
+  private readonly createAeadChannel: NonNullable<RemoteClientTransportOptions['createAeadChannel']>
+  private channel: RemoteAeadChannelLike | undefined
   private reassembler = new RemoteMessageReassembler()
   private nextStreamId = 1
 
@@ -322,6 +341,8 @@ export class RemoteClientTransport {
   private disposed = false
 
   constructor(options: RemoteClientTransportOptions) {
+    this.createAeadChannel =
+      options.createAeadChannel ?? ((role, keys) => new RemoteAeadChannel(role, keys))
     this.host = options.host
     this.relayOptions = {
       relayUrl: options.relayUrl,
@@ -448,29 +469,25 @@ export class RemoteClientTransport {
     const res = await this.call('conversation.image.read.request', { input }, undefined, readSignal)
     if (!res.ok) return res
     if (invalidated()) return cancelled
-    const parsed = imageReadPartSchema.safeParse(res.value)
-    if (!parsed.success) {
-      return {
-        ok: false,
-        error: {
-          code: 'RUNTIME_UNAVAILABLE',
-          message: 'Invalid remote image response.',
-          remoteFailure: 'invalid_response',
-        },
-      }
-    }
     if (input.offset === 0 && input.variant === 'original') {
       this.imageCache.admitFirstPart(
         this.host.hostId,
         input.sessionId,
         'original',
-        parsed.data,
+        res.value,
         generation,
       )
     }
-    return { ok: true, value: parsed.data }
+    return res
   }
 
+  // handleEncryptedAppMessage resolves success only with the pending method's parsed DTO.
+  call<M extends RemoteAllowedRpcMethod>(
+    method: M,
+    payload?: Record<string, unknown>,
+    explicitTimeoutMs?: number,
+    signal?: AbortSignal,
+  ): Promise<RpcResult<RemoteRpcResponseMap[M]>>
   async call(
     method: RemoteAllowedRpcMethod,
     payload?: Record<string, unknown>,
@@ -538,7 +555,14 @@ export class RemoteClientTransport {
     )
     const deadlineAt = startedAtMs + totalTimeoutMs
 
-    const pacingOutcome = await this.acquireUploadBudget(method, payload, deadlineAt, callEpoch)
+    const requestId = globalThis.crypto.randomUUID()
+    const pacingOutcome = await this.acquireUploadBudget(
+      method,
+      payload,
+      deadlineAt,
+      callEpoch,
+      requestId,
+    )
     if (signal?.aborted) return cancelledBeforeSend()
     if (pacingOutcome === 'timeout') {
       return failBeforeSend('TIMEOUT', `Remote upload pacing timed out before sending (${method}).`)
@@ -589,7 +613,10 @@ export class RemoteClientTransport {
       return unavailable('Remote host disconnected before request was sent.')
     }
 
-    const requestId = globalThis.crypto.randomUUID()
+    const expectedProposal = proposalExpectation(method, payload)
+    if (expectedProposal === null)
+      return { ok: false, error: { code: 'VALIDATION', message: 'Invalid Skill proposal input.' } }
+    const delivery = { sentOverWire: false }
     const sent = this.sendEncrypted(
       {
         kind: 'rpc.request',
@@ -599,6 +626,9 @@ export class RemoteClientTransport {
       },
       signal,
       deadlineAt,
+      () => {
+        delivery.sentOverWire = true
+      },
     )
     if (sent === 'disconnected') {
       return unavailable('Remote host disconnected before request was sent.')
@@ -620,13 +650,17 @@ export class RemoteClientTransport {
           return
         }
         clearTimeout(timer)
-        const isMutation = REMOTE_MUTATION_METHODS.has(method)
-        const code = isMutation ? 'UNCERTAIN' : 'TIMEOUT'
+        if (!delivery.sentOverWire) {
+          resolve(cancelledBeforeSend())
+          return
+        }
+        const uncertain = delivery.sentOverWire && REMOTE_MUTATION_METHODS.has(method)
+        const code = uncertain ? 'UNCERTAIN' : 'TIMEOUT'
         resolve({
           ok: false,
           error: {
             code,
-            message: isMutation
+            message: uncertain
               ? `Remote request cancelled after sending (${method}); status uncertain.`
               : `Remote request cancelled (${method}).`,
           },
@@ -641,13 +675,13 @@ export class RemoteClientTransport {
       const timer = setTimeout(() => {
         if (!this.pendingRpcs.delete(requestId)) return
         cleanupAbort?.()
-        const isMutation = REMOTE_MUTATION_METHODS.has(method)
-        const code = isMutation ? 'UNCERTAIN' : 'TIMEOUT'
+        const uncertain = delivery.sentOverWire && REMOTE_MUTATION_METHODS.has(method)
+        const code = uncertain ? 'UNCERTAIN' : 'TIMEOUT'
         resolve({
           ok: false,
           error: {
             code,
-            message: isMutation
+            message: uncertain
               ? `Remote request timed out after sending (${method}); status uncertain.`
               : `Remote request timed out (${method}).`,
           },
@@ -658,7 +692,8 @@ export class RemoteClientTransport {
       this.pendingRpcs.set(requestId, {
         requestId,
         method,
-        sentOverWire: true,
+        delivery,
+        ...(expectedProposal ? { expectedProposal } : {}),
         startedAtMs,
         timer,
         cleanupAbort,
@@ -826,12 +861,20 @@ export class RemoteClientTransport {
 
     const onMessage = (event: MessageEvent) => {
       if (!current() || this.haltReconnect) return
-      if (typeof event.data !== 'string' || event.data.length > MAX_RELAY_ENVELOPE_BYTES) {
+      const data: unknown = event.data
+      const message =
+        typeof data === 'string'
+          ? data
+          : data instanceof ArrayBuffer
+            ? new Uint8Array(data)
+            : ArrayBuffer.isView(data)
+              ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+              : undefined
+      if (message === undefined || message.length > MAX_RELAY_ENVELOPE_BYTES) {
         ws.close(4008, 'Invalid relay message')
         return
       }
-      const text = event.data
-      const size = utf8(text).byteLength
+      const size = typeof message === 'string' ? utf8ByteLength(message) : message.byteLength
       if (
         size > MAX_RELAY_ENVELOPE_BYTES ||
         queue.inboundCount >= MAX_INBOUND_FRAMES ||
@@ -842,10 +885,14 @@ export class RemoteClientTransport {
         return
       }
       // A Close frame can put the socket into CLOSING before recvChain runs.
-      if (size <= MAX_SYNC_CONTROL_BYTES && text.includes('relay.error')) {
+      if (
+        typeof message === 'string' &&
+        size <= MAX_SYNC_CONTROL_BYTES &&
+        message.includes('relay.error')
+      ) {
         let raw: unknown
         try {
-          raw = JSON.parse(text)
+          raw = JSON.parse(message)
         } catch {
           this.emitProtocolDropDiagnostic()
           return
@@ -861,7 +908,7 @@ export class RemoteClientTransport {
       const receive = async () => {
         try {
           if (current() && !this.haltReconnect && ws.readyState === WebSocket.OPEN)
-            await this.handleRelayMessage(text)
+            await this.handleRelayMessage(message)
         } catch {
           if (current() && !this.haltReconnect) this.rejectHandshakeFrame()
         } finally {
@@ -936,7 +983,7 @@ export class RemoteClientTransport {
     this.ws?.close()
   }
 
-  private async handleRelayMessage(text: string): Promise<void> {
+  private async handleRelayMessage(message: string | Uint8Array): Promise<void> {
     const socket = this.ws
     const epoch = this.socketEpoch
     const current = () =>
@@ -946,9 +993,11 @@ export class RemoteClientTransport {
       !this.haltReconnect &&
       socket?.readyState !== WebSocket.CLOSING &&
       socket?.readyState !== WebSocket.CLOSED
+    // The preceding host hello may still be awaiting WebCrypto when a binary event arrives.
+    if (typeof message !== 'string') return this.handleBinaryFrame(message, current)
     let raw: unknown
     try {
-      raw = JSON.parse(text)
+      raw = JSON.parse(message)
     } catch {
       this.emitProtocolDropDiagnostic()
       return
@@ -1027,16 +1076,22 @@ export class RemoteClientTransport {
       return
     }
 
-    // Phase 1: Expect plaintext JSON `session.host_hello` before AEAD channel begins
-    if (!this.channel) {
-      return this.completeHandshake(msg.payload)
-    }
+    if (this.channel) return this.rejectHandshakeFrame()
+    return this.completeHandshake(msg.payload)
+  }
 
-    // Phase 2: Encrypted AEAD frames
+  private async handleBinaryFrame(bytes: Uint8Array, current: () => boolean): Promise<void> {
+    const channel = this.channel
+    if (!channel) return this.rejectHandshakeFrame()
+    const decoded = decodeBinaryRelayFrame(bytes)
+    if (!decoded) return this.rejectHandshakeFrame()
+    if (decoded.peerId !== this.host.hostId) {
+      this.emitProtocolDropDiagnostic()
+      return
+    }
     let logicalBytes: Uint8Array | undefined
     try {
-      const channel = this.channel
-      const result = channel.decryptFrame(fromBase64(msg.payload))
+      const result = channel.decryptFrame(decoded.payload)
       const decrypted = result instanceof Promise ? await result : result
       if (!current() || this.channel !== channel) return
       logicalBytes = this.reassembler.admit(decrypted)
@@ -1048,7 +1103,7 @@ export class RemoteClientTransport {
 
     let appRaw: unknown
     try {
-      appRaw = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(logicalBytes))
+      appRaw = JSON.parse(decodeUtf8Fatal(logicalBytes))
     } catch {
       this.emitProtocolDropDiagnostic()
       return
@@ -1142,7 +1197,7 @@ export class RemoteClientTransport {
     const keys = await deriveSessionKeys(sharedSecret, transcriptHash)
     if (this.pendingHandshake !== hs || this.ws?.readyState !== WebSocket.OPEN) return
     this.clearHandshakeTimer()
-    this.channel = new RemoteAeadChannel('client', keys)
+    this.channel = this.createAeadChannel('client', keys)
     this.pendingHandshake = undefined
     this.reconnectAttempt = 0
     this.setState('connected')
@@ -1162,7 +1217,11 @@ export class RemoteClientTransport {
       if (msg.ok) {
         const validator = responseValidatorFor(pending.method)
         const parsed = validator.safeParse(msg.value)
-        if (!parsed.success) {
+        if (
+          !parsed.success ||
+          (pending.expectedProposal &&
+            !matchesProposalResponse(parsed.data, pending.expectedProposal))
+        ) {
           const isMutation = REMOTE_MUTATION_METHODS.has(pending.method)
           const code = isMutation ? 'UNCERTAIN' : 'RUNTIME_UNAVAILABLE'
           pending.resolve({
@@ -1273,7 +1332,8 @@ export class RemoteClientTransport {
     msg: RemoteEncryptedAppMessage,
     signal?: AbortSignal,
     deadlineAt = performance.now() + PING_INTERVAL_MS,
-  ): 'sent' | 'buffer_saturated' | 'disconnected' {
+    onCommitSend?: () => void,
+  ): 'queued' | 'buffer_saturated' | 'disconnected' {
     const { ws, channel, socketEpoch, queue } = this
     if (!channel || !ws || ws.readyState !== WebSocket.OPEN) return 'disconnected'
     if (queue.outboundCount >= MAX_PENDING_RPCS + 1) return 'buffer_saturated'
@@ -1300,7 +1360,7 @@ export class RemoteClientTransport {
       (requestId !== undefined && !this.pendingRpcs.has(requestId))
     queue.outboundCount++
     queue.outboundBytes += encoded.length
-    // Admission is the uncertainty boundary. Only the head of this epoch's queue may take a sequence.
+    // Queued requests remain cancellable until the first frame consumes a sequence.
     const send = async () => {
       try {
         if (!current() || cancelled()) return
@@ -1308,7 +1368,11 @@ export class RemoteClientTransport {
         this.nextStreamId = (streamId + 1) >>> 0 || 1
         let started = false
         for (const chunk of logicalMessageChunks(encoded, streamId)) {
-          const estimatedFrameBytes = Math.ceil((chunk.plaintext.byteLength + 27) / 3) * 4 + 128
+          const estimatedFrameBytes = encryptedChunkWireBytes(
+            chunk.plaintext.byteLength,
+            false,
+            this.host.hostId.length,
+          )
           while (
             current() &&
             !cancelled() &&
@@ -1324,20 +1388,13 @@ export class RemoteClientTransport {
             if (started) ws.close(4008, 'Interrupted send')
             return
           }
-          // oxlint-disable-next-line no-await-in-loop -- Each sequence must be sent before allocating the next.
-          const frame = await channel.encryptFrame(chunk.plaintext, chunk.flags)
+          if (!started) onCommitSend?.()
+          const result = channel.encryptFrame(chunk.plaintext, chunk.flags)
+          // oxlint-disable-next-line no-await-in-loop -- Preserve the send order for async WebCrypto.
+          const frame = result instanceof Promise ? await result : result
           if (!current()) return
           // Encryption consumed a sequence. Finish this frame even if the caller just cancelled.
-          if (
-            !this.sendRaw({
-              type: 'relay.frame',
-              peerId: this.host.hostId,
-              payload: toBase64(frame),
-            })
-          ) {
-            ws.close(4008, 'Interrupted encrypted frame')
-            return
-          }
+          ws.send(encodeBinaryRelayFrame(this.host.hostId, frame))
           started = true
         }
       } catch {
@@ -1348,7 +1405,7 @@ export class RemoteClientTransport {
       }
     }
     queue.sendChain = queue.sendChain.then(send)
-    return 'sent'
+    return 'queued'
   }
 
   private startPingLoop(): void {
@@ -1411,7 +1468,7 @@ export class RemoteClientTransport {
     clearTimeout(pending.timer)
     pending.cleanupAbort?.()
     const isMutation = REMOTE_MUTATION_METHODS.has(pending.method)
-    const uncertain = pending.sentOverWire && isMutation
+    const uncertain = pending.delivery.sentOverWire && isMutation
     const code = uncertain ? 'UNCERTAIN' : 'RUNTIME_UNAVAILABLE'
     pending.resolve({
       ok: false,
@@ -1440,16 +1497,22 @@ export class RemoteClientTransport {
 
   private estimateEncryptedWireBytes(
     method: RemoteAllowedRpcMethod,
-    payload?: Record<string, unknown>,
+    payload: Record<string, unknown> | undefined,
+    requestId: string,
   ): number {
-    const rawBytes = utf8(
-      JSON.stringify({
-        kind: 'rpc.request',
-        method,
-        ...(payload ? { payload } : {}),
-      }),
-    ).byteLength
-    return Math.ceil(((rawBytes + 64) * 4) / 3) + 192
+    const rawBytes = utf8ByteLength(
+      JSON.stringify({ kind: 'rpc.request', requestId, method, ...(payload ? { payload } : {}) }),
+    )
+    const chunked = rawBytes > CRYPTO_CHUNK_PAYLOAD_BYTES
+    let total = 0
+    for (let remaining = rawBytes; remaining > 0; remaining -= CRYPTO_CHUNK_PAYLOAD_BYTES) {
+      total += encryptedChunkWireBytes(
+        Math.min(remaining, CRYPTO_CHUNK_PAYLOAD_BYTES),
+        chunked,
+        this.host.hostId.length,
+      )
+    }
+    return total
   }
 
   private cancelUploadPacing(): void {
@@ -1544,6 +1607,7 @@ export class RemoteClientTransport {
     payload: Record<string, unknown> | undefined,
     deadlineAt: number,
     epoch: number,
+    requestId: string,
   ): Promise<'ok' | 'timeout' | 'disconnected'> {
     if (!REMOTE_PACED_UPLOAD_METHODS.has(method)) return Promise.resolve('ok')
     if (this.disposed || this.haltReconnect || epoch !== this.socketEpoch) {
@@ -1551,7 +1615,7 @@ export class RemoteClientTransport {
     }
     const needed = Math.min(
       CLIENT_UPLOAD_BUCKET_BURST_BYTES,
-      this.estimateEncryptedWireBytes(method, payload),
+      this.estimateEncryptedWireBytes(method, payload, requestId),
     )
     const nowMs = performance.now()
     if (nowMs >= deadlineAt) return Promise.resolve('timeout')

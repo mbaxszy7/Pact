@@ -639,7 +639,6 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
   const ownerProjectId = skillOwner?.projectId
   const ownerSessionId = skillOwner?.sessionId
   const ownerTargetHostKey = skillOwner?.targetHostKey
-  const isRemoteOwner = Boolean(ownerTargetHostKey && ownerTargetHostKey !== 'local')
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.pact?.listUniversalSkills !== 'function') {
@@ -1244,7 +1243,6 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
             idPrefix={`${idPrefix}-lead`}
             pinnedSkills={settings.lead.pinnedSkills ?? []}
             availableSkills={availableSkills}
-            hideMissingGlobal={isRemoteOwner}
             disabled={disabled}
             readOnly={lockedReadOnly}
             onChange={(nextPinned: UniversalSkillRef[]) =>

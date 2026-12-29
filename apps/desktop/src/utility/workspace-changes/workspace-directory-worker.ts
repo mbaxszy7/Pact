@@ -4,12 +4,6 @@ import { lstat, open, readdir, readlink, realpath, stat, type FileHandle } from 
 import { basename, extname, isAbsolute, parse, relative, resolve, sep } from 'node:path'
 
 import {
-  hasWindowsReservedDeviceSegment,
-  isRemoteSensitivePath,
-  isUncOrDevicePath,
-  validateRemoteWorkspaceRelativePath,
-} from '@pact/contracts'
-import {
   directoryFileOperationInputSchema,
   directoryFileOperationResultSchema,
   MAX_DIRECTORY_DEPTH,
@@ -22,6 +16,12 @@ import {
   type DirectoryFileOperationInput,
   type DirectoryFileOperationResult,
 } from '@pact/contracts/directory-file-operations'
+import {
+  hasWindowsReservedDeviceSegment,
+  isRemoteSensitivePath,
+  isUncOrDevicePath,
+  validateRemoteWorkspaceRelativePath,
+} from '@pact/contracts/path-guards'
 
 import {
   inspectRasterImageFromHandle,

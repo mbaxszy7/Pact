@@ -9,6 +9,10 @@ import {
   sessionWorktreeMainInspectionSchema,
   sessionWorktreeExitInspectionSchema,
   listUniversalSkillsResultSchema,
+  readSkillChangeProposalInputSchema,
+  resolveSkillChangeProposalInputSchema,
+  skillChangeProposalDetailSchema,
+  resolveSkillChangeProposalResultSchema,
   universalSkillDocumentSchema,
   commentSourceResolutionSchema,
   conversationInputStateSchema,
@@ -93,7 +97,7 @@ type ResponseValidator = {
   safeParse: (value: unknown) => { success: true; data: unknown } | { success: false }
 }
 
-const READY_ACK_VALIDATOR: ResponseValidator = {
+const READY_ACK_VALIDATOR = {
   safeParse: (value: unknown) =>
     value &&
     typeof value === 'object' &&
@@ -101,7 +105,7 @@ const READY_ACK_VALIDATOR: ResponseValidator = {
     Reflect.get(value, 'ready') === true
       ? { success: true, data: { ready: true as const } }
       : { success: false },
-}
+} satisfies ResponseValidator
 
 type PatchMethod = (typeof REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST)[number]
 
@@ -109,14 +113,58 @@ function isPatchMethod(method: RemoteAllowedRpcMethod): method is PatchMethod {
   return REMOTE_CONVERSATION_PATCH_RPC_METHODS.has(method)
 }
 
+export interface ProposalExpectation {
+  readonly sessionId: string
+  readonly proposalId: string
+  readonly expectedStatus?: 'applied' | 'declined'
+}
+
+export function proposalExpectation(
+  method: RemoteAllowedRpcMethod,
+  payload?: Record<string, unknown>,
+): ProposalExpectation | null | undefined {
+  if (method === 'universal-skill-proposal.read.request') {
+    const parsed = readSkillChangeProposalInputSchema.safeParse(payload?.input ?? payload)
+    if (!parsed.success) return null
+    const { sessionId, proposalId } = parsed.data
+    return { sessionId, proposalId }
+  }
+  if (method === 'universal-skill-proposal.resolve.request') {
+    const parsed = resolveSkillChangeProposalInputSchema.safeParse(payload?.input ?? payload)
+    if (!parsed.success) return null
+    const { sessionId, proposalId, decision } = parsed.data
+    return {
+      sessionId,
+      proposalId,
+      expectedStatus: decision === 'confirm' ? 'applied' : 'declined',
+    }
+  }
+  return undefined
+}
+
+export function matchesProposalResponse(value: unknown, expected: ProposalExpectation): boolean {
+  if (!value || typeof value !== 'object' || !('proposal' in value)) return false
+  const { proposal } = value
+  if (!proposal || typeof proposal !== 'object') return false
+  return (
+    'id' in proposal &&
+    proposal.id === expected.proposalId &&
+    'sessionId' in proposal &&
+    proposal.sessionId === expected.sessionId &&
+    (!expected.expectedStatus ||
+      ('status' in proposal &&
+        proposal.status === expected.expectedStatus &&
+        'resolvedAt' in proposal &&
+        typeof proposal.resolvedAt === 'string' &&
+        proposal.resolvedAt.length > 0))
+  )
+}
+
 export function responseValidatorFor(method: RemoteAllowedRpcMethod): ResponseValidator {
   return isPatchMethod(method) ? conversationPatchSchema : RESPONSE_VALIDATORS[method]
 }
 
-const RESPONSE_VALIDATORS: Record<
-  Exclude<RemoteAllowedRpcMethod, PatchMethod>,
-  ResponseValidator
-> = {
+const RESPONSE_VALIDATORS = {
   'project-directory.list.request': projectDirectoryListResultSchema,
   'code-trail.read.request': readCodeTrailResultSchema,
   'code-review-decisions.list.request': codeReviewDecisionsListResultSchema,
@@ -126,18 +174,10 @@ const RESPONSE_VALIDATORS: Record<
   'workspace-symbol.definitions.request': workspaceSymbolDefinitionsResultSchema,
   'session-worktree.inspect-main.request': sessionWorktreeMainInspectionSchema,
   'session-worktree.inspect-exit.request': sessionWorktreeExitInspectionSchema,
-  'universal-skills.list.request': listUniversalSkillsResultSchema.refine(({ skills }) =>
-    skills.every(
-      (s) =>
-        s.scope === 'project' &&
-        s.approved &&
-        s.overridesGlobal === undefined &&
-        s.shadowedByProject === undefined,
-    ),
-  ),
-  'universal-skill-preview.read.request': universalSkillDocumentSchema.refine(
-    (doc) => doc.scope === 'project' && doc.approved,
-  ),
+  'universal-skills.list.request': listUniversalSkillsResultSchema,
+  'universal-skill-preview.read.request': universalSkillDocumentSchema,
+  'universal-skill-proposal.read.request': skillChangeProposalDetailSchema,
+  'universal-skill-proposal.resolve.request': resolveSkillChangeProposalResultSchema,
   'runtime-preparation.get.request': runtimePreparationSchema,
   'default-session-settings.get.request': defaultSessionSettingsEditorStateSchema,
   'project-session-defaults.get.request': projectSessionDefaultsEditorStateSchema,
@@ -241,4 +281,12 @@ const RESPONSE_VALIDATORS: Record<
   'terminal.tail.request': terminalTailReadResultSchema,
   'project-scripts.list.request': projectScriptsListResultSchema,
   'project-scripts.run.request': projectScriptRunResultSchema,
-}
+} satisfies Record<Exclude<RemoteAllowedRpcMethod, PatchMethod>, ResponseValidator>
+
+type Parsed<V extends ResponseValidator> = Extract<
+  ReturnType<V['safeParse']>,
+  { success: true }
+>['data']
+export type RemoteRpcResponseMap = {
+  [M in keyof typeof RESPONSE_VALIDATORS]: Parsed<(typeof RESPONSE_VALIDATORS)[M]>
+} & Record<PatchMethod, Parsed<typeof conversationPatchSchema>>

@@ -1,6 +1,4 @@
-import Database from 'better-sqlite3'
 import { eq, sql } from 'drizzle-orm'
-import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -18,6 +16,7 @@ import {
   defaultSessionSettingsSchema,
   deriveCollaborationDecision,
   hasActiveWritableRole,
+  holdsFanoutBatch,
   LEAD_ROLE_ID,
   resolveLeadDelegationPolicy,
   TASK_LIST_MAX_BYTES,
@@ -48,7 +47,6 @@ import {
 import { SessionSettingsConflictError } from './session-repository.js'
 
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
-const allMigrations = readMigrationFiles({ migrationsFolder })
 const databases: PactDatabase[] = []
 const directories: string[] = []
 const now = '2026-12-06T12:00:00.000Z'
@@ -2356,77 +2354,6 @@ describe('Delegation decision and delivery boundaries', () => {
     expect(repo.read(sessionId).runs.map((run) => run.id)).toEqual([lead.id])
   })
 
-  it('0137 upgrades populated 0136 approvals without granting consent to prior writes', () => {
-    const raw = new Database(':memory:')
-    try {
-      raw.transaction(() => {
-        for (const migration of allMigrations.slice(0, 137))
-          for (const statement of migration.sql) raw.exec(statement)
-      })()
-      raw.exec(`
-        INSERT INTO projects(id,name,directory_path,kind,created_at)
-          VALUES('p','Fixture','/tmp/pact-0137','git','${now}');
-        INSERT INTO sessions(id,project_id,title,status,settings_revision,last_seen_message_sequence,created_at,updated_at)
-          VALUES('s','p','Fixture','idle',1,0,'${now}','${now}');
-        INSERT INTO conversation_messages(id,session_id,role,content,state,sequence,created_at,updated_at)
-          VALUES('m','s','user','Review','complete',1,'${now}','${now}');
-        INSERT INTO agent_runs(id,session_id,user_message_id,agent_id,status,attempt_count,settings_revision,
-          permission_mode,role_id,role_capability,role_persistence,turn_write_access,context_mode,created_at,updated_at)
-          VALUES('r','s','m','claude','completed',1,1,'ask','lead','write','persistent','write','incremental_handoff','${now}','${now}');
-      `)
-      const insert = raw.prepare(`INSERT INTO role_delegations
-        (id,session_id,root_user_message_id,parent_run_id,native_call_id,turn_sequence_ordinal,target_role_id,
-        target_role_slug,target_role_display_name,target_role_revision,target_agent_id,capability,role_persistence,
-        turn_write_access,context_mode,goal,done_criteria,status,approval_kind,clarification_json,created_at,updated_at)
-        VALUES (?,'s','m','r',?,?,'coder','coder','Coder',1,'codex','write','persistent',
-          'write','incremental_handoff','Edit','Done',?,?,?, ?,?)`)
-      const cases = [
-        ['awaiting_approval', 'write_non_git', null],
-        ['approved', 'write_git', null],
-        ['awaiting_approval', 'limit_write', null],
-        ['awaiting_approval', 'read_only_ask', 'pending_user'],
-        ['running', 'read_only_ask', 'pending_lead'],
-        ...['completed', 'declined', 'failed', 'cancelled'].map((status) => [
-          status,
-          'write_git',
-          null,
-        ]),
-      ]
-      cases.forEach(([status, kind, clar], index) =>
-        insert.run(
-          randomUUID(),
-          randomUUID(),
-          index + 1,
-          status,
-          kind,
-          clar ? JSON.stringify({ status: clar, question: 'Which?' }) : null,
-          now,
-          now,
-        ),
-      )
-      raw.transaction(() => {
-        for (const statement of allMigrations[137]!.sql) raw.exec(statement)
-      })()
-      const tableInfo = raw.pragma('table_info(role_delegations)')
-      expect(tableInfo).not.toContainEqual(expect.objectContaining({ name: 'approval_kind' }))
-      expect(raw.pragma('foreign_key_check')).toEqual([])
-      const rows = raw
-        .prepare('SELECT approval_prompt_json FROM role_delegations ORDER BY turn_sequence_ordinal')
-        .pluck()
-        .all()
-      const prompts = rows.slice(0, 3).map((value) => JSON.parse(String(value)))
-      expect(prompts).toEqual([
-        { promptId: expect.any(String), baseKind: 'write_non_git', noGitUndo: true },
-        { promptId: expect.any(String), baseKind: 'write_git' },
-        { promptId: expect.any(String), baseKind: 'limit_exceeded' },
-      ])
-      expect(new Set(prompts.map((prompt) => prompt.promptId)).size).toBe(3)
-      expect(rows.slice(3)).toEqual(Array(cases.length - 3).fill(null))
-    } finally {
-      raw.close()
-    }
-  })
-
   it('retains binding risk without pinning the checkout through recorder recovery, allow_once failure and Rebuild', async () => {
     const { db, sessionId } = await openMemoryDb({
       leadAgentId: 'claude',
@@ -2944,36 +2871,6 @@ describe('Delegation decision and delivery boundaries', () => {
         authorization: { mode: 'user_approved', isGitRepo: true },
       }),
     ).toMatchObject({ ok: true, run: { roleId: role.id } })
-  })
-
-  it('0136 splits historical machine codes without changing diagnostic text or outcomes', () => {
-    const raw = new Database(':memory:')
-    try {
-      raw.exec('CREATE TABLE role_delegations (decline_reason TEXT, outcome_code TEXT)')
-      const insert = raw.prepare('INSERT INTO role_delegations VALUES (?, ?)')
-      insert.run('role_cli_unavailable: no binary: local', null)
-      insert.run('handoff_failed: cannot read', null)
-      insert.run('user_declined', null)
-      insert.run('unrecognized_text', 'brief_conflict')
-      insert.run(null, null)
-      for (const statement of allMigrations[136]!.sql) raw.exec(statement)
-      expect(
-        raw
-          .prepare(
-            'SELECT decline_code, decline_reason, outcome_code FROM role_delegations ORDER BY rowid',
-          )
-          .raw()
-          .all(),
-      ).toEqual([
-        ['role_cli_unavailable', 'no binary: local', null],
-        ['handoff_failed', 'cannot read', null],
-        ['user_declined', null, null],
-        [null, 'unrecognized_text', 'brief_conflict'],
-        [null, null, null],
-      ])
-    } finally {
-      raw.close()
-    }
   })
 
   async function pendingWriter(coldId?: string) {
@@ -4459,158 +4356,14 @@ describe('Delegation decision and delivery boundaries', () => {
   )
 })
 
-describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & settlement', () => {
-  it('upgrades 0131 read quota prompts without authorizing work, changing write limits or losing decision evidence', async () => {
-    const filePath = await tempDbPath('pact-role-0132-')
-    const raw = new Database(filePath)
-    const sessionId = randomUUID(),
-      projectId = randomUUID(),
-      parent = randomUUID(),
-      messageId = randomUUID()
-    const ids = [randomUUID(), randomUUID(), randomUUID()]
-    const index = allMigrations.findIndex((m) =>
-      m.sql.some((s) => s.includes('delegation.read_quota_retired')),
-    )
-    expect(index).toBe(132)
-    try {
-      raw.exec(
-        'CREATE TABLE __drizzle_migrations (id SERIAL PRIMARY KEY, hash TEXT NOT NULL, created_at NUMERIC)',
-      )
-      raw.transaction(() => {
-        for (const migration of allMigrations.slice(0, index)) {
-          for (const stmt of migration.sql) raw.exec(stmt)
-          raw
-            .prepare('INSERT INTO __drizzle_migrations(hash, created_at) VALUES(?,?)')
-            .run(migration.hash, migration.folderMillis)
-        }
-        raw
-          .prepare(
-            "INSERT INTO projects (id,name,directory_path,kind,created_at) VALUES (?,'Documents',?,'git',?)",
-          )
-          .run(projectId, '/tmp/pact-role-0132', now)
-        raw
-          .prepare(
-            "INSERT INTO sessions (id,project_id,title,status,settings_revision,last_seen_message_sequence,created_at,updated_at) VALUES (?,?,'Session','idle',1,0,?,?)",
-          )
-          .run(sessionId, projectId, now, now)
-        raw
-          .prepare(
-            "INSERT INTO conversation_messages (id,session_id,role,content,state,sequence,created_at,updated_at) VALUES (?,?,'user','Review','complete',1,?,?)",
-          )
-          .run(messageId, sessionId, now, now)
-        raw
-          .prepare(
-            "INSERT INTO agent_runs (id,session_id,user_message_id,agent_id,status,attempt_count,settings_revision,permission_mode,role_id,role_slug,role_capability,role_persistence,turn_write_access,created_at,updated_at) VALUES (?,?,?,'claude','completed',1,1,'ask','lead','lead','write','persistent','write',?,?)",
-          )
-          .run(parent, sessionId, messageId, now, now)
-        const insert = raw.prepare(
-          `INSERT INTO role_delegations (id,session_id,root_user_message_id,parent_run_id,native_call_id,turn_sequence_ordinal,target_role_id,target_role_slug,target_role_display_name,target_role_revision,target_agent_id,capability,role_persistence,turn_write_access,context_mode,goal,done_criteria,status,approval_kind,created_at,updated_at) VALUES (?,?,?,?,?,?,?,'advisor','Advisor',1,'codex','read_only','ephemeral_cold','read_only','clean_brief','Review','Report',?,'limit_read_only',?,?)`,
-        )
-        for (const [i, id] of ids.entries())
-          insert.run(
-            id,
-            sessionId,
-            messageId,
-            parent,
-            'request-' + i,
-            i + 1,
-            BUILTIN_ADVISOR_ROLE_ID,
-            i === 2 ? 'declined' : 'awaiting_approval',
-            now,
-            now,
-          )
-      })()
-    } finally {
-      raw.close()
-    }
-    const db = await PactDatabase.open({ filePath, migrationsFolder })
-    databases.push(db)
-    for (const id of ids.slice(0, 2)) {
-      expect(db.conversationRepository.getRoleDelegation(id)).toMatchObject({
-        status: 'cancelled',
-        declineCode: 'application_restarted',
-      })
-      expect(db.conversationRepository.getRoleDelegation(id)?.approvalPrompt).toBeUndefined()
-    }
-    expect(
-      db.drizzle.all(sql`SELECT id FROM role_delegations WHERE approval_prompt_json IS NOT NULL`),
-    ).toHaveLength(0)
-    expect(db.conversationRepository.getRoleDelegation(ids[2]!)?.status).toBe('declined')
-    expect(
-      db.drizzle.all(
-        sql`SELECT sequence FROM agent_event_journal WHERE session_id=${sessionId} AND event_type='delegation.read_quota_retired'`,
-      ),
-    ).toHaveLength(3)
-    expect(
-      db.drizzle.get(
-        sql`SELECT delegation_limit_disabled AS disabled FROM sessions WHERE id=${sessionId}`,
-      ),
-    ).toEqual({ disabled: 0 })
-    expect(db.drizzle.all(sql`PRAGMA foreign_key_check`)).toEqual([])
-  })
-
-  it('upgrades a populated 0116 database cleanly through 0117_lead_capability with CHECK constraints and foreign_key_check=[]', async () => {
-    const filePath = await tempDbPath('pact-0116-to-0117-')
-    const upTo0116 = allMigrations.slice(0, 117)
-    expect(upTo0116.length).toBe(117)
-
-    const raw = new Database(filePath)
-    const projectId = randomUUID()
-    const sessionId = randomUUID()
-    try {
-      raw.exec(
-        'CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY NOT NULL, hash TEXT NOT NULL, created_at NUMERIC)',
-      )
-      raw.pragma('foreign_keys = ON')
-      raw.transaction(() => {
-        for (const migration of upTo0116) {
-          for (const stmt of migration.sql) raw.exec(stmt)
-          raw
-            .prepare('INSERT INTO __drizzle_migrations (hash, created_at) VALUES (?, ?)')
-            .run(migration.hash, migration.folderMillis)
-        }
-        raw
-          .prepare(
-            `INSERT INTO default_session_settings (
-               id, lead_agent_id, lead_model, lead_effort, lead_speed,
-               running_message_policy, updated_at
-             ) VALUES (1, 'codex', NULL, NULL, 'native', 'immediate_safe_point', ?)`,
-          )
-          .run(now)
-        raw
-          .prepare(
-            'INSERT INTO projects (id, name, directory_path, kind, created_at) VALUES (?, ?, ?, ?, ?)',
-          )
-          .run(projectId, 'Upgrade 0116', '/upgrade/0116', 'git', now)
-        raw
-          .prepare(
-            `INSERT INTO sessions (id, project_id, title, status, settings_revision, last_seen_message_sequence, created_at, updated_at)
-             VALUES (?, ?, 'Pre-0117 Session', 'idle', 1, 0, ?, ?)`,
-          )
-          .run(sessionId, projectId, now, now)
-        raw
-          .prepare(
-            `INSERT INTO session_settings_revisions (
-               session_id, revision, lead_agent_id, lead_model, lead_effort, lead_speed,
-               lead_permission_mode, running_message_policy, created_at
-             ) VALUES (?, 1, 'codex', NULL, NULL, 'native', 'full', 'immediate_safe_point', ?)`,
-          )
-          .run(sessionId, now)
-        raw
-          .prepare(
-            `INSERT INTO session_roles (
-               session_id, id, slug, is_builtin, display_name, specialty, capability,
-               agent_id, model, effort, speed, instructions, position, definition_revision, created_at, updated_at
-             ) VALUES (?, ?, 'advisor', 1, 'Chief Advisor', 'Reviews plans and code', 'read_only', 'claude', NULL, NULL, 'native', '', 0, 1, ?, ?)`,
-          )
-          .run(sessionId, BUILTIN_ADVISOR_ROLE_ID, now, now)
-      })()
-    } finally {
-      raw.close()
-    }
-
-    const db = await PactDatabase.open({ filePath, migrationsFolder })
-    databases.push(db)
+describe('Lead Read-only Mode: contracts, baseline constraints, persistence guards & settlement', () => {
+  it('enforces lead_capability defaults and CHECK constraints with foreign_key_check=[] on baseline schema', async () => {
+    const { db, sessionId } = await openMemoryDb({ leadAgentId: 'codex', advisorAgentId: 'claude' })
+    db.defaultSessionSettingsRepository.save({
+      lead: { agentId: 'codex', model: null, effort: null },
+      roles: [defaultBuiltInAdvisorRole('claude')],
+      permissionMode: 'ask',
+    })
     expect(db.drizzle.all(sql`PRAGMA foreign_key_check`)).toEqual([])
     expect(db.defaultSessionSettingsRepository.read()?.settings.lead.capability).toBe('write')
     expect(db.sessionRepository.find(sessionId)?.settings.lead.capability).toBe('write')
@@ -6010,137 +5763,47 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     expect(settledPlan).toContain('role_delegations_session_settled_summary_idx')
     expect(settledPlan).not.toContain('TEMP B-TREE')
 
-    // 5. R3-1B-1: One-time 0128->0129 migration backfill restores pre-0129 resume failures while
-    //    excluding stopped rows, AND post-0129 Stop revocations stay permanently revoked across restarts.
-    const migDir = await mkdtemp(join(tmpdir(), 'pact-0129-upgrade-'))
-    directories.push(migDir)
-    const migFile = join(migDir, 'upgrade.sqlite')
-    const rawPre = new Database(migFile)
-    const upProjId = randomUUID()
-    const upSessId = randomUUID()
-    const upUserMsg1 = randomUUID()
-    const upUserMsg2 = randomUUID()
-    const upLead1 = randomUUID()
-    const upSpec1 = randomUUID()
-    const upDelStopped = randomUUID()
-    const upLead2 = randomUUID()
-    const upSpec2 = randomUUID()
-    const upDelAuthentic = randomUUID()
-    try {
-      rawPre.exec(
-        'CREATE TABLE __drizzle_migrations (id SERIAL PRIMARY KEY, hash TEXT NOT NULL, created_at NUMERIC)',
-      )
-      const idx0129 = allMigrations.findIndex((migration) =>
-        migration.sql.some((statement) =>
-          statement.includes('role_delegations_session_resume_failed_idx'),
-        ),
-      )
-      expect(idx0129).toBeGreaterThan(0)
-      const pre0129Migrations = allMigrations.slice(0, idx0129)
-      rawPre.transaction(() => {
-        for (const migration of pre0129Migrations) {
-          for (const statement of migration.sql) rawPre.exec(statement)
-          rawPre
-            .prepare('INSERT INTO __drizzle_migrations(hash, created_at) VALUES (?, ?)')
-            .run(migration.hash, migration.folderMillis)
-        }
-        rawPre
-          .prepare(
-            `INSERT INTO projects (id, name, directory_path, kind, created_at) VALUES (?, ?, ?, 'git', ?)`,
-          )
-          .run(upProjId, 'UpProj', migDir, now)
-        rawPre
-          .prepare(
-            `INSERT INTO sessions (id, project_id, title, status, settings_revision, last_seen_message_sequence, created_at, updated_at) VALUES (?, ?, 'UpSess', 'idle', 1, 0, ?, ?)`,
-          )
-          .run(upSessId, upProjId, now, now)
-        for (const [idx, [msgId, text]] of (
-          [
-            [upUserMsg1, 'turn 1'],
-            [upUserMsg2, 'turn 2'],
-          ] as const
-        ).entries()) {
-          rawPre
-            .prepare(
-              `INSERT INTO conversation_messages (id, session_id, role, agent_id, content, state, sequence, created_at, updated_at) VALUES (?, ?, 'user', NULL, ?, 'complete', ?, ?, ?)`,
-            )
-            .run(msgId, upSessId, text, idx + 1, now, now)
-        }
-        for (const [runId, msgId, roleId, roleSlug, cap, persist] of [
-          [upLead1, upUserMsg1, LEAD_ROLE_ID, 'lead', 'write', 'persistent'],
-          [upSpec1, upUserMsg1, BUILTIN_ADVISOR_ROLE_ID, 'advisor', 'read_only', 'ephemeral_cold'],
-          [upLead2, upUserMsg2, LEAD_ROLE_ID, 'lead', 'write', 'persistent'],
-          [upSpec2, upUserMsg2, BUILTIN_ADVISOR_ROLE_ID, 'advisor', 'read_only', 'ephemeral_cold'],
-        ] as const) {
-          rawPre
-            .prepare(
-              `INSERT INTO agent_runs (id, session_id, user_message_id, agent_id, status, attempt_count, settings_revision, permission_mode, role_id, role_slug, role_capability, role_persistence, turn_write_access, created_at, updated_at) VALUES (?, ?, ?, 'claude', 'completed', 1, 1, 'ask', ?, ?, ?, ?, ?, ?, ?)`,
-            )
-            .run(runId, upSessId, msgId, roleId, roleSlug, cap, persist, cap, now, now)
-        }
-        rawPre
-          .prepare(
-            `INSERT INTO role_delegations (id, session_id, root_user_message_id, parent_run_id, specialist_run_id, native_call_id, turn_sequence_ordinal, target_role_id, target_role_slug, target_role_display_name, target_role_revision, target_agent_id, capability, role_persistence, turn_write_access, context_mode, goal, done_criteria, status, decline_reason, resume_claimed_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'call-stopped', 0, ?, 'advisor', 'Advisor', 1, 'codex', 'read_only', 'ephemeral_cold', 'read_only', 'clean_brief', 'Check', 'Done', 'completed', 'user_stopped', ?, ?, ?)`,
-          )
-          .run(
-            upDelStopped,
-            upSessId,
-            upUserMsg1,
-            upLead1,
-            upSpec1,
-            BUILTIN_ADVISOR_ROLE_ID,
-            now,
-            now,
-            now,
-          )
-        rawPre
-          .prepare(
-            `INSERT INTO role_delegations (id, session_id, root_user_message_id, parent_run_id, specialist_run_id, native_call_id, turn_sequence_ordinal, target_role_id, target_role_slug, target_role_display_name, target_role_revision, target_agent_id, capability, role_persistence, turn_write_access, context_mode, goal, done_criteria, status, resume_claimed_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'call-failed', 0, ?, 'advisor', 'Advisor', 1, 'codex', 'read_only', 'ephemeral_cold', 'read_only', 'clean_brief', 'Check', 'Done', 'completed', ?, ?, ?)`,
-          )
-          .run(
-            upDelAuthentic,
-            upSessId,
-            upUserMsg2,
-            upLead2,
-            upSpec2,
-            BUILTIN_ADVISOR_ROLE_ID,
-            now,
-            now,
-            now,
-          )
-        rawPre
-          .prepare(
-            `INSERT INTO agent_event_journal (session_id, sequence, run_id, event_type, payload, created_at) VALUES (?, 1, ?, 'delegation.lead_resume_failed', ?, ?)`,
-          )
-          .run(
-            upSessId,
-            upSpec2,
-            JSON.stringify({ delegationId: upDelAuthentic, reason: 'CLI offline before upgrade' }),
-            now,
-          )
-      })()
-    } finally {
-      rawPre.close()
-    }
-    const upgradedDb = await PactDatabase.open({ filePath: migFile, migrationsFolder })
-    databases.push(upgradedDb)
+    // 5. Stop permanently revokes retry eligibility even across repeated recovery passes.
+    const stopEnv = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const stopLead = beginLeadRun(stopEnv.db, stopEnv.sessionId, 'Stop revocation check')
+    const stopEnq = stopEnv.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: stopEnv.sessionId,
+      rootUserMessageId: stopLead.userMessageId,
+      parentRunId: stopLead.id,
+      nativeCallId: 'call-stop-revoke',
+      roleSlug: 'advisor',
+      goal: 'Check',
+      doneCriteria: 'Done',
+    })
+    if (!stopEnq.ok) throw new Error('expected enqueue')
+    completeRun(stopEnv.db, stopEnv.sessionId, stopLead.id, 'claude')
+    const stopStarted = stopEnv.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: stopEnq.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!stopStarted.ok) throw new Error('expected specialist run')
+    completeRun(stopEnv.db, stopEnv.sessionId, stopStarted.run.id, 'codex', 'Specialist done')
+    stopEnv.db.conversationRepository.settleDelegatedSpecialistRun({
+      delegationId: stopEnq.delegationId,
+      status: 'completed',
+      outcomeKind: 'done',
+      suppressLeadResume: true,
+    })
     expect(
-      upgradedDb.conversationRepository.getRoleDelegation(upDelAuthentic)?.resumeFailedAt,
+      stopEnv.db.conversationRepository.getRoleDelegation(stopEnq.delegationId)?.resumeFailedAt,
     ).toBeTruthy()
+    stopEnv.db.conversationRepository.cancelDelegationsForStop(stopEnv.sessionId, {
+      scope: 'session',
+    })
+    stopEnv.db.conversationRepository.recoverCollaborationTasks()
+    stopEnv.db.conversationRepository.recoverCollaborationTasks()
     expect(
-      upgradedDb.conversationRepository.getRoleDelegation(upDelStopped)?.resumeFailedAt,
-    ).toBeNull()
-    // Post-0129 Stop permanently revokes retry eligibility even across repeated restarts!
-    upgradedDb.conversationRepository.cancelDelegationsForStop(upSessId, { scope: 'session' })
-    upgradedDb.conversationRepository.recoverCollaborationTasks()
-    upgradedDb.conversationRepository.recoverCollaborationTasks()
-    expect(
-      upgradedDb.conversationRepository.getRoleDelegation(upDelAuthentic)?.resumeFailedAt,
+      stopEnv.db.conversationRepository.getRoleDelegation(stopEnq.delegationId)?.resumeFailedAt,
     ).toBeNull()
     expect(() =>
-      upgradedDb.conversationRepository.retryDelegationResume({
-        sessionId: upSessId,
-        delegationId: upDelAuthentic,
+      stopEnv.db.conversationRepository.retryDelegationResume({
+        sessionId: stopEnv.sessionId,
+        delegationId: stopEnq.delegationId,
       }),
     ).toThrow(/not waiting for resume recovery/iu)
 
@@ -7296,20 +6959,19 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
       resultSummary: 'Partial.',
     })
 
-    // Simulate pre-existing SQLite row written by older Pact build with outcome_kind = 'verified'.
+    // Simulate invalid SQLite row with retired outcome_kind = 'verified' — no longer normalized to 'done'.
     env.db.drizzle.run(
       sql`UPDATE role_delegations SET outcome_kind = 'verified' WHERE id = ${dLegacy.delegationId}`,
     )
 
-    // Both full record reader (`toDelegationRecord`) and summary readers (`toDelegationSummary`) normalize 'verified' -> 'done'.
-    expect(env.db.conversationRepository.getRoleDelegation(dLegacy.delegationId)?.outcomeKind).toBe(
-      'done',
-    )
+    expect(
+      env.db.conversationRepository.getRoleDelegation(dLegacy.delegationId)?.outcomeKind,
+    ).toBeNull()
     expect(
       env.db.conversationRepository.getRoleDelegation(dPartial.delegationId)?.outcomeKind,
     ).toBe('partial')
     const summaries = env.db.conversationRepository.listDelegationsForSession(env.sessionId)
-    expect(summaries.find((item) => item.id === dLegacy.delegationId)?.outcomeKind).toBe('done')
+    expect(summaries.find((item) => item.id === dLegacy.delegationId)?.outcomeKind).toBeUndefined()
     expect(summaries.find((item) => item.id === dPartial.delegationId)?.outcomeKind).toBe('partial')
 
     const page = env.db.conversationRepository.readPage({
@@ -7318,7 +6980,9 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     })
     if (page.scope !== 'messages') throw new Error('expected messages page')
     const pageCombined = [...(page.header.delegations ?? []), ...(page.pageDelegations ?? [])]
-    expect(pageCombined.find((item) => item.id === dLegacy.delegationId)?.outcomeKind).toBe('done')
+    expect(
+      pageCombined.find((item) => item.id === dLegacy.delegationId)?.outcomeKind,
+    ).toBeUndefined()
     expect(pageCombined.find((item) => item.id === dPartial.delegationId)?.outcomeKind).toBe(
       'partial',
     )
@@ -7418,6 +7082,18 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     expect(a2Patch.delegations?.[0]?.clarification?.status).toBe('pending_user')
     const failedResumeEntries = (a2Patch.delegations ?? []).filter((d) => d.resumeFailedAt != null)
     expect(failedResumeEntries).toHaveLength(1)
+    expect(failedResumeEntries[0]?.resumeFailureCode).toBe('workspace_record_failed')
+    expect(holdsFanoutBatch(failedResumeEntries[0]!)).toBe(true)
+    const rawFailedDelegation = env2.db.drizzle
+      .select({
+        resumeFailureReason: roleDelegations.resumeFailureReason,
+        resumeFailedAt: roleDelegations.resumeFailedAt,
+      })
+      .from(roleDelegations)
+      .where(eq(roleDelegations.id, fiveIds[4]!))
+      .get()
+    expect(rawFailedDelegation?.resumeFailureReason).toBe('workspace_record_failed')
+    expect(holdsFanoutBatch(rawFailedDelegation!)).toBe(true)
 
     // 3. A3 + R4: 26 pre-start terminal batch delegations under 1 rootUserMessageId paginate cleanly,
     // mark preStartDelegationsCompacted=true even when other messages (earlier history or later

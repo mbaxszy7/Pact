@@ -156,21 +156,11 @@ export async function steerQueuedConversationMessage(
       const queued = core.conversations.readReceivedInput(sessionId)
       if (!queued || queued.id !== input.inputId)
         throw new RunOperationConflictError('This queued message is no longer current.')
-      const restrictedRun = core.conversations.readRunRemoteRestricted(run.id)
-      const remoteRestricted = Boolean(queued.metadata.remoteRestricted) || restrictedRun
-      if (
-        remoteRestricted &&
-        queued.universalSkillInvocation?.entries.some((entry) => entry.scope === 'global')
-      )
-        throw new RunOperationConflictError(
-          'Global Skills cannot be steered into a remote turn. The message remains queued.',
-        )
       const isCrossSession = Boolean(queued.metadata.originCrossSession)
       const prefix: ComposerCommandPrefix = isCrossSession
         ? { skills: [], argumentsStart: 0 }
         : parseComposerCommandPrefix(queued.content, queued.metadata.skills)
       if (
-        (queued.metadata.remoteRestricted && !restrictedRun) ||
         prefix.pact ||
         prefix.roleSlug ||
         (queued.metadata.targetRoleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID ||
@@ -230,7 +220,7 @@ export async function steerQueuedConversationMessage(
             { sessionId, content: queued.content, skills: queued.metadata.skills },
             [run.agentId],
             signal,
-            { remoteRestricted, frozenUniversal: queued.universalSkillInvocation ?? null },
+            { frozenUniversal: queued.universalSkillInvocation ?? null },
           )
       if (execution.steering?.operationId === input.operationId)
         execution.steering.invocation = invocation

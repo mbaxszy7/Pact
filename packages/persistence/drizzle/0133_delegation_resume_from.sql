@@ -1,1 +1,0 @@
-ALTER TABLE `role_delegations` ADD `resume_from_delegation_id` text;

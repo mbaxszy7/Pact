@@ -97,6 +97,32 @@ function checkTarget(state: State, target: Target, remove: boolean) {
   if (remove && state?.hasSupportingFiles) conflict(supporting)
   if ((state?.skill.contentHash ?? null) !== target.expectedHash) conflict()
 }
+async function checkExistingEligibility(
+  workspace: SkillWorkspace,
+  state: State,
+  operation: SkillChangeProposal['operation'],
+  requireEnabled: boolean,
+  signal: AbortSignal,
+) {
+  if (operation === 'create' || !state) return
+  const { skill } = state
+  if (!skill.approved) conflict('Skill is no longer approved.')
+  if (requireEnabled && !skill.enabled) conflict('Skill is disabled.')
+  if (skill.scope === 'global') {
+    const root = await resolveSkillRoot(workspace, 'project')
+    if (!root) return
+    try {
+      await inspectSkill(workspace, root, skill.name, signal)
+    } catch (error) {
+      signal.throwIfAborted()
+      if (error instanceof Error && error.name === 'AbortError') throw error
+      // As in discovery, a rejected package does not shadow a Global Skill.
+      return
+    }
+    conflict('A Project Skill now overrides this Global Skill.')
+  }
+}
+
 function packageWithContent(state: State, target: Target, content: string) {
   const files = [
     { path: 'SKILL.md', content: Buffer.from(content), updatedAt: new Date().toISOString() },
@@ -112,6 +138,7 @@ export async function stageSkillProposal(
     runId: string
     publish: (summary: ReturnType<typeof proposalSummary>) => void
     current: () => boolean
+    isAuthorizedExisting: (target: Target) => boolean
   },
   remove: boolean,
   raw: unknown,
@@ -126,6 +153,12 @@ export async function stageSkillProposal(
   const { name, scope, expectedHash } = parsed.data
   const proposedContent = 'content' in parsed.data ? parsed.data.content : null
   const operation = remove ? 'delete' : expectedHash === null ? 'create' : 'update'
+  if (operation !== 'create' && !context.isAuthorizedExisting(parsed.data))
+    return {
+      ok: false,
+      code: 'PERMISSION_DENIED',
+      message: 'This Skill or file is not authorized for this turn.',
+    }
   const { workspace, runId, sessionId } = context
   const project = scope === 'project' ? workspace.project : undefined
   const projectId = project?.projectId ?? null
@@ -133,6 +166,7 @@ export async function stageSkillProposal(
     const identity = await workspaceIdentity(workspace, scope)
     const state = await diskState(workspace, parsed.data, signal)
     checkTarget(state, parsed.data, remove)
+    await checkExistingEligibility(workspace, state, operation, true, signal)
     const proposedHash =
       proposedContent === null
         ? null
@@ -142,6 +176,14 @@ export async function stageSkillProposal(
     )
     if (!context.current() || signal.aborted)
       return { ok: false, code: 'unauthorized_caller', message: 'This turn is no longer active.' }
+    if (operation !== 'create' && state) {
+      const pref = workspace.repository.get(state.root.scopeKey, state.skill.name)
+      if (
+        pref?.enabled === false ||
+        (scope === 'project' && pref?.approvedContentHash !== state.skill.contentHash)
+      )
+        conflict('Skill is disabled or no longer approved.')
+    }
     const row = workspace.repository.createOrGetIdempotent({
       sessionId,
       runId,
@@ -227,6 +269,8 @@ async function pendingSnapshot(
   })
   if (row.status !== 'pending' && row.status !== 'applying') return { state, snapshot: null }
   checkTarget(state, row, row.operation === 'delete')
+  // Users can review and confirm a pending update without re-enabling the Skill.
+  await checkExistingEligibility(workspace, state, row.operation, false, signal)
   const snapshot =
     row.proposedContent === null ? null : packageWithContent(state, row, row.proposedContent)
   if (

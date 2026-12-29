@@ -31,7 +31,6 @@ import {
   type ComposerSkillSelection,
   type TerminalAttachmentSnapshot,
   type TurnWriteAccess,
-  type UserInformationDeclaration,
 } from '@pact/contracts'
 
 import { RunOperationConflictError } from '../conversation-errors.js'
@@ -227,12 +226,10 @@ export interface FrozenInputBatchPage {
     anchorDocument: CollaborationDocument
     body: CollaborationDocument
     state: typeof conversationInputBatchMembers.$inferSelect.state
-    answerResolver?: RuntimeAgentId
   }>
   hasMore: boolean
   nextOrdinal: number
   body: CollaborationDocument | undefined
-  userInformation: CollaborationDocument | undefined
 }
 
 export interface WorkflowInputsPage {
@@ -350,7 +347,6 @@ export interface BeginRunInput {
     facts: import('@pact/contracts').SupersededDelegations,
     batch: CollaborationInputBatchReference,
   ) => void
-  userInformation?: UserInformationDeclaration | undefined
   collaborationActionReceiptId?: string | undefined
   replyToDecision?: import('@pact/contracts').ConversationSendInput['replyToDecision'] | undefined
   replaceTask?: import('@pact/contracts').ConversationSendInput['replaceTask'] | undefined
@@ -366,7 +362,6 @@ export interface BeginRunInput {
   sessionId: string
   clientMessageId: string
   skills?: ComposerSkillSelection[] | undefined
-  remoteRestricted?: boolean | undefined
   skillInvocation?: PersistedSkillInvocation | undefined
   returnedInputOperationId?: string | undefined
   queueReturnOperationId?: string | undefined
@@ -430,7 +425,6 @@ export type SubmittedRunReceiptInput = Pick<
   | 'resendFreshFromRunId'
   | 'replyToDecision'
   | 'replaceTask'
-  | 'userInformation'
 > & {
   terminalAttachments?: ReadonlyArray<{ readonly terminalId: string }> | undefined
   terminalAttachmentSnapshots?: ReadonlyArray<{ readonly terminalId: string }> | undefined

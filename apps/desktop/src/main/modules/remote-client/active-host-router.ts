@@ -7,6 +7,7 @@ import {
 import type { UtilityProcessClient } from '../../utility-process/client'
 import type { RemoteHostService } from '../remote-host/remote-host-service'
 
+import { createNodeAeadChannel } from '../remote-host/crypto'
 import { desktopRelayWebSocket } from './relay-websocket'
 import { uploadLocalImageFiles } from './remote-image-upload'
 
@@ -33,6 +34,7 @@ export class ActiveHostRouter extends PortableRouter {
       hostService,
       authMode: 'header',
       webSocketFactory: desktopRelayWebSocket,
+      createAeadChannel: createNodeAeadChannel,
       uploadLocalImageFiles,
     })
   }

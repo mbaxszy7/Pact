@@ -28,6 +28,7 @@ import { supersedePendingLeadHandoffProposalsTx } from '../session-control-queri
 import { allocateSessionMessageSequence } from '../side-chat-persistence.js'
 import { confirmedNativeInitialization, recordOutputFailure } from './native-control-queries.js'
 import { recoverUnsentOrdinaryClaimReadyDeliveries } from './result-delivery.js'
+import { inlineMessage, materializeRun } from './stream-chunks.js'
 import { activeRunStatuses, RunOperationConflictError } from './types.js'
 
 export function hasOutputUnavailable(repo: ConversationRepositoryHost, runId: string): boolean {
@@ -126,6 +127,7 @@ export function settleKnownNativeEnding(
   const ok = !userStopped && status === 'completed' && complete
   let supersededHandoffRunIds: string[] = []
   repo.nativeMetadataTransaction(run.sessionId, () => {
+    materializeRun(repo.database, runId)
     repo.database
       .update(agentRuns)
       .set({
@@ -454,11 +456,12 @@ export function recoverInterruptedRuns(repo: ConversationRepositoryHost): string
             .where(eq(agentRuns.id, run.id))
             .run()
           repo.settleKnownNativeEnding(run.id)
-        } else
+        } else {
           repo.observationUnavailable(
             run.id,
             'Pact lost observation before the native Turn was confirmed.',
           )
+        }
       }
       const now = new Date().toISOString()
       repo.database
@@ -526,7 +529,7 @@ export function recordSystemMessage(
         sessionId,
         runId,
         role: 'system',
-        content,
+        ...inlineMessage(content),
         state: 'complete',
         sequence: messageSequence,
         createdAt: now,

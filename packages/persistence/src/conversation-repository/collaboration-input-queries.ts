@@ -22,7 +22,6 @@ import {
   pactCommandRouteAllowed,
   parseComposerCommandPrefix,
   resolveRoleExecutionPolicy,
-  stripRetiredCollaborationFields,
   terminalAttachmentSnapshotsSchema,
   type AnchoredComment,
   type CollaborationAskRef,
@@ -49,7 +48,6 @@ import {
   conversationImageAssets,
   conversationInputBatches,
   conversationQueueOperations,
-  nativeRebuildOperations,
   roleDelegations,
   sessionRoles,
   sessions,
@@ -115,15 +113,9 @@ export function assertDecisionInput(
   const decision = task && collaborationInputProcessing(task).decision
   if (!input.replyToDecision) {
     if (decision) {
-      const replacingRetiredBuild =
-        task.kind === 'build' &&
-        Boolean(input.replaceTask) &&
-        Boolean(parseComposerCommandPrefix(input.content, input.skills).pact)
-      if (!replacingRetiredBuild) {
-        throw new RunOperationConflictError(
-          'Answer the current questions in the question card before sending another message. Your message draft was preserved.',
-        )
-      }
+      throw new RunOperationConflictError(
+        'Answer the current questions in the question card before sending another message. Your message draft was preserved.',
+      )
     }
     return
   }
@@ -236,19 +228,6 @@ function freezeReplyIntent(
   )
 }
 
-/**
- * Freeze a settled checkpoint for a read-only reply. Only the host receipt creates this
- * record; a missing review is never fabricated and no unrelated native context is initialized.
- * ask_only keeps its legacy identity checks; explanation_only binds the already-admitted
- * ordinary input and carries the semantic workflow basis inside the checkpoint.
- */
-
-/**
- * Freeze a settled checkpoint for a read-only reply. Only the host receipt creates this
- * record; a missing review is never fabricated and no unrelated native context is initialized.
- * ask_only keeps its legacy identity checks; explanation_only binds the already-admitted
- * ordinary input and carries the semantic workflow basis inside the checkpoint.
- */
 function isVerifiedReviewTurn(
   repo: ConversationRepositoryHost,
   task: CollaborationTask,
@@ -272,9 +251,7 @@ function isVerifiedReviewTurn(
   )
     return false
   const run = repo.findRun(row.runId)
-  const auth = collaborationTurnAuthorizationSchema.safeParse(
-    stripRetiredCollaborationFields(JSON.parse(row.authorizationJson)),
-  )
+  const auth = collaborationTurnAuthorizationSchema.safeParse(JSON.parse(row.authorizationJson))
   if (
     !run ||
     !auth.success ||
@@ -352,6 +329,7 @@ function freezeReplyCheckpoint(
     if (document.sourceRunId !== task.planReference.sourceRunId) return undefined
   }
   const checkpointRunId = resolveCheckpointBusinessRunId(repo, task, false)
+  if (!checkpointRunId) return undefined
   return {
     kind: mode,
     askBinding: {
@@ -359,7 +337,7 @@ function freezeReplyCheckpoint(
       generation: binding.bindingGeneration,
     },
     askCheckpoint: {
-      ...(checkpointRunId ? { runId: checkpointRunId } : {}),
+      runId: checkpointRunId,
       stage: task.stage,
       actor: task.actor,
       status,
@@ -397,7 +375,6 @@ export function receiveCollaborationInput(
   options?: {
     originSideChat?: OriginSideChat
     originCrossSession?: OriginCrossSession
-    remoteRestricted?: boolean | undefined
     initialQueueState?: 'queued' | 'paused'
     initialQueueReason?: string
     initialQueueReasonCode?: 'cross_session_permission'
@@ -532,7 +509,6 @@ export function receiveCollaborationInput(
         input.terminalAttachments?.length ||
         input.conversationAttachments?.length ||
         input.skills?.length ||
-        input.userInformation ||
         input.replyToDecision ||
         input.returnedInputOperationId ||
         input.queueReturnOperationId)
@@ -625,11 +601,6 @@ export function receiveCollaborationInput(
           `Skill /${skill.name} belongs to ${agentDisplayName(skill.agentId)}, which is not an active Agent in this Session.`,
         )
       }
-    }
-    if (!workflowCommand && candidate?.kind === 'build') {
-      throw new RunOperationConflictError(
-        '/build has been retired; historical /build tasks are read-only. Start a new /plan or /review to replace it.',
-      )
     }
     const anchor = anchorRunId ? repo.findRun(anchorRunId) : undefined
     const anchorTaskId =
@@ -889,7 +860,6 @@ export function receiveCollaborationInput(
         ...(inTaskReview ? { inTaskReview: true } : {}),
         ...(input.routeIntent ? { routeIntent: input.routeIntent } : {}),
         replyIntentBasis: intent,
-        ...(options?.remoteRestricted ? { remoteRestricted: true } : {}),
         skills: input.skills ?? [],
         ...(universal
           ? {
@@ -1524,7 +1494,7 @@ export function recoverCollaborationTasks(repo: ConversationRepositoryHost): voi
   }
   recoverUnsentWorkflowTurns(repo)
   // Keep native outcome/current work intact; unfinished automation restarts paused.
-  const limitPaused = sql`(json_extract(${collaborationTasks.stateJson}, '$.automation') = 'paused' AND json_extract(${collaborationTasks.stateJson}, '$.pauseReason') = 'limit' AND json_extract(${collaborationTasks.stateJson}, '$.kind') = 'plan' AND json_extract(${collaborationTasks.stateJson}, '$.stage') IN ('plan', 'reply') AND json_extract(${collaborationTasks.stateJson}, '$.status') = 'waiting' AND json_extract(${collaborationTasks.stateJson}, '$.pendingWork') IS NULL AND json_extract(${collaborationTasks.stateJson}, '$.inputProcessing.pending') IS NULL)`
+  const limitPaused = sql`(json_extract(${collaborationTasks.stateJson}, '$.automation') = 'paused' AND json_extract(${collaborationTasks.stateJson}, '$.pauseReason') = 'limit' AND json_extract(${collaborationTasks.stateJson}, '$.kind') = 'plan' AND json_extract(${collaborationTasks.stateJson}, '$.stage') IN ('plan', 'reply') AND json_extract(${collaborationTasks.stateJson}, '$.status') = 'waiting' AND json_extract(${collaborationTasks.stateJson}, '$.inputProcessing.pending') IS NULL)`
   repo.database
     .update(collaborationTasks)
     .set({
@@ -1540,51 +1510,4 @@ export function recoverCollaborationTasks(repo: ConversationRepositoryHost): voi
     .run()
   recoverUnsentPlanQuestions(repo)
   recoverIncompleteSyncMainOperations(repo.database)
-  // Reconcile pre-upgrade returned-input receipts (`pending`/`installed`) whose provably unsent
-  // batch is still referenced by an active task (bounded scan; idempotent `withdrawInputBatch`).
-  const legacyReturnedRows = repo.database
-    .select({
-      sessionId: nativeRebuildOperations.sessionId,
-      returnedInputJson: nativeRebuildOperations.returnedInputJson,
-    })
-    .from(nativeRebuildOperations)
-    .innerJoin(
-      collaborationTasks,
-      and(
-        eq(collaborationTasks.sessionId, nativeRebuildOperations.sessionId),
-        eq(collaborationTasks.active, true),
-      ),
-    )
-    .where(
-      and(
-        eq(nativeRebuildOperations.stage, 'completed'),
-        isNotNull(nativeRebuildOperations.returnedInputJson),
-      ),
-    )
-    .limit(128)
-    .all()
-  for (const row of legacyReturnedRows) {
-    if (!row.returnedInputJson) continue
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(row.returnedInputJson)
-    } catch {
-      continue
-    }
-    if (!parsed || typeof parsed !== 'object') continue
-    const state = Reflect.get(parsed, 'state')
-    const runId = Reflect.get(parsed, 'runId')
-    const batchRef = Reflect.get(parsed, 'inputBatchRef')
-    const batchId = batchRef && typeof batchRef === 'object' ? Reflect.get(batchRef, 'id') : null
-    if (
-      (state !== 'pending' && state !== 'installed') ||
-      typeof runId !== 'string' ||
-      typeof batchId !== 'string'
-    ) {
-      continue
-    }
-    const run = repo.findRun(runId)
-    if (!run || !workflowInputWasNotSent(repo, run)) continue
-    withdrawInputBatch(repo, batchId)
-  }
 }

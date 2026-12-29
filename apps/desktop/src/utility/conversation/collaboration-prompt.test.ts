@@ -31,9 +31,7 @@ describe('collaboration revision guidance instructions', () => {
     )
     expect(prompt).toContain('Read this complete paginated manifest')
     expect(prompt).toContain('complete original task, inputs, plan and review sources')
-    expect(prompt).toContain(
-      'schema version plan-revision-guidance-v1; reject unknown guidance versions',
-    )
+    expect(prompt).toContain('schema version handoff-guidance-v2; reject unknown guidance versions')
     expect(prompt).toContain(
       'optional focus that you may reject after checking the original sources',
     )
@@ -249,7 +247,7 @@ describe('adversarial review instructions', () => {
       sourceReader: baseReader,
     })
     const legacyCap = resolveAgentCollaborationSourceCapability({
-      sourceReader: { ...baseReader, supportedForms: ['legacy'] },
+      sourceReader: { ...baseReader, supportedForms: ['explicitGrant'] },
     })
     const noneCap = resolveAgentCollaborationSourceCapability({})
 

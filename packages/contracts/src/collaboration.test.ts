@@ -39,11 +39,8 @@ import {
   collaborationSourceWireResultSchema,
   collaborationSourceReadResultSchema,
   collaborationTaskSchema,
-  defaultTaskStageRoles,
   pactEntryPrimary,
   pactSessionEntryPrimary,
-  resolveLegacyCompatibleTaskStageRoles,
-  taskStageRolesSchema,
   collaborationInitialStage,
   collaborationViewSchema,
   collaborationMarkdownPageSchema,
@@ -155,9 +152,9 @@ function interruptedPlanImplementation() {
   const current = accepted()
   const replyRunId = randomUUID()
   Object.assign(current, {
-    rolePolicy: 'split-stages-v1',
     stage: 'reply',
-    actor: 'claude',
+    actor: 'codex',
+    codeRunId: randomUUID(),
     status: 'waiting',
     automation: 'paused',
     pauseReason: 'stopped',
@@ -165,12 +162,6 @@ function interruptedPlanImplementation() {
     inputSequence: 2,
     handledInputSequence: 2,
     inputProcessing: { settled: { runId: replyRunId, inputSequence: 2 } },
-    pendingWork: {
-      stage: 'implement',
-      runId: randomUUID(),
-      inputSequence: 0,
-      planReference: current.planReference,
-    },
     nextStage: 'plan',
   })
   return collaborationTaskSchema.parse(current)
@@ -208,7 +199,7 @@ it.each(['codex', 'claude'] as const)(
   'keeps the %s reply read-only outside native Plan mode after implementation stopped',
   (actor) => {
     const current = { ...interruptedPlanImplementation(), actor }
-    expect(collaborationActor(current, 'reply')).toBe('claude')
+    expect(collaborationActor(current, 'reply')).toBe('codex')
     expect(collaborationPlanMode(current)).toBe(false)
   },
 )
@@ -233,8 +224,13 @@ it.each(['pending', 'decision', 'changed_plan'] as const)(
   },
 )
 
-it('preserves historical native Plan replies while new read-only replies cannot publish a Plan', () => {
-  const current = interruptedPlanImplementation()
+it('preserves Phase 1 Plan replies while read-only replies cannot publish a Plan', () => {
+  const current = task({
+    kind: 'plan',
+    stage: 'reply',
+    actor: 'codex',
+    status: 'waiting',
+  })
   const authorization = {
     runId: current.runId,
     taskId: current.id,
@@ -454,17 +450,6 @@ describe('shared workflow decisions and typed transitions', () => {
         continuationLimit: undefined,
       },
     },
-    {
-      name: 'retired historical /build task',
-      current: () => task({ kind: 'build', openMode: true, status: 'failed' }),
-      expected: {
-        inputGate: undefined,
-        nextStage: undefined,
-        nextActor: undefined,
-        availableActions: [],
-        continuationLimit: undefined,
-      },
-    },
   ])('derives one exact decision for $name', ({ current, expected }) => {
     const before = current()
     const original = structuredClone(before)
@@ -511,7 +496,7 @@ describe('shared workflow decisions and typed transitions', () => {
       kind: 'paused',
     })
     expect(autoTransitionReason(accepted())).toEqual({ kind: 'no_next_step' })
-    expect(autoTransitionReason(task({ kind: 'build', openMode: true }))).toEqual({
+    expect(autoTransitionReason(task({ kind: 'plan', openMode: true }))).toEqual({
       kind: 'no_next_step',
     })
   })
@@ -750,7 +735,7 @@ describe('native workflow authorization and progression', () => {
 describe('pure verified stage and input settlement', () => {
   it('keeps a failed Respond review without scheduling a replay', () => {
     const current = task({
-      kind: 'build',
+      kind: 'plan',
       stage: 'respond',
       status: 'running',
       review: {
@@ -783,7 +768,8 @@ describe('pure verified stage and input settlement', () => {
 
   it('settles interrupted work and open-mode turns cleanly without auto-chaining', () => {
     const current = task({
-      kind: 'build',
+      kind: 'plan',
+      openMode: true,
       stage: 'repair',
       status: 'running',
       repairAttempts: 1,
@@ -802,14 +788,14 @@ describe('pure verified stage and input settlement', () => {
     })
     expect(next.openMode).toBe(true)
     expect(next.repairAttempts).toBe(1)
-    expect(next.pendingWork).toBeUndefined()
     expect(next.nextStage).toBeUndefined()
     expect(next.pauseReason).toBe('stopped')
   })
 
-  it('refunds a proven-unsent repair reservation without fabricating open-mode pendingWork', () => {
+  it('refunds a proven-unsent repair reservation without auto-chaining', () => {
     const current = task({
-      kind: 'build',
+      kind: 'plan',
+      openMode: true,
       stage: 'repair',
       status: 'running',
       repairAttempts: 1,
@@ -827,13 +813,12 @@ describe('pure verified stage and input settlement', () => {
       reservation: 'repairAttempts',
     })
     expect(next.repairAttempts).toBe(0)
-    expect(next.pendingWork).toBeUndefined()
     expect(next.nextStage).toBeUndefined()
   })
 
   it('settles an interrupted respond turn as paused without scheduling nextStage', () => {
     const current = task({
-      kind: 'build',
+      kind: 'plan',
       stage: 'respond',
       status: 'running',
       reviewCycles: 1,
@@ -859,12 +844,12 @@ describe('pure verified stage and input settlement', () => {
       repairAttempts: 1,
     })
     expect(next.nextStage).toBeUndefined()
-    expect(next.pendingWork).toBeUndefined()
   })
 
-  it('does not fabricate pending implementation work from a physically ended completed turn', () => {
+  it('does not fabricate nextStage from a physically ended interrupted turn', () => {
     const current = task({
-      kind: 'build',
+      kind: 'plan',
+      openMode: true,
       stage: 'implement',
       status: 'running',
       reviewCycles: 1,
@@ -888,7 +873,6 @@ describe('pure verified stage and input settlement', () => {
       repairAttempts: 1,
     })
     expect(next.nextStage).toBeUndefined()
-    expect(next.pendingWork).toBeUndefined()
   })
 
   it.each([
@@ -905,7 +889,7 @@ describe('pure verified stage and input settlement', () => {
   })
 
   it('does not let a stale accepted review complete newer input', () => {
-    const current = task({ kind: 'build', inputSequence: 1 })
+    const current = task({ kind: 'plan', inputSequence: 1 })
     const next = settlePure(current, {
       kind: 'review',
       authorization: turnAuthorization(current, 'code_review', { inputSequence: 0 }),
@@ -917,8 +901,8 @@ describe('pure verified stage and input settlement', () => {
     expect(next).toMatchObject({ status: 'waiting', nextStage: undefined })
   })
 
-  it('settles a current accepted code review for a build task as complete', () => {
-    const current = task({ kind: 'build', openMode: true, stage: 'code_review' })
+  it('settles a current accepted code review for a review task in open mode as complete', () => {
+    const current = task({ kind: 'review', openMode: true, stage: 'code_review' })
     const next = settlePure(current, {
       kind: 'review',
       authorization: turnAuthorization(current, 'code_review'),
@@ -959,7 +943,8 @@ describe('pure verified stage and input settlement', () => {
 
   it('carries a needs_user decision without releasing newer pending input', () => {
     const current = task({
-      kind: 'build',
+      kind: 'plan',
+      openMode: true,
       inputSequence: 1,
       unreviewedCodeActor: 'codex',
       inputProcessing: {
@@ -998,7 +983,7 @@ describe('pure verified stage and input settlement', () => {
   ])(
     'pauses an incomplete review with conflict=%s and preserves unreviewed flags',
     (verdictConflict, notice) => {
-      const current = task({ kind: 'build', openMode: true, unreviewedCodeActor: 'codex' })
+      const current = task({ kind: 'plan', openMode: true, unreviewedCodeActor: 'codex' })
       const next = settlePure(current, {
         kind: 'review',
         authorization: turnAuthorization(current, 'code_review'),
@@ -1044,7 +1029,7 @@ describe('pure verified stage and input settlement', () => {
   it('clears the flat unchanged basis and sets openMode on verified work completion', () => {
     const unchangedRunId = randomUUID()
     const current = task({
-      kind: 'build',
+      kind: 'plan',
       inputSequence: 1,
       automation: 'paused',
       pauseReason: 'failure',
@@ -1524,53 +1509,11 @@ it('native root_batch is an exclusive transport-bound original-input selection',
     )
 })
 
-it.each(['codex', 'claude'] as const)(
-  'freezes split stage roles independently of provider: %s Primary',
-  (primary) => {
-    const secondary = primary === 'codex' ? 'claude' : 'codex'
-    const current = task({
-      owner: primary,
-      reviewer: secondary,
-      actor: primary,
-      rolePolicy: 'split-stages-v1',
-    })
-    const stages = ['plan', 'plan_review', 'implement', 'code_review', 'respond', 'repair'] as const
-    expect(stages.map((stage) => collaborationActor(current, stage))).toEqual([
-      primary,
-      secondary,
-      secondary,
-      primary,
-      secondary,
-      secondary,
-    ])
-    const legacy = { ...current, rolePolicy: undefined }
-    expect(stages.map((stage) => collaborationActor(legacy, stage))).toEqual([
-      primary,
-      secondary,
-      primary,
-      secondary,
-      primary,
-      primary,
-    ])
-    const ready: CollaborationTask = {
-      ...accepted(),
-      owner: primary,
-      reviewer: secondary,
-      rolePolicy: 'split-stages-v1' as const,
-    }
-    ready.review = { ...ready.review!, actor: secondary }
-    expect(advanceCollaboration(ready, 'execute', limits).actor).toBe(secondary)
-    expect(
-      collaborationPlanAccepted({ ...ready, review: { ...ready.review, actor: primary } }),
-    ).toBe(false)
-    expect(collaborationTaskSchema.safeParse({ ...current, reviewer: primary }).success).toBe(false)
-  },
-)
-
 it('validates action bases without retired split-stage or Relay scheduling fields', () => {
   const current = task()
   const basis = {
     handoffId: 'a'.repeat(64),
+    sourceRunId: randomUUID(),
     taskId: current.id,
     inputSequence: 0,
     stage: 'implement',
@@ -1578,7 +1521,6 @@ it('validates action bases without retired split-stage or Relay scheduling field
     planReference: null,
     review: null,
     reviewScopeRef: null,
-    previousRunId: null,
     actorBinding: {
       generation: 1,
       nativeSessionId: null,
@@ -1595,92 +1537,12 @@ it('validates action bases without retired split-stage or Relay scheduling field
   )
 })
 
-describe('explicit initial stage roles', () => {
-  it.each([
-    ['plan', 'planAuthor'],
-    ['plan_review', 'planReviewer'],
-    ['implement', 'codeAuthor'],
-    ['respond', 'codeAuthor'],
-    ['repair', 'codeAuthor'],
-    ['code_review', 'codeReviewer'],
-  ] as const)('resolves %s through the selected %s role', (stage, role) => {
-    const roles = {
-      version: 'task-stage-roles-v1' as const,
-      revision: 0 as const,
-      planAuthor: 'claude' as const,
-      planReviewer: 'codex' as const,
-      codeAuthor: 'claude' as const,
-      codeReviewer: 'codex' as const,
-    }
-    const assigned = task({
-      rolePolicy: 'split-stages-v1',
-      owner: 'codex',
-      reviewer: 'claude',
-      stageRoles: roles,
-    })
-    expect(collaborationActor(assigned, stage)).toBe(roles[role])
-  })
-
-  it.each([
-    { kind: 'plan' as const, codeRunId: undefined, expected: 'claude' },
-    { kind: 'plan' as const, codeRunId: randomUUID(), expected: 'codex' },
-    { kind: 'build' as const, codeRunId: randomUUID(), expected: 'codex' },
-    { kind: 'review' as const, codeRunId: randomUUID(), expected: 'claude' },
-  ])(
-    'resolves reply through the correct role for kind=$kind with codeRunId=$codeRunId',
-    ({ kind, codeRunId, expected }) => {
-      const roles = {
-        version: 'task-stage-roles-v1' as const,
-        revision: 0 as const,
-        planAuthor: 'claude' as const,
-        planReviewer: 'codex' as const,
-        codeAuthor: 'codex' as const,
-        codeReviewer: 'claude' as const,
-      }
-      const assigned = task({
-        kind,
-        rolePolicy: 'split-stages-v1',
-        owner: 'codex',
-        reviewer: 'claude',
-        stageRoles: roles,
-        codeRunId,
-      })
-      expect(collaborationActor(assigned, 'reply')).toBe(expected)
-    },
-  )
-
-  it('rejects same-author reviewer, unknown actors, extra fields and unbound roles', () => {
-    const valid = defaultTaskStageRoles('codex')
-    expect(taskStageRolesSchema.safeParse(valid).success).toBe(true)
-    for (const value of [
-      { ...valid, planReviewer: valid.planAuthor },
-      { ...valid, codeAuthor: 'gpt' },
-      { ...valid, extra: 'field' },
-      { ...valid, revision: -1 },
-      { ...valid, revision: 0.5 },
-      { ...valid, revision: Number.MAX_SAFE_INTEGER + 1 },
-      { ...valid, permission: 'write' },
-    ])
-      expect(taskStageRolesSchema.safeParse(value).success).toBe(false)
-    expect(taskStageRolesSchema.safeParse({ ...valid, revision: 1 }).success).toBe(true)
-    const assigned = task({ rolePolicy: 'split-stages-v1', stageRoles: valid })
-    expect(collaborationTaskSchema.safeParse(assigned).success).toBe(true)
-    expect(collaborationTaskSchema.safeParse({ ...assigned, rolePolicy: undefined }).success).toBe(
-      false,
-    )
-    expect(collaborationTaskSchema.safeParse({ ...assigned, stageRoles: undefined }).success).toBe(
-      true,
-    )
-  })
-
-  it('maps historical and active pact skills to initial collaboration stages', () => {
+describe('active pact skills and 2-of-3 active agent pair invariants', () => {
+  it('maps active pact skills to initial collaboration stages', () => {
     expect(collaborationInitialStage('plan')).toBe('plan')
-    expect(collaborationInitialStage('build')).toBe('implement')
     expect(collaborationInitialStage('review')).toBe('code_review')
   })
-})
 
-describe('2-of-3 active agent pair invariants', () => {
   const allPairs = [
     ['claude', 'codex'],
     ['codex', 'claude'],
@@ -1696,18 +1558,8 @@ describe('2-of-3 active agent pair invariants', () => {
       const inactive = (['claude', 'codex', 'agy'] as const).find(
         (id) => id !== primary && id !== secondary,
       )!
-      const defaultRoles = defaultTaskStageRoles(primary, secondary)
-      expect(taskStageRolesSchema.parse(defaultRoles)).toEqual(defaultRoles)
-      expect(
-        new Set([
-          defaultRoles.planAuthor,
-          defaultRoles.planReviewer,
-          defaultRoles.codeAuthor,
-          defaultRoles.codeReviewer,
-        ]),
-      ).toEqual(new Set([primary, secondary]))
 
-      for (const kind of ['plan', 'build', 'review'] as const) {
+      for (const kind of ['plan', 'review'] as const) {
         const pair = [primary, secondary] as const
         expect(pactSessionEntryPrimary(kind, pair)).toBe(primary)
         expect(pactSessionEntryPrimary(kind, pair, primary)).toBe(
@@ -1728,118 +1580,51 @@ describe('2-of-3 active agent pair invariants', () => {
       const assigned = task({
         owner: primary,
         reviewer: secondary,
-        actor: defaultRoles.planAuthor,
-        rolePolicy: 'split-stages-v1',
-        stageRoles: defaultRoles,
+        actor: primary,
       })
       expect(collaborationTaskSchema.parse(assigned)).toEqual(assigned)
 
-      // Reject 3-agent span in stageRoles or auxiliary task actors
-      expect(
-        taskStageRolesSchema.safeParse({
-          ...defaultRoles,
-          codeAuthor: inactive,
-          codeReviewer: primary,
-        }).success,
-      ).toBe(false)
-      expect(
-        collaborationTaskSchema.safeParse({
-          ...assigned,
-          stageRoles: {
-            ...defaultRoles,
-            codeAuthor: primary,
-            codeReviewer: inactive,
-          },
-        }).success,
-      ).toBe(false)
+      // 3-CLI Lead+Roles tasks permit a 3rd-CLI custom role actor (e.g. Open Mode /review @3rd-cli or retired reviewer rebind)
       expect(
         collaborationTaskSchema.safeParse({
           ...assigned,
           actor: inactive,
         }).success,
-      ).toBe(false)
+      ).toBe(true)
       expect(
         collaborationTaskSchema.safeParse({
           ...assigned,
           lastCodeActor: inactive,
         }).success,
-      ).toBe(false)
-
-      const customRoles = {
-        ...defaultRoles,
-        revision: 2,
-        codeAuthor: primary,
-        codeReviewer: secondary,
-      }
-      expect(
-        resolveLegacyCompatibleTaskStageRoles({
-          owner: primary,
-          reviewer: secondary,
-          stageRoles: customRoles,
-        }),
-      ).toEqual(customRoles)
-      expect(
-        resolveLegacyCompatibleTaskStageRoles({
-          owner: primary,
-          reviewer: secondary,
-        }),
-      ).toEqual(defaultRoles)
+      ).toBe(true)
     },
   )
-
-  it('resolves legacy pre-stageRoles tasks where owner === reviewer for claude/codex while defaultTaskStageRoles rejects identical pairs', () => {
-    expect(resolveLegacyCompatibleTaskStageRoles({ owner: 'claude', reviewer: 'claude' })).toEqual({
-      version: 'task-stage-roles-v1',
-      revision: 0,
-      planAuthor: 'claude',
-      planReviewer: 'codex',
-      codeAuthor: 'codex',
-      codeReviewer: 'claude',
-    })
-    expect(resolveLegacyCompatibleTaskStageRoles({ owner: 'codex', reviewer: 'codex' })).toEqual({
-      version: 'task-stage-roles-v1',
-      revision: 0,
-      planAuthor: 'codex',
-      planReviewer: 'claude',
-      codeAuthor: 'claude',
-      codeReviewer: 'codex',
-    })
-    expect(() => resolveLegacyCompatibleTaskStageRoles({ owner: 'agy', reviewer: 'agy' })).toThrow(
-      /explicit 2-member Agent pair/,
-    )
-    expect(() => defaultTaskStageRoles('claude', 'claude')).toThrow(/must be distinct/)
-    expect(() => defaultTaskStageRoles('codex', 'codex')).toThrow(/must be distinct/)
-    expect(() => defaultTaskStageRoles('agy', 'agy')).toThrow(/must be distinct/)
-  })
 
   it('advances workflow and open-mode collaboration cleanly for (claude, agy) and (codex, agy) pairs', () => {
     for (const [owner, reviewer] of [
       ['claude', 'agy'],
       ['agy', 'codex'],
     ] as const) {
-      const roles = defaultTaskStageRoles(owner, reviewer)
       const baseReady = accepted()
       const ready = collaborationTaskSchema.parse({
         ...baseReady,
         owner,
         reviewer,
-        actor: roles.planReviewer,
-        rolePolicy: 'split-stages-v1',
-        stageRoles: roles,
+        actor: reviewer,
         review: {
           ...baseReady.review!,
-          actor: roles.planReviewer,
+          actor: reviewer,
         },
       })
       const implementing = advanceCollaboration(ready, 'execute', limits)
-      expect(implementing.actor).toBe(roles.codeAuthor)
+      expect(implementing.actor).toBe(owner)
       expect(implementing.openMode).toBe(true)
       const settledImpl = settleCollaborationStage(implementing, {
         kind: 'work',
         authorization: turnAuthorization(implementing, 'implement', { runId: implementing.runId }),
       })
       const reviewing = advanceCollaboration(settledImpl, 'review_code', limits)
-      expect(reviewing.actor).toBe(roles.codeReviewer)
+      expect(reviewing.actor).toBe(reviewer)
       expect(reviewing.stage).toBe('code_review')
     }
   })
@@ -1905,8 +1690,6 @@ describe('2-of-3 active agent pair invariants', () => {
       actor: 'agy',
       owner: 'claude',
       reviewer: 'agy',
-      rolePolicy: 'split-stages-v1',
-      stageRoles: defaultTaskStageRoles('claude', 'agy'),
       status: 'running',
       runId,
       inputSequence: 2,
@@ -2017,8 +1800,6 @@ describe('2-of-3 active agent pair invariants', () => {
       actor: 'agy',
       owner: 'claude',
       reviewer: 'agy',
-      rolePolicy: 'split-stages-v1',
-      stageRoles: defaultTaskStageRoles('claude', 'agy'),
       status: 'failed',
       automation: 'paused',
       pauseReason: 'failure',
@@ -2095,8 +1876,6 @@ describe('2-of-3 active agent pair invariants', () => {
       actor: 'agy',
       owner: 'claude',
       reviewer: 'agy',
-      rolePolicy: 'split-stages-v1',
-      stageRoles: defaultTaskStageRoles('claude', 'agy'),
       status: 'failed',
       automation: 'paused',
       pauseReason: 'failure',
@@ -2204,7 +1983,6 @@ describe('2-of-3 active agent pair invariants', () => {
       protocol: 'native-workflow-v1',
       owner: 'agy',
       reviewer: 'codex',
-      rolePolicy: 'split-stages-v1',
       automation: 'paused',
       pauseReason: 'stopped',
       openMode: true,

@@ -2360,13 +2360,13 @@ describe('SessionNotificationProjector', () => {
     expect(lbRaised).toMatchObject([
       { kind: 'raise', id: `loop-breaker:${f4Session}:${f4Ts}`, category: 'needs_input' },
     ])
-    // Dismiss loopBreaker while resume_failed_at (even with legacy message string) remains persisted -> ONLY revoke, zero failure!
+    // Dismiss loopBreaker while resume_failed_at remains persisted -> ONLY revoke, zero failure!
     expect(
       projector.observe(makePatch({ sessionId: f4Session, status: 'idle' }), false, {
         loopBreaker: { status: 'healthy', autoPauseEnabled: true },
         resumeFailure: {
           key: `${f4Batch}:${f4Ts}`,
-          reason: 'Loop breaker paused automatic Lead resumption.',
+          reason: 'loop_breaker_paused',
           agentId: 'codex',
         },
       }),

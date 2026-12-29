@@ -413,16 +413,91 @@ export async function readRepoDriverDisableArgs(
     { maxOutputBytes: 64 * 1024, allowedExitCodes: [0, 1] },
   )
   if (result.code !== 0 || result.stdout.length === 0) return []
-  let decodedOutput: string
+  return driverDisableArgsFor(decodeDriverKeys(result.stdout).split('\0'), platform)
+}
+
+function normalizeAutocrlf(value: string | undefined): string {
+  const normalized = value?.trim().toLowerCase()
+  if (normalized === 'input') return 'input'
+  if (normalized !== undefined && ['false', 'no', 'off', '0', ''].includes(normalized))
+    return 'false'
+  // Implicit booleans, true aliases and unknown values all require raw-byte capture.
+  return 'true'
+}
+
+export async function readRepoSnapshotConfig(
+  cwd: string,
+  signal: AbortSignal,
+  platform: NodeJS.Platform = process.platform,
+): Promise<{ driverDisableArgs: string[]; effectiveAutocrlf: string }> {
+  let stdout: Buffer
+  let fallbackDrivers: string[] | undefined
   try {
-    decodedOutput = new TextDecoder('utf-8', { fatal: true }).decode(result.stdout)
+    const result = await workspaceGitBuffer(
+      [
+        'config',
+        '--includes',
+        '--show-scope',
+        '-z',
+        '--get-regexp',
+        '^(filter\\.|diff\\.|merge\\.|core\\.autocrlf$)',
+      ],
+      cwd,
+      signal,
+      { allowedExitCodes: [0, 1], maxOutputBytes: 64 * 1024 },
+    )
+    stdout = result.stdout
+  } catch (error) {
+    if (!(error instanceof WorkspaceGitCommandError && error.kind === 'output_budget_exceeded'))
+      throw error
+    // Large driver values need not fit in the original name-only budget.
+    const [driverDisableArgs, autocrlf] = await Promise.all([
+      readRepoDriverDisableArgs(cwd, signal, platform),
+      workspaceGitBuffer(
+        ['config', '--includes', '--show-scope', '-z', '--get-regexp', '^core\\.autocrlf$'],
+        cwd,
+        signal,
+        { allowedExitCodes: [0, 1], maxOutputBytes: 16 * 1024 },
+      ),
+    ])
+    fallbackDrivers = driverDisableArgs
+    stdout = autocrlf.stdout
+  }
+  let effectiveAutocrlf = ''
+  const keys: string[] = []
+  for (let start = 0; start < stdout.length;) {
+    const scopeEnd = stdout.indexOf(0, start)
+    const end = stdout.indexOf(0, scopeEnd + 1)
+    if (scopeEnd <= start || end <= scopeEnd + 1)
+      throw new Error('Repository Git driver configuration cannot be neutralized safely.')
+    const record = stdout.subarray(scopeEnd + 1, end)
+    const lf = record.indexOf(10)
+    const key = decodeDriverKeys(lf < 0 ? record : record.subarray(0, lf))
+    if (key === 'core.autocrlf') {
+      if (stdout.toString('utf8', start, scopeEnd) !== 'command')
+        effectiveAutocrlf = normalizeAutocrlf(lf < 0 ? undefined : record.toString('utf8', lf + 1))
+    } else keys.push(key)
+    start = end + 1
+  }
+  return {
+    driverDisableArgs: fallbackDrivers ?? driverDisableArgsFor(keys, platform),
+    effectiveAutocrlf,
+  }
+}
+
+function decodeDriverKeys(bytes: Buffer): string {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
   } catch {
     throw new Error('Repository Git driver configuration cannot be neutralized safely.')
   }
+}
+
+function driverDisableArgsFor(keys: string[], platform: NodeJS.Platform): string[] {
   const filterDrivers = new Set<string>()
   const diffDrivers = new Set<string>()
   const mergeDrivers = new Set<string>()
-  for (const rawLine of decodedOutput.split('\0')) {
+  for (const rawLine of keys) {
     if (!rawLine) continue
     const firstDot = rawLine.indexOf('.')
     const lastDot = rawLine.lastIndexOf('.')

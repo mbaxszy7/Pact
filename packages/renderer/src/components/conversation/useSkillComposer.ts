@@ -53,7 +53,6 @@ const SKILL_STATIC_ERROR_KEYS: Record<
   | 'conversation.skill.discovery_unavailable'
   | 'conversation.skill.retired_all'
   | 'conversation.skill.retired_agent'
-  | 'conversation.skill.retired_build'
   | 'conversation.skill.too_many'
   | 'conversation.skill.changed_select_again'
   | 'conversation.skill.choose_one_role'
@@ -63,8 +62,6 @@ const SKILL_STATIC_ERROR_KEYS: Record<
     'conversation.skill.discovery_unavailable',
   [RETIRED_ALL_MENTION_ERROR]: 'conversation.skill.retired_all',
   [RETIRED_AGENT_MENTION_ERROR]: 'conversation.skill.retired_agent',
-  '/build has been retired. Send your request directly to the Lead Agent, or use /plan or /review.':
-    'conversation.skill.retired_build',
   'Too many skills selected at once (over capacity).': 'conversation.skill.too_many',
   'The selected skill command changed. Select it again.': 'conversation.skill.changed_select_again',
   'Choose one target role for this message.': 'conversation.skill.choose_one_role',

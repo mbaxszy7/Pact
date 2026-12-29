@@ -11,7 +11,42 @@ interface MermaidEmbedProps {
   onShowCode?: (() => void) | undefined
 }
 
+interface CachedMermaidResult {
+  readonly dataUrl: string
+  readonly title?: string | undefined
+}
+
+const MAX_MERMAID_CACHE_ENTRIES = 48
+const mermaidCache = new Map<string, CachedMermaidResult>()
+let mermaidRenderQueue: Promise<void> = Promise.resolve()
 let renderSequence = 0
+
+function touchCachedMermaid(key: string): CachedMermaidResult | undefined {
+  const entry = mermaidCache.get(key)
+  if (!entry) return undefined
+  mermaidCache.delete(key)
+  mermaidCache.set(key, entry)
+  return entry
+}
+
+function setCachedMermaid(key: string, entry: CachedMermaidResult): void {
+  if (mermaidCache.has(key)) {
+    mermaidCache.delete(key)
+  } else if (mermaidCache.size >= MAX_MERMAID_CACHE_ENTRIES) {
+    const oldest = mermaidCache.keys().next().value
+    if (oldest !== undefined) mermaidCache.delete(oldest)
+  }
+  mermaidCache.set(key, entry)
+}
+
+function enqueueMermaidRender<T>(task: () => Promise<T>): Promise<T> {
+  const run = mermaidRenderQueue.then(task, task)
+  mermaidRenderQueue = run.then(
+    () => undefined,
+    () => undefined,
+  )
+  return run
+}
 
 export function MermaidEmbed({ code, title, onShowCode }: MermaidEmbedProps): React.JSX.Element {
   const { t } = useI18n()
@@ -35,7 +70,17 @@ export function MermaidEmbed({ code, title, onShowCode }: MermaidEmbedProps): Re
     return () => observer.disconnect()
   }, [])
 
+  // Pure read-only lookup during render; LRU promotion happens inside useEffect below.
+  const cachedForKey = mermaidCache.get(renderKey)
+  const localResult = result?.key === renderKey ? result : undefined
+
   useEffect(() => {
+    if (localResult?.status === 'error') return undefined
+    if (cachedForKey) {
+      touchCachedMermaid(renderKey)
+      return undefined
+    }
+
     let active = true
     const diagramId = `pact-mermaid-${baseId}-${++renderSequence}`
     let scratchContainer: HTMLDivElement | undefined
@@ -47,7 +92,20 @@ export function MermaidEmbed({ code, title, onShowCode }: MermaidEmbedProps): Re
       document.getElementById(`d${diagramId}`)?.remove()
     }
 
-    void (async () => {
+    void enqueueMermaidRender(async () => {
+      if (!active) return
+      const rechecked = touchCachedMermaid(renderKey)
+      if (rechecked) {
+        if (active) {
+          setResult({
+            key: renderKey,
+            status: 'ready',
+            dataUrl: rechecked.dataUrl,
+            title: rechecked.title,
+          })
+        }
+        return
+      }
       try {
         const mermaidModule = await import('mermaid')
         if (!active) return
@@ -73,6 +131,10 @@ export function MermaidEmbed({ code, title, onShowCode }: MermaidEmbedProps): Re
           setResult({ key: renderKey, status: 'error' })
           return
         }
+        setCachedMermaid(renderKey, {
+          dataUrl: sanitized.dataUrl,
+          title: sanitized.title,
+        })
         setResult({
           key: renderKey,
           status: 'ready',
@@ -80,25 +142,43 @@ export function MermaidEmbed({ code, title, onShowCode }: MermaidEmbedProps): Re
           title: sanitized.title,
         })
       } catch {
-        if (active) setResult({ key: renderKey, status: 'error' })
+        // Do not poison mermaidCache on transient chunk/render errors so remount or retry can recover.
+        if (active) {
+          setResult({ key: renderKey, status: 'error' })
+        }
       } finally {
         cleanupScratch()
       }
-    })()
+    })
 
     return () => {
       active = false
       cleanupScratch()
     }
-  }, [baseId, code, renderKey, theme])
+  }, [baseId, cachedForKey, code, localResult?.status, renderKey, theme])
 
-  const activeResult = result?.key === renderKey ? result : undefined
+  // Explicit per-instance error (including <img onError>) takes priority over cached ready entry.
+  const activeResult =
+    localResult?.status === 'error'
+      ? localResult
+      : cachedForKey
+        ? {
+            key: renderKey,
+            status: 'ready' as const,
+            dataUrl: cachedForKey.dataUrl,
+            title: cachedForKey.title,
+          }
+        : localResult
 
   if (!activeResult) {
     return (
-      <div className="flex h-28 items-center justify-center p-4 text-caption text-tertiary">
-        {t('nav.loading')}
-      </div>
+      <output
+        className="flex min-h-44 flex-col items-center justify-center gap-3 p-4"
+        aria-busy="true"
+      >
+        <div className="pact-skeleton-shimmer h-28 w-full max-w-lg rounded-control" />
+        <span className="text-caption text-tertiary">{t('nav.loading')}</span>
+      </output>
     )
   }
 
@@ -126,7 +206,10 @@ export function MermaidEmbed({ code, title, onShowCode }: MermaidEmbedProps): Re
         alt={activeResult.title ?? title ?? t('message.preview.kind_mermaid')}
         className="mx-auto block h-auto max-w-full"
         draggable={false}
-        onError={() => setResult({ key: renderKey, status: 'error' })}
+        onError={() => {
+          mermaidCache.delete(renderKey)
+          setResult({ key: renderKey, status: 'error' })
+        }}
       />
     </ScrollArea>
   )

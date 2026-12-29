@@ -56,6 +56,7 @@ import type {
 
 import { buildAgentDisabledError } from '../../runtime-preparation/readiness-cache-store'
 import { assertAgySendCapacity, executionCapacityFailure } from '../adapter-capacity'
+import { patchReply } from '../conversation-patch-budget'
 import { persistentRoleSuffix } from '../conversation-types'
 import {
   classifyWaitAnchorRun,
@@ -149,13 +150,6 @@ export class SendAndSteerCoordinator {
       }
     }
   }
-  async send(
-    input: ConversationSendInput,
-    ownerKey?: string,
-    options?: Pick<SendSyncOptions, 'remoteRestricted'>,
-  ): Promise<RpcResult<ConversationPatch>> {
-    return await this.sendWithOptions(input, ownerKey, options)
-  }
   async sendWithOptions(
     rawInput: ConversationSendInput,
     ownerKey?: string,
@@ -198,9 +192,7 @@ export class SendAndSteerCoordinator {
         this.core.gate.hasForegroundStop(input.sessionId)
       let waitingForWork =
         task?.status === 'running' ||
-        this.core.gate.hasSessionOperation(input.sessionId, {
-          allowDelegatedReaders: Boolean(input.userInformation),
-        }) ||
+        this.core.gate.hasSessionOperation(input.sessionId) ||
         this.core.gate.backgroundBlocksForeground(initialBackgroundOwner?.run) ||
         Boolean(initialFinalizingWorkspaceRun)
       const received = resolvedResend
@@ -212,10 +204,6 @@ export class SendAndSteerCoordinator {
             waitingForWork,
           )
       if (received) {
-        if (input.userInformation)
-          throw new RunOperationConflictError(
-            'A queued message cannot acquire a user declaration. Your draft was kept.',
-          )
         return { ok: true, value: received }
       }
       const content = input.inputId
@@ -240,8 +228,7 @@ export class SendAndSteerCoordinator {
           : {}),
       })
       if (submitted) {
-        this.core.publish(submitted.patch)
-        return { ok: true, value: submitted.patch }
+        return patchReply(this.core.publish(submitted.patch))
       }
       if (resolvedResend && (task || waitingForWork || preparing))
         throw new RunOperationConflictError(
@@ -277,23 +264,6 @@ export class SendAndSteerCoordinator {
         resolvedResend?.resendFreshFromRunId,
       )
       waitingForWork = sup.waitingForWork
-      if (
-        input.userInformation &&
-        !preparing &&
-        (task ||
-          waitingForWork ||
-          input.returnedInputOperationId ||
-          input.queueReturnOperationId ||
-          input.replyToDecision ||
-          input.skills?.length ||
-          input.imageIds?.length ||
-          input.terminalAttachments?.length ||
-          input.conversationAttachments?.length ||
-          input.route?.type === 'all')
-      )
-        throw new RunOperationConflictError(
-          'Reserved information supports a new ordinary message only. Remove it before queueing, steering, replying to a workflow, using Skills, images or @all. Your draft was kept.',
-        )
       if (
         !initialActiveRun &&
         !this.core.writes.canCoordinate(input.sessionId) &&
@@ -337,10 +307,6 @@ export class SendAndSteerCoordinator {
           input.route)
       )
         throw new RunOperationConflictError('Ask only needs a settled task and an idle Agent.')
-      if (input.userInformation && (prefix.pact || prefix.skills.length || prefix.error))
-        throw new RunOperationConflictError(
-          'Remove reserved information before sending a command. Your draft was kept.',
-        )
       if (prefix.pact && !pactCommandRouteAllowed(input.route, prefix.route))
         throw new RunOperationConflictError(
           'The explicit Agent recipients conflict. Your draft was preserved.',
@@ -392,11 +358,6 @@ export class SendAndSteerCoordinator {
         targetRoleId: explicitRole?.id ?? LEAD_ROLE_ID,
         targetRoleCapability: explicitRole?.capability ?? 'write',
       })
-      if (!prefix.pact && task?.kind === 'build') {
-        throw new RunOperationConflictError(
-          '/build has been retired; historical /build tasks are read-only. Start a new /plan or /review to replace it.',
-        )
-      }
       const route = input.route ?? prefix.route
       const directAgent =
         explicitRole?.agentId ?? (route?.type === 'agent' ? route.agentId : undefined)
@@ -451,7 +412,11 @@ export class SendAndSteerCoordinator {
               sessionId: input.sessionId,
               originalRun: initialBackgroundOwner?.run ?? currentBackgroundOwner.run,
               targetAgentId: immediateAgentId,
-              targetRoleId: explicitRole?.id ?? LEAD_ROLE_ID,
+              targetRoleId:
+                explicitRole?.id ??
+                (immediateAgentId === targetSession?.settings.lead.agentId
+                  ? LEAD_ROLE_ID
+                  : undefined),
               allowSupersedeUnstartedWrite: sup.supersedesUnstartedWrite,
               hasWorkflowTask: Boolean(task),
               hasPactCommand: Boolean(prefix.pact),
@@ -506,10 +471,6 @@ export class SendAndSteerCoordinator {
       })
       if (admission.kind === 'blocked') return this.core.gate.rejectSend(input.sessionId, admission)
       const enqueueOptions: SendOptions = {
-        remoteRestricted:
-          syncOptions?.remoteRestricted ||
-          (resolvedResend &&
-            this.core.conversations.readRunRemoteRestricted(resolvedResend.resendFreshFromRunId)),
         frozenUniversal: resolvedResend
           ? resolvedResend.frozenUniversal
           : syncOptions?.frozenUniversal,
@@ -537,10 +498,6 @@ export class SendAndSteerCoordinator {
         ownPreparingEntry?: PreparingSend,
         leaseWait = admission.kind === 'queue' && admission.reason === 'write_lease',
       ): Promise<RpcResult<ConversationPatch>> => {
-        if (input.userInformation)
-          throw new RunOperationConflictError(
-            'Reserved information cannot be queued. Your draft was kept.',
-          )
         if (task && (!prefix.pact || inTaskReview) && (input.route ?? prefix.route)?.type === 'all')
           throw new RunOperationConflictError(
             '@all is unavailable while a Pact task is unfinished. Choose one Agent.',
@@ -625,11 +582,7 @@ export class SendAndSteerCoordinator {
         const frozenUniversal =
           enqueueOptions.frozenUniversal === undefined &&
           (prefix.skills.length || input.skills?.length)
-            ? await this.core.skills.freezeUniversal(
-                { ...input, content },
-                undefined,
-                enqueueOptions.remoteRestricted,
-              )
+            ? await this.core.skills.freezeUniversal({ ...input, content })
             : enqueueOptions.frozenUniversal
         if (this.core.disposed) return this.core.shuttingDown()
         if (this.core.gate.nativeQuitSealed()) return this.core.quitPrepared()
@@ -746,7 +699,6 @@ export class SendAndSteerCoordinator {
           anchor?.id,
           currentWaitingForWork,
           {
-            remoteRestricted: enqueueOptions.remoteRestricted,
             universalSkillInvocation: frozenUniversal ?? undefined,
             writeLeaseWait: this.core.writes.verifyDirectWriter(
               directWriter,
@@ -789,7 +741,7 @@ export class SendAndSteerCoordinator {
               : {}),
           },
         )
-        this.core.publish(patch)
+        const published = this.core.publish(patch)
         if (task) {
           this.core.collaboration.abortPreparedWorkflow(input.sessionId)
           for (const pending of this.core.permissions.values())
@@ -801,7 +753,7 @@ export class SendAndSteerCoordinator {
               pending.settle({ action: 'cancel' })
         }
         this.core.collaboration.schedulePendingRoutedContinuations()
-        return { ok: true, value: patch }
+        return patchReply(published)
       }
       const existingOwner = resolveConcurrentSendOwner(
         this.core.preparingSends,
@@ -838,9 +790,9 @@ export class SendAndSteerCoordinator {
     if (this.core.conversations.archives.blocksSession(sessionId)) return this.core.archiveBusy()
     try {
       const patch = mutation()
-      this.core.publish(patch)
+      const published = this.core.publish(patch)
       this.core.collaboration.schedulePendingRoutedContinuations()
-      return { ok: true, value: patch }
+      return patchReply(published)
     } catch (error) {
       return this.core.sendFailure(error)
     }
@@ -1251,33 +1203,6 @@ export class SendAndSteerCoordinator {
         }
       }
       const agentId = targets[0]
-      const isLegacyPendingWriteRetry = Boolean(
-        options.collaboration &&
-        !options.collaboration.openMode &&
-        options.collaboration.pendingWork &&
-        (options.collaboration.stage === 'implement' || options.collaboration.stage === 'repair') &&
-        options.collaboration.pendingWork.stage === options.collaboration.stage,
-      )
-      const legacyPendingOrigRun =
-        isLegacyPendingWriteRetry && options.collaboration?.pendingWork
-          ? this.core.conversations.findRun(options.collaboration.pendingWork.runId)
-          : undefined
-      if (
-        isLegacyPendingWriteRetry &&
-        (!legacyPendingOrigRun || legacyPendingOrigRun.agentId !== agentId)
-      ) {
-        throw new RunOperationConflictError(
-          'The original interrupted write execution could not be verified for this Retry.',
-        )
-      }
-      const legacyPendingRoleId = legacyPendingOrigRun
-        ? (legacyPendingOrigRun.roleId === LEAD_ROLE_ID ||
-            legacyPendingOrigRun.roleId === BUILTIN_ADVISOR_ROLE_ID) &&
-          primaryAgentId !== agentId
-          ? `legacy:${agentId}`
-          : (legacyPendingOrigRun.roleId ??
-            (primaryAgentId === agentId ? LEAD_ROLE_ID : `legacy:${agentId}`))
-        : undefined
       const isReviewFollowUp = Boolean(
         options.collaboration &&
         options.collaboration.kind === 'review' &&
@@ -1296,7 +1221,6 @@ export class SendAndSteerCoordinator {
       )
       const isOpenFixOrImplement = Boolean(
         options.collaboration &&
-        !isLegacyPendingWriteRetry &&
         !isReviewFollowUp &&
         !options.retryOriginalRoleId &&
         (options.collaboration.stage === 'implement' ||
@@ -1313,51 +1237,38 @@ export class SendAndSteerCoordinator {
         : undefined
       const resolvedRoleId = isCrossSession
         ? LEAD_ROLE_ID
-        : (legacyPendingRoleId ??
-          (replyDecisionRun?.roleId && replyDecisionRun.agentId === agentId
-            ? replyDecisionRun.roleId
-            : options.retryOriginalRoleId
-              ? options.retryOriginalRoleId
-              : options.queuedRoleId
-                ? options.queuedRoleId
-                : commandPrefix.pact === 'review'
-                  ? (explicitRole?.id ??
-                    options.collaboration?.reviewerRoleId ??
-                    reviewTargetRole?.id ??
-                    BUILTIN_ADVISOR_ROLE_ID)
-                  : !options.collaboration && commandPrefix.pact === 'plan'
-                    ? LEAD_ROLE_ID
-                    : explicitRole && commandPrefix.pact !== 'plan'
-                      ? explicitRole.id
-                      : isReviewStage
-                        ? (options.collaboration?.reviewerRoleId ?? BUILTIN_ADVISOR_ROLE_ID)
-                        : isOpenFixOrImplement
-                          ? LEAD_ROLE_ID
-                          : options.collaboration?.stage === 'reply' &&
-                              options.collaboration.reviewerRoleId &&
-                              options.collaboration.reviewer === agentId &&
-                              options.collaboration.owner !== agentId
-                            ? options.collaboration.reviewerRoleId
-                            : agentId === primaryAgentId
-                              ? LEAD_ROLE_ID
-                              : undefined))
-      const baseRoleConfig = resolveSessionRoleConfig(
+        : replyDecisionRun?.roleId && replyDecisionRun.agentId === agentId
+          ? replyDecisionRun.roleId
+          : options.retryOriginalRoleId
+            ? options.retryOriginalRoleId
+            : options.queuedRoleId
+              ? options.queuedRoleId
+              : commandPrefix.pact === 'review'
+                ? (explicitRole?.id ??
+                  options.collaboration?.reviewerRoleId ??
+                  reviewTargetRole?.id ??
+                  BUILTIN_ADVISOR_ROLE_ID)
+                : !options.collaboration && commandPrefix.pact === 'plan'
+                  ? LEAD_ROLE_ID
+                  : explicitRole && commandPrefix.pact !== 'plan'
+                    ? explicitRole.id
+                    : isReviewStage
+                      ? (options.collaboration?.reviewerRoleId ?? BUILTIN_ADVISOR_ROLE_ID)
+                      : isOpenFixOrImplement
+                        ? LEAD_ROLE_ID
+                        : options.collaboration?.stage === 'reply' &&
+                            options.collaboration.reviewerRoleId &&
+                            options.collaboration.reviewer === agentId &&
+                            options.collaboration.owner !== agentId
+                          ? options.collaboration.reviewerRoleId
+                          : agentId === primaryAgentId
+                            ? LEAD_ROLE_ID
+                            : undefined
+      const roleConfig = resolveSessionRoleConfig(
         context.value.session.settings,
         agentId,
         resolvedRoleId,
-        isLegacyPendingWriteRetry ? { allowLegacyFallback: true } : undefined,
       )
-      const isLegacySecondaryWriteContinuation = Boolean(
-        isLegacyPendingWriteRetry &&
-        legacyPendingOrigRun &&
-        legacyPendingOrigRun.agentId === agentId &&
-        legacyPendingOrigRun.turnWriteAccess === 'write' &&
-        baseRoleConfig.roleId.startsWith('legacy:') &&
-        options.collaboration?.actor === agentId,
-      )
-      const roleConfig = isLegacySecondaryWriteContinuation
-        ? { ...baseRoleConfig, roleCapability: 'write' as const }
-        : baseRoleConfig
       const isPlanReviewReply = (targetRoleId: string): boolean =>
         isPlanReviewReplyTurn({
           targetRoleId,
@@ -1407,7 +1318,6 @@ export class SendAndSteerCoordinator {
       const skillInvocation = isCrossSession
         ? undefined
         : await this.core.skills.prepareSkillInvocation(input, targets, controller.signal, {
-            remoteRestricted: Boolean(options.remoteRestricted),
             frozenUniversal: options.frozenUniversal,
           })
       if (rolePersistence === 'persistent') {
@@ -1919,12 +1829,10 @@ export class SendAndSteerCoordinator {
         ...(collaboration ? { collaboration } : {}),
         expectedCollaborationRevision: options.expectedCollaborationRevision,
         collaborationActionReceiptId: options.collaborationActionReceiptId,
-        remoteRestricted: options.remoteRestricted,
         ...(skillInvocation ? { skillInvocation } : {}),
         sessionId: input.sessionId,
         clientMessageId: input.clientMessageId,
         content: input.content,
-        ...(input.userInformation ? { userInformation: input.userInformation } : {}),
         ...(input.replyToDecision ? { replyToDecision: input.replyToDecision } : {}),
         ...(input.replaceTask ? { replaceTask: input.replaceTask } : {}),
         ...(input.imageIds?.length ? { imageIds: input.imageIds } : {}),
@@ -1987,6 +1895,7 @@ export class SendAndSteerCoordinator {
       if (started.created && !context.value.session.parentSessionId) {
         this.core.liveProjection.publishSessionPromptCatalogRefresh(input.sessionId)
       }
+      let published: ConversationPatch | undefined
       let firstFailure: unknown
       let handoffFirstSlot: AdapterSlotReservation | undefined
       let frozenSettingsForExecution = effectiveSessionSettings
@@ -2038,7 +1947,7 @@ export class SendAndSteerCoordinator {
             )
             premarkedPreparing = true
           }
-          this.core.publish(started.patch)
+          published = this.core.publish(started.patch)
           if (started.created) {
             this.core.interactions.cancelTitleEnrichment(input.sessionId)
             frozenSettingsForExecution =
@@ -2332,7 +2241,7 @@ export class SendAndSteerCoordinator {
       }
       firstFanoutSlot?.release()
       firstFanoutSlot = undefined
-      return { ok: true, value: started.patch }
+      return patchReply(published)
     } catch (error) {
       if (error instanceof RunOperationConflictError) {
         await this.core.reconcileSessionSettingsChanged(input.sessionId).catch(() => undefined)

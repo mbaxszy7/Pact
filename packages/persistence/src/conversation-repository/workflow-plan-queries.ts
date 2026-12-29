@@ -26,7 +26,6 @@ import {
   isCollaborationOpenMode,
   LEAD_ROLE_ID,
   settleCollaborationStage,
-  stripRetiredCollaborationFields,
   type AgentRun,
   type ClaudePlanCheckpoint,
   type CollaborationInputObservation,
@@ -53,7 +52,6 @@ import {
 import { syncPlanSearchDocTx } from '../search-index-mutations.js'
 import {
   isBoundNonGitCodeFixRun,
-  isLegacy0107CodeChangeRun,
   isNonGitRecordingUnavailableReason,
 } from './collaboration-stage-queries.js'
 import { storedReceivedMetadata } from './helpers.js'
@@ -976,7 +974,6 @@ export function recoverAppliedWorkflowResult(
                   authorization: auth,
                   hasCodeChanges:
                     repo.runHasRecordedCodeChanges(run.sessionId, runId) ||
-                    isLegacy0107CodeChangeRun(run.workspaceRecordingUnavailableReason) ||
                     (isNonGitRecordingUnavailableReason(run.workspaceRecordingUnavailableReason) &&
                       isBoundNonGitCodeFixRun(repo, runId, task.review)),
                   hasPublishedPlan: false,
@@ -989,7 +986,6 @@ export function recoverAppliedWorkflowResult(
                     authorization: { ...auth, stage: auth.stage },
                     hasCodeChanges:
                       repo.runHasRecordedCodeChanges(run.sessionId, runId) ||
-                      isLegacy0107CodeChangeRun(run.workspaceRecordingUnavailableReason) ||
                       ((auth.stage === 'implement' || auth.stage === 'repair') &&
                         isNonGitRecordingUnavailableReason(
                           run.workspaceRecordingUnavailableReason,
@@ -1164,7 +1160,7 @@ export function recordWorkflowInputResult(
         const planReference = auth.planReference
         if (
           !planReference ||
-          writeRunId !== (current.pendingWork?.runId ?? current.codeRunId) ||
+          writeRunId !== current.codeRunId ||
           !isDeepStrictEqual(current.planReference, planReference)
         )
           throw new RunOperationConflictError('The original Plan write basis changed.')
@@ -1313,11 +1309,7 @@ export function finishAskOnly(
       binding.nativeSessionId === intent.askBinding.nativeSessionId &&
       binding.bindingGeneration === intent.askBinding.generation &&
       repo.isCurrentNativeCursor(run, binding) &&
-      (intent.askCheckpoint ||
-        collaborationPlanAccepted({
-          ...task,
-          inputProcessing: { ...state, pending: undefined },
-        })),
+      intent.askCheckpoint,
     )
     task.inputProcessing = { ...state, pending: undefined }
     if (settled) {
@@ -1362,20 +1354,16 @@ export function restoreAskCheckpoint(
   notice?: string,
 ): void {
   const checkpoint = intent.askCheckpoint
-  if (checkpoint) {
-    task.stage = checkpoint.stage
-    task.actor = checkpoint.actor
-    task.nextStage = checkpoint.nextStage
-  } else {
-    task.nextStage = undefined
-  }
+  if (!checkpoint) throw new RunOperationConflictError('The Ask checkpoint is missing.')
+  task.stage = checkpoint.stage
+  task.actor = checkpoint.actor
+  task.nextStage = checkpoint.nextStage
   if (outcome === 'failed') {
     // Keep the paused/recovery state the caller already set; only the stage returns.
     task.status = 'failed'
     return
   }
   const laterPause =
-    checkpoint !== undefined &&
     task.automation === 'paused' &&
     (checkpoint.automation !== 'paused' || task.pauseReason !== checkpoint.pauseReason)
   if (laterPause) {
@@ -1383,16 +1371,10 @@ export function restoreAskCheckpoint(
     if (notice !== undefined) task.notice = notice
     return
   }
-  if (checkpoint) {
-    task.status = checkpoint.status
-    task.automation = checkpoint.automation
-    task.pauseReason = checkpoint.pauseReason
-    task.notice = notice ?? checkpoint.notice
-    return
-  }
-  // Legacy Asks return to the accepted-Plan checkpoint.
-  task.status = collaborationPlanAccepted(task) ? 'ready' : 'waiting'
-  if (notice !== undefined || task.automation !== 'paused') task.notice = notice
+  task.status = checkpoint.status
+  task.automation = checkpoint.automation
+  task.pauseReason = checkpoint.pauseReason
+  task.notice = notice ?? checkpoint.notice
 }
 
 /** Only this frozen reply can acknowledge its real input, after native and source settlement. */
@@ -1535,7 +1517,6 @@ function settleExplanationOnly(
     !checkpoint?.inputBasis ||
     task.inputSequence !== auth.inputSequence ||
     repo.receivedCollaborationInput(task.sessionId) ||
-    !isDeepStrictEqual(task.pendingWork, frozen.pendingWork) ||
     !isDeepStrictEqual(task.codeRunId, frozen.codeRunId) ||
     !isDeepStrictEqual(task.planRevision, frozen.planRevision) ||
     turn.planBodyId ||
@@ -1676,7 +1657,7 @@ export function registerWorkflowInput(
   askOnly = false,
 ): void {
   const task = repo.collaboration(sessionId)
-  if (!task || task.status === 'complete' || task.kind === 'build') return
+  if (!task || task.status === 'complete') return
   task.inputProcessing = {
     ...collaborationInputProcessing(task),
     pending: { inputId: messageId, inputSequence: task.inputSequence },
@@ -1693,7 +1674,7 @@ export function registerWorkflowInput(
 export function isInTaskReviewCommand(
   repo: ConversationRepositoryHost,
   task: CollaborationTask | undefined,
-  command: 'plan' | 'build' | 'review' | undefined,
+  command: 'plan' | 'review' | undefined,
 ): boolean {
   return Boolean(
     task &&
@@ -1711,10 +1692,6 @@ export function workflowReply(
   actor: RuntimeAgentId,
   askOnly = false,
 ): CollaborationTask {
-  if (task.kind === 'build')
-    throw new RunOperationConflictError(
-      '/build has been retired; historical /build tasks are read-only.',
-    )
   if (task.status === 'running')
     throw new RunOperationConflictError('The current Agent is still working.')
   const open = !askOnly && isCollaborationOpenMode(task)
@@ -1749,10 +1726,6 @@ export function workflowInTaskReview(
     readonly agentId: RuntimeAgentId
   },
 ): CollaborationTask {
-  if (task.kind === 'build')
-    throw new RunOperationConflictError(
-      '/build has been retired; historical /build tasks are read-only.',
-    )
   if (task.status === 'running')
     throw new RunOperationConflictError('The current Agent is still working.')
   const defaultAdvisorRole = !explicitReviewerRole
@@ -1842,11 +1815,7 @@ export function collaborationTurnAuthorization(
     .from(workflowTurns)
     .where(eq(workflowTurns.runId, runId))
     .get()
-  return row
-    ? collaborationTurnAuthorizationSchema.parse(
-        stripRetiredCollaborationFields(JSON.parse(row.authorization)),
-      )
-    : undefined
+  return row ? collaborationTurnAuthorizationSchema.parse(JSON.parse(row.authorization)) : undefined
 }
 
 export function collaborationReplyActor(

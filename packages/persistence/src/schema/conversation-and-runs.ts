@@ -47,6 +47,8 @@ export const conversationMessages = sqliteTable(
     terminalAttachmentsJson: text('terminal_attachments_json'),
     conversationAttachmentsJson: text('conversation_attachments_json'),
     content: text('content').notNull(),
+    contentBytes: integer('content_bytes').notNull().default(0),
+    contentChars: integer('content_chars').notNull().default(0),
     finalSegmentOffset: integer('final_segment_offset'),
     contentRevision: integer('content_revision').notNull().default(0),
     state: text('state', { enum: ['complete', 'streaming', 'incomplete'] }).notNull(),
@@ -65,7 +67,12 @@ export const conversationMessages = sqliteTable(
       table.state,
       table.sequence,
     ),
-    index('conversation_messages_run_role_idx').on(table.runId, table.role),
+    index('conversation_messages_run_role_idx').on(
+      table.runId,
+      table.role,
+      table.sequence,
+      table.isVisible,
+    ),
     index('conversation_messages_native_complete_idx')
       .on(table.runId, table.id)
       .where(
@@ -101,9 +108,6 @@ export const agentRuns = sqliteTable(
     runPurpose: text('run_purpose', { enum: runPurposes }).notNull().default('ordinary'),
     handoffCursorSequence: integer('handoff_cursor_sequence'),
     collaborationTaskId: text('collaboration_task_id'),
-    answerFormat: text('answer_format', {
-      enum: ['collaboration_envelope_v5'],
-    }),
     collaborationKind: text('collaboration_kind', { enum: ['plan', 'build', 'review'] }),
     collaborationStage: text('collaboration_stage', {
       enum: [
@@ -205,18 +209,6 @@ export const agentRuns = sqliteTable(
     failureMessage: text('failure_message'),
     handoffSourceIds: text('handoff_source_ids').notNull().default('[]'),
     handoffMessageCount: integer('handoff_message_count').notNull().default(0),
-    peerProposalId: text('peer_proposal_id'),
-    peerProposalTargetAgentId: text('peer_proposal_target_agent_id', {
-      enum: ['claude', 'codex', 'agy'],
-    }),
-    peerProposalKind: text('peer_proposal_kind', {
-      enum: ['supplement', 'fact_check', 'challenge', 'review'],
-    }),
-    peerProposalReason: text('peer_proposal_reason'),
-    peerProposalState: text('peer_proposal_state', {
-      enum: ['pending', 'accepted', 'dismissed', 'superseded'],
-    }),
-    peerProposalAcceptedMessageId: text('peer_proposal_accepted_message_id'),
     leadHandoffProposalJson: text('lead_handoff_proposal_json'),
     leadHandoffState: text('lead_handoff_state', {
       enum: ['pending', 'handed_off', 'dismissed', 'superseded'],
@@ -236,6 +228,19 @@ export const agentRuns = sqliteTable(
     workspaceGeneration: integer('workspace_generation').notNull().default(0),
   },
   (table) => [
+    check(
+      'agent_runs_proposal_size_check',
+      sql.raw(
+        'lead_handoff_proposal_json IS NULL OR length(CAST(lead_handoff_proposal_json AS BLOB)) <= 4096',
+      ),
+    ),
+    check(
+      'agent_runs_handoff_state_check',
+      sql.raw(
+        "lead_handoff_state IS NULL OR lead_handoff_state IN ('pending','handed_off','dismissed','superseded')",
+      ),
+    ),
+
     index('agent_runs_code_trail_idx')
       .on(table.sessionId, sql`json_extract(${table.codeTrailJson}, '$.trailId')`)
       .where(sql`${table.codeTrailJson} IS NOT NULL AND json_valid(${table.codeTrailJson})`),
@@ -273,15 +278,10 @@ export const agentRuns = sqliteTable(
       .where(
         sql`${table.rolePersistence} = 'ephemeral_cold' AND ${table.forkSourceRunId} IS NULL AND ${table.controlDisposition} <> 'abandoned' AND ${table.status} = 'interrupted' AND ${table.dispatchPhase} = 'ended' AND ${table.nativeOutcome} = 'completed'`,
       ),
-    index('agent_runs_session_agent_generation_idx').on(
-      table.sessionId,
-      table.agentId,
-      table.bindingGeneration,
-    ),
+
     index('agent_runs_session_agent_native_session_idx')
       .on(table.sessionId, table.agentId, table.nativeSessionId)
       .where(sql`${table.nativeSessionId} IS NOT NULL`),
-    index('agent_runs_native_latest_idx').on(table.sessionId, table.agentId, table.createdAt),
     index('agent_runs_native_generation_latest_idx').on(
       table.sessionId,
       table.agentId,
@@ -311,14 +311,6 @@ export const agentRuns = sqliteTable(
     index('agent_runs_user_agent_accepted_idx')
       .on(table.userMessageId, table.agentId)
       .where(sql`${table.nativeTurnId} IS NOT NULL`),
-    uniqueIndex('agent_runs_peer_proposal_unique')
-      .on(table.peerProposalId)
-      .where(sql`${table.peerProposalId} IS NOT NULL`),
-    index('agent_runs_session_role_generation_idx').on(
-      table.sessionId,
-      table.roleId,
-      table.bindingGeneration,
-    ),
     index('agent_runs_native_role_latest_idx').on(table.sessionId, table.roleId, table.createdAt),
     index('agent_runs_native_role_generation_latest_idx').on(
       table.sessionId,
@@ -368,6 +360,8 @@ export const conversationOutputSnapshots = sqliteTable(
     contextRank: integer('context_rank').notNull(),
   },
   (table) => [
+    index('conversation_output_snapshots_after_message_id_idx').on(table.afterMessageId),
+
     primaryKey({ columns: [table.runId, table.ordinal] }),
     uniqueIndex('conversation_output_snapshots_source_unique').on(table.sourceMessageId),
     index('conversation_output_snapshots_session_idx').on(table.sessionId, table.runId),
@@ -414,7 +408,7 @@ export const conversationBodyInputs = sqliteTable(
       enum: ['markdown-visible-v2', 'plain-visible-v1'],
     }),
     projectionPages: integer('projection_pages'),
-    sourceRunId: text('source_run_id').references(() => agentRuns.id, { onDelete: 'cascade' }),
+    sourceRunId: text('source_run_id').references(() => agentRuns.id),
     pendingReceiptId: text('pending_receipt_id'),
     id: text('id').primaryKey(),
     sessionId: text('session_id')
@@ -435,6 +429,10 @@ export const conversationBodyInputs = sqliteTable(
     updatedAt: text('updated_at').notNull(),
   },
   (table) => [
+    index('conversation_body_inputs_session_id_idx').on(table.sessionId),
+    index('conversation_body_inputs_source_run_id_idx').on(table.sourceRunId),
+    index('conversation_body_inputs_committed_message_id_idx').on(table.committedMessageId),
+
     index('conversation_body_inputs_committed_answer_idx')
       .on(table.committedMessageId)
       .where(sql`${table.committedMessageId} IS NOT NULL AND ${table.purpose}='answer'`),
@@ -558,6 +556,8 @@ export const agentRunActivities = sqliteTable(
     toolName: text('tool_name'),
     title: text('title').notNull(),
     detail: text('detail'),
+    detailBytes: integer('detail_bytes').notNull().default(0),
+    detailChars: integer('detail_chars').notNull().default(0),
     detailRevision: integer('detail_revision').notNull().default(0),
     status: text('status', { enum: ['running', 'completed', 'failed', 'interrupted'] }).notNull(),
     segmentOrdinal: integer('segment_ordinal').notNull().default(0),
@@ -737,6 +737,8 @@ export const nativeRebuildOperations = sqliteTable(
     updatedAt: text('updated_at').notNull(),
   },
   (table) => [
+    index('native_rebuild_operations_old_run_id_idx').on(table.oldRunId),
+
     uniqueIndex('native_rebuild_operations_returned_input_idx')
       .on(table.sessionId)
       .where(sql`json_extract(${table.returnedInputJson}, '$.state') IN ('pending', 'installed')`),
@@ -842,6 +844,10 @@ export const roleDelegations = sqliteTable(
     updatedAt: text('updated_at').notNull(),
   },
   (table) => [
+    index('role_delegations_unclaimed_idx')
+      .on(table.sessionId, table.createdAt, table.id)
+      .where(sql`resume_claimed_at IS NULL`),
+
     uniqueIndex('role_delegations_parent_call_unique').on(table.parentRunId, table.nativeCallId),
     index('role_delegations_resume_ordinal_idx')
       .on(table.resumeLeadRunId, table.turnSequenceOrdinal)
@@ -998,23 +1004,6 @@ export const nativeForkCandidateReceipts = sqliteTable(
   (table) => [primaryKey({ columns: [table.operationId, table.agentId, table.nativeSessionId] })],
 )
 
-/** Exact pathless root input and native-effective receipts; never an executable queue. */
-export const runExecutionInputs = sqliteTable('run_execution_inputs', {
-  runId: text('run_id')
-    .primaryKey()
-    .references(() => agentRuns.id, { onDelete: 'cascade' }),
-  documentJson: text('document_json').notNull(),
-  requestedJson: text('requested_json').notNull(),
-  effectiveJson: text('effective_json'),
-  executorId: text('executor_id'),
-  nativeSessionId: text('native_session_id'),
-  proofJson: text('proof_json'),
-  nativeGeneration: text('native_generation').notNull(),
-  configurationGeneration: integer('configuration_generation').notNull(),
-  utilityEpoch: text('utility_epoch').notNull(),
-  createdAt: text('created_at').notNull(),
-})
-
 export const conversationCutoffs = sqliteTable(
   'conversation_cutoffs',
   {
@@ -1075,6 +1064,8 @@ export const conversationCutoffRevisions = sqliteTable(
     createdAt: text('created_at').notNull(),
   },
   (table) => [
+    index('conversation_cutoff_revisions_message_id_idx').on(table.messageId),
+
     uniqueIndex('conversation_cutoff_revisions_msg_seq_unique_idx').on(
       table.preservedMessageId,
       table.validUpToMutationSeq,
@@ -1189,6 +1180,8 @@ export const sessionControlActions = sqliteTable(
     createdAt: text('created_at').notNull(),
   },
   (table) => [
+    index('session_control_actions_source_message_id_idx').on(table.sourceMessageId),
+
     uniqueIndex('session_control_actions_run_call_unique')
       .on(table.sourceRunId, table.nativeCallId)
       .where(sql`${table.sourceRunId} IS NOT NULL`),
@@ -1248,6 +1241,8 @@ export const resultDeliveries = sqliteTable(
     revokedAt: text('revoked_at'),
   },
   (table) => [
+    index('result_deliveries_session_id_idx').on(table.sessionId),
+
     primaryKey({ columns: [table.taskId, table.resultRevision] }),
     index('result_deliveries_consumer_idx')
       .on(table.deliveryRunId)
@@ -1288,7 +1283,7 @@ export const workspaceWriteLeases = sqliteTable(
     index('workspace_write_leases_session_idx').on(t.sessionId),
     uniqueIndex('workspace_write_leases_session_id_unique')
       .on(t.sessionId)
-      .where(sql`${t.priorRunId} IS NULL AND substr(${t.token},1,7)<>'legacy:'`),
+      .where(sql`${t.priorRunId} IS NULL`),
   ],
 )
 export const workspaceReviewEvidence = sqliteTable(
@@ -1338,6 +1333,8 @@ export const incrementalTriages = sqliteTable(
     leadRunId: text('lead_run_id'),
   },
   (t) => [
+    index('incremental_triages_origin_run_id_idx').on(t.originRunId),
+
     uniqueIndex('triage_session_active')
       .on(t.sessionId)
       .where(sql`${t.phase}='analyzing'`),
@@ -1419,5 +1416,39 @@ export const pactSkillChangeProposals = sqliteTable(
       'pact_skill_proposals_content_check',
       sql.raw('proposed_content IS NULL OR octet_length(proposed_content) <= 32768'),
     ),
+  ],
+)
+
+export const conversationMessageChunks = sqliteTable(
+  'conversation_message_chunks',
+  {
+    messageId: text('message_id')
+      .notNull()
+      .references(() => conversationMessages.id, { onDelete: 'cascade' }),
+    offset: integer('offset').notNull(),
+    endBytes: integer('end_bytes').notNull(),
+    text: text('text').notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.messageId, t.offset] }),
+    index('conversation_message_chunks_end_bytes_idx').on(t.messageId, t.endBytes),
+    check('conversation_message_chunks_offset_check', sql.raw('offset >= 0 AND end_bytes > 0')),
+  ],
+)
+
+export const agentRunActivityChunks = sqliteTable(
+  'agent_run_activity_chunks',
+  {
+    activityId: text('activity_id')
+      .notNull()
+      .references(() => agentRunActivities.id, { onDelete: 'cascade' }),
+    offset: integer('offset').notNull(),
+    endBytes: integer('end_bytes').notNull(),
+    text: text('text').notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.activityId, t.offset] }),
+    index('agent_run_activity_chunks_end_bytes_idx').on(t.activityId, t.endBytes),
+    check('agent_run_activity_chunks_offset_check', sql.raw('offset >= 0 AND end_bytes > 0')),
   ],
 )

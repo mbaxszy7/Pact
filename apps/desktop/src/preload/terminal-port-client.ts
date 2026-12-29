@@ -1,31 +1,32 @@
+import type {
+  RpcResult,
+  TerminalAckOutputInput,
+  TerminalAckOutputResult,
+  TerminalOutputEvent,
+  TerminalReleaseProjectViewsInput,
+  TerminalReleaseProjectViewsResult,
+  TerminalSubscribeInput,
+  TerminalSubscribeResult,
+  TerminalUnsubscribeInput,
+  TerminalUnsubscribeResult,
+} from '@pact/contracts'
 import type { LogicalIpcTrafficCollector } from '@pact/shared/logical-ipc-traffic'
 
+import { IPC_CHANNELS, MAX_TERMINAL_SUBSCRIPTIONS_PER_TERMINAL } from '@pact/contracts/channels'
+
 import {
-  IPC_CHANNELS,
-  MAX_TERMINAL_SUBSCRIPTIONS_PER_TERMINAL,
-  rpcResultSchema,
-  terminalAckOutputInputSchema,
-  terminalAckOutputResultSchema,
-  terminalOutputEventSchema,
-  terminalPortGrantSchema,
-  terminalPortRevokedNoticeSchema,
-  terminalReleaseProjectViewsInputSchema,
-  terminalReleaseProjectViewsResultSchema,
-  terminalSubscribeInputSchema,
-  terminalSubscribeResultSchema,
-  terminalUnsubscribeInputSchema,
-  terminalUnsubscribeResultSchema,
-  type RpcResult,
-  type TerminalAckOutputInput,
-  type TerminalAckOutputResult,
-  type TerminalOutputEvent,
-  type TerminalReleaseProjectViewsInput,
-  type TerminalReleaseProjectViewsResult,
-  type TerminalSubscribeInput,
-  type TerminalSubscribeResult,
-  type TerminalUnsubscribeInput,
-  type TerminalUnsubscribeResult,
-} from '@pact/contracts'
+  ack,
+  checked,
+  outputEvent,
+  releaseViews,
+  released,
+  revoked,
+  subscribed,
+  subscription,
+  terminalResult,
+  unsubscribe,
+  unsubscribed,
+} from './terminal-port-guards'
 
 const MAX_PRELOAD_TERMINAL_SUBSCRIPTIONS = MAX_TERMINAL_SUBSCRIPTIONS_PER_TERMINAL
 const REVOKED_SUBSCRIPTION_TTL_MS = 5_000
@@ -59,7 +60,6 @@ export interface PreloadTerminalIpcLike {
 export interface PreloadTerminalPortClientOptions {
   readonly ipcRenderer: PreloadTerminalIpcLike
   readonly invoke: (channel: string, ...args: unknown[]) => Promise<unknown>
-  readonly fallbackOnTerminalOutput: (listener: (event: TerminalOutputEvent) => void) => () => void
   readonly bridgeTraffic?: LogicalIpcTrafficCollector | undefined
   readonly portTraffic?: LogicalIpcTrafficCollector | undefined
 }
@@ -135,16 +135,15 @@ export class PreloadTerminalPortClient {
       closeAll()
       return
     }
-    const parsedGrant = terminalPortGrantSchema.safeParse(rawGrant)
-    if (!parsedGrant.success || ports.length !== 1 || !ports[0]) {
+    if (!subscription(rawGrant) || ports.length !== 1 || !ports[0]) {
       closeAll()
       this.options.bridgeTraffic?.invalidate('unvalidated_message')
       return
     }
     // Record the Main -> Renderer control DTO (never the MessagePort handle itself).
-    this.options.bridgeTraffic?.record('main-renderer.event', 'control', parsedGrant.data)
+    this.options.bridgeTraffic?.record('main-renderer.event', 'control', rawGrant)
 
-    const { subscriptionId, terminalId } = parsedGrant.data
+    const { subscriptionId, terminalId } = rawGrant
     const port = ports[0]
     this.pruneRevokedSubscriptions()
     if (this.revokedSubscriptions.has(subscriptionId)) {
@@ -180,22 +179,18 @@ export class PreloadTerminalPortClient {
       const liveRecord = this.subscriptions.get(record.subscriptionId)
       if (!liveRecord || liveRecord.port !== port || liveRecord.state !== 'active') return
 
-      const parsedOutput = terminalOutputEventSchema.safeParse(messageEvent.data)
-      if (!parsedOutput.success || parsedOutput.data.terminalId !== liveRecord.terminalId) {
+      const data: unknown = messageEvent.data
+      if (!outputEvent(data) || data.terminalId !== liveRecord.terminalId) {
         this.options.portTraffic?.invalidate('unvalidated_message')
         this.revokeSubscription(record.subscriptionId)
         return
       }
       // Browser-side MessagePort has no physical close receipt; never call beginTransport() here.
-      this.options.portTraffic?.record(
-        'utility-renderer.terminal-output',
-        'business',
-        parsedOutput.data,
-      )
+      this.options.portTraffic?.record('utility-renderer.terminal-output', 'business', data)
       // Freeze the listener list for this event so reentrant changes take effect on the next event.
       const snapshot = this.outputListeners.map((registration) => registration.listener)
       for (const listener of snapshot) {
-        listener(parsedOutput.data)
+        listener(data)
       }
     }
 
@@ -217,21 +212,19 @@ export class PreloadTerminalPortClient {
     rawNotice: unknown,
   ): void => {
     if (this.disposed) return
-    const parsed = terminalPortRevokedNoticeSchema.safeParse(rawNotice)
-    if (!parsed.success) {
+    if (!revoked(rawNotice)) {
       this.options.bridgeTraffic?.invalidate('unvalidated_message')
       return
     }
-    this.options.bridgeTraffic?.record('main-renderer.event', 'control', parsed.data)
-    const record = this.subscriptions.get(parsed.data.subscriptionId)
-    if (!record || record.terminalId === parsed.data.terminalId) {
-      this.revokeSubscription(parsed.data.subscriptionId)
+    this.options.bridgeTraffic?.record('main-renderer.event', 'control', rawNotice)
+    const record = this.subscriptions.get(rawNotice.subscriptionId)
+    if (!record || record.terminalId === rawNotice.terminalId) {
+      this.revokeSubscription(rawNotice.subscriptionId)
     }
   }
 
   onTerminalOutput(listener: (event: TerminalOutputEvent) => void): () => void {
     this.ensureControlListeners()
-    const unsubscribeFallback = this.options.fallbackOnTerminalOutput(listener)
     let cleaned = false
     const registration: OutputListenerRegistration = {
       listener,
@@ -240,7 +233,6 @@ export class PreloadTerminalPortClient {
         cleaned = true
         const idx = this.outputListeners.indexOf(registration)
         if (idx >= 0) this.outputListeners.splice(idx, 1)
-        unsubscribeFallback()
         this.maybeDetachControlListeners()
       },
     }
@@ -251,7 +243,7 @@ export class PreloadTerminalPortClient {
   async subscribeTerminal(
     input: TerminalSubscribeInput,
   ): Promise<RpcResult<TerminalSubscribeResult>> {
-    const parsed = terminalSubscribeInputSchema.parse(input)
+    const parsed = checked(subscription, input)
 
     // Replacing a subscription for the same terminal in this document revokes the old record first.
     for (const [existingId, existing] of Array.from(this.subscriptions)) {
@@ -278,7 +270,7 @@ export class PreloadTerminalPortClient {
 
     try {
       const raw = await this.options.invoke(IPC_CHANNELS.terminalSubscribe, parsed)
-      const result = rpcResultSchema(terminalSubscribeResultSchema).parse(raw)
+      const result = terminalResult(subscribed, raw)
       const current = this.subscriptions.get(parsed.subscriptionId)
       if (!result.ok) {
         if (current === record) this.revokeSubscription(parsed.subscriptionId)
@@ -318,9 +310,10 @@ export class PreloadTerminalPortClient {
   async unsubscribeTerminal(
     input: TerminalUnsubscribeInput,
   ): Promise<RpcResult<TerminalUnsubscribeResult>> {
-    const parsed = terminalUnsubscribeInputSchema.parse(input)
+    const parsed = checked(unsubscribe, input)
     this.revokeSubscription(parsed.subscriptionId)
-    return rpcResultSchema(terminalUnsubscribeResultSchema).parse(
+    return terminalResult(
+      unsubscribed,
       await this.options.invoke(IPC_CHANNELS.terminalUnsubscribe, parsed),
     )
   }
@@ -328,7 +321,7 @@ export class PreloadTerminalPortClient {
   async ackTerminalOutput(
     input: TerminalAckOutputInput,
   ): Promise<RpcResult<TerminalAckOutputResult>> {
-    const parsed = terminalAckOutputInputSchema.parse(input)
+    const parsed = checked(ack, input)
     const record = this.subscriptions.get(parsed.subscriptionId)
     if (record && record.terminalId === parsed.terminalId && record.port) {
       try {
@@ -340,15 +333,16 @@ export class PreloadTerminalPortClient {
         this.revokeSubscription(parsed.subscriptionId)
       }
     }
-    return rpcResultSchema(terminalAckOutputResultSchema).parse(
-      await this.options.invoke(IPC_CHANNELS.terminalAckOutput, parsed),
-    )
+    return {
+      ok: false,
+      error: { code: 'CONFLICT', message: 'The terminal output port is no longer active.' },
+    }
   }
 
   async releaseProjectTerminalViews(
     input: TerminalReleaseProjectViewsInput,
   ): Promise<RpcResult<TerminalReleaseProjectViewsResult>> {
-    const parsed = terminalReleaseProjectViewsInputSchema.parse(input)
+    const parsed = checked(releaseViews, input)
     this.releaseEpoch += 1
     if (this.hasPendingSubscriptions()) {
       this.projectReleaseEpochs.set(parsed.projectId, this.releaseEpoch)
@@ -359,7 +353,8 @@ export class PreloadTerminalPortClient {
       }
     }
     this.pruneIdleProjectReleaseEpochs()
-    return rpcResultSchema(terminalReleaseProjectViewsResultSchema).parse(
+    return terminalResult(
+      released,
       await this.options.invoke(IPC_CHANNELS.terminalReleaseProjectViews, parsed),
     )
   }

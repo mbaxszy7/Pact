@@ -104,6 +104,10 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
   const remoteTrailId = randomUUID()
   const remoteStep1Id = randomUUID()
   const remoteStep2Id = randomUUID()
+  const remoteProposalId = randomUUID()
+  const remoteProposalContent =
+    '---\nname: remote-e2e-proposal\ndescription: Authored in remote E2EE session.\n---\n# Remote Skill Proposal\nConfirmed over E2EE.\n'
+  const remoteProposalHash = createHash('sha256').update(remoteProposalContent).digest('hex')
   const remoteNow = new Date().toISOString()
   const appBeforeContent = 'export function greet(): string {\n  return "hi"\n}\n'
   const appAfterContent =
@@ -211,6 +215,20 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
     },
   })
   expect(recordedTrail.ok).toBe(true)
+
+  const seededProposal = peerDb.pactSkillsRepository.createOrGetIdempotent({
+    id: remoteProposalId,
+    sessionId: remoteSessionId,
+    runId: peerRun.run.id,
+    nativeCallId: 'call-web-e2e-skill-1',
+    requestHash: remoteProposalHash,
+    scope: 'global',
+    name: 'remote-e2e-proposal',
+    operation: 'create',
+    proposedHash: remoteProposalHash,
+    proposedContent: remoteProposalContent,
+  })
+  expect(seededProposal.status).toBe('pending')
 
   const remotePreparation: RuntimePreparation = {
     firstUse: false,
@@ -444,6 +462,8 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
           sessionId: remoteSessionId,
           baselineCheckpointId: remoteBaselineId,
           headCheckpointId: null,
+          fromCheckpointId: null,
+          toCheckpointId: null,
           target: 'working_tree' as const,
           fileCount: 1,
           additions: 2,
@@ -576,41 +596,64 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
           },
         }
       },
-      listUniversalSkills: async (input: { scope?: string; projectId?: string }) => ({
-        ok: true as const,
-        value: {
-          skills:
-            input.projectId === remoteProjectId
-              ? [
-                  {
-                    origin: 'universal' as const,
-                    id: appAfterHash,
-                    scope: 'project' as const,
-                    name: 'web-e2e-skill',
-                    description: 'Project skill streamed over E2EE',
-                    enabled: true,
-                    approved: true,
-                    contentHash: appAfterHash,
-                    hasScripts: false,
-                    files: ['SKILL.md'],
-                  },
-                ]
-              : [],
-          nextOffset: null,
-          totalCount: input.projectId === remoteProjectId ? 1 : 0,
-          generation: 'gen-1',
-        },
-      }),
-      readUniversalSkillPreview: async (input: { name: string }) => ({
+      listUniversalSkills: async (input: { scope?: string; projectId?: string }) => {
+        const globalSkill = {
+          origin: 'universal' as const,
+          id: helperHash,
+          scope: 'global' as const,
+          name: 'host-global-e2e-skill',
+          description: 'Host global skill streamed over E2EE',
+          enabled: true,
+          approved: true,
+          contentHash: helperHash,
+          hasScripts: false,
+          files: ['SKILL.md'],
+        }
+        const projectSkill = {
+          origin: 'universal' as const,
+          id: appAfterHash,
+          scope: 'project' as const,
+          name: 'web-e2e-skill',
+          description: 'Project skill streamed over E2EE',
+          enabled: true,
+          approved: true,
+          contentHash: appAfterHash,
+          hasScripts: false,
+          files: ['SKILL.md'],
+        }
+        const skills =
+          input.scope === 'global'
+            ? [globalSkill]
+            : input.scope === 'project'
+              ? input.projectId === remoteProjectId
+                ? [projectSkill]
+                : []
+              : input.projectId === remoteProjectId
+                ? [projectSkill, globalSkill]
+                : [globalSkill]
+        return {
+          ok: true as const,
+          value: {
+            skills,
+            nextOffset: null,
+            totalCount: skills.length,
+            generation: 'gen-1',
+          },
+        }
+      },
+      readUniversalSkillPreview: async (input: { scope?: string; name: string }) => ({
         ok: true as const,
         value: {
           status: 'available' as const,
           origin: 'universal' as const,
-          scope: 'project' as const,
+          scope: input.scope === 'global' ? ('global' as const) : ('project' as const),
           name: input.name,
-          skillId: appAfterHash,
-          content: '# Web E2EE Skill\nProject skill preview content.\n',
-          contentHash: appAfterHash,
+          skillId: input.scope === 'global' ? helperHash : appAfterHash,
+          content:
+            input.scope === 'global'
+              ? '# Host Global E2EE Skill\nGlobal skill preview content.\n'
+              : '# Web E2EE Skill\nProject skill preview content.\n',
+          contentHash: input.scope === 'global' ? helperHash : appAfterHash,
           updatedAt: remoteNow,
           hasScripts: false,
           approved: true,
@@ -619,6 +662,93 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
           findings: [],
         },
       }),
+      readSkillChangeProposal: async (input: { sessionId: string; proposalId: string }) => {
+        const row = peerDb.pactSkillsRepository.getById(input.proposalId)
+        if (!row || row.sessionId !== input.sessionId) {
+          return {
+            ok: false as const,
+            error: { code: 'NOT_FOUND' as const, message: 'Proposal not found' },
+          }
+        }
+        return {
+          ok: true as const,
+          value: {
+            proposal: {
+              id: row.id,
+              sessionId: row.sessionId,
+              runId: row.runId,
+              scope: row.scope,
+              projectId: row.projectId,
+              name: row.name,
+              operation: row.operation,
+              expectedHash: row.expectedHash,
+              proposedHash: row.proposedHash,
+              status: row.status,
+              failureReason: row.failureReason,
+              createdAt: row.createdAt,
+              expiresAt: row.expiresAt,
+              resolvedAt: row.resolvedAt,
+            },
+            currentContent: null,
+            proposedContent: row.proposedContent,
+            findings: [],
+            hasSupportingFiles: false,
+          },
+        }
+      },
+      resolveSkillChangeProposal: async (input: {
+        sessionId: string
+        proposalId: string
+        decision: 'confirm' | 'decline'
+      }) => {
+        const row = peerDb.pactSkillsRepository.getById(input.proposalId)
+        if (!row || row.sessionId !== input.sessionId) {
+          return {
+            ok: false as const,
+            error: { code: 'NOT_FOUND' as const, message: 'Proposal not found' },
+          }
+        }
+        if (input.decision === 'confirm') {
+          const claimed = peerDb.pactSkillsRepository.claimApplying(row.id)
+          if (!claimed) {
+            return {
+              ok: false as const,
+              error: { code: 'CONFLICT' as const, message: 'Proposal is no longer pending' },
+            }
+          }
+        }
+        const settled = peerDb.pactSkillsRepository.settleProposal(
+          row.id,
+          input.decision === 'confirm' ? 'applied' : 'declined',
+        )
+        if (!settled) {
+          return {
+            ok: false as const,
+            error: { code: 'CONFLICT' as const, message: 'Proposal is no longer pending' },
+          }
+        }
+        return {
+          ok: true as const,
+          value: {
+            proposal: {
+              id: settled.id,
+              sessionId: settled.sessionId,
+              runId: settled.runId,
+              scope: settled.scope,
+              projectId: settled.projectId,
+              name: settled.name,
+              operation: settled.operation,
+              expectedHash: settled.expectedHash,
+              proposedHash: settled.proposedHash,
+              status: settled.status,
+              failureReason: settled.failureReason,
+              createdAt: settled.createdAt,
+              expiresAt: settled.expiresAt,
+              resolvedAt: settled.resolvedAt,
+            },
+          },
+        }
+      },
     },
     {
       get(target, prop) {
@@ -899,15 +1029,21 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
     expect(mediaAndTerminal.residentBytes).toBeGreaterThan(300 * 1024)
     expect(mediaAndTerminal.terminalText).toContain('REMOTE_TERMINAL_E2EE_OUTPUT_OK')
 
-    // 4b. Verify Project Universal Skills read/preview + local-only rejection + Code Lens & Code Trail over real E2EE
+    // 4b. Verify Host Global + Project Universal Skills read/preview + proposal confirm + local-only rejection + Code Lens & Code Trail over real E2EE
     const skillsAndDir = await page.evaluate(
       async ({ sessionId, projectId }) => {
         const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
-        const listed = await bridge.listUniversalSkills({ scope: 'project', projectId })
+        const listed = await bridge.listUniversalSkills({ scope: 'all', projectId })
         const preview = await bridge.readUniversalSkillPreview({
           scope: 'project',
           projectId,
           name: 'web-e2e-skill',
+          activeFile: 'SKILL.md',
+          requestId: crypto.randomUUID(),
+        })
+        const globalPreview = await bridge.readUniversalSkillPreview({
+          scope: 'global',
+          name: 'host-global-e2e-skill',
           activeFile: 'SKILL.md',
           requestId: crypto.randomUUID(),
         })
@@ -917,18 +1053,36 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
         })
         const dir = await bridge.listProjectDirectory?.({ sessionId, relativePath: '' })
         return {
-          skillNames: listed.ok ? listed.value.skills.map((s) => s.name) : [],
+          skillNames: listed.ok ? listed.value.skills.map((s) => `${s.scope}:${s.name}`) : [],
           previewText: preview.ok ? preview.value.content : '',
+          globalPreviewText: globalPreview.ok ? globalPreview.value.content : '',
           blockedCode: blockedDelete.ok ? null : blockedDelete.error.code,
           rootEntries: dir?.ok ? dir.value.entries.map((e) => e.name) : [],
         }
       },
       { sessionId: remoteSessionId, projectId: remoteProjectId },
     )
-    expect(skillsAndDir.skillNames).toEqual(['web-e2e-skill'])
+    expect(skillsAndDir.skillNames).toEqual([
+      'project:web-e2e-skill',
+      'global:host-global-e2e-skill',
+    ])
     expect(skillsAndDir.previewText).toContain('Project skill preview content.')
+    expect(skillsAndDir.globalPreviewText).toContain('Global skill preview content.')
     expect(skillsAndDir.blockedCode).toBe('PERMISSION_DENIED')
     expect(skillsAndDir.rootEntries).toEqual(['src'])
+
+    // Verify real SkillProposalCard renders over E2EE, opens Details modal, and confirms cleanly
+    const proposalCard = page.locator(`[data-pact-skill-proposal-id="${remoteProposalId}"]`)
+    await expect(proposalCard).toBeVisible({ timeout: 15_000 })
+    await proposalCard.getByRole('button', { name: 'View details' }).click()
+    const proposalDialog = page.getByRole('dialog')
+    await expect(proposalDialog).toBeVisible({ timeout: 15_000 })
+    await expect(proposalDialog).toContainText('Confirmed over E2EE.')
+    await proposalDialog.getByRole('button', { name: 'Confirm & save' }).click()
+    await expect(proposalDialog).toHaveCount(0, { timeout: 15_000 })
+    await expect(proposalCard).toHaveAttribute('data-pact-skill-proposal-status', 'applied', {
+      timeout: 15_000,
+    })
 
     // Click real Code Trail Card rendered in conversation -> launches Code Lens Workbench + Code Trail walkthrough
     const trailStartBtn = page.locator(`[data-pact-code-trail-start="${remoteTrailId}"]`)

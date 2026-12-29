@@ -29,10 +29,19 @@ import {
   CONVERSATION_PAGE_ITEMS,
   CONVERSATION_MARKDOWN_BYTES,
   CONVERSATION_WINDOW_MESSAGES,
-  CONVERSATION_WORK_LOG_ITEMS,
   LEAD_ROLE_ID,
 } from '@pact/contracts'
 
+import {
+  activitySegmentKey,
+  collectActiveProtectedSegmentKeys,
+  MAX_RESIDENT_ACTIVITY_SEGMENTS,
+  pruneResidentActivityState,
+  type ActivityBodySource,
+  type ExpandedActivityBody,
+  type LoadMoreActivityBody,
+  type ResidentActivitySegment,
+} from './conversation-window-activities'
 import {
   ACTIVE_RUN_STATUSES,
   collectLiveRetainedRunIds,
@@ -44,23 +53,16 @@ import {
   mergeTerminalPreStartDelegations,
 } from './conversation-window-delegations'
 
-export interface ActivityBodySource {
-  activityId: string
-  revision: number
-  bodyBytes: number
-  preview: string
-  previewChars: number
+export {
+  activitySegmentKey,
+  collectActiveProtectedSegmentKeys,
+  MAX_RESIDENT_ACTIVITY_SEGMENTS,
+  pruneResidentActivityState,
+  type ActivityBodySource,
+  type ExpandedActivityBody,
+  type LoadMoreActivityBody,
+  type ResidentActivitySegment,
 }
-
-export interface ExpandedActivityBody {
-  activityId: string
-  revision: number
-  text: string
-  loading: boolean
-  error?: string | undefined
-}
-
-export type LoadMoreActivityBody = (source: ActivityBodySource) => void
 
 export interface ConversationViewProjection {
   observation: ConversationObservation
@@ -90,22 +92,6 @@ export interface ConversationViewProjection {
   loopBreaker?: ConversationSnapshot['loopBreaker']
   collaborationTask?: CollaborationTask | null | undefined
   collaborationRevision?: number | undefined
-}
-
-export const MAX_RESIDENT_ACTIVITY_SEGMENTS = 6
-
-export function activitySegmentKey(runId: string, segmentOrdinal: number): string {
-  return `${runId}:${segmentOrdinal}`
-}
-
-export interface ResidentActivitySegment {
-  readonly key: string
-  readonly runId: string
-  readonly segmentOrdinal: number
-  readonly manual?: true | undefined
-  readonly truncated: boolean
-  readonly observation: ConversationObservation
-  readonly lastUsedAt: number
 }
 
 export interface HydratedRunMessageEntry {
@@ -216,99 +202,6 @@ const MAX_ARTIFACT_GROUPS = 50
 const MAX_ARTIFACT_BYTES = 1024 * 1024
 const MAX_SESSION_CONTROL_ACTIONS = 128
 
-export function collectActiveProtectedSegmentKeys(
-  runs: readonly ConversationSnapshot['runs'][number][],
-  latestRun?: ConversationSnapshot['runs'][number],
-): Set<string> {
-  const keys = new Set<string>()
-  const addIfActive = (run: ConversationSnapshot['runs'][number] | undefined): void => {
-    if (!run || !['starting', 'running', 'recovering'].includes(run.status)) return
-    keys.add(activitySegmentKey(run.id, run.steerSummary?.activeSegmentOrdinal ?? 0))
-  }
-  addIfActive(latestRun)
-  for (const run of runs) addIfActive(run)
-  return keys
-}
-
-export function pruneResidentActivityState(input: {
-  activities: readonly ConversationSnapshot['activities'][number][]
-  activityMeta: ConversationWindow['activityMeta']
-  activityBodyResync: ConversationWindow['activityBodyResync']
-  activitySegments: Record<string, ResidentActivitySegment>
-  retainedRunIds: ReadonlySet<string>
-  protectedSegmentKey?: string | undefined
-  protectedSegmentKeys?: ReadonlySet<string> | undefined
-}): {
-  activities: ConversationSnapshot['activities']
-  activityMeta: ConversationWindow['activityMeta']
-  activityBodyResync: ConversationWindow['activityBodyResync']
-  activitySegments: Record<string, ResidentActivitySegment>
-} {
-  const validSegments = Object.values(input.activitySegments).filter((seg) =>
-    input.retainedRunIds.has(seg.runId),
-  )
-  let keptSegments = validSegments
-  if (validSegments.length > MAX_RESIDENT_ACTIVITY_SEGMENTS) {
-    const protectedSet = new Set<string>(input.protectedSegmentKeys)
-    if (input.protectedSegmentKey) protectedSet.add(input.protectedSegmentKey)
-    for (const seg of validSegments) {
-      if (seg.manual) protectedSet.add(seg.key)
-    }
-    const protectedSegs = validSegments
-      .filter((seg) => protectedSet.has(seg.key))
-      .toSorted((a, b) => {
-        if (a.key === input.protectedSegmentKey) return -1
-        if (b.key === input.protectedSegmentKey) return 1
-        if (Boolean(a.manual) !== Boolean(b.manual)) return a.manual ? -1 : 1
-        return b.lastUsedAt - a.lastUsedAt
-      })
-      .slice(0, MAX_RESIDENT_ACTIVITY_SEGMENTS)
-    const keptKeySet = new Set(protectedSegs.map((seg) => seg.key))
-    const remainingSlots = MAX_RESIDENT_ACTIVITY_SEGMENTS - protectedSegs.length
-    const others =
-      remainingSlots > 0
-        ? validSegments
-            .filter((seg) => !keptKeySet.has(seg.key))
-            .toSorted((a, b) => b.lastUsedAt - a.lastUsedAt)
-            .slice(0, remainingSlots)
-        : []
-    keptSegments = [...protectedSegs, ...others]
-  }
-  const segmentMap: Record<string, ResidentActivitySegment> = {}
-  for (const seg of keptSegments) {
-    segmentMap[seg.key] = seg
-  }
-  const bySegment = new Map<string, ConversationSnapshot['activities'][number][]>()
-  for (const activity of input.activities) {
-    const key = activitySegmentKey(activity.runId, activity.segmentOrdinal ?? 0)
-    if (!segmentMap[key]) continue
-    const list = bySegment.get(key)
-    if (list) list.push(activity)
-    else bySegment.set(key, [activity])
-  }
-  const retainedActivities: ConversationSnapshot['activities'][number][] = []
-  for (const [key, list] of bySegment) {
-    const sorted = list.toSorted((a, b) => a.sequence - b.sequence)
-    const bounded = sorted.slice(-CONVERSATION_WORK_LOG_ITEMS)
-    if (sorted.length > bounded.length && segmentMap[key]) {
-      segmentMap[key] = { ...segmentMap[key], truncated: true }
-    }
-    retainedActivities.push(...bounded)
-  }
-  retainedActivities.sort((a, b) => a.sequence - b.sequence)
-  const retainedActivityIds = new Set(retainedActivities.map((activity) => activity.id))
-  return {
-    activities: retainedActivities,
-    activityMeta: Object.fromEntries(
-      Object.entries(input.activityMeta).filter(([id]) => retainedActivityIds.has(id)),
-    ),
-    activityBodyResync: Object.fromEntries(
-      Object.entries(input.activityBodyResync).filter(([id]) => retainedActivityIds.has(id)),
-    ),
-    activitySegments: segmentMap,
-  }
-}
-
 function mergeSessionControlActions(
   current: readonly SessionControlActionSummary[] | undefined,
   incoming: readonly SessionControlActionSummary[] | undefined,
@@ -335,7 +228,14 @@ function boundTranscriptMessages(
   messages: ConversationViewProjection['messages']
   trimmed: boolean
 } {
-  const ordered = messages.toSorted(compareConversationMessages)
+  let alreadySorted = true
+  for (let i = 1; i < messages.length; i += 1) {
+    if (compareConversationMessages(messages[i - 1]!, messages[i]!) > 0) {
+      alreadySorted = false
+      break
+    }
+  }
+  const ordered = alreadySorted ? messages : messages.toSorted(compareConversationMessages)
   const retained =
     direction === 'older'
       ? ordered.slice(0, CONVERSATION_WINDOW_MESSAGES)
@@ -708,6 +608,8 @@ export function closeRunArtifacts(current: ConversationWindow): ConversationWind
 function boundedTextDescriptor(
   text: string,
 ): { bodyBytes: number; preview: string; previewChars: number } | undefined {
+  // Each UTF-16 code unit encodes to at most 3 UTF-8 bytes; skip TextEncoder when provably within budget.
+  if (text.length * 3 <= CONVERSATION_MARKDOWN_BYTES) return undefined
   const bodyBytes = textEncoder.encode(text).byteLength
   if (bodyBytes <= CONVERSATION_MARKDOWN_BYTES) return undefined
   let preview = ''
@@ -1525,7 +1427,7 @@ export function mergeSentComments(
         Number(requestedIds.has(b.sentWithMessageId ?? '')) -
           Number(requestedIds.has(a.sentWithMessageId ?? '')) || b.position - a.position,
     )) {
-    const size = new TextEncoder().encode(JSON.stringify(entry)).byteLength
+    const size = textEncoder.encode(JSON.stringify(entry)).byteLength
     if (retained.size >= CONVERSATION_PAGE_ITEMS * 3 || bytes + size > 48 * 1024 * 3) continue
     retained.add(entry.id)
     bytes += size
@@ -1566,6 +1468,123 @@ export function mergeConversationPatch(
     return { window: current, applied: false, resyncMessages: false, resyncActivitySegments: [] }
   }
   const gap = incoming.observation.sequence > currentObservation.sequence + 1
+
+  // O(1) hot path for contiguous single-message streaming text deltas (no Maps, no sorts,
+  // no artifact/activity re-pruning, zero GC churn across 100+ resident messages).
+  if (
+    !gap &&
+    !current.sourceMessageId &&
+    incoming.messages.length === 1 &&
+    incoming.runs.length === 0 &&
+    incoming.activities.length === 0 &&
+    incoming.activityStates.length === 0 &&
+    !incoming.removedMessageIds?.length &&
+    incoming.comments === undefined &&
+    incoming.resync === undefined &&
+    incoming.delegations === undefined &&
+    incoming.fanoutBatch === undefined &&
+    incoming.terminalPreStartDelegations === undefined &&
+    incoming.sessionControlActions === undefined &&
+    incoming.skillChangeProposals === undefined &&
+    incoming.latestRunId === undefined &&
+    !current.hydratedRunMessages
+  ) {
+    const change = incoming.messages[0]!
+    if (change.mode === 'append') {
+      const currentMessages = current.view.messages
+      let existingIdx = currentMessages.length - 1
+      if (existingIdx < 0 || currentMessages[existingIdx]!.id !== change.message.id) {
+        existingIdx = currentMessages.findIndex((msg) => msg.id === change.message.id)
+      }
+      if (existingIdx >= 0) {
+        const existing = currentMessages[existingIdx]!
+        const existingMeta = current.messageMeta[existing.id]
+        if (
+          existingMeta &&
+          !existingMeta.bodyResync &&
+          !existingMeta.oversized &&
+          existing.contentRevision === change.previousRevision &&
+          existing.sequence === change.message.sequence &&
+          existing.createdAt === change.message.createdAt &&
+          existing.replyToMessageId === change.message.replyToMessageId &&
+          existing.agentId === change.message.agentId &&
+          (existing.roleId ?? LEAD_ROLE_ID) === (change.message.roleId ?? LEAD_ROLE_ID) &&
+          existing.runId === change.message.runId &&
+          existing.delegationId === change.message.delegationId
+        ) {
+          const nextContent = `${existing.content}${change.text ?? ''}`
+          if (nextContent.length * 3 <= CONVERSATION_MARKDOWN_BYTES) {
+            const nextMessages = currentMessages.slice()
+            nextMessages[existingIdx] = { ...change.message, content: nextContent }
+            const resolvedWorkLogSummary = change.workLogSummary ?? existingMeta.workLogSummary
+            const nextMessageMeta =
+              existingMeta.hasComments === change.hasComments &&
+              resolvedWorkLogSummary === existingMeta.workLogSummary
+                ? current.messageMeta
+                : {
+                    ...current.messageMeta,
+                    [existing.id]: {
+                      ...existingMeta,
+                      ...(resolvedWorkLogSummary ? { workLogSummary: resolvedWorkLogSummary } : {}),
+                      hasComments: change.hasComments,
+                    },
+                  }
+            const nextCompleteSeq =
+              change.message.role === 'assistant' && change.message.state === 'complete'
+                ? Math.max(current.latestCompleteAssistantSequence ?? -1, change.message.sequence)
+                : current.latestCompleteAssistantSequence
+            return {
+              window: {
+                ...current,
+                view: {
+                  ...current.view,
+                  observation: incoming.observation,
+                  session: incoming.session,
+                  messages: nextMessages,
+                  nativeContexts: incoming.nativeContexts ?? current.view.nativeContexts,
+                  pendingNativeInteractions:
+                    incoming.pendingNativeInteractions ?? current.view.pendingNativeInteractions,
+                  rebuildOperations: incoming.rebuildOperations ?? current.view.rebuildOperations,
+                  forkOperation: incoming.forkOperation ?? current.view.forkOperation,
+                  forkBlocked: incoming.forkBlocked ?? current.view.forkBlocked,
+                  writerActiveReadOnly:
+                    incoming.writerActiveReadOnly === undefined
+                      ? current.view.writerActiveReadOnly
+                      : incoming.writerActiveReadOnly,
+                  workspaceMutationBlocked:
+                    incoming.workspaceMutationBlocked === undefined
+                      ? current.view.workspaceMutationBlocked
+                      : incoming.workspaceMutationBlocked,
+                  activeWriteLease:
+                    incoming.activeWriteLease === undefined
+                      ? current.view.activeWriteLease
+                      : incoming.activeWriteLease,
+                  rebuildInputRecovery:
+                    incoming.rebuildInputRecovery === undefined
+                      ? current.view.rebuildInputRecovery
+                      : incoming.rebuildInputRecovery,
+                  sessionIssues: incoming.sessionIssues ?? current.view.sessionIssues,
+                  queue: incoming.queue === undefined ? current.view.queue : incoming.queue,
+                  loopBreaker:
+                    incoming.loopBreaker === undefined
+                      ? current.view.loopBreaker
+                      : incoming.loopBreaker,
+                  collaborationRevision:
+                    incoming.collaborationNotification?.revision ??
+                    current.view.collaborationRevision,
+                },
+                messageMeta: nextMessageMeta,
+                latestCompleteAssistantSequence: nextCompleteSeq,
+              },
+              applied: true,
+              resyncMessages: false,
+              resyncActivitySegments: [],
+            }
+          }
+        }
+      }
+    }
+  }
   // The full Run/header facts are independently authoritative at this newer
   // observation. A missing body Patch requires resync, not a stale "Working"
   // state until that read finishes. Never apply a gap's dependent body edits.
@@ -1627,6 +1646,8 @@ export function mergeConversationPatch(
   const messages = new Map(current.view.messages.map((message) => [message.id, message]))
   const messageMeta = { ...current.messageMeta }
   const initialMessageIds = new Set(messages.keys())
+  let messageSetMutated = false
+  let messageRunIdMutated = false
   const latestResident = current.view.messages.at(-1)
   const pinnedSource = current.sourceMessageId ? messages.get(current.sourceMessageId) : undefined
   let deferredAnswer = false
@@ -1662,6 +1683,7 @@ export function mergeConversationPatch(
       continue
     }
     const existing = messages.get(change.message.id)
+    if (existing && existing.runId !== change.message.runId) messageRunIdMutated = true
     const oversized = current.messageMeta[change.message.id]?.oversized
     const resolvedWorkLogSummary =
       change.workLogSummary ??
@@ -1800,18 +1822,27 @@ export function mergeConversationPatch(
     }
   }
   for (const id of messages.keys()) {
+    const isNewId = !initialMessageIds.has(id)
+    if (isNewId) messageSetMutated = true
     const introducedAt =
-      current.messageMeta[id]?.introducedAt ??
-      (!initialMessageIds.has(id) ? patch.observation.sequence : undefined)
+      current.messageMeta[id]?.introducedAt ?? (isNewId ? patch.observation.sequence : undefined)
     if (introducedAt !== undefined && messageMeta[id])
       messageMeta[id] = { ...messageMeta[id], introducedAt }
   }
-  const orderedMessages = [...messages.values()].toSorted(compareConversationMessages)
-  const bounded = boundTranscriptMessages(orderedMessages, 'latest')
+  const bounded = boundTranscriptMessages([...messages.values()], 'latest')
   const retainedMessages = bounded.messages
-  const retainedMessageIds = new Set(retainedMessages.map((message) => message.id))
-  for (const id of Object.keys(messageMeta)) {
-    if (!retainedMessageIds.has(id)) delete messageMeta[id]
+  const messageSetUnchanged =
+    !bounded.trimmed &&
+    !messageSetMutated &&
+    retainedMessages.length === current.view.messages.length &&
+    messages.size === initialMessageIds.size
+  const retainedMessageIds = messageSetUnchanged
+    ? initialMessageIds
+    : new Set(retainedMessages.map((message) => message.id))
+  if (!messageSetUnchanged) {
+    for (const id of Object.keys(messageMeta)) {
+      if (!retainedMessageIds.has(id)) delete messageMeta[id]
+    }
   }
 
   const runs = new Map(current.view.runs.map((run) => [run.id, run]))
@@ -2146,7 +2177,7 @@ export function mergeConversationPatch(
       .toSorted((a, b) => b.position - a.position)
       .slice(0, CONVERSATION_PAGE_ITEMS * 3)
       .filter((comment) => {
-        const size = new TextEncoder().encode(JSON.stringify(comment)).byteLength
+        const size = textEncoder.encode(JSON.stringify(comment)).byteLength
         if (draftBytes + size > 48 * 1024 * 3) return false
         draftBytes += size
         return true
@@ -2154,109 +2185,139 @@ export function mergeConversationPatch(
       .toReversed()
   }
 
-  const anchorRunIds = new Set(
-    retainedMessages.flatMap((message) => (message.runId ? [message.runId] : [])),
-  )
-  const nextFanoutBatches = mergeFanoutBatches(
-    current.view.fanoutBatches,
-    undefined,
-    patch.fanoutBatch,
-  )
-  for (const id of collectLiveRetainedRunIds(
-    [...runs.values()],
-    patch.delegations ?? current.view.delegations,
-    nextFanoutBatches,
-  )) {
-    anchorRunIds.add(id)
-  }
-  // Filter historical fan-out batches & terminal pre-start rows strictly against real resident
-  // messages and live runs before expanding retainedRunIds with patch/artifacts/latestRun.
-  const finalFanoutBatches = mergeFanoutBatches(
-    current.view.fanoutBatches,
-    undefined,
-    patch.fanoutBatch,
-    anchorRunIds,
-    retainedMessageIds,
-  )
-  const retainedRunIds = new Set(anchorRunIds)
-  for (const run of patch.runs) retainedRunIds.add(run.id)
-  for (const group of artifactGroups.values()) retainedRunIds.add(group.latestRunId)
-  for (const id of nextArtifactHistory?.runIds ?? []) retainedRunIds.add(id)
-  if (latestRun) retainedRunIds.add(latestRun.id)
-  for (const id of collectRetainedDelegatedWorkerRunIds(
-    [...runs.values()],
-    retainedMessageIds,
-    finalFanoutBatches,
-    anchorRunIds,
-    [patch.delegations, current.view.delegations],
-  )) {
-    retainedRunIds.add(id)
-  }
-  const retainedRuns = [...runs.values()].filter((run) => retainedRunIds.has(run.id))
-  const activityRetainedRunIds = collectRetainedActivityRunIds(
-    retainedRuns,
-    finalFanoutBatches,
-    retainedRunIds,
-  )
+  const isPureMessageBodyStreamPatch =
+    !gap &&
+    messageSetUnchanged &&
+    !messageRunIdMutated &&
+    patch.runs.length === 0 &&
+    patch.activities.length === 0 &&
+    patch.activityStates.length === 0 &&
+    !patch.resync?.activityRunIds.length &&
+    patch.fanoutBatch === undefined &&
+    patch.delegations === undefined &&
+    patch.terminalPreStartDelegations === undefined &&
+    nextArtifactHistory === current.artifactHistory &&
+    !current.hydratedRunMessages
+
+  let finalFanoutBatches = current.view.fanoutBatches
+  let retainedRunIds: Set<string>
+  let retainedRuns = current.view.runs
   let nextHydratedRunMessages = current.hydratedRunMessages
-  if (nextHydratedRunMessages) {
-    const removedSet = new Set(patch.removedMessageIds ?? [])
-    const patchedById = new Map(patch.messages.map((change) => [change.message.id, change]))
-    const patchedRunById = new Map(patch.runs.map((run) => [run.id, run]))
-    const keptHydrated: Record<string, HydratedRunMessageEntry> = {}
-    for (const [runId, entry] of Object.entries(nextHydratedRunMessages)) {
-      if (!activityRetainedRunIds.has(runId)) continue
-      if (removedSet.has(entry.message.id)) continue
-      const msgChange = patchedById.get(entry.message.id)
-      if (
-        msgChange &&
-        (msgChange.mode === 'invalidate' ||
-          msgChange.message.contentRevision > entry.message.contentRevision ||
-          msgChange.message.state !== entry.message.state)
-      ) {
-        continue
-      }
-      const patchedRun = patchedRunById.get(runId) ?? runs.get(runId)
-      if (
-        patchedRun &&
-        ((patchedRun.responseMessageId && patchedRun.responseMessageId !== entry.message.id) ||
-          (isRunResponseComplete(patchedRun) && entry.message.state !== 'complete'))
-      ) {
-        continue
-      }
-      keptHydrated[runId] = entry
+  let prunedActivities: ReturnType<typeof pruneResidentActivityState>
+  let finalTerminalPreStart = current.view.terminalPreStartDelegations
+
+  if (isPureMessageBodyStreamPatch) {
+    retainedRunIds = new Set<string>()
+    prunedActivities = {
+      activities: current.view.activities,
+      activityMeta: current.activityMeta,
+      activityBodyResync: current.activityBodyResync,
+      activitySegments: current.activitySegments,
     }
-    nextHydratedRunMessages = pruneHydratedRunMessages(keptHydrated, activityRetainedRunIds)
-  }
-  const prunedActivities = pruneResidentActivityState({
-    activities: retainedActivitiesPool,
-    activityMeta,
-    activityBodyResync,
-    activitySegments,
-    retainedRunIds: activityRetainedRunIds,
-    protectedSegmentKeys: activeProtectedKeys,
-  })
-  // Derive activity resync targets from the finalized resident segments (including any newly
-  // opened post-steer or concurrent fan-out active segments) rather than the stale pre-patch map.
-  const resyncRunIdSet = new Set(patch.resync?.activityRunIds ?? [])
-  if (gap) {
-    if (activeLatestRun) resyncRunIdSet.add(activeLatestRun.id)
-    for (const run of activeRuns) resyncRunIdSet.add(run.id)
-  }
-  for (const seg of Object.values(prunedActivities.activitySegments)) {
-    if (resyncRunIdSet.has(seg.runId)) {
-      resyncActivitySegmentMap.set(seg.key, {
-        runId: seg.runId,
-        segmentOrdinal: seg.segmentOrdinal,
-      })
+  } else {
+    const anchorRunIds = new Set(
+      retainedMessages.flatMap((message) => (message.runId ? [message.runId] : [])),
+    )
+    const nextFanoutBatches = mergeFanoutBatches(
+      current.view.fanoutBatches,
+      undefined,
+      patch.fanoutBatch,
+    )
+    for (const id of collectLiveRetainedRunIds(
+      [...runs.values()],
+      patch.delegations ?? current.view.delegations,
+      nextFanoutBatches,
+    )) {
+      anchorRunIds.add(id)
     }
+    // Filter historical fan-out batches & terminal pre-start rows strictly against real resident
+    // messages and live runs before expanding retainedRunIds with patch/artifacts/latestRun.
+    finalFanoutBatches = mergeFanoutBatches(
+      current.view.fanoutBatches,
+      undefined,
+      patch.fanoutBatch,
+      anchorRunIds,
+      retainedMessageIds,
+    )
+    retainedRunIds = new Set(anchorRunIds)
+    for (const run of patch.runs) retainedRunIds.add(run.id)
+    for (const group of artifactGroups.values()) retainedRunIds.add(group.latestRunId)
+    for (const id of nextArtifactHistory?.runIds ?? []) retainedRunIds.add(id)
+    if (latestRun) retainedRunIds.add(latestRun.id)
+    for (const id of collectRetainedDelegatedWorkerRunIds(
+      [...runs.values()],
+      retainedMessageIds,
+      finalFanoutBatches,
+      anchorRunIds,
+      [patch.delegations, current.view.delegations],
+    )) {
+      retainedRunIds.add(id)
+    }
+    retainedRuns = [...runs.values()].filter((run) => retainedRunIds.has(run.id))
+    const activityRetainedRunIds = collectRetainedActivityRunIds(
+      retainedRuns,
+      finalFanoutBatches,
+      retainedRunIds,
+    )
+    if (nextHydratedRunMessages) {
+      const removedSet = new Set(patch.removedMessageIds ?? [])
+      const patchedById = new Map(patch.messages.map((change) => [change.message.id, change]))
+      const patchedRunById = new Map(patch.runs.map((run) => [run.id, run]))
+      const keptHydrated: Record<string, HydratedRunMessageEntry> = {}
+      for (const [runId, entry] of Object.entries(nextHydratedRunMessages)) {
+        if (!activityRetainedRunIds.has(runId)) continue
+        if (removedSet.has(entry.message.id)) continue
+        const msgChange = patchedById.get(entry.message.id)
+        if (
+          msgChange &&
+          (msgChange.mode === 'invalidate' ||
+            msgChange.message.contentRevision > entry.message.contentRevision ||
+            msgChange.message.state !== entry.message.state)
+        ) {
+          continue
+        }
+        const patchedRun = patchedRunById.get(runId) ?? runs.get(runId)
+        if (
+          patchedRun &&
+          ((patchedRun.responseMessageId && patchedRun.responseMessageId !== entry.message.id) ||
+            (isRunResponseComplete(patchedRun) && entry.message.state !== 'complete'))
+        ) {
+          continue
+        }
+        keptHydrated[runId] = entry
+      }
+      nextHydratedRunMessages = pruneHydratedRunMessages(keptHydrated, activityRetainedRunIds)
+    }
+    prunedActivities = pruneResidentActivityState({
+      activities: retainedActivitiesPool,
+      activityMeta,
+      activityBodyResync,
+      activitySegments,
+      retainedRunIds: activityRetainedRunIds,
+      protectedSegmentKeys: activeProtectedKeys,
+    })
+    // Derive activity resync targets from the finalized resident segments (including any newly
+    // opened post-steer or concurrent fan-out active segments) rather than the stale pre-patch map.
+    const resyncRunIdSet = new Set(patch.resync?.activityRunIds ?? [])
+    if (gap) {
+      if (activeLatestRun) resyncRunIdSet.add(activeLatestRun.id)
+      for (const run of activeRuns) resyncRunIdSet.add(run.id)
+    }
+    for (const seg of Object.values(prunedActivities.activitySegments)) {
+      if (resyncRunIdSet.has(seg.runId)) {
+        resyncActivitySegmentMap.set(seg.key, {
+          runId: seg.runId,
+          segmentOrdinal: seg.segmentOrdinal,
+        })
+      }
+    }
+    finalTerminalPreStart = mergeTerminalPreStartDelegations(
+      current.view.terminalPreStartDelegations,
+      patch.terminalPreStartDelegations,
+      anchorRunIds,
+      retainedMessageIds,
+    )
   }
-  const finalTerminalPreStart = mergeTerminalPreStartDelegations(
-    current.view.terminalPreStartDelegations,
-    patch.terminalPreStartDelegations,
-    anchorRunIds,
-    retainedMessageIds,
-  )
   const shouldReconcileDelegations =
     patch.delegations !== undefined ||
     (current.view.delegations !== undefined &&
@@ -2328,138 +2389,53 @@ export function mergeConversationPatch(
     activityBodyResync: prunedActivities.activityBodyResync,
     activitySegments: prunedActivities.activitySegments,
     activitySegmentClock,
-    sentCommentsByMessage: Object.fromEntries(
-      Object.entries(sentCommentsByMessage).filter(([id]) => retainedMessageIds.has(id)),
-    ),
-    loadedCommentMessageIds: Object.fromEntries(
-      Object.entries(loadedCommentMessageIds).filter(([id]) => retainedMessageIds.has(id)),
-    ),
+    sentCommentsByMessage: messageSetUnchanged
+      ? sentCommentsByMessage
+      : Object.fromEntries(
+          Object.entries(sentCommentsByMessage).filter(([id]) => retainedMessageIds.has(id)),
+        ),
+    loadedCommentMessageIds: messageSetUnchanged
+      ? loadedCommentMessageIds
+      : Object.fromEntries(
+          Object.entries(loadedCommentMessageIds).filter(([id]) => retainedMessageIds.has(id)),
+        ),
     hasOlder: current.hasOlder || bounded.trimmed,
     hasNewer: current.hasNewer || deferredAnswer,
     latestRun,
-    runArtifacts: [...artifactGroups.values()],
+    runArtifacts: isPureMessageBodyStreamPatch
+      ? current.runArtifacts
+      : [...artifactGroups.values()],
     ...(nextArtifactHistory
       ? { artifactHistory: nextArtifactHistory }
       : { artifactHistory: undefined }),
-    latestCompleteAssistantSequence: retainedMessages.reduce(
-      (latest, message) =>
-        message.role === 'assistant' && message.state === 'complete'
-          ? Math.max(latest ?? -1, message.sequence)
-          : latest,
-      current.latestCompleteAssistantSequence,
-    ),
+    latestCompleteAssistantSequence: isPureMessageBodyStreamPatch
+      ? patch.messages.reduce(
+          (latest, change) =>
+            change.message.role === 'assistant' && change.message.state === 'complete'
+              ? Math.max(latest ?? -1, change.message.sequence)
+              : latest,
+          current.latestCompleteAssistantSequence,
+        )
+      : retainedMessages.reduce(
+          (latest, message) =>
+            message.role === 'assistant' && message.state === 'complete'
+              ? Math.max(latest ?? -1, message.sequence)
+              : latest,
+          current.latestCompleteAssistantSequence,
+        ),
   }
   return {
-    window: boundRunArtifacts(next, 'latest'),
+    window: isPureMessageBodyStreamPatch ? next : boundRunArtifacts(next, 'latest'),
     applied: true,
     resyncMessages,
     resyncActivitySegments: [...resyncActivitySegmentMap.values()],
   }
 }
 
-export const DEFAULT_MAX_WARM_WINDOW_BYTES = 2 * 1024 * 1024
-export const WARM_WINDOW_TTL_MS = 5 * 60 * 1000
-
-export interface WarmWindowEntry {
-  readonly window: ConversationWindow
-  readonly bytes: number
-  readonly cachedAt: number
-}
-
-function estimateValueBytes(value: unknown, limit: number, depth = 0): number {
-  if (value === null || value === undefined) return 8
-  if (typeof value === 'string') return value.length * 3 + 24
-  if (typeof value === 'number' || typeof value === 'boolean') return 16
-  if (depth >= 12) return 64
-  if (Array.isArray(value)) {
-    let bytes = 48
-    for (const item of value) {
-      bytes += estimateValueBytes(item, limit - bytes, depth + 1)
-      if (bytes > limit) return bytes
-    }
-    return bytes
-  }
-  if (typeof value === 'object') {
-    let bytes = 64
-    for (const [key, entry] of Object.entries(value)) {
-      bytes += key.length * 2 + 16 + estimateValueBytes(entry, limit - bytes, depth + 1)
-      if (bytes > limit) return bytes
-    }
-    return bytes
-  }
-  return 16
-}
-
-export function composeWarmWindowKey(scopeKey: string | undefined, sessionId: string): string {
-  return `${scopeKey ?? 'local'}\0${sessionId}`
-}
-
-export class WarmWindowCache {
-  private readonly entries = new Map<string, WarmWindowEntry>()
-  private totalBytes = 0
-
-  constructor(
-    private readonly maxEntries: number,
-    private readonly maxBytes: number,
-    private readonly now: () => number,
-  ) {}
-
-  set(sessionId: string, window: ConversationWindow, cachedAt: number): void {
-    if (this.maxEntries <= 0) return
-    this.delete(sessionId)
-    const bytes = estimateValueBytes(window, this.maxBytes)
-    if (bytes > this.maxBytes) return
-    const now = this.now()
-    if (now - cachedAt > WARM_WINDOW_TTL_MS) return
-    for (const [id, entry] of this.entries) {
-      if (now - entry.cachedAt > WARM_WINDOW_TTL_MS) this.delete(id)
-    }
-    while (this.entries.size >= this.maxEntries || this.totalBytes + bytes > this.maxBytes) {
-      const oldest = this.entries.keys().next().value
-      if (oldest === undefined) break
-      this.delete(oldest)
-    }
-    this.entries.set(sessionId, { window, bytes, cachedAt })
-    this.totalBytes += bytes
-  }
-
-  take(sessionId: string): WarmWindowEntry | undefined {
-    const entry = this.entries.get(sessionId)
-    if (!entry) return undefined
-    this.delete(sessionId)
-    return this.now() - entry.cachedAt > WARM_WINDOW_TTL_MS ? undefined : entry
-  }
-
-  delete(sessionId: string): void {
-    const existing = this.entries.get(sessionId)
-    if (!existing) return
-    this.entries.delete(sessionId)
-    this.totalBytes = Math.max(0, this.totalBytes - existing.bytes)
-  }
-
-  deleteSessionInHostScope(scopeKey: string | undefined, sessionId: string): void {
-    const parts = (scopeKey ?? 'local').split(':')
-    const hostPrefix = parts[0] === 'remote' && parts.length >= 2 ? `remote:${parts[1]}` : parts[0]!
-    const suffix = `\0${sessionId}`
-    const childPrefix = `${hostPrefix}:`
-    const exactKey = `${hostPrefix}${suffix}`
-    for (const key of this.entries.keys()) {
-      if (key === exactKey || (key.startsWith(childPrefix) && key.endsWith(suffix))) {
-        this.delete(key)
-      }
-    }
-  }
-
-  evictScope(scopeKey: string): void {
-    const exactPrefix = `${scopeKey}\0`
-    const childPrefix = `${scopeKey}:`
-    for (const key of this.entries.keys()) {
-      if (key.startsWith(exactPrefix) || key.startsWith(childPrefix)) this.delete(key)
-    }
-  }
-
-  clear(): void {
-    this.entries.clear()
-    this.totalBytes = 0
-  }
-}
+export {
+  composeWarmWindowKey,
+  DEFAULT_MAX_WARM_WINDOW_BYTES,
+  WARM_WINDOW_TTL_MS,
+  WarmWindowCache,
+  type WarmWindowEntry,
+} from './warm-window-cache'

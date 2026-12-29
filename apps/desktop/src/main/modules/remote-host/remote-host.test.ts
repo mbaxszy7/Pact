@@ -29,21 +29,22 @@ import {
   type RoleDelegationSummary,
 } from '@pact/contracts'
 import { createRemoteRelayServer } from '@pact/remote-relay'
+
+import type { UtilityProcessClient } from '../../utility-process/client'
+
 import {
   computeSessionTranscriptHash,
   computeX25519SharedSecret,
   createEphemeralX25519KeyPair,
   deriveSessionKeys,
   encodeAndEncryptLogicalMessage,
+  encodeBinaryRelayFrame,
   generateDeviceIdentity,
   randomNonce32,
   RemoteAeadChannel,
   RemoteMessageReassembler,
   signSessionClientHello,
-} from '@pact/remote-relay/crypto'
-
-import type { UtilityProcessClient } from '../../utility-process/client'
-
+} from './crypto'
 import { RemoteControlStore, type SecretStorageAdapter } from './remote-control-store'
 import {
   RemoteHostService,
@@ -253,7 +254,7 @@ describe('B-P2 RemoteHost regression invariants', () => {
       const payload = Buffer.alloc(size, 0x61)
       const frames = encodeAndEncryptLogicalMessage(hostChan, payload, 1)
       expect(frames.length).toBeGreaterThan(1)
-      let reassembled: Buffer | undefined
+      let reassembled: Uint8Array | undefined
       for (const frame of frames) {
         const b64 = frame.toString('base64')
         expect(b64.length).toBeLessThanOrEqual(REMOTE_MAX_FRAME_BYTES)
@@ -267,7 +268,7 @@ describe('B-P2 RemoteHost regression invariants', () => {
         const decrypted = clientChan.decryptFrame(Buffer.from(b64, 'base64'))
         reassembled = reassembler.admit(decrypted)
       }
-      expect(reassembled?.equals(payload)).toBe(true)
+      expect(reassembled && Buffer.from(reassembled).equals(payload)).toBe(true)
     }
   })
 
@@ -582,8 +583,10 @@ describe('B-P2 RemoteHost regression invariants', () => {
         let handledHostHello = false
         const outcome = await new Promise<boolean>((resolve) => {
           const timer = setTimeout(() => resolve(false), 3_000)
+          ws.binaryType = 'arraybuffer'
           ws.addEventListener('message', (ev) => {
-            const parsed = remoteRelayServerMessageSchema.safeParse(JSON.parse(String(ev.data)))
+            if (typeof ev.data !== 'string') return
+            const parsed = remoteRelayServerMessageSchema.safeParse(JSON.parse(ev.data))
             if (!parsed.success) return
             const msg = parsed.data
             if (msg.type === 'relay.challenge') {
@@ -643,13 +646,7 @@ describe('B-P2 RemoteHost regression invariants', () => {
                       'utf8',
                     ),
                   )
-                  ws.send(
-                    JSON.stringify({
-                      type: 'relay.frame',
-                      peerId: hostId,
-                      payload: frame.toString('base64'),
-                    }),
-                  )
+                  ws.send(encodeBinaryRelayFrame(hostId, frame))
                 }
                 clearTimeout(timer)
                 resolve(true)
@@ -2255,7 +2252,7 @@ describe('B-P2 RemoteHost regression invariants', () => {
       const hostChan = new RemoteAeadChannel('host', keys)
       const clientChan = new RemoteAeadChannel('client', keys)
       const reassembler = new RemoteMessageReassembler()
-      const sentFrames: string[] = []
+      const sentFrames: Uint8Array[] = []
       const failed = vi.fn<() => void>()
       const roomRateLimiter = new RemoteHostRoomRateLimiter({
         rateBytesPerSec: 920 * 1024,
@@ -2265,10 +2262,11 @@ describe('B-P2 RemoteHost regression invariants', () => {
 
       const writer = new RemotePeerFrameWriter({
         channel: hostChan,
+        peerIdBytes: 41,
         getBufferedBytes: () => 0,
         isOpen: () => true,
-        sendFrame: (frameBase64) => {
-          sentFrames.push(frameBase64)
+        sendFrame: (frame) => {
+          sentFrames.push(frame)
           return true
         },
         onProtocolFailure: failed,
@@ -2382,11 +2380,11 @@ describe('B-P2 RemoteHost regression invariants', () => {
 
         const decoded: unknown[] = []
         let totalWireBytes = 0
-        for (const frameB64 of sentFrames) {
-          totalWireBytes += frameB64.length + 128
-          const decrypted = clientChan.decryptFrame(Buffer.from(frameB64, 'base64'))
+        for (const frame of sentFrames) {
+          totalWireBytes += frame.byteLength + 57
+          const decrypted = clientChan.decryptFrame(frame)
           const logical = reassembler.admit(decrypted)
-          if (logical) decoded.push(JSON.parse(logical.toString('utf8')))
+          if (logical) decoded.push(JSON.parse(Buffer.from(logical).toString('utf8')))
         }
         // 1 bigHtml + 1 catalogEvent + 6 tiny cancelled TIMEOUT responses + 1 reused-key success + 6 chunks
         expect(decoded).toHaveLength(15)
@@ -2440,8 +2438,8 @@ describe('B-P2 RemoteHost regression invariants', () => {
         getActivePeerCount: () => 2,
         now: () => Date.now(),
       })
-      const framesA: string[] = []
-      const framesB: string[] = []
+      const framesA: Uint8Array[] = []
+      const framesB: Uint8Array[] = []
       const failA = vi.fn<() => void>()
       const failB = vi.fn<() => void>()
 
@@ -2465,11 +2463,12 @@ describe('B-P2 RemoteHost regression invariants', () => {
 
       const writerA = new RemotePeerFrameWriter({
         channel: hostChanA,
+        peerIdBytes: 41,
         getBufferedBytes: () => 0,
         isOpen: () => true,
-        sendFrame: (frameBase64) => {
-          chargeRelay(frameBase64.length + 102)
-          framesA.push(frameBase64)
+        sendFrame: (frame) => {
+          chargeRelay(frame.byteLength + 57)
+          framesA.push(frame)
           return true
         },
         onProtocolFailure: failA,
@@ -2478,11 +2477,12 @@ describe('B-P2 RemoteHost regression invariants', () => {
       })
       const writerB = new RemotePeerFrameWriter({
         channel: hostChanB,
+        peerIdBytes: 41,
         getBufferedBytes: () => 0,
         isOpen: () => true,
-        sendFrame: (frameBase64) => {
-          chargeRelay(frameBase64.length + 102)
-          framesB.push(frameBase64)
+        sendFrame: (frame) => {
+          chargeRelay(frame.byteLength + 57)
+          framesB.push(frame)
           return true
         },
         onProtocolFailure: failB,
@@ -2530,13 +2530,13 @@ describe('B-P2 RemoteHost regression invariants', () => {
 
         const decodedA: unknown[] = []
         for (const frame of framesA) {
-          const logical = reassemblerA.admit(clientChanA.decryptFrame(Buffer.from(frame, 'base64')))
-          if (logical) decodedA.push(JSON.parse(logical.toString('utf8')))
+          const logical = reassemblerA.admit(clientChanA.decryptFrame(frame))
+          if (logical) decodedA.push(JSON.parse(Buffer.from(logical).toString('utf8')))
         }
         const decodedB: unknown[] = []
         for (const frame of framesB) {
-          const logical = reassemblerB.admit(clientChanB.decryptFrame(Buffer.from(frame, 'base64')))
-          if (logical) decodedB.push(JSON.parse(logical.toString('utf8')))
+          const logical = reassemblerB.admit(clientChanB.decryptFrame(frame))
+          if (logical) decodedB.push(JSON.parse(Buffer.from(logical).toString('utf8')))
         }
         expect(decodedA).toHaveLength(1)
         expect(decodedA[0]).toMatchObject({ value: { content: html4m } })
@@ -2551,6 +2551,7 @@ describe('B-P2 RemoteHost regression invariants', () => {
       const stallFailed = vi.fn<() => void>()
       const stallWriter = new RemotePeerFrameWriter({
         channel: new RemoteAeadChannel('host', keys),
+        peerIdBytes: 41,
         getBufferedBytes: () => (congested ? 1024 * 1024 : 0),
         isOpen: () => true,
         sendFrame: () => true,
@@ -2815,7 +2816,7 @@ describe('B-P2 RemoteHost regression invariants', () => {
     const hostKeys = deriveSessionKeys(shared, transcript)
     const hostChannel = new RemoteAeadChannel('host', hostKeys)
     const clientChannel = new RemoteAeadChannel('client', hostKeys)
-    const sentFrames: string[] = []
+    const sentFrames: Uint8Array[] = []
     const limiter = new RemoteHostRoomRateLimiter({
       rateBytesPerSec: 1_000_000,
       burstBytes: 1_000_000,
@@ -2823,6 +2824,7 @@ describe('B-P2 RemoteHost regression invariants', () => {
     let buffered = 10 * 1024 * 1024
     const writer = new RemotePeerFrameWriter({
       channel: hostChannel,
+      peerIdBytes: 41,
       getBufferedBytes: () => buffered,
       isOpen: () => true,
       sendFrame: (frame) => {
@@ -2852,10 +2854,13 @@ describe('B-P2 RemoteHost regression invariants', () => {
     await vi.waitFor(() => expect(sentFrames.length).toBeGreaterThan(0))
     const reassembler = new RemoteMessageReassembler()
     let decoded: RemoteEncryptedAppMessage | undefined
-    for (const b64 of sentFrames) {
-      const dec = clientChannel.decryptFrame(Buffer.from(b64, 'base64'))
+    for (const frame of sentFrames) {
+      const dec = clientChannel.decryptFrame(frame)
       const msg = reassembler.admit(dec)
-      if (msg) decoded = remoteEncryptedAppMessageSchema.parse(JSON.parse(msg.toString('utf8')))
+      if (msg)
+        decoded = remoteEncryptedAppMessageSchema.parse(
+          JSON.parse(Buffer.from(msg).toString('utf8')),
+        )
     }
     expect(decoded).toMatchObject({
       kind: 'rpc.response',
@@ -3035,6 +3040,7 @@ describe('B-P2 RemoteHost regression invariants', () => {
         channel: fakeChannel,
         frameWriter: new RemotePeerFrameWriter({
           channel: fakeChannel,
+          peerIdBytes: peerId.length,
           getBufferedBytes: () => 0,
           isOpen: () => false,
           sendFrame: () => true,
@@ -3355,14 +3361,17 @@ describe('B-P2 RemoteHost regression invariants', () => {
         channel: fakeChannel,
         frameWriter: new RemotePeerFrameWriter({
           channel: fakeChannel,
+          peerIdBytes: peerId.length,
           getBufferedBytes: () => 0,
           isOpen: () => true,
-          sendFrame: (frameB64) => {
-            const dec = clientChannel.decryptFrame(Buffer.from(frameB64, 'base64'))
+          sendFrame: (frame) => {
+            const dec = clientChannel.decryptFrame(frame)
             const logical = clientReassembler.admit(dec)
             if (logical) {
               sentMessages.push(
-                remoteEncryptedAppMessageSchema.parse(JSON.parse(logical.toString('utf8'))),
+                remoteEncryptedAppMessageSchema.parse(
+                  JSON.parse(Buffer.from(logical).toString('utf8')),
+                ),
               )
             }
             return true
@@ -3678,14 +3687,17 @@ describe('B-P2 RemoteHost regression invariants', () => {
         channel: hChan,
         frameWriter: new RemotePeerFrameWriter({
           channel: hChan,
+          peerIdBytes: 'peer-cat-redact'.length,
           getBufferedBytes: () => 0,
           isOpen: () => true,
-          sendFrame: (frameB64) => {
-            const dec = cChan.decryptFrame(Buffer.from(frameB64, 'base64'))
+          sendFrame: (frame) => {
+            const dec = cChan.decryptFrame(frame)
             const logical = cReasm.admit(dec)
             if (logical) {
               sentPush.push(
-                remoteEncryptedAppMessageSchema.parse(JSON.parse(logical.toString('utf8'))),
+                remoteEncryptedAppMessageSchema.parse(
+                  JSON.parse(Buffer.from(logical).toString('utf8')),
+                ),
               )
             }
             return true
@@ -4231,5 +4243,141 @@ describe('B-P2 RemoteHost regression invariants', () => {
     )
     expect(createRes).toMatchObject({ ok: false, error: { message: 'create-seen' } })
     expect(forkCalls.at(-1)).toMatchObject({ action: 'create', workspaceMode: 'worktree' })
+  })
+
+  it('forwards Remote Skill proposal read/resolve, preserves skillChangeProposals on wire, and keeps local-only imports blocked (R06, R09)', async () => {
+    const sessionId = crypto.randomUUID()
+    const proposalId = crypto.randomUUID()
+    const runId = crypto.randomUUID()
+    const now = new Date().toISOString()
+    const readCalls: Array<{
+      sessionId: string
+      proposalId: string
+      remoteRestricted: boolean | undefined
+    }> = []
+    const resolveCalls: Array<{
+      sessionId: string
+      proposalId: string
+      decision: 'confirm' | 'decline'
+      remoteRestricted: boolean | undefined
+    }> = []
+    const summary = {
+      id: proposalId,
+      sessionId,
+      runId,
+      scope: 'global' as const,
+      projectId: null,
+      name: 'remote-authored-skill',
+      operation: 'create' as const,
+      expectedHash: null,
+      proposedHash: 'a'.repeat(64),
+      status: 'pending' as const,
+      failureReason: null,
+      createdAt: now,
+      expiresAt: now,
+      resolvedAt: null,
+    }
+    const fakeUtility = stubUtilityClient({
+      readSkillChangeProposal: async (input, remoteRestricted) => {
+        readCalls.push({
+          sessionId: input.sessionId,
+          proposalId: input.proposalId,
+          remoteRestricted,
+        })
+        return {
+          ok: true,
+          value: {
+            proposal: summary,
+            currentContent: null,
+            proposedContent: '---\nname: remote-authored-skill\ndescription: Test\n---\nBody\n',
+            findings: [],
+            hasSupportingFiles: false,
+          },
+        }
+      },
+      resolveSkillChangeProposal: async (input, remoteRestricted) => {
+        resolveCalls.push({
+          sessionId: input.sessionId,
+          proposalId: input.proposalId,
+          decision: input.decision,
+          remoteRestricted,
+        })
+        return {
+          ok: true,
+          value: {
+            proposal: { ...summary, status: 'applied', resolvedAt: now },
+          },
+        }
+      },
+    })
+    const executor = new RemoteRpcExecutor(fakeUtility)
+    const quota = createRemoteConnectionQuotaState(UUID_OWNER)
+
+    const readRes = await executor.execute(
+      'universal-skill-proposal.read.request',
+      { input: { sessionId, proposalId } },
+      quota,
+    )
+    expect(readRes).toMatchObject({ ok: true, value: { proposal: { id: proposalId } } })
+    expect(readCalls).toEqual([{ sessionId, proposalId, remoteRestricted: true }])
+
+    const resolveRes = await executor.execute(
+      'universal-skill-proposal.resolve.request',
+      { input: { sessionId, proposalId, decision: 'confirm' } },
+      quota,
+    )
+    expect(resolveRes).toMatchObject({ ok: true, value: { proposal: { status: 'applied' } } })
+    expect(resolveCalls).toEqual([
+      { sessionId, proposalId, decision: 'confirm', remoteRestricted: true },
+    ])
+
+    // Local-only import remains strictly forbidden remotely
+    const importBlocked = await executor.execute(
+      'universal-skill-import.inspect-remote.request',
+      { input: { targetScope: 'global', url: 'https://example.com/skill' } },
+      quota,
+    )
+    expect(importBlocked).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+
+    // Wire sanitizers preserve skillChangeProposals while still scrubbing sensitive codeTrail steps
+    const sensitiveTrail = {
+      trailId: crypto.randomUUID(),
+      segmentOrdinal: 0,
+      title: 'Leak check',
+      mode: 'explore' as const,
+      scope: 'session' as const,
+      createdAt: now,
+      steps: [
+        {
+          stepId: crypto.randomUUID(),
+          title: 'Secret',
+          body: 'Should be stripped',
+          filePath: '.env.local',
+          startLine: 1,
+          endLine: 1,
+          viewMode: 'file' as const,
+          contentHash: 'b'.repeat(64),
+        },
+      ],
+    }
+    const sanitizedPage = sanitizeRemoteRpcValueForRemoteWire('conversation.get.request', {
+      scope: 'messages',
+      skillChangeProposals: [summary],
+      runs: [{ id: runId, codeTrail: sensitiveTrail }],
+    })
+    expect(sanitizedPage).toEqual({
+      scope: 'messages',
+      skillChangeProposals: [summary],
+      runs: [{ id: runId }],
+    })
+
+    const sanitizedPatch = sanitizeRemoteRpcValueForRemoteWire('conversation.send.request', {
+      skillChangeProposals: [summary],
+      runs: [{ id: runId, codeTrail: sensitiveTrail }],
+    })
+    expect(sanitizedPatch).toEqual({
+      skillChangeProposals: [summary],
+      runs: [{ id: runId }],
+    })
   })
 })

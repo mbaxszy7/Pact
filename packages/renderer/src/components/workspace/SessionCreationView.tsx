@@ -362,7 +362,10 @@ export function SessionCreationView({
                     settings={effectiveSettings}
                     modelCatalogs={mergedCatalogs}
                     agentAvailability={agentAvailability}
-                    skillOwner={{ projectId: project.id }}
+                    skillOwner={{
+                      projectId: project.id,
+                      ...(targetHostKey ? { targetHostKey } : {}),
+                    }}
                     disabled={creating}
                     refreshing={loading || pairCatalogLoading}
                     showRefresh

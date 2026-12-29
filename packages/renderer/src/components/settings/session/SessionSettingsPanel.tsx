@@ -22,6 +22,7 @@ import {
 
 import type { ConversationViewProjection } from '../../conversation/conversation-window'
 
+import { useWorkspaceHostKey } from '../../../app/remote-host-scope'
 import { useI18n } from '../../../i18n/LocaleProvider'
 import { ScrollArea } from '../../ui/ScrollArea'
 import {
@@ -301,6 +302,7 @@ export function SessionSettingsPanel({
   onRevokeDelegationPolicy,
 }: SessionSettingsPanelProps): React.JSX.Element {
   const { t } = useI18n()
+  const hostKey = useWorkspaceHostKey()
   const [settings, setSettings] = useState<SessionSettings | undefined>(
     editorState?.session.settings,
   )
@@ -903,7 +905,7 @@ export function SessionSettingsPanel({
               settings={settings}
               modelCatalogs={mergedCatalogs}
               agentAvailability={agentAvailability}
-              skillOwner={{ sessionId: editorState.session.id }}
+              skillOwner={{ sessionId: editorState.session.id, targetHostKey: hostKey }}
               pairNotice={pairNotice}
               disabled={saving || isSideChat}
               lockedReadOnly={isSideChat}

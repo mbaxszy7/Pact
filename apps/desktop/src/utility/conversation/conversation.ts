@@ -136,6 +136,7 @@ import type { DiagnosticLogReaderFn } from './diagnostic-log-client'
 import type { PactSkillStorage } from './pact-skills/catalog'
 
 import { ConversationAdmissionGate } from './conversation-admission-gate'
+import { patchReply } from './conversation-patch-budget'
 import { ConversationRuntimeCore } from './conversation-runtime-core'
 import { ArchiveAndQuitCoordinator } from './coordinators/archive-and-quit-coordinator'
 import { CodeReviewCoordinator } from './coordinators/code-review-coordinator'
@@ -441,12 +442,8 @@ export class Conversation {
     this.core.releaseInputOwner(ownerKey)
   }
 
-  send(
-    input: ConversationSendInput,
-    ownerKey?: string,
-    options?: SkillAccess,
-  ): Promise<RpcResult<ConversationPatch>> {
-    return this.sendAndSteer.send(input, ownerKey, options)
+  send(input: ConversationSendInput, ownerKey?: string): Promise<RpcResult<ConversationPatch>> {
+    return this.sendAndSteer.sendWithOptions(input, ownerKey)
   }
 
   setConversationQueueEnabled(input: ConversationQueueEnabledInput): RpcResult<ConversationPatch> {
@@ -644,11 +641,8 @@ export class Conversation {
     return this.codeReview.rejectHunk(input, remoteRestricted)
   }
 
-  actOnCollaboration(
-    input: CollaborationActionInput,
-    remoteRestricted = false,
-  ): Promise<RpcResult<ConversationPatch>> {
-    return this.collaboration.actOnCollaboration(input, remoteRestricted)
+  actOnCollaboration(input: CollaborationActionInput): Promise<RpcResult<ConversationPatch>> {
+    return this.collaboration.actOnCollaboration(input)
   }
 
   respondRoleDelegation(input: RoleDelegationRespondInput): Promise<RpcResult<ConversationPatch>> {
@@ -662,8 +656,7 @@ export class Conversation {
   resolveLeadHandoffProposal(input: ResolveLeadHandoffProposalInput): RpcResult<ConversationPatch> {
     try {
       const patch = this.core.conversations.resolveLeadHandoffProposal(input)
-      this.core.publish(patch)
-      return { ok: true, value: patch }
+      return patchReply(this.core.publish(patch))
     } catch (error) {
       return this.core.sendFailure(error)
     }
@@ -684,8 +677,8 @@ export class Conversation {
     return this.skills.readSkillDocument(input, options)
   }
 
-  listUniversalSkills(input: ListUniversalSkillsInput, options?: SkillAccess) {
-    return this.skills.listUniversalSkills(input, options)
+  listUniversalSkills(input: ListUniversalSkillsInput, _options?: SkillAccess) {
+    return this.skills.listUniversalSkills(input)
   }
   readUniversalSkillPreview(input: ReadUniversalSkillPreviewInput, options?: SkillAccess) {
     return this.skills.readUniversalSkillPreview(input, options)
@@ -696,11 +689,11 @@ export class Conversation {
   approveUniversalSkill(input: ApproveUniversalSkillInput, options?: SkillAccess) {
     return this.skills.approveUniversalSkill(input, options)
   }
-  readSkillChangeProposal(input: ReadSkillChangeProposalInput, options?: SkillAccess) {
-    return this.skills.readSkillChangeProposal(input, options)
+  readSkillChangeProposal(input: ReadSkillChangeProposalInput, _options?: SkillAccess) {
+    return this.skills.readSkillChangeProposal(input)
   }
-  resolveSkillChangeProposal(input: ResolveSkillChangeProposalInput, options?: SkillAccess) {
-    return this.skills.resolveSkillChangeProposal(input, options)
+  resolveSkillChangeProposal(input: ResolveSkillChangeProposalInput, _options?: SkillAccess) {
+    return this.skills.resolveSkillChangeProposal(input)
   }
   deleteUniversalSkill(input: DeleteUniversalSkillInput, options?: SkillAccess) {
     return this.skills.deleteUniversalSkill(input, options)
@@ -725,9 +718,9 @@ export class Conversation {
   }
   readSkillCatalog(
     input: SkillCatalogRead,
-    options?: SkillAccess,
+    _options?: SkillAccess,
   ): Promise<RpcResult<SkillCatalogPage>> {
-    return this.skills.readSkillCatalog(input, options)
+    return this.skills.readSkillCatalog(input)
   }
 
   stop(input: ConversationStopInput): RpcResult<ConversationPatch> {
@@ -813,8 +806,7 @@ export class Conversation {
   syncSideChatToMain(
     input: SideChatSyncMainInput,
     ownerKey?: string,
-    options?: SkillAccess,
   ): Promise<RpcResult<SideChatSyncMainReceipt>> {
-    return this.sideChats.syncSideChatToMain(input, ownerKey, options)
+    return this.sideChats.syncSideChatToMain(input, ownerKey)
   }
 }

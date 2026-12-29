@@ -3,12 +3,13 @@ import type { Duplex } from 'node:stream'
 import { verifyRelayHostAuth } from '#crypto'
 import { acceptWebSocketUpgrade, MinimalWebSocket, rejectHttpUpgrade } from '#ws-server'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
+import { mkdir, rename, unlink, writeFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { dirname } from 'node:path'
 
 /** Relay control-plane wire version (`/healthz`, `relay.challenge`, `relay.host_register`), decoupled from E2EE peer protocol versions. */
-export const RELAY_WIRE_VERSION = 2 as const
+export const RELAY_WIRE_VERSION = 3 as const
 export const RELAY_BROWSER_AUTH_SUBPROTOCOL = 'pact-relay.v2.auth' as const
 const PROTOCOL_VERSION = RELAY_WIRE_VERSION
 const MAX_TOKEN_AUTH_BYTES = 1024
@@ -28,7 +29,7 @@ const MAX_PAIRING_TTL_MS = 5 * 60 * 1000
 const MIN_PAIRING_TTL_MS = 10_000
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 25_000
 const ROOM_BUCKET_RATE_BYTES_PER_SEC = 1024 * 1024 // 1 MiB/s steady
-const ROOM_BUCKET_BURST_BYTES = 12 * 1024 * 1024 // 12 MiB burst (accommodates an 8 MiB logical message + Base64 overhead)
+const ROOM_BUCKET_BURST_BYTES = 12 * 1024 * 1024 // 12 MiB burst shared by all peers
 
 const DEVICE_ID_RE = /^[a-f0-9]{32}$/u
 const PAIRING_SLOT_RE = /^[A-Za-z0-9_-]{22}$/u
@@ -78,7 +79,16 @@ interface TokenBucket {
   lastRefillMs: number
 }
 
+function binaryPrefix(peerId: string): Buffer {
+  const prefix = Buffer.allocUnsafe(2 + peerId.length)
+  prefix[0] = 1
+  prefix[1] = peerId.length
+  prefix.write(peerId, 2, 'ascii')
+  return prefix
+}
+
 interface HostRoom {
+  readonly hostPrefix: Buffer
   readonly hostId: string
   readonly socket: MinimalWebSocket
   readonly ipPrefix: string
@@ -105,6 +115,7 @@ interface ConnectionState {
   role: 'awaiting_token' | 'unauthenticated' | 'host' | 'client' | 'pairing_client'
   hostId?: string | undefined
   peerId?: string | undefined
+  peerPrefix?: Buffer
   pairingSlotId?: string | undefined
   clientTempId?: string | undefined
 }
@@ -172,7 +183,10 @@ export function parseAllowedWebOrigins(raw: string | undefined): Set<string> | u
   return normalizeAllowedWebOrigins(entries)
 }
 
-function isValidTokenAuth(text: string, expectedTokenDigest: Buffer | undefined): boolean {
+function checkTokenAuth(
+  text: string,
+  expectedTokenDigest: Buffer | undefined,
+): boolean | 'incompatible' {
   let value: unknown
   try {
     value = JSON.parse(text)
@@ -182,7 +196,6 @@ function isValidTokenAuth(text: string, expectedTokenDigest: Buffer | undefined)
   if (
     !isRecord(value) ||
     value.type !== 'relay.auth' ||
-    value.version !== PROTOCOL_VERSION ||
     typeof value.token !== 'string' ||
     value.token.length > 256 ||
     /[\p{Cc}\s]/u.test(value.token) ||
@@ -190,7 +203,9 @@ function isValidTokenAuth(text: string, expectedTokenDigest: Buffer | undefined)
   ) {
     return false
   }
-  return !expectedTokenDigest || timingSafeEqual(hashToken(value.token), expectedTokenDigest)
+  if (expectedTokenDigest && !timingSafeEqual(hashToken(value.token), expectedTokenDigest))
+    return false
+  return value.version === PROTOCOL_VERSION ? true : 'incompatible'
 }
 
 function extractClientToken(req: IncomingMessage): string | undefined {
@@ -359,57 +374,133 @@ export async function createRemoteRelayServer(
   let monthlyTripped = false
   let monthlyWarningEmitted = false
   let trippingMonthlyBreaker = false
-  let lastPersistedBytes = 0
-  let lastPersistedTripped = false
+  let lastQueuedFlushBytes = 0
+  let dirtyGeneration = 0
+  let persistedGeneration = 0
+  let flushingPromise: Promise<void> | undefined
+  let flushTimer: ReturnType<typeof setTimeout> | undefined
+  let retryBackoffMs = 1000
+  let flushDue = false
+  let dirCreated = false
+  let closing = false
+  let closePromise: Promise<void> | undefined
+  let writeSeq = 0
+  let persistWarningActive = false
+
+  const warnUsageState = (operation: 'load' | 'persist', error: unknown): void => {
+    const code = error instanceof Error && 'code' in error ? error.code : undefined
+    if (operation === 'load' && code === 'ENOENT') return
+    // Never publish the path, raw JSON or filesystem error message.
+    const reason =
+      typeof code === 'string' && /^E[A-Z0-9_]{1,31}$/u.test(code)
+        ? code
+        : error instanceof SyntaxError
+          ? 'INVALID_STATE'
+          : 'IO_ERROR'
+    warn(
+      `usage_state_${operation}_failed reason=${reason} month=${currentMonthKey} enforcement=memory`,
+    )
+  }
 
   if (usageStateFile) {
     try {
       const parsed: unknown = JSON.parse(readFileSync(usageStateFile, 'utf8'))
       if (
-        isRecord(parsed) &&
-        parsed.month === currentMonthKey &&
-        typeof parsed.bytes === 'number' &&
-        Number.isFinite(parsed.bytes) &&
-        parsed.bytes >= 0
-      ) {
+        !isRecord(parsed) ||
+        typeof parsed.month !== 'string' ||
+        !/^\d{4}-(0[1-9]|1[0-2])$/u.test(parsed.month) ||
+        typeof parsed.bytes !== 'number' ||
+        !Number.isFinite(parsed.bytes) ||
+        parsed.bytes < 0
+      )
+        throw new SyntaxError('Invalid monthly usage state.')
+      if (typeof parsed.tripped !== 'boolean') warnUsageState('load', new SyntaxError())
+      if (parsed.month === currentMonthKey) {
         monthlyBytesUsed = Math.floor(parsed.bytes)
-        lastPersistedBytes = monthlyBytesUsed
+        lastQueuedFlushBytes = monthlyBytesUsed
         if (
           maxMonthlyBytes !== undefined &&
           (parsed.tripped === true || monthlyBytesUsed >= maxMonthlyBytes)
         ) {
           monthlyTripped = true
-          lastPersistedTripped = true
         }
       }
-    } catch {
-      // Missing or unreadable state file starts cleanly at 0 for this UTC month.
+    } catch (error) {
+      warnUsageState('load', error)
     }
+  }
+
+  // One outstanding snapshot and timer. A new month has its own generation
+  // even if its byte count matches the previous month's in-flight snapshot.
+  const writeUsage = async (): Promise<boolean> => {
+    if (!usageStateFile) return true
+    const generation = dirtyGeneration
+    const snapshot = { month: currentMonthKey, bytes: monthlyBytesUsed, tripped: monthlyTripped }
+    lastQueuedFlushBytes = snapshot.bytes
+    const tmp = [usageStateFile, process.pid, ++writeSeq, randomUUID(), 'tmp'].join('.')
+    try {
+      if (!dirCreated) {
+        await mkdir(dirname(usageStateFile), { recursive: true })
+        dirCreated = true
+      }
+      await writeFile(tmp, JSON.stringify(snapshot) + '\n', {
+        encoding: 'utf8',
+        mode: 0o600,
+        flag: 'wx',
+      })
+      await rename(tmp, usageStateFile)
+      persistedGeneration = generation
+      retryBackoffMs = 1000
+      persistWarningActive = false
+      return true
+    } catch (error) {
+      dirCreated = false
+      await unlink(tmp).catch(() => undefined)
+      if (!persistWarningActive) warnUsageState('persist', error)
+      persistWarningActive = true
+      return false
+    }
+  }
+
+  function scheduleFlush(delayMs: number): void {
+    if (closing || flushTimer) return
+    flushTimer = setTimeout(() => {
+      flushTimer = undefined
+      startFlush()
+    }, delayMs)
+    flushTimer.unref()
+  }
+
+  function startFlush(): void {
+    if (closing || dirtyGeneration === persistedGeneration) return
+    clearTimeout(flushTimer)
+    flushTimer = undefined
+    if (flushingPromise) {
+      flushDue = true
+      return
+    }
+    flushDue = false
+    flushingPromise = writeUsage().then((written) => {
+      flushingPromise = undefined
+      if (closing || dirtyGeneration === persistedGeneration) return
+      if (!written) {
+        clearTimeout(flushTimer)
+        flushTimer = undefined
+        scheduleFlush(retryBackoffMs)
+        retryBackoffMs = Math.min(15000, retryBackoffMs * 2)
+        return
+      }
+      if (flushDue) return startFlush()
+      return scheduleFlush(1000)
+    })
   }
 
   const persistMonthlyUsage = (force: boolean): void => {
     if (!usageStateFile) return
-    if (
-      !force &&
-      monthlyTripped === lastPersistedTripped &&
-      Math.abs(monthlyBytesUsed - lastPersistedBytes) < 64 * 1024
-    ) {
-      return
-    }
-    try {
-      mkdirSync(dirname(usageStateFile), { recursive: true })
-      const tmp = `${usageStateFile}.${String(process.pid)}.tmp`
-      writeFileSync(
-        tmp,
-        `${JSON.stringify({ month: currentMonthKey, bytes: monthlyBytesUsed, tripped: monthlyTripped })}\n`,
-        { encoding: 'utf8', mode: 0o600 },
-      )
-      renameSync(tmp, usageStateFile)
-      lastPersistedBytes = monthlyBytesUsed
-      lastPersistedTripped = monthlyTripped
-    } catch {
-      // Keep running with in-memory enforcement if state file is read-only/unavailable.
-    }
+    dirtyGeneration++
+    if (closing || (!force && persistWarningActive && flushTimer)) return
+    if (force || Math.abs(monthlyBytesUsed - lastQueuedFlushBytes) >= 256 * 1024) startFlush()
+    else scheduleFlush(1000)
   }
 
   const refreshMonth = (nowMs: number): void => {
@@ -475,8 +566,10 @@ export async function createRemoteRelayServer(
       return true
     }
     if (monthlyTripped || monthlyBytesUsed + bytes > maxMonthlyBytes) {
-      monthlyTripped = true
-      persistMonthlyUsage(true)
+      if (!monthlyTripped) {
+        monthlyTripped = true
+        persistMonthlyUsage(true)
+      }
       tripMonthlyCircuitBreaker()
       return false
     }
@@ -514,6 +607,25 @@ export async function createRemoteRelayServer(
     }
   }
 
+  function evictRoomClient(
+    room: HostRoom,
+    peerId: string,
+    expectedSocket: MinimalWebSocket,
+    reason: string,
+    closeClient?: { code: number; reason: string },
+  ): void {
+    if (room.clients.get(peerId)?.socket !== expectedSocket) return
+    room.clients.delete(peerId)
+    if (closeClient) expectedSocket.close(closeClient.code, closeClient.reason)
+    if (
+      !trippingMonthlyBreaker &&
+      !monthlyTripped &&
+      !sendJson(room.socket, { type: 'relay.peer_disconnected', peerId, reason }) &&
+      room.socket.isOpen
+    )
+      room.socket.close(4008, 'Host control buffer full')
+  }
+
   const releaseConnection = (conn: ConnectionState): void => {
     connections.delete(conn)
     if (conn.role === 'host' && conn.hostId) {
@@ -543,21 +655,7 @@ export async function createRemoteRelayServer(
     }
     if (conn.role === 'client' && conn.hostId && conn.peerId) {
       const room = rooms.get(conn.hostId)
-      if (room && room.clients.get(conn.peerId)?.socket === conn.socket) {
-        room.clients.delete(conn.peerId)
-        if (
-          !trippingMonthlyBreaker &&
-          !monthlyTripped &&
-          !sendJson(room.socket, {
-            type: 'relay.peer_disconnected',
-            peerId: conn.peerId,
-            reason: 'client_disconnected',
-          }) &&
-          room.socket.isOpen
-        ) {
-          room.socket.close(4008, 'Host control buffer full')
-        }
-      }
+      if (room) evictRoomClient(room, conn.peerId, conn.socket, 'client_disconnected')
       return
     }
     if (conn.role === 'pairing_client' && conn.pairingSlotId) {
@@ -626,7 +724,7 @@ export async function createRemoteRelayServer(
   const upgradedSockets = new Set<Duplex>()
 
   server.on('connection', (socket) => {
-    if (rawSockets.size >= maxGlobalConnections) {
+    if (closing || rawSockets.size >= maxGlobalConnections) {
       socket.destroy()
       return
     }
@@ -642,6 +740,10 @@ export async function createRemoteRelayServer(
     socket.on('error', () => {
       if (!socket.destroyed) socket.destroy()
     })
+    if (closing) {
+      socket.destroy()
+      return
+    }
     const cleanPath = extractSafeRequestPath(req.url)
     if (!cleanPath) {
       rejectHttpUpgrade(socket, 400, 'Bad Request')
@@ -766,6 +868,38 @@ export async function createRemoteRelayServer(
       onSocketClosed: () => {
         releasePhysicalSlot(conn)
       },
+      onBinary: (payload, rawBytes) => {
+        conn.alive = true
+        const frameNow = nowFn()
+        if (isMonthlyTripped(frameNow)) return ws.close(4029, 'Monthly bandwidth limit exceeded')
+        if (conn.role !== 'host' && conn.role !== 'client')
+          return ws.close(1003, 'Binary frames are only allowed for authenticated E2EE peers')
+        const length = payload[1] ?? 0
+        const start = length + 2
+        // Check raw bytes first: Buffer's ASCII decoder discards the high bit.
+        if (
+          payload[0] !== 1 ||
+          length < 1 ||
+          length > 64 ||
+          start >= payload.length ||
+          payload.length - start > MAX_FRAME_BYTES ||
+          payload.subarray(2, start).some((byte) => byte < 32 || byte > 126)
+        ) {
+          sendJson(ws, {
+            type: 'relay.error',
+            code: 'BAD_FRAME',
+            message: 'Invalid binary relay frame.',
+          })
+          return
+        }
+        forwardFrame(
+          conn,
+          payload.toString('ascii', 2, start),
+          payload.subarray(start),
+          rawBytes,
+          frameNow,
+        )
+      },
       onText: (text, rawBytes) => {
         conn.alive = true
         const frameNow = nowFn()
@@ -778,7 +912,9 @@ export async function createRemoteRelayServer(
             rejectAuth('Relay authentication timed out.')
             return
           }
-          if (!isValidTokenAuth(text, expectedTokenDigest)) {
+          const auth = checkTokenAuth(text, expectedTokenDigest)
+          if (auth === 'incompatible') return ws.close(4002, 'Incompatible Pact protocol version')
+          if (!auth) {
             rejectAuth('Unauthorized relay token.')
             return
           }
@@ -838,6 +974,81 @@ export async function createRemoteRelayServer(
 
     if (!browserAuth) sendChallenge()
   })
+
+  function forwardFrame(
+    conn: ConnectionState,
+    peerId: string,
+    payload: string | Buffer,
+    rawBytes: number,
+    nowMs: number,
+  ): void {
+    const room = conn.hostId ? rooms.get(conn.hostId) : undefined
+    if (!room) {
+      sendJson(conn.socket, {
+        type: 'relay.error',
+        code: 'HOST_OFFLINE',
+        message: 'Host room is unavailable.',
+      })
+      return
+    }
+    if (
+      conn.role === 'host'
+        ? conn.socket !== room.socket
+        : conn.role !== 'client' ||
+          typeof payload === 'string' ||
+          !conn.peerId ||
+          !conn.peerPrefix ||
+          room.clients.get(conn.peerId)?.socket !== conn.socket ||
+          peerId !== room.hostId
+    ) {
+      sendJson(conn.socket, {
+        type: 'relay.error',
+        code: 'BAD_FRAME',
+        message: 'Unauthorized frame route.',
+      })
+      return
+    }
+    if (!consumeBucket(room.bucket, rawBytes, nowMs)) {
+      sendJson(conn.socket, {
+        type: 'relay.error',
+        code: 'RATE_LIMITED',
+        message: 'Room bandwidth limit exceeded (1 MiB/s steady, 12 MiB burst).',
+      })
+      // Never silently drop a sequenced AEAD frame while leaving the peer alive: tear down only this peer.
+      if (conn.role === 'host') {
+        const target = room.clients.get(peerId)
+        if (target)
+          evictRoomClient(room, peerId, target.socket, 'rate_limited', {
+            code: 4008,
+            reason: 'Rate limited',
+          })
+      } else if (conn.role === 'client') {
+        conn.socket.close(4008, 'Rate limited')
+      }
+      return
+    }
+
+    if (conn.role === 'host') {
+      const target = room.clients.get(peerId)
+      if (!target) return
+      const sent =
+        typeof payload === 'string'
+          ? sendJson(target.socket, { type: 'relay.frame', peerId: room.hostId, payload })
+          : target.socket.sendBinaryParts([room.hostPrefix, payload]).ok
+      // A failed write can synchronously close the socket and release the peer.
+      if (!sent)
+        evictRoomClient(room, peerId, target.socket, 'backpressure', {
+          code: 4008,
+          reason: 'Slow receiver backpressure',
+        })
+      return
+    }
+
+    if (typeof payload !== 'string' && conn.peerPrefix) {
+      if (!room.socket.sendBinaryParts([conn.peerPrefix, payload]).ok)
+        conn.socket.close(4008, 'Host backpressure')
+    }
+  }
 
   const handleRelayMessage = (
     conn: ConnectionState,
@@ -943,6 +1154,7 @@ export async function createRemoteRelayServer(
       conn.hostId = hostId
       rooms.set(hostId, {
         hostId,
+        hostPrefix: binaryPrefix(hostId),
         socket: conn.socket,
         ipPrefix: conn.ipPrefix,
         clients: new Map(),
@@ -1209,6 +1421,7 @@ export async function createRemoteRelayServer(
       conn.role = 'client'
       conn.hostId = hostId
       conn.peerId = peerId
+      conn.peerPrefix = binaryPrefix(peerId)
       room.clients.set(peerId, { clientId, socket: conn.socket })
       return
     }
@@ -1224,69 +1437,7 @@ export async function createRemoteRelayServer(
         })
         return
       }
-      const room = conn.hostId ? rooms.get(conn.hostId) : undefined
-      if (!room) {
-        sendJson(conn.socket, {
-          type: 'relay.error',
-          code: 'HOST_OFFLINE',
-          message: 'Host room is unavailable.',
-        })
-        return
-      }
-      if (!consumeBucket(room.bucket, rawBytes, nowMs)) {
-        sendJson(conn.socket, {
-          type: 'relay.error',
-          code: 'RATE_LIMITED',
-          message: 'Room bandwidth limit exceeded (1 MiB/s steady, 12 MiB burst).',
-        })
-        // Never silently drop a sequenced AEAD frame while leaving the peer alive: tear down only this peer.
-        if (conn.role === 'host') {
-          const target = room.clients.get(peerId)
-          if (target) {
-            room.clients.delete(peerId)
-            target.socket.close(4008, 'Rate limited')
-            sendJson(room.socket, {
-              type: 'relay.peer_disconnected',
-              peerId,
-              reason: 'rate_limited',
-            })
-          }
-        } else if (conn.role === 'client') {
-          conn.socket.close(4008, 'Rate limited')
-        }
-        return
-      }
-
-      if (conn.role === 'host' && conn.socket === room.socket) {
-        const target = room.clients.get(peerId)
-        if (!target) {
-          sendJson(conn.socket, {
-            type: 'relay.peer_disconnected',
-            peerId,
-            reason: 'peer_not_found',
-          })
-          return
-        }
-        if (!sendJson(target.socket, { type: 'relay.frame', peerId: room.hostId, payload })) {
-          room.clients.delete(peerId)
-          target.socket.close(4008, 'Slow receiver backpressure')
-          sendJson(room.socket, { type: 'relay.peer_disconnected', peerId, reason: 'backpressure' })
-        }
-        return
-      }
-
-      if (conn.role === 'client' && conn.peerId && peerId === room.hostId) {
-        if (!sendJson(room.socket, { type: 'relay.frame', peerId: conn.peerId, payload })) {
-          conn.socket.close(4008, 'Host backpressure')
-        }
-        return
-      }
-
-      sendJson(conn.socket, {
-        type: 'relay.error',
-        code: 'BAD_FRAME',
-        message: 'Unauthorized frame route.',
-      })
+      forwardFrame(conn, peerId, payload, rawBytes, nowMs)
       return
     }
 
@@ -1374,32 +1525,44 @@ export async function createRemoteRelayServer(
         monthlyTripped: isMonthlyTripped(nowMs),
       }
     },
-    close: async () => {
-      clearInterval(heartbeatTimer)
-      const active = Array.from(physicalConnections)
-      for (const conn of active) {
-        conn.socket.close(1001, 'Relay shutting down')
-      }
-      for (const sock of Array.from(rawSockets)) {
-        if (!upgradedSockets.has(sock)) {
-          sock.destroy()
-        }
-      }
-      server.closeIdleConnections?.()
-      await new Promise<void>((resolveClose) => {
-        const forceTimer = setTimeout(() => {
-          for (const conn of Array.from(physicalConnections)) conn.socket.terminate()
-          for (const sock of Array.from(rawSockets)) sock.destroy()
-          resolveClose()
-        }, 2_500)
-        forceTimer.unref()
-        server.close(() => {
-          clearTimeout(forceTimer)
-          for (const sock of Array.from(rawSockets)) sock.destroy()
-          resolveClose()
-        })
-      })
-      persistMonthlyUsage(true)
+    close: () => {
+      closePromise ??= shutdown()
+      return closePromise
     },
+  }
+
+  async function shutdown(): Promise<void> {
+    closing = true
+    clearTimeout(flushTimer)
+    flushTimer = undefined
+
+    clearInterval(heartbeatTimer)
+    const active = Array.from(physicalConnections)
+    for (const conn of active) {
+      conn.socket.close(1001, 'Relay shutting down')
+    }
+    for (const sock of Array.from(rawSockets)) {
+      if (!upgradedSockets.has(sock)) {
+        sock.destroy()
+      }
+    }
+    server.closeIdleConnections?.()
+    await new Promise<void>((resolveClose) => {
+      const forceTimer = setTimeout(() => {
+        for (const conn of Array.from(physicalConnections)) conn.socket.terminate()
+        for (const sock of Array.from(rawSockets)) sock.destroy()
+        resolveClose()
+      }, 2_500)
+      forceTimer.unref()
+      server.close(() => {
+        clearTimeout(forceTimer)
+        for (const sock of Array.from(rawSockets)) sock.destroy()
+        resolveClose()
+      })
+    })
+    await flushingPromise
+    if (dirtyGeneration !== persistedGeneration && !(await writeUsage())) {
+      throw new Error('Relay could not persist monthly usage.')
+    }
   }
 }

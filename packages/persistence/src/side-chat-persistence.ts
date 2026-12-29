@@ -389,7 +389,6 @@ export function prepareMainSyncBackInTransaction(
       imageIds: input.imageIds,
       commentIds: input.commentIds,
       skills: input.skills,
-      userInformation: input.userInformation,
       expectedCommentsRevision: input.expectedCommentsRevision,
     }),
   )
@@ -578,10 +577,7 @@ export function prepareMainSyncBackInTransaction(
           'Plan and report comment anchors cannot be synced from a side chat.',
         )
       }
-      if (
-        parsedAnchor.textBasis !== MESSAGE_ANCHOR_TEXT_BASIS &&
-        parsedAnchor.textBasis !== 'markdown-visible-v1'
-      ) {
+      if (parsedAnchor.textBasis !== MESSAGE_ANCHOR_TEXT_BASIS) {
         throw new SideChatPersistenceError(
           'Comment anchor uses an unsupported Markdown projection.',
         )
@@ -609,17 +605,14 @@ export function prepareMainSyncBackInTransaction(
           'Comment anchor target exceeds Markdown anchor capacity.',
         )
       }
-      if (parsedAnchor.textBasis === 'markdown-visible-v1' || options?.resolveVisibleText) {
+      if (options?.resolveVisibleText) {
         const raw = readCutoffMessageBoundedText(
           transaction,
           parsedAnchor.messageId,
           msgByteInfo.revision,
           msgByteInfo.totalBytes,
         )
-        const projected =
-          parsedAnchor.textBasis === MESSAGE_ANCHOR_TEXT_BASIS && options?.resolveVisibleText
-            ? options.resolveVisibleText(raw)
-            : raw
+        const projected = options.resolveVisibleText(raw)
         if (
           parsedAnchor.endOffset > projected.length ||
           projected.slice(parsedAnchor.startOffset, parsedAnchor.endOffset) !== parsedAnchor.quote

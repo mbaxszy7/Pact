@@ -1381,4 +1381,126 @@ describe('M5d: Fan-out read-only Git baseline single-flight (D01–D30)', () => 
       .runs.findLast((r) => r.runPurpose === 'delegation_synthesis')
     expect(latestSynth?.turnWriteAccess).toBe('write')
   }, 20_000)
+
+  it('W5: captures file->submodule staged typechange (T ) and detects stage 2/3 index tampering on conflicted submodules (UU / mixed AA)', async () => {
+    const dir = await createGitRepo()
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@pact.local',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@pact.local',
+    }
+    const runGit = (cwd: string, args: string[], input?: string) =>
+      execFileSync('git', args, { cwd, env: gitEnv, encoding: 'utf8', input }).trim()
+
+    // Create a real nested Git repository with 3 distinct commits so submodule HEAD & OIDs are valid.
+    const subDir = join(dir, 'sub')
+    await writeFile(subDir, 'regular-file-in-head\n', 'utf8')
+    runGit(dir, ['add', 'sub'])
+    runGit(dir, ['commit', '-m', 'track sub as regular file'])
+
+    await rm(subDir)
+    await mkdir(subDir, { recursive: true })
+    runGit(subDir, ['init', '-b', 'main'])
+    await writeFile(join(subDir, 's.txt'), 'v1\n', 'utf8')
+    runGit(subDir, ['add', '.'])
+    runGit(subDir, ['commit', '-m', 's1'])
+    const subOid1 = runGit(subDir, ['rev-parse', 'HEAD'])
+    await writeFile(join(subDir, 's.txt'), 'v2\n', 'utf8')
+    runGit(subDir, ['add', '.'])
+    runGit(subDir, ['commit', '-m', 's2'])
+    const subOid2 = runGit(subDir, ['rev-parse', 'HEAD'])
+    await writeFile(join(subDir, 's.txt'), 'v3\n', 'utf8')
+    runGit(subDir, ['add', '.'])
+    runGit(subDir, ['commit', '-m', 's3'])
+    const subOid3 = runGit(subDir, ['rev-parse', 'HEAD'])
+
+    // 1. File -> submodule staged typechange (`T  sub`): must capture cleanly and detect staged gitlink OID mutation.
+    runGit(dir, ['update-index', '--force-remove', 'sub'])
+    runGit(dir, ['update-index', '--add', '--cacheinfo', `160000,${subOid1},sub`])
+    const typeChangeBefore = await dirtyCheck.captureReadOnlyGitSnapshot(dir)
+    expect(typeChangeBefore.status).toBe('captured')
+    if (typeChangeBefore.status !== 'captured') return
+
+    runGit(dir, ['update-index', '--cacheinfo', `160000,${subOid2},sub`])
+    const typeChangeAfter = await dirtyCheck.captureReadOnlyGitSnapshot(dir)
+    expect(typeChangeAfter.status).toBe('captured')
+    if (typeChangeAfter.status !== 'captured') return
+    const typeChangeDiff = dirtyCheck.diffReadOnlyGitSnapshots(
+      typeChangeBefore.snapshot,
+      typeChangeAfter.snapshot,
+    )
+    expect(typeChangeDiff).toMatchObject({
+      status: 'modified',
+      diff: { paths: expect.arrayContaining(['sub']) },
+    })
+
+    // 2. Conflicted submodule (`UU sub` with 160000 stages 1/2/3): mutating stage 3 OID while stage 1 & disk stay identical must be detected.
+    runGit(dir, ['update-index', '--force-remove', 'sub'])
+    runGit(
+      dir,
+      ['update-index', '--index-info'],
+      `160000 ${subOid1} 1\tsub\n160000 ${subOid2} 2\tsub\n160000 ${subOid2} 3\tsub\n`,
+    )
+    const conflictBefore = await dirtyCheck.captureReadOnlyGitSnapshot(dir)
+    expect(conflictBefore.status).toBe('captured')
+    if (conflictBefore.status !== 'captured') return
+
+    runGit(
+      dir,
+      ['update-index', '--index-info'],
+      `160000 ${subOid1} 1\tsub\n160000 ${subOid2} 2\tsub\n160000 ${subOid3} 3\tsub\n`,
+    )
+    const conflictAfter = await dirtyCheck.captureReadOnlyGitSnapshot(dir)
+    expect(conflictAfter.status).toBe('captured')
+    if (conflictAfter.status !== 'captured') return
+    const conflictDiff = dirtyCheck.diffReadOnlyGitSnapshots(
+      conflictBefore.snapshot,
+      conflictAfter.snapshot,
+    )
+    expect(conflictDiff).toMatchObject({
+      status: 'modified',
+      diff: { paths: expect.arrayContaining(['sub']) },
+    })
+
+    // 3. Mixed file/submodule conflict (`AA` stage 2 = 100644, stage 3 = 160000): mutating stage 3 160000 OID must be detected.
+    const blobOid = runGit(dir, ['hash-object', '-w', '--stdin'], 'conflict-blob\n')
+    const mixedPath = 'mixed-sub'
+    const mixedDir = join(dir, mixedPath)
+    await mkdir(mixedDir, { recursive: true })
+    runGit(
+      dir,
+      ['update-index', '--index-info'],
+      `100644 ${blobOid} 2\t${mixedPath}\n160000 ${subOid1} 3\t${mixedPath}\n`,
+    )
+    const mixedBefore = await dirtyCheck.captureReadOnlyGitSnapshot(dir)
+    expect(mixedBefore.status).toBe('captured')
+    if (mixedBefore.status !== 'captured') return
+
+    runGit(
+      dir,
+      ['update-index', '--index-info'],
+      `100644 ${blobOid} 2\t${mixedPath}\n160000 ${subOid2} 3\t${mixedPath}\n`,
+    )
+    const mixedAfter = await dirtyCheck.captureReadOnlyGitSnapshot(dir)
+    expect(mixedAfter.status).toBe('captured')
+    if (mixedAfter.status !== 'captured') return
+    const mixedDiff = dirtyCheck.diffReadOnlyGitSnapshots(mixedBefore.snapshot, mixedAfter.snapshot)
+    expect(mixedDiff).toMatchObject({
+      status: 'modified',
+      diff: { paths: expect.arrayContaining([mixedPath]) },
+    })
+
+    // Shard C1: Mutating .git/index while parallel ls-files + status scans run MUST fail closed as unavailable.
+    const torn = await dirtyCheck.captureReadOnlyGitSnapshot(dir, undefined, {
+      beforeWorktreeScan: () => {
+        runGit(dir, ['update-index', '--force-remove', mixedPath])
+      },
+    })
+    expect(torn).toMatchObject({
+      status: 'unavailable',
+      reason: 'git_index_changed_during_scan',
+    })
+  })
 })

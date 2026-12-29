@@ -20,7 +20,7 @@ function batch() {
     offset: 0,
     nextOffset: null,
     binding: {
-      submitted: 'legacy' as const,
+      submitted: 'explicitGrant' as const,
       callerRunId: runId,
       grantSha256: 'b'.repeat(64),
       referenceSha256: null,
@@ -102,7 +102,7 @@ test('direct aliases still share the original physical page byte bound', () => {
 test('current NativeRoot document selectors require an exact part without document identities', async () => {
   const { collaborationSourceNativeReadSchema, codexCollaborationSourceWireReadSchema } =
     await import('./collaboration-documents.js')
-  for (const part of ['body', 'user_information', 'clarification_answer', 'comment']) {
+  for (const part of ['body', 'clarification_answer', 'comment']) {
     const request = {
       context: 'native-root-v1',
       source: 'root_document',
@@ -117,6 +117,14 @@ test('current NativeRoot document selectors require an exact part without docume
         false,
       )
   }
+  expect(
+    collaborationSourceNativeReadSchema.safeParse({
+      context: 'native-root-v1',
+      source: 'root_document',
+      part: 'user_information',
+      offset: 0,
+    }).success,
+  ).toBe(false)
   for (const fields of [
     {},
     { part: 'comment' },

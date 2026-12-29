@@ -100,7 +100,6 @@ function createHarness(withTraffic = false) {
       emitter.removeListener(channel, listener)
     },
   }
-  const fallbackListeners = new Set<(event: TerminalOutputEvent) => void>()
   const invoke = vi.fn<(channel: string, ...args: unknown[]) => Promise<unknown>>()
   const epoch = '00000000-0000-4000-8000-000000000001'
   const bridgeTraffic = withTraffic
@@ -113,12 +112,6 @@ function createHarness(withTraffic = false) {
   const client = new PreloadTerminalPortClient({
     ipcRenderer,
     invoke,
-    fallbackOnTerminalOutput: (listener) => {
-      fallbackListeners.add(listener)
-      return () => {
-        fallbackListeners.delete(listener)
-      }
-    },
     bridgeTraffic,
     portTraffic,
   })
@@ -140,7 +133,6 @@ function createHarness(withTraffic = false) {
     portTraffic,
     emitGrant,
     emitRevoked,
-    fallbackListeners,
   }
 }
 
@@ -258,7 +250,7 @@ describe('PreloadTerminalPortClient', () => {
   })
 
   it('rejects unsolicited grants, handles in-flight releaseProjectTerminalViews race, and keeps frozen EventEmitter snapshot dispatch', async () => {
-    const { client, invoke, emitGrant, fallbackListeners } = createHarness(false)
+    const { client, handlers, invoke, emitGrant } = createHarness(false)
     const terminalId = randomUUID()
     const projectId = randomUUID()
 
@@ -322,12 +314,12 @@ describe('PreloadTerminalPortClient', () => {
     port2.deliver(makeOutputEvent(terminalId, projectId, 'snap-2'))
     expect(secondCalls).toHaveBeenCalledTimes(1)
 
-    expect(fallbackListeners.size).toBeGreaterThan(0)
+    expect(handlers.get(IPC_CHANNELS.terminalPortGrant)?.size).toBe(1)
     client.dispose()
-    expect(fallbackListeners.size).toBe(0)
+    expect(handlers.get(IPC_CHANNELS.terminalPortGrant)?.size).toBe(0)
   })
 
-  it('replaces same-terminal metadata cleanly and falls back to IPC ack when no port is held', async () => {
+  it('replaces same-terminal metadata cleanly and returns CONFLICT on ack when no port is held', async () => {
     const { client, invoke, emitGrant } = createHarness(false)
     const terminalId = randomUUID()
     const projectId = randomUUID()
@@ -353,14 +345,18 @@ describe('PreloadTerminalPortClient', () => {
     expect(ports.slice(0, 11).every((p) => p.closed)).toBe(true)
     expect(ports[11]!.closed).toBe(false)
 
-    invoke.mockResolvedValueOnce({ ok: true, value: { acknowledged: true } })
-    const fallbackAck = await client.ackTerminalOutput({
+    const invokeCountBeforeAck = invoke.mock.calls.length
+    const missingPortAck = await client.ackTerminalOutput({
       subscriptionId: randomUUID(),
       terminalId: randomUUID(),
       ackedSeq: 3,
       ackedBytes: 512,
     })
-    expect(fallbackAck).toEqual({ ok: true, value: { acknowledged: true } })
+    expect(missingPortAck).toEqual({
+      ok: false,
+      error: { code: 'CONFLICT', message: 'The terminal output port is no longer active.' },
+    })
+    expect(invoke).toHaveBeenCalledTimes(invokeCountBeforeAck)
     client.dispose()
   })
 })

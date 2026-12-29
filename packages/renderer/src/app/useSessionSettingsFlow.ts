@@ -1053,35 +1053,6 @@ export function useSessionSettingsFlow({
         if (outcome.reason === 'busy' || !isCurrent()) {
           return
         }
-        if (outcome.reason === 'legacy_remote_protocol') {
-          const prepared =
-            prepareTargetKey !== undefined
-              ? await sessionWorkspace.prepareCreation(projectId, prepareTargetKey, { isCurrent })
-              : await sessionWorkspace.prepareCreation(projectId, undefined, { isCurrent })
-          if (prepared?.defaultsSource === 'app' && project?.hasCustomSessionDefaults && isRemote) {
-            remoteContextRef.current?.onRemoteProjectDefaultsReset?.(
-              targetHostKey.slice('remote:'.length),
-              projectId,
-            )
-          }
-          if (!isCurrent()) return
-          if (prepared?.defaultsSource === 'project' && prepared.current?.settings) {
-            const created = await commitCreateSession(
-              projectId,
-              prepared.current.settings,
-              groupId,
-              undefined,
-              undefined,
-              selectionEpoch,
-              targetHostKey,
-              project,
-            )
-            if (created || !isCurrent()) return
-          }
-          releaseQuickCreating()
-          openCreationForm(projectId, groupId, targetHostKey, prepared, false)
-          return
-        }
         releaseQuickCreating()
         await openAndLoadCreationForm(true)
       } finally {

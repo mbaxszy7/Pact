@@ -13,6 +13,7 @@ export default defineConfig({
       reporter: ['text', 'json-summary', 'html'],
     },
     environment: 'node',
+    setupFiles: ['./vitest.setup.ts'],
     // Bound concurrent database/process fixtures without relaxing their deadlines.
     maxWorkers: 2,
     include: [

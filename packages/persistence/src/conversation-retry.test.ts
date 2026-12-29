@@ -1,16 +1,14 @@
 import { eq, sql } from 'drizzle-orm'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
 import type { DefaultSessionSettings } from '@pact/contracts'
 
 import { defaultBuiltInAdvisorRole } from '@pact/contracts'
 
+import { seedHistoricalAnswerAttempt } from './answer-attempt.test-support.js'
 import { PactDatabase } from './index.js'
-import { copyLegacyDatabase, seedHistoricalAnswerAttempt } from './legacy-database.test-support.js'
 import { agentRuns, conversationMessages, nativeAgentContexts } from './schema/index.js'
 
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
@@ -710,54 +708,6 @@ describe('Read-only answer regeneration', () => {
       expect(f.repo.message(f.oldMessage.id, f.sessionId)?.content).toBe('Original response')
     } finally {
       f.db.close()
-    }
-  })
-  it('upgrades legacy reply versions without deleting original bodies or trusting failed output', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'pact-retry-upgrade-'))
-    const filePath = join(directory, 'pact.sqlite')
-    let database: PactDatabase | undefined
-    try {
-      const f = await fixture(filePath)
-      database = f.db
-      const retry = seedHistoricalAnswerAttempt(f.db, f.runId)
-      f.repo.applyEvent(f.sessionId, retry.run.id, {
-        agentId: 'codex',
-        type: 'text.completed',
-        turnId: 'fresh',
-        outputId: 'fresh-output',
-        text: 'Trusted completed response',
-      })
-      f.repo.applyEvent(f.sessionId, retry.run.id, {
-        agentId: 'codex',
-        type: 'turn.completed',
-        turnId: 'fresh',
-        outcome: 'completed',
-      })
-      // Recreate pre-0019 projection states: item completion was not reliable Run completion.
-      database.drizzle.run(sql`UPDATE conversation_messages SET state = CASE
-        WHEN run_id = ${f.runId} THEN 'complete' ELSE 'streaming' END WHERE role = 'assistant'`)
-      const legacyPath = join(directory, 'legacy.sqlite')
-      copyLegacyDatabase(database, legacyPath, migrationsFolder, 18)
-      database.close()
-      database = await PactDatabase.open({ filePath: legacyPath, migrationsFolder })
-      const replies = database.drizzle
-        .select()
-        .from(conversationMessages)
-        .where(sql`role = 'assistant'`)
-        .all()
-      expect(replies).toHaveLength(2)
-      expect(replies.find((reply) => reply.id === f.oldMessage.id)).toMatchObject({
-        content: 'Original response',
-        state: 'incomplete',
-        isVisible: false,
-        replyToMessageId: f.userId,
-      })
-      expect(replies.filter((reply) => reply.isVisible)).toMatchObject([
-        { content: 'Trusted completed response', state: 'complete', replyToMessageId: f.userId },
-      ])
-    } finally {
-      database?.close()
-      await rm(directory, { recursive: true })
     }
   })
   it('keeps candidate output hidden and atomically replaces one answer only after trusted completion', async () => {

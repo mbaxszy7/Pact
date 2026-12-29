@@ -28,9 +28,10 @@ import type {
   SupportedUiLocale,
   WorkspaceSearchHit,
 } from '@pact/contracts'
+import type { I18nRuntime } from '@pact/i18n'
 
 import { WORKSPACE_SEARCH_QUERY_MAX_CHARS } from '@pact/contracts'
-import { getCachedDateTimeFormat, type I18nRuntime } from '@pact/i18n'
+import { getCachedDateTimeFormat } from '@pact/i18n/renderer'
 
 import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
 import { ScrollArea } from '../ui/ScrollArea'

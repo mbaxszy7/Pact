@@ -9,7 +9,6 @@ import {
   activeUnresolvedReview,
   collaborationTaskSchema,
   conversationMessageSchema,
-  defaultTaskStageRoles,
   deriveCollaborationDecision,
   WORKSPACE_STATE_SYNC_MAX_EVENTS,
   WORKSPACE_STATE_SYNC_MAX_FILES_PER_EVENT,
@@ -33,7 +32,24 @@ import {
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
 const settings: DefaultSessionSettings = {
   lead: { agentId: 'codex', model: null, effort: null },
-  roles: [defaultBuiltInAdvisorRole('claude')],
+  roles: [
+    defaultBuiltInAdvisorRole('claude'),
+    {
+      id: '00000000-0000-4000-8000-0000000000c1',
+      slug: 'claude-writer',
+      isBuiltin: false,
+      displayName: 'Claude Writer',
+      specialty: 'Implementation',
+      capability: 'write',
+      writeScope: null,
+      agentId: 'claude',
+      model: null,
+      effort: null,
+      speed: 'native',
+      instructions: '',
+      position: 1,
+    },
+  ],
 }
 
 const ownedDatabases: PactDatabase[] = []
@@ -269,13 +285,16 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
     // Advancing before native_agent_contexts exists returns false cleanly.
     expect(repo.advanceWorkspaceSyncWatermark(f.sessionId, 'claude', 1, 2)).toBe(false)
 
+    const claudeWriterRoleId = f.db.sessionRepository
+      .find(f.sessionId)!
+      .settings.roles.find((role) => role.agentId === 'claude' && role.capability === 'write')!.id
     // Create native contexts for both claude and codex.
     f.db.drizzle
       .insert(nativeAgentContexts)
       .values([
         {
           sessionId: f.sessionId,
-          roleId: 'legacy:claude',
+          roleId: claudeWriterRoleId,
           agentId: 'claude',
           nativeSessionId: 'native-claude-1',
           bindingGeneration: 1,
@@ -326,7 +345,7 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
         sessionId: f.sessionId,
         userMessageId: f.userMsgId,
         agentId: 'claude',
-        roleId: 'legacy:claude',
+        roleId: claudeWriterRoleId,
         status: 'running',
         attemptCount: 1,
         settingsRevision: 1,
@@ -384,7 +403,6 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
 
     // Seed an active collaboration task with code_review: accepted and status: complete.
     const taskId = randomUUID()
-    const stageRoles = defaultTaskStageRoles('codex', 'claude')
     const acceptedCodeTask = collaborationTaskSchema.parse({
       protocol: 'native-workflow-v1',
       id: taskId,
@@ -393,8 +411,6 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
       revision: 4,
       owner: 'codex',
       reviewer: 'claude',
-      rolePolicy: 'split-stages-v1',
-      stageRoles,
       task: 'Implement feature',
       taskMessageId: f.userMsgId,
       stage: 'code_review',
@@ -430,7 +446,6 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
         stateJson: JSON.stringify(acceptedCodeTask),
         active: true,
         inputSequence: 1,
-        processedWatermark: 1,
         updatedAt: f.now,
       })
       .run()
@@ -674,12 +689,16 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
     ).toEqual([])
 
     // [MED-1 Part A]: Native context rebuild covering through sequence 2 initializes workspaceSyncJournalSeq=25.
+    const claudeWriterRoleId = f.db.sessionRepository
+      .find(f.sessionId)!
+      .settings.roles.find((role) => role.agentId === 'claude' && role.capability === 'write')!.id
     const rebuildId = randomUUID()
     f.db.drizzle
       .insert(nativeRebuildOperations)
       .values({
         id: rebuildId,
         sessionId: f.sessionId,
+        roleId: claudeWriterRoleId,
         agentId: 'claude',
         oldGeneration: 1,
         oldNativeSessionId: null,
@@ -733,7 +752,6 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
 
     const taskId = randomUUID()
     const reviewRunId = randomUUID()
-    const stageRoles = defaultTaskStageRoles('codex', 'claude')
     f.db.drizzle
       .insert(agentRuns)
       .values({
@@ -772,8 +790,6 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
       revision: 3,
       owner: 'codex',
       reviewer: 'claude',
-      rolePolicy: 'split-stages-v1',
-      stageRoles,
       task: 'Build feature',
       taskMessageId: f.userMsgId,
       stage: 'code_review',
@@ -804,7 +820,6 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
         stateJson: JSON.stringify(acceptedTask),
         active: true,
         inputSequence: 1,
-        processedWatermark: 1,
         updatedAt: f.now,
       })
       .run()
@@ -911,7 +926,6 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
       const ws = f.db.workspaceChangesRepository
       const taskId = randomUUID()
       const reviewRunId = randomUUID()
-      const stageRoles = defaultTaskStageRoles('codex', 'claude')
 
       f.db.drizzle
         .insert(agentRuns)
@@ -957,8 +971,6 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
         owner: 'codex',
         reviewer: 'claude',
         openMode: true,
-        rolePolicy: 'split-stages-v1',
-        stageRoles,
         task: 'Review recent edits',
         taskMessageId: f.userMsgId,
         stage: 'code_review',
@@ -990,7 +1002,6 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
           stateJson: JSON.stringify(changesRequestedTask),
           active: true,
           inputSequence: 1,
-          processedWatermark: 1,
           updatedAt: f.now,
         })
         .run()
@@ -1248,9 +1259,9 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
       .join(' | ')
     expect(plan).toContain('agent_event_journal_worktree_fork_sync_idx')
 
-    // Drizzle 0155 snapshot must keep unqualified column names in checkConstraints so future SQLite table rebuilds succeed.
+    // Drizzle 0000 baseline snapshot must keep unqualified column names in checkConstraints so future SQLite table rebuilds succeed.
     const snapshotJson = await import('node:fs/promises').then((fs) =>
-      fs.readFile(resolve(migrationsFolder, 'meta/0155_snapshot.json'), 'utf8'),
+      fs.readFile(resolve(migrationsFolder, 'meta/0000_snapshot.json'), 'utf8'),
     )
     const snapshot: unknown = JSON.parse(snapshotJson)
     const tables: unknown =

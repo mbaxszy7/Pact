@@ -469,6 +469,22 @@ export function mergeSessionCatalogPages(
   }
 }
 
+function sameWorktree(
+  left: CollaborationSession['worktree'],
+  right: CollaborationSession['worktree'],
+): boolean {
+  if (left === right) return true
+  if (!left || !right) return false
+  return (
+    left.id === right.id &&
+    left.status === right.status &&
+    left.canonicalPath === right.canonicalPath &&
+    left.branchName === right.branchName &&
+    left.mergedCommitOid === right.mergedCommitOid &&
+    left.mergedAt === right.mergedAt
+  )
+}
+
 function sameWriteGrants(
   left: CollaborationSession['autoApproveWriteGrants'],
   right: CollaborationSession['autoApproveWriteGrants'],
@@ -506,6 +522,9 @@ export function patchCatalogSession(
     Object.entries(patch).every(([key, value]) => {
       // Stream timestamps do not affect Sidebar display or Catalog order.
       if (key === 'updatedAt' || key === 'activity') return true
+      if (key === 'worktree') {
+        return sameWorktree(existing.worktree, patch.worktree)
+      }
       if (key === 'autoApproveReadOnlyDelegations' || key === 'delegationLimitDisabled') {
         return Boolean(Reflect.get(existing, key)) === Boolean(value)
       }

@@ -545,9 +545,6 @@ export function useConversation(
   return {
     snapshot: visibleWindow?.view,
     composer: composerDraft?.text ?? '',
-    composerUserInformation: composerDraft?.userInformation,
-    setComposerUserInformation: (value) =>
-      composerStore.setComposerUserInformation(sessionId, value),
     composerImages: composerDraft?.images ?? EMPTY_COMPOSER_IMAGES,
     choosingImages: Boolean(currentOperations?.choosingImages),
     addComposerImages: (files) => composerStore.addComposerImages(sessionId, files),

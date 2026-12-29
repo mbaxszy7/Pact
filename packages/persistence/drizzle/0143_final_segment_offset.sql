@@ -1,1 +1,0 @@
-ALTER TABLE `conversation_messages` ADD `final_segment_offset` integer;

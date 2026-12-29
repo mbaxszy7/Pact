@@ -862,7 +862,6 @@ export const enWorkspaceCatalog = {
   'composer.draft.kept': 'Your previous draft was kept.',
   'composer.draft.memory_budget':
     'Open drafts and pending messages need too much memory. Your previous draft was kept.',
-  'composer.draft.info_too_long': 'This information is too long. Your previous draft was kept.',
   'composer.draft.too_many_images':
     'Open drafts have too many images. Remove an image before adding another.',
   'composer.draft.images_memory_budget':

@@ -25,6 +25,8 @@ vi.mock('node:worker_threads', async (original) => {
 
 import { LogicalIpcWorkerTraffic, logicalIpcMeasurement } from '@pact/shared/logical-ipc-traffic'
 
+import { freezeNativeJsonFrame } from './native-json-encoder'
+import { measureNativeJsonFrame, NativeJsonUnsupportedError } from './native-json-frame'
 import { parseNativeJsonFrame } from './native-json-parser'
 import { nativeWorkerFixture } from './native-workers-fixture.test-support'
 
@@ -187,5 +189,31 @@ describe('actual Native parser Worker traffic', () => {
       settledTransports: 1,
     })
     expect(traffic.snapshots()[0]!.counters[1]!.business.messages).toBe(1)
+  })
+
+  it('W5: measureNativeJsonFrame matches freezeNativeJsonFrame bounds & rejection without freezing', () => {
+    const measuredObj = { id: 1, nested: { items: ['a', 'b', 3, true, null] } }
+    const frozenObj = structuredClone(measuredObj)
+    const measuredBytes = measureNativeJsonFrame(measuredObj)
+    const frozenBytes = freezeNativeJsonFrame(frozenObj)
+    expect(measuredBytes).toBe(frozenBytes)
+    expect(Object.isFrozen(measuredObj)).toBe(false)
+    expect(Object.isFrozen(measuredObj.nested)).toBe(false)
+    expect(Object.isFrozen(frozenObj)).toBe(true)
+    expect(Object.isFrozen(frozenObj.nested)).toBe(true)
+
+    const withGetter = {
+      get secret() {
+        return 1
+      },
+    }
+    expect(() => measureNativeJsonFrame(withGetter)).toThrow(NativeJsonUnsupportedError)
+    expect(() => measureNativeJsonFrame({ toJSON: () => 'x' })).toThrow(NativeJsonUnsupportedError)
+    const cyclic: Record<string, unknown> = {}
+    cyclic.self = cyclic
+    expect(() => measureNativeJsonFrame(cyclic)).toThrow(NativeJsonUnsupportedError)
+    let deep: unknown = 1
+    for (let i = 0; i < 65; i += 1) deep = [deep]
+    expect(() => measureNativeJsonFrame(deep)).toThrow(NativeJsonUnsupportedError)
   })
 })

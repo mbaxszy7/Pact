@@ -33,7 +33,7 @@ import {
   getRawTreeBaseline,
   getRawTreeBaselineEpoch,
   gitModeToPosix,
-  hasHiddenIndexFlags,
+  inspectSnapshotIndex,
   hasSymlinkAncestor,
   hasTrackedProtectedDbInHead,
   hashRegularWorktreeFiles,
@@ -42,6 +42,7 @@ import {
   isMissingGitObjectError,
   isProtectedLiveDbPath,
   METADATA_OUTPUT_BYTES,
+  parseCombinedDiffTreeRawAndNumstatZ,
   parseDiffTreeNumstatZ,
   parseDiffTreeRawZ,
   parseLsTreeEntriesZ,
@@ -50,9 +51,9 @@ import {
   persistRawTreeBaseline,
   RAW_BLOB_CACHE_TTL_MS,
   RAW_TREE_BASELINE_TTL_MS,
+  rawFileSignature,
   readBlobDigests,
-  readEffectiveScopedConfigValue,
-  resolveVerifiedRawTreeBaseline,
+  matchingRawTreeBaseline,
   runBoundedPool,
   setRawBlobCacheEntry,
   verifyGitTreeObjectExists,
@@ -64,7 +65,7 @@ import {
 } from './git-raw-snapshot-helpers'
 import {
   isPathInsideRoot,
-  readRepoDriverDisableArgs,
+  readRepoSnapshotConfig,
   WorkspaceGitCommandError,
   workspaceGitBuffer,
   type GitOperationPriority,
@@ -214,6 +215,18 @@ export function validateRemoteScopedRelativePath(
   return validateRemoteWorkspaceRelativePath(`${repoPrefix}${relPath}`)
 }
 
+interface GitRootOptions {
+  allowSubdirectory?: boolean
+  requireCanonicalMatch?: boolean
+}
+
+const rootQueries = [
+  '--is-inside-work-tree',
+  '--show-toplevel',
+  '--absolute-git-dir',
+  '--git-common-dir',
+]
+
 /**
  * Verifies `cwd` is inside a Git worktree and captures `scopeRoot`'s `(dev, ino)` identity
  * alongside the enclosing `topLevel` and `repoPrefix`.
@@ -223,8 +236,43 @@ export function validateRemoteScopedRelativePath(
 export async function verifyGitWorktreeRoot(
   cwd: string,
   signal: AbortSignal,
-  options?: { allowSubdirectory?: boolean; requireCanonicalMatch?: boolean },
+  options?: GitRootOptions,
 ): Promise<VerifiedGitRoot> {
+  const lines = await readWorktreeRootLines(cwd, signal, options, false)
+  return verifyWorktreePaths(cwd, lines, options)
+}
+
+export async function verifyGitWorktreeRootWithMetadata(
+  cwd: string,
+  signal: AbortSignal,
+  options?: GitRootOptions,
+): Promise<{
+  verifiedRoot: VerifiedGitRoot
+  gitPrefixBytes: Buffer
+  objectFormat: 'sha1' | 'sha256'
+  headCommitOid: string | null
+}> {
+  const lines = await readWorktreeRootLines(cwd, signal, options, true)
+  const objectFormat = lines[5]
+  if (objectFormat !== 'sha1' && objectFormat !== 'sha256')
+    throw new Error('Unsupported Git object format.')
+  const headCommitOid = lines.length === 7 ? gitOidSchema.parse(lines[6]) : null
+  if (headCommitOid && headCommitOid.length !== (objectFormat === 'sha1' ? 40 : 64))
+    throw new Error('Invalid Git HEAD object format.')
+  return {
+    verifiedRoot: await verifyWorktreePaths(cwd, lines, options),
+    gitPrefixBytes: Buffer.from(lines[4]!, 'latin1'),
+    objectFormat,
+    headCommitOid,
+  }
+}
+
+async function readWorktreeRootLines(
+  cwd: string,
+  signal: AbortSignal,
+  options: GitRootOptions | undefined,
+  metadata: boolean,
+): Promise<string[]> {
   if (options?.requireCanonicalMatch) {
     const canonicalBeforeGit = await realpath(cwd)
     if (canonicalBeforeGit !== cwd) {
@@ -232,28 +280,44 @@ export async function verifyGitWorktreeRoot(
     }
   }
   const result = await workspaceGitBuffer(
-    [
-      'rev-parse',
-      '--is-inside-work-tree',
-      '--show-toplevel',
-      '--absolute-git-dir',
-      '--git-common-dir',
-    ],
+    metadata
+      ? [
+          '--no-optional-locks',
+          'rev-parse',
+          ...rootQueries,
+          '--show-prefix',
+          '--show-object-format',
+          '--verify',
+          '--quiet',
+          'HEAD^{commit}',
+        ]
+      : ['rev-parse', ...rootQueries],
     cwd,
     signal,
-    { allowedExitCodes: [0, 128], maxOutputBytes: 64 * 1024 },
+    { allowedExitCodes: metadata ? [0, 1, 128] : [0, 128], maxOutputBytes: 64 * 1024 },
   )
-  if (result.code !== 0) {
+  if (result.code === 128)
     throw new Error(result.stderr || 'This Project directory is not a Git repository.')
-  }
-  const lines = result.stdout
-    .toString('utf8')
-    .split(/\r?\n/u)
-    .map((line) => line.trim())
-    .filter(Boolean)
-  if (lines.length !== 4 || lines[0] !== 'true') {
+  // Preserve the empty prefix at the root and arbitrary path bytes for scoped status records.
+  const lines = result.stdout.toString('latin1').split(/\r?\n/u)
+  if (lines.at(-1) === '') lines.pop()
+  if (
+    lines.length !== (metadata ? (result.code === 0 ? 7 : 6) : 4) ||
+    lines[0] !== 'true' ||
+    !lines[1] ||
+    !lines[2] ||
+    !lines[3]
+  )
     throw new Error('This Project directory is not inside a Git working tree.')
-  }
+  for (let i = 1; i <= 3; i++) lines[i] = Buffer.from(lines[i]!, 'latin1').toString('utf8')
+  return lines
+}
+
+async function verifyWorktreePaths(
+  cwd: string,
+  lines: string[],
+  options?: GitRootOptions,
+): Promise<VerifiedGitRoot> {
   const rawCommonDir = isAbsolute(lines[3]!) ? lines[3]! : resolve(cwd, lines[3]!)
   const [canonicalCwd, canonicalTopLevel, canonicalCommonDir] = await Promise.all([
     realpath(cwd),
@@ -363,6 +427,7 @@ export async function captureTreeSnapshot(
     gitCommonDir?: string
     gitObjectsDir?: string
     protectedLiveDbScope?: ProtectedLiveDbScope
+    initialHeadCommitOid?: string | null
     ephemeralPreview?: boolean
     maxRoundBytes?: number
     /** Optional persisted complete checkpoint tree OID matching `(rootDevice, rootInode)` for cold-start CRLF diff seeding. */
@@ -379,7 +444,19 @@ export async function captureTreeSnapshot(
   const repoPrefix = options.repoPrefix ?? ''
   const protectedDb = options.protectedLiveDbScope ?? emptyProtectedLiveDbScope()
   const maxRoundBytes = options.maxRoundBytes ?? WORKSPACE_ROUND_BYTES
-  const driverDisableArgs = await readRepoDriverDisableArgs(topLevel, signal)
+  const initialHead = options.initialHeadCommitOid
+  const [{ driverDisableArgs, effectiveAutocrlf }, firstHead] = await Promise.all([
+    readRepoSnapshotConfig(topLevel, signal),
+    initialHead === undefined
+      ? revParseQuiet(topLevel, 'HEAD^{commit}', signal).then((commit) => ({
+          commit,
+          subtree: undefined,
+        }))
+      : resolveHeadSubtreeOid(topLevel, initialHead, repoPrefix, signal).then((subtree) => ({
+          commit: initialHead,
+          subtree,
+        })),
+  ])
   const hasProtectedDbInsideWorktree = [...protectedDb.paths].some((dbPath) =>
     isPathInsideRoot(dbPath, scopeRoot),
   )
@@ -406,14 +483,17 @@ export async function captureTreeSnapshot(
     comparisonTreeOid = null
     comparisonEntriesByPath = null
     validBaseline = null
-    // oxlint-disable-next-line no-await-in-loop -- Bounded 2-attempt HEAD-consistency retry.
-    const rawHead = await revParseQuiet(topLevel, 'HEAD^{commit}', signal)
+    const rawHead =
+      attempt === 0
+        ? firstHead.commit
+        : // oxlint-disable-next-line no-await-in-loop -- Bounded 2-attempt HEAD-consistency retry.
+          await revParseQuiet(topLevel, 'HEAD^{commit}', signal)
     headCommitOid = rawHead ? gitOidSchema.parse(rawHead) : null
     headSubtreeOid =
-      headCommitOid !== null
-        ? // oxlint-disable-next-line no-await-in-loop -- Resolve HEAD subtree corresponding to scopeRoot.
+      attempt === 0 && firstHead.subtree !== undefined
+        ? firstHead.subtree
+        : // oxlint-disable-next-line no-await-in-loop -- Resolve the subtree against the pinned commit.
           await resolveHeadSubtreeOid(topLevel, headCommitOid, repoPrefix, signal)
-        : null
 
     // Only force full raw scan for protected live DB paths when HEAD actually tracks one of them;
     // untracked/gitignored DB files inside the worktree are filtered on the status fast-path.
@@ -431,8 +511,20 @@ export async function captureTreeSnapshot(
 
     // On Windows (where global core.autocrlf=true is default), always use raw-byte snapshots
     // backed by the bounded stat→rawBlobOid cache so HEAD LF vs worktree CRLF never drift.
+    const candidate = matchingRawTreeBaseline(
+      scopeRoot,
+      headCommitOid,
+      headSubtreeOid,
+      protectedDbKey,
+    )
+    let liveSet: Set<string> | undefined
     let requiresFullRawScan =
-      hasTrackedProtectedDb || process.platform === 'win32' || headSubtreeOid === null
+      candidate !== null ||
+      effectiveAutocrlf === 'true' ||
+      effectiveAutocrlf === 'input' ||
+      hasTrackedProtectedDb ||
+      process.platform === 'win32' ||
+      headSubtreeOid === null
     if (headSubtreeOid !== null && !requiresFullRawScan) {
       const infoAttrDirs = [
         ...(options.gitDir ? [options.gitDir] : []),
@@ -469,66 +561,28 @@ export async function captureTreeSnapshot(
       }
     }
     if (headSubtreeOid !== null && !requiresFullRawScan) {
-      const [attrCheck, ancestorIndexAttrCheck, lsFlagsCheck, effectiveAutocrlf] =
-        // oxlint-disable-next-line no-await-in-loop -- Bounded per-attempt raw-mode preflight.
-        await Promise.all([
-          workspaceGitBuffer(
-            [
-              ...driverDisableArgs,
-              'ls-files',
-              '--cached',
-              '--others',
-              '--exclude-standard',
-              '-z',
-              '--',
-              '.gitattributes',
-              '**/.gitattributes',
-            ],
-            scopeRoot,
-            signal,
-            { maxOutputBytes: 64 * 1024, trustRoot: topLevel },
-          ),
-          ancestorAttrRepoPaths.length > 0
-            ? workspaceGitBuffer(
-                [
-                  '--literal-pathspecs',
-                  ...driverDisableArgs,
-                  'ls-files',
-                  '--cached',
-                  '-z',
-                  '--',
-                  ...ancestorAttrRepoPaths,
-                ],
-                topLevel,
-                signal,
-                { maxOutputBytes: 64 * 1024 },
-              )
-            : Promise.resolve({ code: 0, stdout: Buffer.alloc(0), stderr: '' }),
-          workspaceGitBuffer([...driverDisableArgs, 'ls-files', '-v', '-z'], scopeRoot, signal, {
-            maxOutputBytes: METADATA_OUTPUT_BYTES,
-            trustRoot: topLevel,
-          }),
-          workspaceGitBuffer(
-            ['config', '--includes', '--show-scope', '-z', '--get-all', 'core.autocrlf'],
-            topLevel,
-            signal,
-            {
-              allowedExitCodes: [0, 1],
-              maxOutputBytes: 16 * 1024,
-            },
-          ),
-        ])
-      const autocrlfVal =
-        effectiveAutocrlf.code === 0 ? readEffectiveScopedConfigValue(effectiveAutocrlf.stdout) : ''
-      if (
-        attrCheck.stdout.length > 0 ||
-        ancestorIndexAttrCheck.stdout.length > 0 ||
-        hasHiddenIndexFlags(lsFlagsCheck.stdout) ||
-        autocrlfVal === 'true' ||
-        autocrlfVal === 'input'
-      ) {
-        requiresFullRawScan = true
-      }
+      // oxlint-disable-next-line no-await-in-loop -- One bounded index listing per attempt.
+      const [index, ancestorAttrs] = await Promise.all([
+        inspectSnapshotIndex(scopeRoot, topLevel, driverDisableArgs, signal),
+        ancestorAttrRepoPaths.length
+          ? workspaceGitBuffer(
+              [
+                '--literal-pathspecs',
+                ...driverDisableArgs,
+                'ls-files',
+                '--cached',
+                '-z',
+                '--',
+                ...ancestorAttrRepoPaths,
+              ],
+              topLevel,
+              signal,
+              { maxOutputBytes: 64 * 1024 },
+            )
+          : undefined,
+      ])
+      requiresFullRawScan = index.requiresFullRawScan || !!ancestorAttrs?.stdout.length
+      if (requiresFullRawScan && index.paths) liveSet = new Set(index.paths)
     }
     usedFullRawScan = headSubtreeOid === null || requiresFullRawScan
     if (options.readOnlyWarmOnly && !usedFullRawScan) {
@@ -599,29 +653,34 @@ export async function captureTreeSnapshot(
       break
     }
 
-    // oxlint-disable-next-line no-await-in-loop
-    const listed = await workspaceGitBuffer(
-      [...driverDisableArgs, 'ls-files', '--cached', '--others', '--exclude-standard', '-z'],
-      scopeRoot,
-      signal,
-      { maxOutputBytes: METADATA_OUTPUT_BYTES, trustRoot: topLevel },
-    )
-    // oxlint-disable-next-line no-await-in-loop
+    // A candidate only selects raw mode. Verify its tree and sample disk state again.
+    if (!liveSet) {
+      // oxlint-disable-next-line no-await-in-loop -- Verify against the fresh path scan.
+      const [listed, present] = await Promise.all([
+        workspaceGitBuffer(
+          [...driverDisableArgs, 'ls-files', '--cached', '--others', '--exclude-standard', '-z'],
+          scopeRoot,
+          signal,
+          { maxOutputBytes: METADATA_OUTPUT_BYTES, trustRoot: topLevel },
+        ),
+        candidate &&
+          verifyGitTreeObjectExists(
+            topLevel,
+            candidate.treeOid,
+            options.gitObjectsDir ? { GIT_OBJECT_DIRECTORY: options.gitObjectsDir } : {},
+            signal,
+          ),
+      ])
+      liveSet = new Set(parseNullDelimitedStrings(listed.stdout))
+      if (present) validBaseline = candidate
+      else if (candidate && getRawTreeBaseline(scopeRoot, performance.now()) === candidate)
+        clearRawTreeBaseline(scopeRoot)
+    }
+    // oxlint-disable-next-line no-await-in-loop -- Reject a concurrent HEAD movement.
     if ((await revParseQuiet(topLevel, 'HEAD^{commit}', signal)) !== headCommitOid) {
       if (attempt === 0) continue
       throw new Error('Git HEAD moved concurrently while capturing a workspace snapshot.')
     }
-    const liveSet = new Set(parseNullDelimitedStrings(listed.stdout))
-    // oxlint-disable-next-line no-await-in-loop -- Single cat-file -t check avoids full ls-tree + temp-index rebuild.
-    validBaseline = await resolveVerifiedRawTreeBaseline({
-      scopeRoot,
-      topLevel,
-      headCommitOid,
-      headSubtreeOid,
-      protectedDbKey,
-      ...(options.gitObjectsDir ? { gitObjectsDir: options.gitObjectsDir } : {}),
-      signal,
-    })
     if (validBaseline === null && headSubtreeOid !== null) {
       try {
         // Read full HEAD tree entries (mode, type, oid, path) so clean raw scans can verify
@@ -1025,7 +1084,7 @@ export async function captureTreeSnapshot(
           idx,
           path: entry.path,
           oid: rawOid,
-          sig: `${entry.dev}:${entry.ino}:${entry.bytes}:${entry.mtimeNs}`,
+          sig: rawFileSignature(entry),
           expectedMode,
           compMode: compEntry.mode,
           fromStream,
@@ -1037,7 +1096,7 @@ export async function captureTreeSnapshot(
           repoCacheKey,
           entry.path,
           {
-            sig: `${entry.dev}:${entry.ino}:${entry.bytes}:${entry.mtimeNs}`,
+            sig: rawFileSignature(entry),
             oid: rawOid,
             expiresAt: scanBlobExpiresAt,
           },
@@ -1058,7 +1117,7 @@ export async function captureTreeSnapshot(
     for (let i = 0; i < regularEntries.length; i += 1) {
       const entry = regularEntries[i]!
       const compEntry = comparisonEntriesByPath.get(entry.path)
-      const sig = `${entry.dev}:${entry.ino}:${entry.bytes}:${entry.mtimeNs}`
+      const sig = rawFileSignature(entry)
       const cached = getRawBlobCacheEntry(repoCacheKey, entry.path)
       if (cached && cached.sig === sig && cached.expiresAt > nowMs) {
         if (
@@ -1392,7 +1451,8 @@ export async function captureTreeSnapshot(
               post.dev !== entry.dev ||
               post.ino !== entry.ino ||
               Number(post.size) !== entry.bytes ||
-              post.mtimeNs !== entry.mtimeNs
+              post.mtimeNs !== entry.mtimeNs ||
+              post.ctimeNs !== entry.ctimeNs
             ) {
               driftedDirty.add(missPos)
               return
@@ -1403,7 +1463,7 @@ export async function captureTreeSnapshot(
                 repoCacheKey,
                 entry.path,
                 {
-                  sig: `${entry.dev}:${entry.ino}:${entry.bytes}:${entry.mtimeNs}`,
+                  sig: rawFileSignature(entry),
                   oid,
                   expiresAt: dirtyWriteExpiresAt,
                 },
@@ -1449,7 +1509,7 @@ export async function captureTreeSnapshot(
       const missIndices: number[] = []
       for (let i = 0; i < regularEntries.length; i += 1) {
         const entry = regularEntries[i]!
-        const sig = `${entry.dev}:${entry.ino}:${entry.bytes}:${entry.mtimeNs}:${entry.ctimeNs}`
+        const sig = rawFileSignature(entry)
         const cached = getRawBlobCacheEntry(repoCacheKey, entry.path)
         if (cached && cached.sig === sig && cached.expiresAt > nowMs) {
           candidateCacheHits.push({ idx: i, path: entry.path, oid: cached.oid })
@@ -1539,7 +1599,7 @@ export async function captureTreeSnapshot(
               repoCacheKey,
               entry.path,
               {
-                sig: `${entry.dev}:${entry.ino}:${entry.bytes}:${entry.mtimeNs}:${entry.ctimeNs}`,
+                sig: rawFileSignature(entry),
                 oid,
                 expiresAt: fallbackExpiresAt,
               },
@@ -1945,29 +2005,28 @@ export async function diffTrees(
 
   const envOpt = options.objectEnv ? { env: options.objectEnv } : {}
   const diffBase = ['diff-tree', '--no-ext-diff', '--no-textconv', '-r', '-M']
-  const rawArgs = [...diffBase, '--raw', '-z', '--no-abbrev', fromTree, toTree]
-  const numstatArgs = [
-    ...diffBase,
-    '--numstat',
-    '-z',
-    ...(options.ignoreWhitespace ? ['-w'] : []),
-    fromTree,
-    toTree,
-  ]
-
-  let rawResult: Awaited<ReturnType<typeof workspaceGitBuffer>>
-  let numstatResult: Awaited<ReturnType<typeof workspaceGitBuffer>>
+  const whitespace = options.ignoreWhitespace ? ['-w'] : []
+  const runDiff = (...args: string[]) =>
+    workspaceGitBuffer([...diffBase, ...args, fromTree, toTree], cwd, signal, {
+      ...envOpt,
+      maxOutputBytes: METADATA_OUTPUT_BYTES,
+    })
+  let rawEntries: RawDiffTreeEntry[]
+  let numstats: ReturnType<typeof parseDiffTreeNumstatZ>
   try {
-    ;[rawResult, numstatResult] = await Promise.all([
-      workspaceGitBuffer(rawArgs, cwd, signal, {
-        ...envOpt,
-        maxOutputBytes: METADATA_OUTPUT_BYTES,
-      }),
-      workspaceGitBuffer(numstatArgs, cwd, signal, {
-        ...envOpt,
-        maxOutputBytes: METADATA_OUTPUT_BYTES,
-      }),
-    ])
+    try {
+      const result = await runDiff('--raw', '--numstat', '-z', '--no-abbrev', ...whitespace)
+      ;({ rawEntries, numstats } = parseCombinedDiffTreeRawAndNumstatZ(result.stdout))
+    } catch (error) {
+      if (!(error instanceof WorkspaceGitCommandError && error.kind === 'output_budget_exceeded'))
+        throw error
+      const [raw, stats] = await Promise.all([
+        runDiff('--raw', '-z', '--no-abbrev'),
+        runDiff('--numstat', '-z', ...whitespace),
+      ])
+      rawEntries = parseDiffTreeRawZ(raw.stdout)
+      numstats = parseDiffTreeNumstatZ(stats.stdout)
+    }
   } catch (error) {
     if (isMissingGitObjectError(error)) {
       throw new GitObjectMissingError(
@@ -1976,9 +2035,6 @@ export async function diffTrees(
     }
     throw error
   }
-
-  const rawEntries = parseDiffTreeRawZ(rawResult.stdout)
-  const numstats = parseDiffTreeNumstatZ(numstatResult.stdout)
 
   const filteredRaw = rawEntries.filter((entry) => {
     if (

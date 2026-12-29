@@ -176,6 +176,10 @@ export class DiagnosticLogs {
     }
   }
 
+  isDebugEnabled(): boolean {
+    return Date.now() < this.debugUntil
+  }
+
   record(event: DiagnosticEvent): void {
     this.producer.record(event)
   }
@@ -195,10 +199,7 @@ export class DiagnosticLogs {
     }
   }
 
-  acceptUtility(child: UtilityProcess, input: unknown): boolean {
-    const parsed = diagnosticPacketSchema.safeParse(input)
-    if (!parsed.success) return false
-    const packet = parsed.data
+  acceptUtility(child: UtilityProcess, packet: DiagnosticPacket): boolean {
     if (packet.type !== 'diagnostic.record') return true
     if (
       !this.utilityTargets.has(child) ||

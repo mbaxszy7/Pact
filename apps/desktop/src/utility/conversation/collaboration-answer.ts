@@ -2,7 +2,7 @@ import {
   admitCollaborationReviewInput,
   type CollaborationReviewObservation,
   type CollaborationInputObservation,
-} from '@pact/contracts'
+} from '@pact/contracts/collaboration-review-admission'
 
 /** The complete provider-native answer has the same projection live, cold and at Fork. */
 export function projectCollaborationAnswer(

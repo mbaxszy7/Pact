@@ -165,7 +165,8 @@ interface WorkerTerminalInstance {
   seq: number
   earliestCoveredSeq: number
   ringUtf8Bytes: number
-  deltaRing: RingEntry[]
+  deltaRing: Array<RingEntry | undefined>
+  ringHead: number
   estimatedResidentBytes: number
   queryWindowStartedAt: number
   queryRepliesInWindow: number
@@ -226,17 +227,28 @@ function dropExpiredSnapshot(instance: WorkerTerminalInstance, now = Date.now())
   }
 }
 
+function evictOldestDelta(instance: WorkerTerminalInstance): void {
+  const { deltaRing, ringHead } = instance
+  if (ringHead >= deltaRing.length) return
+  const removed = deltaRing[ringHead]!
+  deltaRing[ringHead] = undefined
+  instance.ringUtf8Bytes -= removed.utf8Bytes
+  instance.earliestCoveredSeq = removed.seq
+  instance.ringHead++
+  if (instance.ringHead >= 256 && instance.ringHead * 2 >= deltaRing.length) {
+    instance.deltaRing = deltaRing.slice(instance.ringHead)
+    instance.ringHead = 0
+  }
+}
+
 function trimDeltaRing(instance: WorkerTerminalInstance): void {
   while (
+    instance.deltaRing.length > instance.ringHead &&
     (instance.ringUtf8Bytes > MAX_TERMINAL_DELTA_RING_BYTES ||
-      instance.deltaRing.length > MAX_DELTA_RING_ENTRIES) &&
-    instance.deltaRing.length > 0
+      instance.deltaRing.length - instance.ringHead > MAX_DELTA_RING_ENTRIES)
   ) {
-    const removed = instance.deltaRing.shift()!
-    instance.ringUtf8Bytes -= removed.utf8Bytes
+    evictOldestDelta(instance)
   }
-  instance.earliestCoveredSeq =
-    instance.deltaRing.length > 0 ? instance.deltaRing[0]!.previousSeq : instance.seq
 }
 
 function reduceInstanceFootprint(
@@ -268,12 +280,9 @@ function reduceInstanceFootprint(
 
   while (
     target.estimatedResidentBytes > MAX_INSTANCE_RESIDENT_BYTES &&
-    target.deltaRing.length > 0
+    target.deltaRing.length > target.ringHead
   ) {
-    const removed = target.deltaRing.shift()!
-    target.ringUtf8Bytes -= removed.utf8Bytes
-    target.earliestCoveredSeq =
-      target.deltaRing.length > 0 ? target.deltaRing[0]!.previousSeq : target.seq
+    evictOldestDelta(target)
     target.estimatedResidentBytes = computeInstanceResidentBytes(target, extraQueueBytes)
   }
 
@@ -288,6 +297,10 @@ function enforceGlobalMemoryBounds(activeInstance: WorkerTerminalInstance): bool
     instance.estimatedResidentBytes = computeInstanceResidentBytes(instance)
   }
 
+  return trimGlobalFootprint() && withinBudget
+}
+
+function trimGlobalFootprint(): boolean {
   while (totalEstimatedResidentBytes() > MAX_TOTAL_RESIDENT_BYTES) {
     let remoteVictim: WorkerTerminalInstance | undefined
     for (const candidate of instances.values()) {
@@ -308,27 +321,25 @@ function enforceGlobalMemoryBounds(activeInstance: WorkerTerminalInstance): bool
     let victim: WorkerTerminalInstance | undefined
     for (const candidate of instances.values()) {
       const canTrim =
-        candidate.deltaRing.length > 0 || (candidate.terminal.options.scrollback ?? 0) > 0
+        candidate.deltaRing.length > candidate.ringHead ||
+        (candidate.terminal.options.scrollback ?? 0) > 0
       if (!canTrim) continue
       if (!victim || candidate.estimatedResidentBytes > victim.estimatedResidentBytes) {
         victim = candidate
       }
     }
-    if (!victim) break
+    if (!victim) return false
 
     const curScrollback = victim.terminal.options.scrollback ?? 0
     if (curScrollback > 0) {
       victim.terminal.options.scrollback = curScrollback <= 16 ? 0 : Math.floor(curScrollback / 2)
-    } else if (victim.deltaRing.length > 0) {
-      const removed = victim.deltaRing.shift()!
-      victim.ringUtf8Bytes -= removed.utf8Bytes
-      victim.earliestCoveredSeq =
-        victim.deltaRing.length > 0 ? victim.deltaRing[0]!.previousSeq : victim.seq
+    } else if (victim.deltaRing.length > victim.ringHead) {
+      evictOldestDelta(victim)
     }
     victim.estimatedResidentBytes = computeInstanceResidentBytes(victim)
   }
 
-  return withinBudget && totalEstimatedResidentBytes() <= MAX_TOTAL_RESIDENT_BYTES
+  return true
 }
 
 function emitBoundedQueryReply(instance: WorkerTerminalInstance, reply: string): void {
@@ -437,6 +448,7 @@ function handleCreate(req: Extract<TerminalWorkerRequest, { type: 'create' }>): 
     earliestCoveredSeq: 0,
     ringUtf8Bytes: 0,
     deltaRing: [],
+    ringHead: 0,
     estimatedResidentBytes: 0,
     queryWindowStartedAt: Date.now(),
     queryRepliesInWindow: 0,
@@ -472,11 +484,15 @@ function handleFeed(req: Extract<TerminalWorkerRequest, { type: 'feed' }>): Prom
   const task = instance.pending.then(
     () =>
       new Promise<unknown>((resolve) => {
-        if (!instances.has(req.terminalId)) {
+        if (instances.get(req.terminalId) !== instance) {
           resolve({ seq: instance.seq, inputModes: currentInputModes(instance) })
           return
         }
         instance.terminal.write(req.data, () => {
+          if (instances.get(req.terminalId) !== instance) {
+            resolve({ seq: instance.seq, inputModes: currentInputModes(instance) })
+            return
+          }
           const emitted: Array<{
             terminalId: string
             projectId: string
@@ -489,6 +505,7 @@ function handleFeed(req: Extract<TerminalWorkerRequest, { type: 'feed' }>): Prom
           const modes = currentInputModes(instance)
           let offset = 0
           let budgetOk = true
+          let otherBytes: number | undefined
           while (offset < req.data.length) {
             const previousSeq = instance.seq
             const envelopeOverheadBytes = measureJsonBytes({
@@ -511,9 +528,26 @@ function handleFeed(req: Extract<TerminalWorkerRequest, { type: 'feed' }>): Prom
             const nextSeq = previousSeq + 1
             instance.seq = nextSeq
             instance.deltaRing.push({ seq: nextSeq, previousSeq, data: slice, utf8Bytes })
+            const priorBytes = instance.ringUtf8Bytes
             instance.ringUtf8Bytes += utf8Bytes
-            if (!enforceGlobalMemoryBounds(instance)) {
-              budgetOk = false
+            // xterm has consumed the entire write. Only the ring changes across
+            // slices of this synchronous callback unless eviction is necessary.
+            if (otherBytes === undefined) {
+              budgetOk = enforceGlobalMemoryBounds(instance)
+              if (offset < req.data.length)
+                otherBytes = totalEstimatedResidentBytes() - instance.estimatedResidentBytes
+            } else {
+              trimDeltaRing(instance)
+              instance.estimatedResidentBytes += instance.ringUtf8Bytes - priorBytes
+              if (
+                instance.estimatedResidentBytes > MAX_INSTANCE_RESIDENT_BYTES &&
+                !reduceInstanceFootprint(instance).withinBudget
+              )
+                budgetOk = false
+              if (otherBytes + instance.estimatedResidentBytes > MAX_TOTAL_RESIDENT_BYTES) {
+                if (!trimGlobalFootprint()) budgetOk = false
+                otherBytes = totalEstimatedResidentBytes() - instance.estimatedResidentBytes
+              }
             }
             if (instance.visible) {
               emitted.push({
@@ -583,12 +617,20 @@ function handleSnapshot(
       req.fromSeq >= instance.earliestCoveredSeq &&
       req.fromSeq <= instance.seq
     ) {
-      const matching = instance.deltaRing.filter((chunk) => chunk.seq > req.fromSeq!)
+      const chunks: TerminalDeltaChunk[] = []
+      for (
+        let i = instance.ringHead + (req.fromSeq - instance.earliestCoveredSeq);
+        i < instance.deltaRing.length;
+        i++
+      ) {
+        const { seq, previousSeq, data } = instance.deltaRing[i]!
+        chunks.push({ seq, previousSeq, data })
+      }
       const deltaPayload = {
         kind: 'delta' as const,
         fromSeq: req.fromSeq,
         toSeq: instance.seq,
-        chunks: matching.map(({ seq, previousSeq, data }) => ({ seq, previousSeq, data })),
+        chunks,
         inputModes: modes,
       }
       if (measureJsonBytes(deltaPayload) <= MAX_JSON_EVENT_PAYLOAD_BYTES) {
@@ -758,8 +800,12 @@ function handleRemoteView(
           rows: instance.rows,
           inputModes: modes,
         })
-        for (const entry of instance.deltaRing) {
-          if (entry.seq <= req.fromSeq) continue
+        for (
+          let i = instance.ringHead + (req.fromSeq - instance.earliestCoveredSeq);
+          i < instance.deltaRing.length;
+          i++
+        ) {
+          const entry = instance.deltaRing[i]!
           if (entry.previousSeq > expectedPrev) break
           if (chunks.length >= 256) break
           const candidate = {
@@ -1138,13 +1184,15 @@ function handleTail(req: Extract<TerminalWorkerRequest, { type: 'tail' }>): Prom
 function handleDestroy(req: Extract<TerminalWorkerRequest, { type: 'destroy' }>): unknown {
   const instance = instances.get(req.terminalId)
   if (instance) {
+    instances.delete(req.terminalId)
     instance.pinnedSnapshot = undefined
     instance.remoteSnapshot = undefined
     instance.uncachedRemoteViewport = undefined
-    instance.deltaRing.length = 0
+    instance.deltaRing = []
+    instance.ringHead = 0
+    instance.ringUtf8Bytes = 0
     instance.serialize.dispose()
     instance.terminal.dispose()
-    instances.delete(req.terminalId)
   }
   return { destroyed: true, remaining: instances.size }
 }

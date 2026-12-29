@@ -24,7 +24,7 @@ import { recordDiagnostic } from '../../../diagnostics/utility-log'
 import { rootsOverlap } from '../../session-workspace/workspace-identity'
 import {
   resolveHeadSubtreeOid,
-  verifyGitWorktreeRoot,
+  verifyGitWorktreeRootWithMetadata,
 } from '../../workspace-changes/git-checkpoint-store'
 import {
   isPathInsideRoot,
@@ -71,7 +71,7 @@ export interface ReadOnlyGitEntry {
   readonly contentDigest: string
   /** Anchored filesystem metadata fingerprint (`dev:ino:size:mtimeNs:mode`) for regular files. */
   readonly metadataFingerprint?: string | undefined
-  /** Staged index `mode:oid` signature from `diff-index --cached --raw` when staged vs HEAD. */
+  /** Index evidence for staged, conflicted and hidden paths from the isolated index scan. */
   readonly indexSignature: string
 }
 
@@ -436,6 +436,16 @@ function normalizeRepoPathBytes(
 
 function isStrictDescendantCanonical(canonicalRoot: string, candidateCanonical: string): boolean {
   return candidateCanonical !== canonicalRoot && isPathInsideRoot(candidateCanonical, canonicalRoot)
+}
+
+async function indexIdentity(path: string): Promise<string> {
+  try {
+    const index = await lstat(path, { bigint: true })
+    return [index.dev, index.ino, index.size, index.mtimeNs, index.ctimeNs].join(':')
+  } catch (error) {
+    if (isEnoentError(error)) return 'missing'
+    throw error
+  }
 }
 
 function isEnoentError(error: unknown): boolean {
@@ -885,47 +895,25 @@ async function copyBoundedInfoExclude(
   }
 }
 
-/**
- * Parses `git diff-index --cached --raw --no-renames -z` records (`:oldMode newMode oldOid newOid status\0path\0`)
- * into staged index signatures (`newMode:newOid`) keyed by raw path hash.
- */
-function parseDiffIndexCachedRaw(
-  rawBuf: Buffer,
-  repoPrefixBytes: Buffer,
-):
-  | { readonly ok: true; readonly indexSignatures: Map<string, string> }
-  | { readonly ok: false; readonly reason: string } {
-  const indexSignatures = new Map<string, string>()
-  let cursor = 0
-  while (cursor < rawBuf.length) {
-    const metaNul = rawBuf.indexOf(0, cursor)
-    if (metaNul < 0) return { ok: false, reason: 'diff_index_output_truncated' }
-    const meta = rawBuf.subarray(cursor, metaNul).toString('latin1')
-    cursor = metaNul + 1
-    const pathNul = rawBuf.indexOf(0, cursor)
-    if (pathNul < 0) return { ok: false, reason: 'diff_index_output_truncated' }
-    const rawPathBytes = rawBuf.subarray(cursor, pathNul)
-    cursor = pathNul + 1
-    if (!meta.startsWith(':')) return { ok: false, reason: 'diff_index_output_malformed' }
-    const fields = meta.slice(1).split(' ')
-    if (fields.length < 5) return { ok: false, reason: 'diff_index_output_malformed' }
-    const [, newMode, , newOid] = fields
-    const normalized = normalizeRepoPathBytes(rawPathBytes, repoPrefixBytes)
-    if (!normalized) return { ok: false, reason: 'unprojectable_git_path' }
-    const pathHash = hashRawPathBytes(normalized.projectRelBytes)
-    if (
-      !indexSignatures.has(pathHash) &&
-      indexSignatures.size >= READ_ONLY_GIT_STATUS_MAX_ENTRIES
-    ) {
-      return { ok: false, reason: 'dirty_entry_budget_exceeded' }
-    }
-    indexSignatures.set(pathHash, `${newMode}:${newOid}`)
-  }
-  return { ok: true, indexSignatures }
+interface DirtyPath {
+  readonly pathHash: string
+  readonly segmentBuffers: Buffer[]
+  readonly displayPath: string
+  xy: string
+  stageZero?: string
+  conflicts?: string[]
+}
+
+function indexSignatureFor(item: DirtyPath, deleted: string): string | undefined {
+  const tokens = item.xy.split('|')
+  if (item.conflicts || tokens.some((xy) => xy.includes('U') || xy === 'AA' || xy === 'DD'))
+    return item.conflicts ? 'u:' + item.conflicts.toSorted().join('|') : undefined
+  if (tokens.some((xy) => /^[AMTRC]/u.test(xy) && !xy.endsWith(':orig'))) return item.stageZero
+  if (tokens.some((xy) => xy[0] === 'D' || xy.endsWith(':orig'))) return deleted
+  return tokens.includes('HF') ? (item.stageZero ?? '') : ''
 }
 
 interface ScopedIndexScanResult {
-  readonly hiddenFlagPaths: Buffer[]
   readonly gitlinks: Array<{
     readonly pathHash: string
     readonly segmentBuffers: Buffer[]
@@ -936,19 +924,31 @@ interface ScopedIndexScanResult {
 
 /**
  * Parses `git ls-files -v -s -z -- .` records (`<tag> <mode> <oid> <stage>\t<path>\0`) in a
- * single index scan to collect BOTH hidden-index-flag paths (`assume-unchanged` lowercase tags /
- * `skip-worktree` `'S'`) and scoped submodule gitlinks (`160000`).
+ * single pass. Retain index evidence only for status paths, hidden flags and scoped gitlinks.
  */
 function parseScopedIndexScan(
   rawBuf: Buffer,
   repoPrefixBytes: Buffer,
   depth: number,
+  entries: Map<string, DirtyPath>,
+  oidLength: number,
 ):
   | { readonly ok: true; readonly scan: ScopedIndexScanResult }
   | { readonly ok: false; readonly reason: string } {
-  const hiddenFlagPaths: Buffer[] = []
+  let hiddenCount = 0
   const gitlinks: ScopedIndexScanResult['gitlinks'] = []
   const seenGitlinks = new Set<string>()
+  const malformed = { ok: false, reason: 'index_scan_output_malformed' } as const
+  const recordStage = (item: DirtyPath, stage: string, mode: string, oid: string) => {
+    const signature = `${mode}:${oid}`
+    if (stage === '0') item.stageZero = signature
+    else {
+      const conflicts = (item.conflicts ??= [])
+      if (conflicts.length >= 3) return malformed
+      conflicts.push(`${stage}:${signature}`)
+    }
+    return undefined
+  }
   let cursor = 0
   while (cursor < rawBuf.length) {
     const nul = rawBuf.indexOf(0, cursor)
@@ -957,14 +957,25 @@ function parseScopedIndexScan(
     cursor = nul + 1
     if (record.length === 0) continue
     const tabIdx = record.indexOf(0x09)
-    if (tabIdx < 4 || record[1] !== 0x20)
-      return { ok: false, reason: 'index_scan_output_malformed' }
+    if (tabIdx < 4 || record[1] !== 0x20) return malformed
     const tagByte = record[0]!
     const meta = record.subarray(2, tabIdx).toString('latin1')
     const rawPathBytes = record.subarray(tabIdx + 1)
     const parts = meta.split(' ')
-    if (parts.length < 3) return { ok: false, reason: 'index_scan_output_malformed' }
-    const [mode, oid] = parts
+    const [mode, oid, stage] = parts
+    if (
+      parts.length !== 3 ||
+      !mode ||
+      !oid ||
+      !stage ||
+      !/^[0-7]{6}$/u.test(mode) ||
+      oid.length !== oidLength ||
+      !/^[a-f0-9]+$/u.test(oid) ||
+      !/^[0-3]$/u.test(stage)
+    )
+      return malformed
+    if (stage !== '0' && !entries.has(rawPathBytes.toString('latin1')))
+      return { ok: false, reason: 'git_index_status_mismatch' }
     const isHiddenFlag = tagByte === 0x53 || (tagByte >= 0x61 && tagByte <= 0x7a)
     if (mode === '160000') {
       if (depth > 0) return { ok: false, reason: 'nested_submodule_in_scope' }
@@ -980,19 +991,42 @@ function parseScopedIndexScan(
           pathHash,
           segmentBuffers: normalized.segmentBuffers,
           displayPath: normalized.displayPath,
-          gitlinkOid: oid!,
+          gitlinkOid: oid,
         })
+      }
+      // Status can still report a type change or conflict when submodules are ignored.
+      if (entries.size > 0) {
+        const item = entries.get(rawPathBytes.toString('latin1'))
+        const error = item && recordStage(item, stage, mode, oid)
+        if (error) return error
       }
       continue
     }
+    if (!entries.size && !isHiddenFlag) continue
+    const key = rawPathBytes.toString('latin1')
+    let item = entries.get(key)
     if (isHiddenFlag) {
-      if (hiddenFlagPaths.length >= READ_ONLY_GIT_STATUS_MAX_ENTRIES) {
+      if (++hiddenCount > READ_ONLY_GIT_STATUS_MAX_ENTRIES)
         return { ok: false, reason: 'hidden_index_flags_budget_exceeded' }
+      if (item) item.xy = 'HF|' + item.xy
+      else {
+        if (entries.size >= READ_ONLY_GIT_STATUS_MAX_ENTRIES)
+          return { ok: false, reason: 'dirty_entry_budget_exceeded' }
+        const normalized = normalizeRepoPathBytes(rawPathBytes, repoPrefixBytes)
+        if (!normalized) return { ok: false, reason: 'unprojectable_git_path' }
+        item = {
+          pathHash: hashRawPathBytes(normalized.projectRelBytes),
+          segmentBuffers: normalized.segmentBuffers,
+          displayPath: normalized.displayPath,
+          xy: 'HF',
+        }
+        entries.set(key, item)
       }
-      hiddenFlagPaths.push(rawPathBytes)
     }
+    const error = item && recordStage(item, stage, mode, oid)
+    if (error) return error
   }
-  return { ok: true, scan: { hiddenFlagPaths, gitlinks } }
+  return { ok: true, scan: { gitlinks } }
 }
 
 async function verifySubmoduleDirInScope(
@@ -1143,7 +1177,12 @@ export async function captureReadOnlyGitSnapshot(
     if (preRootStat.isSymbolicLink() || !preRootStat.isDirectory() || preCanonical !== cwd) {
       return emitUnavailable('worktree_root_redirected')
     }
-    const verified = await verifyGitWorktreeRoot(cwd, controller.signal, {
+    const {
+      verifiedRoot: verified,
+      gitPrefixBytes,
+      objectFormat,
+      headCommitOid,
+    } = await verifyGitWorktreeRootWithMetadata(cwd, controller.signal, {
       allowSubdirectory: true,
       requireCanonicalMatch: true,
     })
@@ -1188,60 +1227,17 @@ export async function captureReadOnlyGitSnapshot(
       return emitUnavailable('snapshot_timeout_or_aborted')
     }
 
-    // Pure metadata reads (zero content conversion filters): Git's own prefix bytes, object format,
-    // pinned HEAD commit OID, and safe boolean core config flags.
-    const [metaRes, headRes, safeConfig] = await Promise.all([
-      workspaceGitBuffer(
-        ['--no-optional-locks', 'rev-parse', '--show-prefix', '--show-object-format'],
-        cwd,
-        controller.signal,
-        {
-          trustRoot: verified.topLevel,
-          timeoutMs: rem(),
-          maxOutputBytes: 16 * 1024,
-          priority: 'background',
-          allowNonZero: true,
-        },
-      ),
-      workspaceGitBuffer(
-        ['--no-optional-locks', 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}'],
+    const emptyTreeOid = objectFormat === 'sha256' ? EMPTY_TREE_SHA256 : EMPTY_TREE_SHA1
+    // Pin the project subtree to the verified commit even if HEAD moves during the scans.
+    const [subtreeTreeOid, safeConfig] = await Promise.all([
+      resolveHeadSubtreeOid(
         verified.topLevel,
+        headCommitOid,
+        gitPrefixBytes.toString('utf8'),
         controller.signal,
-        {
-          timeoutMs: rem(),
-          maxOutputBytes: 4 * 1024,
-          priority: 'background',
-          allowedExitCodes: [0, 1],
-        },
       ),
       readSafeRepoBooleanConfig(verified.topLevel, controller.signal, rem()),
     ])
-    if (metaRes.code !== 0) {
-      return emitUnavailable('git_metadata_failed', metaRes.code)
-    }
-    const metaLines = metaRes.stdout.toString('binary').split(/\r?\n/u)
-    const gitPrefixBinary = metaLines[0] ?? ''
-    const objectFormat = (metaLines[1] ?? '').trim()
-    if (objectFormat !== 'sha1' && objectFormat !== 'sha256') {
-      return emitUnavailable('unsupported_git_object_format')
-    }
-    const emptyTreeOid = objectFormat === 'sha256' ? EMPTY_TREE_SHA256 : EMPTY_TREE_SHA1
-    const headCommitOid = headRes.code === 0 ? headRes.stdout.toString('utf8').trim() || null : null
-    const gitPrefixBytes = Buffer.from(gitPrefixBinary, 'binary')
-    const gitPrefixUtf8 = gitPrefixBytes.toString('utf8')
-
-    // Resolve the exact HEAD subtree OID for this project directory so commits/branch switches
-    // modifying project files are caught even when worktree is clean on both ends, while commits
-    // touching only sibling directories keep the same subtree OID.
-    const subtreeTreeOid =
-      headCommitOid !== null
-        ? await resolveHeadSubtreeOid(
-            verified.topLevel,
-            headCommitOid,
-            gitPrefixUtf8,
-            controller.signal,
-          )
-        : null
 
     if (isBudgetExpired(budget)) {
       return emitUnavailable('snapshot_timeout_or_aborted')
@@ -1264,7 +1260,7 @@ export async function captureReadOnlyGitSnapshot(
     }
 
     // Build ephemeral immutable GIT_DIR so repo `.git/config`, `.git/config.worktree`, and
-    // `.git/info/attributes` are NEVER opened by status / diff-index / ls-files.
+    // `.git/info/attributes` are NEVER opened by status / ls-files.
     const isolatedGitDir = await mkdtemp(join(canonicalTmp, 'pact-ro-git-'))
     const isolatedGitDirStat = await lstat(isolatedGitDir, { bigint: true })
     isolatedDirLease = createIsolatedDirLease(isolatedGitDir, isolatedGitDirStat)
@@ -1307,7 +1303,7 @@ export async function captureReadOnlyGitSnapshot(
       return emitUnavailable('snapshot_timeout_or_aborted')
     }
 
-    // Run all 3 isolated Git scans under a shared child AbortController and wait for ALL 3
+    // Run both isolated Git scans under a shared child AbortController and wait for both
     // child processes to settle before returning so `finally` never removes `isolatedGitDir`
     // while a sibling Git process is still running.
     const scanController = new AbortController()
@@ -1377,8 +1373,9 @@ export async function captureReadOnlyGitSnapshot(
 
     let indexScanRes: Awaited<ReturnType<typeof workspaceGitBuffer>> | undefined
     let statusRes: Awaited<ReturnType<typeof workspaceGitBuffer>> | undefined
-    let diffIndexRes: Awaited<ReturnType<typeof workspaceGitBuffer>> | undefined
     try {
+      const indexPath = join(verified.gitDir, 'index')
+      const before = await indexIdentity(indexPath)
       options?.beforeWorktreeScan?.()
       const settled = await Promise.allSettled([
         runScanStep(
@@ -1403,27 +1400,11 @@ export async function captureReadOnlyGitSnapshot(
           'git_status_failed',
           'git_status_stderr_warning',
         ),
-        runScanStep(
-          [
-            ...isolatedPrefixArgs,
-            'diff-index',
-            '--cached',
-            '--raw',
-            '--no-renames',
-            '--ignore-submodules=all',
-            '-z',
-            headCommitOid ?? emptyTreeOid,
-            '--',
-            '.',
-          ],
-          READ_ONLY_GIT_STATUS_MAX_BYTES,
-          'git_diff_index_failed',
-          'git_diff_index_failed',
-        ),
       ])
+      if (before !== (await indexIdentity(indexPath)))
+        return emitUnavailable('git_index_changed_during_scan')
       indexScanRes = settled[0].status === 'fulfilled' ? settled[0].value : undefined
       statusRes = settled[1].status === 'fulfilled' ? settled[1].value : undefined
-      diffIndexRes = settled[2].status === 'fulfilled' ? settled[2].value : undefined
     } finally {
       controller.signal.removeEventListener('abort', onOuterAbort)
     }
@@ -1434,32 +1415,15 @@ export async function captureReadOnlyGitSnapshot(
     if (!indexScanRes) {
       return emitUnavailable('git_index_scan_failed')
     }
-    const parsedIndexScan = parseScopedIndexScan(indexScanRes.stdout, gitPrefixBytes, depth)
-    if (!parsedIndexScan.ok) {
-      return emitUnavailable(parsedIndexScan.reason)
-    }
-    if (!statusRes) {
-      return emitUnavailable('git_status_failed')
-    }
-    if (!diffIndexRes) {
-      return emitUnavailable('git_diff_index_failed')
-    }
-
-    const parsedIndex = parseDiffIndexCachedRaw(diffIndexRes.stdout, gitPrefixBytes)
-    if (!parsedIndex.ok) {
-      return emitUnavailable(parsedIndex.reason)
-    }
-
+    if (!statusRes) return emitUnavailable('git_status_failed')
     const rawBuf = statusRes.stdout
-    const entries = new Map<
-      string,
-      { readonly segmentBuffers: Buffer[]; readonly displayPath: string; xy: string }
-    >()
+    // A lossless byte key avoids hashing every clean index path. Both scans emit repo-relative names.
+    const entries = new Map<string, DirtyPath>()
     const recordRawEntry = (rawPathBytes: Buffer, xy: string): string | undefined => {
       const normalized = normalizeRepoPathBytes(rawPathBytes, gitPrefixBytes)
       if (!normalized) return 'unprojectable_git_path'
-      const pathHash = hashRawPathBytes(normalized.projectRelBytes)
-      const existing = entries.get(pathHash)
+      const key = rawPathBytes.toString('latin1')
+      const existing = entries.get(key)
       if (existing) {
         existing.xy = `${existing.xy}|${xy}`
         return undefined
@@ -1467,19 +1431,13 @@ export async function captureReadOnlyGitSnapshot(
       if (entries.size >= READ_ONLY_GIT_STATUS_MAX_ENTRIES) {
         return 'dirty_entry_budget_exceeded'
       }
-      entries.set(pathHash, {
+      entries.set(key, {
+        pathHash: hashRawPathBytes(normalized.projectRelBytes),
         segmentBuffers: normalized.segmentBuffers,
         displayPath: normalized.displayPath,
         xy,
       })
       return undefined
-    }
-
-    // Include tracked files marked `assume-unchanged` / `skip-worktree` so `git status` cannot
-    // silently omit worktree mutations on hidden-flag index entries.
-    for (const hiddenPathBytes of parsedIndexScan.scan.hiddenFlagPaths) {
-      const err = recordRawEntry(hiddenPathBytes, 'HF')
-      if (err) return emitUnavailable(err)
     }
 
     let cursor = 0
@@ -1509,8 +1467,21 @@ export async function captureReadOnlyGitSnapshot(
       if (err) return emitUnavailable(err)
     }
 
+    const parsedIndexScan = parseScopedIndexScan(
+      indexScanRes.stdout,
+      gitPrefixBytes,
+      depth,
+      entries,
+      emptyTreeOid.length,
+    )
+    if (!parsedIndexScan.ok) return emitUnavailable(parsedIndexScan.reason)
+
+    const deleted = '000000:' + '0'.repeat(emptyTreeOid.length)
     const snapshot = new Map<string, ReadOnlyGitEntry>()
-    for (const [pathHash, item] of entries) {
+    for (const item of entries.values()) {
+      const { pathHash } = item
+      const indexSignature = indexSignatureFor(item, deleted)
+      if (indexSignature === undefined) return emitUnavailable('git_index_status_mismatch')
       if (isBudgetExpired(budget)) {
         return emitUnavailable('snapshot_timeout_or_aborted')
       }
@@ -1525,7 +1496,6 @@ export async function captureReadOnlyGitSnapshot(
       if (sampled.kind === 'unsafe') {
         return emitUnavailable(sampled.reason)
       }
-      const indexSignature = parsedIndex.indexSignatures.get(pathHash) ?? ''
       if (sampled.kind === 'present') {
         snapshot.set(pathHash, {
           displayPath: item.displayPath,

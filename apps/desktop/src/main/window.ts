@@ -53,6 +53,7 @@ function motionAllowed(): boolean {
 
 export function createMainWindow(options: CreateMainWindowOptions): BrowserWindow {
   const shouldShow = options.show ?? true
+  const initialLocale = options.getLocale?.() === 'zh-Hans' ? 'zh-Hans' : 'en'
   const nativeSolid = process.platform === 'win32' && options.appearance?.windowMaterial === 'solid'
   const workArea = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea
   const minWidth = Math.min(MIN_WINDOW_WIDTH, workArea.width)
@@ -97,6 +98,7 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
       : {}),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
+      additionalArguments: [`--pact-initial-locale=${initialLocale}`],
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,

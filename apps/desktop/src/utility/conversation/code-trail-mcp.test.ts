@@ -144,7 +144,7 @@ async function createWorkspaceFixture(kind: 'git' | 'directory') {
       resolveSessionWorkspaceRoot: defaultResolveSessionWorkspaceRoot,
       projectFiles,
       disposed: false,
-      publish: () => undefined,
+      publish: <T>(patch: T) => patch,
     },
   }
 }

@@ -25,14 +25,6 @@ import {
 
 export type SearchMutationDb = Pick<PactDrizzleDatabase, 'select' | 'insert' | 'update' | 'delete'>
 
-const BACKFILL_RESET_FORK_SOURCES = [
-  'session',
-  'message',
-  'comment',
-  'plan',
-  'review_finding',
-] as const
-
 const PLAN_READ_OVERSCAN_BYTES = WORKSPACE_SEARCH_DOC_MAX_BYTES + 4096
 
 /**
@@ -548,17 +540,25 @@ export function refreshRoleMessageSearchDocsTx(
       .limit(ROLE_SEARCH_REFRESH_PAGE_SIZE)
       .all()
     if (batch.length === 0) break
+    const groups = new Map<string, string[]>()
     for (const row of batch) {
       const subtitle = normalizeSingleLine(
         messageRoleLabel(row.role, row.agentId, roleId, displayName),
       )
+      const ids = groups.get(subtitle) ?? []
+      ids.push(row.id)
+      groups.set(subtitle, ids)
+    }
+    for (const [subtitle, ids] of groups) {
       db.update(searchDocuments)
         .set({ subtitle })
-        .where(and(eq(searchDocuments.entityKind, 'message'), eq(searchDocuments.entityId, row.id)))
+        .where(
+          and(eq(searchDocuments.entityKind, 'message'), inArray(searchDocuments.entityId, ids)),
+        )
         .run()
-      updated += 1
-      afterSequence = row.sequence
     }
+    updated += batch.length
+    afterSequence = batch.at(-1)!.sequence
     if (batch.length < ROLE_SEARCH_REFRESH_PAGE_SIZE) break
   }
   return updated
@@ -828,21 +828,44 @@ export function deleteWorktreeSearchDocTx(db: SearchMutationDb, worktreeId: stri
   deleteSearchDocumentTx(db, 'worktree', worktreeId)
 }
 
-/**
- * Schedules asynchronous background indexing after a bulk `forkSession` transaction without
- * performing synchronous FTS5 writes inside the fork transaction.
- */
-export function markBackfillPendingForForkTx(db: SearchMutationDb, now: string): void {
-  db.update(searchBackfillState)
-    .set({ cursorKey: '', completed: false, updatedAt: now })
-    .where(inArray(searchBackfillState.sourceKind, [...BACKFILL_RESET_FORK_SOURCES]))
-    .run()
-  // Also insert missing rows if backfill state was cleared in a test fixture.
-  for (const sourceKind of BACKFILL_RESET_FORK_SOURCES) {
+// Fork UUIDs can precede any global cursor. Queue only the new identities, in
+// bounded pages owned by the same transaction as the clone. No bodies are copied.
+export function markBackfillPendingForForkTx(
+  db: SearchMutationDb,
+  now: string,
+  scope?: {
+    sessionId: string
+    message: string[]
+    comment: string[]
+    plan: string[]
+    review_finding: string[]
+  },
+): void {
+  if (!scope) {
+    // An unscoped notification can wake the session scan but never rewind it.
     db.insert(searchBackfillState)
-      .values({ sourceKind, cursorKey: '', completed: false, updatedAt: now })
-      .onConflictDoNothing({ target: searchBackfillState.sourceKind })
+      .values({ sourceKind: 'session', updatedAt: now })
+      .onConflictDoUpdate({
+        target: searchBackfillState.sourceKind,
+        set: { completed: false, updatedAt: now },
+      })
       .run()
+    return
+  }
+  syncSessionSearchDocTx(db, scope.sessionId)
+  for (const kind of ['message', 'comment', 'plan', 'review_finding'] as const) {
+    const ids = scope[kind]
+    for (let i = 0; i < ids.length; i += 100) {
+      const key = 'fork:' + kind + ':' + scope.sessionId + ':' + i
+      db.insert(searchBackfillState)
+        .values({
+          sourceKind: sql`${key}`,
+          cursorKey: JSON.stringify(ids.slice(i, i + 100)),
+          completed: false,
+          updatedAt: now,
+        })
+        .run()
+    }
   }
 }
 

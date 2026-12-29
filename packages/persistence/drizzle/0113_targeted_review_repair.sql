@@ -1,1 +1,0 @@
-ALTER TABLE `collaboration_action_receipts` ADD `selected_finding_ids_json` text;

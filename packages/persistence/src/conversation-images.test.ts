@@ -23,7 +23,24 @@ async function fixture() {
     now = new Date().toISOString()
   const settings: DefaultSessionSettings = {
     lead: { agentId: 'codex', model: null, effort: null },
-    roles: [defaultBuiltInAdvisorRole('claude')],
+    roles: [
+      defaultBuiltInAdvisorRole('claude'),
+      {
+        id: randomUUID(),
+        slug: 'claude-coder',
+        isBuiltin: false,
+        displayName: 'Claude Coder',
+        specialty: 'Implements changes',
+        capability: 'write',
+        writeScope: null,
+        agentId: 'claude',
+        model: null,
+        effort: null,
+        speed: 'native',
+        instructions: '',
+        position: 1,
+      },
+    ],
   }
   db.projectCatalogRepository.add({
     id: projectId,

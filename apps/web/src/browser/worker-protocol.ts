@@ -36,6 +36,7 @@ export const REMOTE_MUTATION_BRIDGE_METHODS = new Set<string>([
   'setSessionSidebarHidden',
   'setSessionPinned',
   'saveSessionSettings',
+  'resolveSkillChangeProposal',
   'saveSessionPermission',
   'saveSessionSpeed',
   'saveSessionLeadModel',

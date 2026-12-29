@@ -13,8 +13,9 @@ import {
 } from 'react'
 
 import type { SideChatSummary, SupportedUiLocale, TitlePlaceholderKind } from '@pact/contracts'
+import type { I18nRuntime } from '@pact/i18n'
 
-import { getCachedDateTimeFormat, type I18nRuntime } from '@pact/i18n'
+import { getCachedDateTimeFormat } from '@pact/i18n/renderer'
 
 import type { useSideChats } from './useSideChats'
 

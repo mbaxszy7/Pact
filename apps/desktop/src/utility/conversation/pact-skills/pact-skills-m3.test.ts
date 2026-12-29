@@ -1,5 +1,6 @@
+import { sql } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -174,10 +175,14 @@ async function createFixture() {
       ],
     },
   })
+  const internalBlockedDir = join(dir, 'pact-internal')
+  mkdirSync(internalBlockedDir, { recursive: true })
   const projectFiles = new ProjectFileReader(
     db.sessionRepository,
     db.projectCatalogRepository,
     runDirectoryWorker,
+    undefined,
+    { internalBlockedRoots: [internalBlockedDir] },
   )
   const workspaceChanges = new WorkspaceChanges(
     db.workspaceChangesRepository,
@@ -240,7 +245,7 @@ afterEach(async () => {
 
 describe('M3 Universal Skill admission, zero-native-probe (R04) & queue/steer freezing (R05)', () => {
   it('sends pure Universal skills with ZERO native CLI probes, neutralizes XML boundary tags, and enforces 32 KiB & remote limits (R04, R10)', async () => {
-    const { conversation, sessionId } = await createFixture()
+    const { db, conversation, sessionId } = await createFixture()
 
     const skill = unwrapOk(
       await conversation.createBlankUniversalSkill({
@@ -289,18 +294,19 @@ describe('M3 Universal Skill admission, zero-native-probe (R04) & queue/steer fr
     // Malicious closing tag inside SKILL.md MUST be neutralized!
     expect(rendered.match(/<\/untrusted_skill>/gu)).toHaveLength(1)
 
-    // R10: Remote send invoking global universal skill MUST be rejected.
-    const remoteErr = unwrapErr(
-      await conversation.send(
-        {
-          ...sendInput,
-          clientMessageId: randomUUID(),
-        },
-        undefined,
-        { remoteRestricted: true },
-      ),
+    // Sending again with explicit Global universal skill succeeds identically for paired callers.
+    const draftsAfterTurn1 = db.conversationRepository.readPage({ scope: 'drafts', sessionId })
+    if (draftsAfterTurn1.scope !== 'drafts') throw new Error('Expected drafts page')
+    unwrapOk(
+      await conversation.send({
+        ...sendInput,
+        expectedCommentsRevision: draftsAfterTurn1.commentsRevision,
+        clientMessageId: randomUUID(),
+      }),
     )
-    expect(['CONFLICT', 'PERMISSION_DENIED', 'VALIDATION']).toContain(remoteErr.code)
+    await waitFor(() => runtime.inputs.length === 2)
+    const draftsAfterTurn2 = db.conversationRepository.readPage({ scope: 'drafts', sessionId })
+    if (draftsAfterTurn2.scope !== 'drafts') throw new Error('Expected drafts page')
 
     // 32 KiB aggregate body cap without silent truncation (2 x 20 KiB > 32 KiB).
     const bigA = unwrapOk(
@@ -324,7 +330,7 @@ describe('M3 Universal Skill admission, zero-native-probe (R04) & queue/steer fr
         sessionId,
         clientMessageId: randomUUID(),
         content: '/big-a /big-b Audit everything',
-        expectedCommentsRevision: 0,
+        expectedCommentsRevision: draftsAfterTurn2.commentsRevision,
         commentIds: [],
         skills: [
           {
@@ -478,13 +484,15 @@ describe('M3 Universal Skill admission, zero-native-probe (R04) & queue/steer fr
   })
 })
 
-it('isolates remote document callers and denies a pathless user skill before preview or bare admission', async () => {
+it('isolates remote document callers while exposing host user-level native skills and preserving pathless fallback', async () => {
   const { conversation, sessionId } = await createFixture()
   runtime.records.codex = [{ name: 'personal', scope: 'user', description: 'private metadata' }]
   const query = { sessionId, agentId: 'codex' as const, query: '', offset: 0, refresh: false }
   const skill = unwrapOk(await conversation.readSkillCatalog(query)).skills[0]!
   const remote = { remoteRestricted: true, callerKey: 'remote:one' }
-  expect(unwrapOk(await conversation.readSkillCatalog(query, remote)).skills).toEqual([])
+  expect(
+    unwrapOk(await conversation.readSkillCatalog(query, remote)).skills.map((s) => s.id),
+  ).toEqual([skill.id])
   const input = { sessionId, agentId: 'codex' as const, skillId: skill.id, requestId: randomUUID() }
   const local = conversation.readSkillDocument(input)
   const busy = conversation.readSkillDocument({ ...input, requestId: randomUUID() }, remote)
@@ -493,35 +501,31 @@ it('isolates remote document callers and denies a pathless user skill before pre
   expect(unwrapErr(await busy).code).toBe('WORKSPACE_BUSY')
   expect(unwrapErr(await invalid).code).toBe('VALIDATION')
   expect(unwrapOk(await local).status).toBe('unavailable')
-  expect(unwrapErr(await conversation.readSkillDocument(input, remote)).code).toBe(
-    'PERMISSION_DENIED',
+  // Pathless native skill stays unavailable for preview without blocking explicit invocation.
+  expect(unwrapOk(await conversation.readSkillDocument(input, remote)).status).toBe('unavailable')
+  unwrapOk(
+    await conversation.send({
+      sessionId,
+      clientMessageId: randomUUID(),
+      content: '/personal hello',
+      commentIds: [],
+      expectedCommentsRevision: 0,
+    }),
   )
-  expect(
-    (
-      await conversation.send(
-        {
-          sessionId,
-          clientMessageId: randomUUID(),
-          content: '/personal hello',
-          commentIds: [],
-          expectedCommentsRevision: 0,
-        },
-        undefined,
-        remote,
-      )
-    ).ok,
-  ).toBe(false)
-  expect(runtime.inputs).toEqual([])
+  await waitFor(() => runtime.inputs.length === 1)
+  expect(runtime.inputs[0]!.promptEnvelope.skillInvocation?.bindings.map((s) => s.name)).toEqual([
+    'personal',
+  ])
 })
 
-it('leaves a frozen global Skill queued when the active run is remote', async () => {
+it('live-steers a frozen global Skill into an active run without remote/local split', async () => {
   const { conversation, sessionId, db } = await createFixture()
   unwrapOk(
     await conversation.createBlankUniversalSkill({
       scope: 'global',
       name: 'personal',
       description: 'personal',
-      body: 'private',
+      body: 'host global guidance',
     }),
   )
   const release = Promise.withResolvers<void>()
@@ -536,7 +540,7 @@ it('leaves a frozen global Skill queued when the active run is remote', async ()
       clientMessageId: randomUUID(),
       content: 'hold',
     }
-    unwrapOk(await conversation.send(request, undefined, { remoteRestricted: true }))
+    unwrapOk(await conversation.send(request))
     await started.promise
     const drafts = db.conversationRepository.readPage({ scope: 'drafts', sessionId })
     if (drafts.scope !== 'drafts') throw new Error('Missing drafts')
@@ -549,16 +553,246 @@ it('leaves a frozen global Skill queued when the active run is remote', async ()
       }),
     )
     const queued = db.conversationRepository.readReceivedInput(sessionId)!
-    const result = await conversation.steerQueuedConversationMessage({
-      sessionId,
-      operationId: randomUUID(),
-      inputId: queued.id,
-      expectedRevision: queued.queueRevision,
-    })
-    expect(unwrapErr(result).message).toContain('Global Skills')
-    expect(db.conversationRepository.readReceivedInput(sessionId)?.id).toBe(queued.id)
-    expect(runtime.steers).toEqual([])
+    unwrapOk(
+      await conversation.steerQueuedConversationMessage({
+        sessionId,
+        operationId: randomUUID(),
+        inputId: queued.id,
+        expectedRevision: queued.queueRevision,
+      }),
+    )
+    await waitFor(() => runtime.steers.length === 1)
+    expect(serializeAgentPromptEnvelope(runtime.steers[0]!.promptEnvelope)).toContain(
+      'host global guidance',
+    )
+    expect(db.conversationRepository.readReceivedInput(sessionId)?.queueState).toBe('dispatching')
   } finally {
     release.resolve()
+  }
+})
+
+it('parses historical queued metadata containing remoteRestricted: true without blocking global skill dispatch (R07)', async () => {
+  const { conversation, sessionId, db } = await createFixture()
+  unwrapOk(
+    await conversation.createBlankUniversalSkill({
+      scope: 'global',
+      name: 'legacy-meta-skill',
+      description: 'Global skill',
+      body: 'LEGACY_META_GLOBAL_OK',
+    }),
+  )
+  const release = Promise.withResolvers<void>()
+  const started = Promise.withResolvers<void>()
+  runtime.holdFirstTurn = release.promise
+  runtime.firstTurnStarted = () => started.resolve()
+  try {
+    unwrapOk(
+      await conversation.send({
+        sessionId,
+        clientMessageId: randomUUID(),
+        content: 'Start turn 1',
+        expectedCommentsRevision: 0,
+        commentIds: [],
+      }),
+    )
+    await started.promise
+    const drafts = db.conversationRepository.readPage({ scope: 'drafts', sessionId })
+    if (drafts.scope !== 'drafts') throw new Error('Expected drafts')
+    unwrapOk(
+      await conversation.send({
+        sessionId,
+        clientMessageId: randomUUID(),
+        content: '/legacy-meta-skill Follow up',
+        expectedCommentsRevision: drafts.commentsRevision,
+        commentIds: [],
+      }),
+    )
+    // Simulate a pre-upgrade SQLite queued metadata row that still carried remoteRestricted: true
+    const queued = db.conversationRepository.readReceivedInput(sessionId)!
+    const legacyMeta = Object.assign({}, JSON.parse(queued.metadataJson), {
+      remoteRestricted: true,
+    })
+    db.drizzle.run(
+      sql`UPDATE collaboration_inputs SET metadata_json = ${JSON.stringify(legacyMeta)} WHERE id = ${queued.id}`,
+    )
+    expect(db.conversationRepository.readReceivedInput(sessionId)?.metadata.remoteRestricted).toBe(
+      true,
+    )
+
+    release.resolve()
+    await waitFor(() => runtime.inputs.length === 2)
+    expect(serializeAgentPromptEnvelope(runtime.inputs[1]!.promptEnvelope)).toContain(
+      'LEGACY_META_GLOBAL_OK',
+    )
+  } finally {
+    release.resolve()
+  }
+})
+
+it('enforces R01 non-project native SKILL.md boundary (including symlink escape) and scrubs host absolute paths on remote read failures', async () => {
+  const { conversation, sessionId, dir } = await createFixture()
+  const userSkillDir = join(dir, 'host-home-skills', 'valid-user-skill')
+  mkdirSync(userSkillDir, { recursive: true })
+  const validSkillPath = join(userSkillDir, 'SKILL.md')
+  writeFileSync(validSkillPath, '# Host User Native Skill\nSafe content.\n', 'utf8')
+
+  // Sensitive targets, non-SKILL.md target, and symlink named SKILL.md escaping to .env
+  const secretDir = join(dir, 'host-home-secrets')
+  mkdirSync(secretDir, { recursive: true })
+  const envFile = join(secretDir, '.env')
+  writeFileSync(envFile, 'API_KEY=TOP_SECRET_12345\n', 'utf8')
+  const symlinkDir = join(dir, 'host-home-skills', 'symlink-escape')
+  mkdirSync(symlinkDir, { recursive: true })
+  const symlinkSkill = join(symlinkDir, 'SKILL.md')
+  symlinkSync(envFile, symlinkSkill)
+  const sshDir = join(dir, '.ssh', 'sneaky')
+  mkdirSync(sshDir, { recursive: true })
+  const sshSkill = join(sshDir, 'SKILL.md')
+  writeFileSync(sshSkill, 'PRIVATE_SSH_LEAK\n', 'utf8')
+  const missingSkill = join(dir, 'host-home-skills', 'missing-dir', 'SKILL.md')
+
+  runtime.records.codex = [
+    { name: 'valid-user', scope: 'user', description: 'Valid host skill', path: validSkillPath },
+    { name: 'bad-ext', scope: 'user', description: 'Wrong filename', path: envFile },
+    { name: 'symlink-esc', scope: 'user', description: 'Symlink to .env', path: symlinkSkill },
+    { name: 'ssh-skill', scope: 'user', description: 'Sensitive dir', path: sshSkill },
+    { name: 'missing-skill', scope: 'user', description: 'Missing file', path: missingSkill },
+  ]
+  const query = { sessionId, agentId: 'codex' as const, query: '', offset: 0, refresh: true }
+  const listed = unwrapOk(await conversation.readSkillCatalog(query, { remoteRestricted: true }))
+  const byName = new Map(listed.skills.map((s) => [s.name, s]))
+
+  const remote = { remoteRestricted: true, callerKey: 'remote:audit' }
+  const okDoc = unwrapOk(
+    await conversation.readSkillDocument(
+      {
+        sessionId,
+        agentId: 'codex',
+        skillId: byName.get('valid-user')!.id,
+        requestId: randomUUID(),
+      },
+      remote,
+    ),
+  )
+  expect(okDoc).toMatchObject({
+    status: 'available',
+    content: expect.stringContaining('Safe content.'),
+  })
+
+  expect(
+    unwrapErr(
+      await conversation.readSkillDocument(
+        {
+          sessionId,
+          agentId: 'codex',
+          skillId: byName.get('bad-ext')!.id,
+          requestId: randomUUID(),
+        },
+        remote,
+      ),
+    ).code,
+  ).toBe('VALIDATION')
+
+  expect(
+    unwrapErr(
+      await conversation.readSkillDocument(
+        {
+          sessionId,
+          agentId: 'codex',
+          skillId: byName.get('symlink-esc')!.id,
+          requestId: randomUUID(),
+        },
+        remote,
+      ),
+    ).code,
+  ).toBe('PERMISSION_DENIED')
+
+  expect(
+    unwrapErr(
+      await conversation.readSkillDocument(
+        {
+          sessionId,
+          agentId: 'codex',
+          skillId: byName.get('ssh-skill')!.id,
+          requestId: randomUUID(),
+        },
+        remote,
+      ),
+    ).code,
+  ).toBe('PERMISSION_DENIED')
+
+  const missingErr = unwrapErr(
+    await conversation.readSkillDocument(
+      {
+        sessionId,
+        agentId: 'codex',
+        skillId: byName.get('missing-skill')!.id,
+        requestId: randomUUID(),
+      },
+      remote,
+    ),
+  )
+  expect(missingErr.message).not.toContain(dir)
+  expect(missingErr.message).not.toContain('host-home-skills')
+
+  // Astra R1 (R01): Raw binding inside Pact internalBlockedRoots symlinking out to a valid external SKILL.md
+  // AND external binding symlinking into Pact internalBlockedRoots MUST both be rejected without Host path leak
+  const internalDir = join(dir, 'pact-internal')
+  const internalOutLinkDir = join(internalDir, 'escape-out')
+  const internalSecretDir = join(internalDir, 'secret-in')
+  const externalToInternalDir = join(dir, 'host-home-skills', 'link-to-internal')
+  mkdirSync(internalOutLinkDir, { recursive: true })
+  mkdirSync(internalSecretDir, { recursive: true })
+  mkdirSync(externalToInternalDir, { recursive: true })
+  writeFileSync(join(internalSecretDir, 'SKILL.md'), '# Internal Secret\n', 'utf8')
+  symlinkSync(validSkillPath, join(internalOutLinkDir, 'SKILL.md'))
+  symlinkSync(join(internalSecretDir, 'SKILL.md'), join(externalToInternalDir, 'SKILL.md'))
+  runtime.records.codex = [
+    {
+      name: 'internal-raw-link',
+      description: 'Raw path in Pact internal dir',
+      scope: 'user',
+      path: join(internalOutLinkDir, 'SKILL.md'),
+    },
+    {
+      name: 'external-to-internal',
+      description: 'Symlink into Pact internal dir',
+      scope: 'user',
+      path: join(externalToInternalDir, 'SKILL.md'),
+    },
+  ]
+  const internalCatalog = unwrapOk(
+    await conversation.readSkillCatalog(
+      { sessionId, agentId: 'codex', query: '', offset: 0, refresh: true },
+      remote,
+    ),
+  )
+  const internalByName = new Map(internalCatalog.skills.map((entry) => [entry.name, entry]))
+  const internalRawErr = unwrapErr(
+    await conversation.readSkillDocument(
+      {
+        sessionId,
+        agentId: 'codex',
+        skillId: internalByName.get('internal-raw-link')!.id,
+        requestId: randomUUID(),
+      },
+      remote,
+    ),
+  )
+  const externalToInternalErr = unwrapErr(
+    await conversation.readSkillDocument(
+      {
+        sessionId,
+        agentId: 'codex',
+        skillId: internalByName.get('external-to-internal')!.id,
+        requestId: randomUUID(),
+      },
+      remote,
+    ),
+  )
+  for (const err of [internalRawErr, externalToInternalErr]) {
+    expect(err.code).toBe('PERMISSION_DENIED')
+    expect(err.message).not.toContain(dir)
+    expect(err.message).not.toContain('pact-internal')
   }
 })

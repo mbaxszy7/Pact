@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, realpath } from 'node:fs/promises'
 import { join, relative } from 'node:path'
 
-import type { RpcResult, SupportedUiLocale } from '@pact/contracts'
+import type { ConversationPatch, RpcResult, SupportedUiLocale } from '@pact/contracts'
 
 import {
   collaborationActionInputSchema,
@@ -38,9 +38,6 @@ import {
   conversationGetInputSchema,
   conversationInterestSchema,
   CONVERSATION_INTEREST_ITEMS,
-  conversationPatchSchema,
-  runtimePreparationInvalidatedEventSchema,
-  sessionCatalogPushEventSchema,
   conversationReturnedInputActionSchema,
   conversationSendInputSchema,
   conversationInputWriteSchema,
@@ -74,6 +71,60 @@ export type ConversationIpcRegistration = (() => void) & {
   setRemoteInterests: (sessionIds: string[]) => Promise<RpcResult<{ ready: true }>>
   clearWindowInterests: () => void
   resyncInterests: () => Promise<RpcResult<{ ready: true }>>
+}
+
+function projectBackgroundPatch(payload: ConversationPatch): ConversationPatch {
+  const strippedProjection =
+    payload.skillChangeProposals !== undefined ||
+    Boolean(payload.sessionControlActions?.length) ||
+    payload.queue !== undefined ||
+    Boolean(payload.delegations?.length) ||
+    payload.fanoutBatch !== undefined ||
+    Boolean(payload.terminalPreStartDelegations?.length) ||
+    payload.messages.some((change) => change.message.role !== 'user') ||
+    payload.runs.some((run) => !(run.status === 'failed' && run.failureKind === 'context_limit'))
+  const filteredResync = strippedProjection
+    ? {
+        ...payload.resync,
+        messages: true,
+        drafts: payload.resync?.drafts ?? false,
+        activityRunIds: payload.resync?.activityRunIds ?? [],
+      }
+    : payload.resync
+  return {
+    ...(payload.documentProjection ? { documentProjection: payload.documentProjection } : {}),
+    version: payload.version,
+    sessionId: payload.sessionId,
+    observation: payload.observation,
+    session: payload.session,
+    ...(payload.receivedInputIds ? { receivedInputIds: payload.receivedInputIds } : {}),
+    ...(payload.queuedInputIds ? { queuedInputIds: payload.queuedInputIds } : {}),
+    // Message identity is a durable send ACK even when its document is
+    // reading another Session. Retain it without transmitting the body.
+    messages: payload.messages
+      .filter((change) => change.message.role === 'user')
+      .map((change) => ({
+        mode: 'metadata' as const,
+        message: change.message,
+        hasComments: change.hasComments,
+      })),
+    // A terminal context rejection is a body-free fact. Keep its
+    // identity for the App-level Error Toast even while another
+    // Session owns the visible Transcript.
+    runs: payload.runs
+      .filter((run) => run.status === 'failed' && run.failureKind === 'context_limit')
+      .map(({ failureMessage: _failureMessage, ...run }) => run),
+    activities: [],
+    activityStates: [],
+    ...(payload.forkOperation ? { forkOperation: payload.forkOperation } : {}),
+    ...(payload.forkBlocked !== undefined ? { forkBlocked: payload.forkBlocked } : {}),
+    ...(payload.forkOperation && payload.pendingNativeInteractions
+      ? { pendingNativeInteractions: payload.pendingNativeInteractions }
+      : {}),
+    ...(payload.latestRunId ? { latestRunId: payload.latestRunId } : {}),
+    ...(payload.loopBreaker ? { loopBreaker: payload.loopBreaker } : {}),
+    ...(filteredResync ? { resync: filteredResync } : {}),
+  }
 }
 
 export function registerConversationIpcHandlers(
@@ -199,13 +250,11 @@ export function registerConversationIpcHandlers(
   })
   ipcMain.handle(IPC_CHANNELS.universalSkillProposalRead, (event, raw: unknown) => {
     trust.assertTrustedMainFrame(event)
-    if (routing?.isRemoteActive?.()) return localOnly
     const input = readSkillChangeProposalInputSchema.safeParse(raw)
     return input.success ? utilityClient.readSkillChangeProposal(input.data) : invalidSkill
   })
   ipcMain.handle(IPC_CHANNELS.universalSkillProposalResolve, (event, raw: unknown) => {
     trust.assertTrustedMainFrame(event)
-    if (routing?.isRemoteActive?.()) return localOnly
     const input = resolveSkillChangeProposalInputSchema.safeParse(raw)
     return input.success ? utilityClient.resolveSkillChangeProposal(input.data) : invalidSkill
   })
@@ -925,83 +974,27 @@ export function registerConversationIpcHandlers(
         })
   })
 
-  const unsubscribe = utilityClient.subscribeConversation((patch, progress) => {
-    const payload = conversationPatchSchema.parse(patch)
+  // The local and remote transports validate patch DTOs before notifying subscribers.
+  const unsubscribe = utilityClient.subscribeConversation((payload, progress) => {
+    let backgroundPayload: ConversationPatch | undefined
     for (const window of trust.trustedWindows()) {
       const entry = interests.get(window.webContents)
-      const interested = Boolean(entry?.sessionIds.includes(patch.sessionId) && entry.visible())
+      const interested = Boolean(entry?.sessionIds.includes(payload.sessionId) && entry.visible())
       if (progress && !interested) continue
-      const strippedProjection =
-        payload.skillChangeProposals !== undefined ||
-        Boolean(payload.sessionControlActions?.length) ||
-        payload.queue !== undefined ||
-        Boolean(payload.delegations?.length) ||
-        payload.fanoutBatch !== undefined ||
-        Boolean(payload.terminalPreStartDelegations?.length) ||
-        payload.messages.some((change) => change.message.role !== 'user') ||
-        payload.runs.some(
-          (run) => !(run.status === 'failed' && run.failureKind === 'context_limit'),
-        )
-      const filteredResync = strippedProjection
-        ? {
-            messages: true,
-            drafts: payload.resync?.drafts ?? false,
-            activityRunIds: payload.resync?.activityRunIds ?? [],
-          }
-        : payload.resync
-      const routed = interested
-        ? payload
-        : {
-            ...(payload.documentProjection
-              ? { documentProjection: payload.documentProjection }
-              : {}),
-            version: payload.version,
-            sessionId: payload.sessionId,
-            observation: payload.observation,
-            session: payload.session,
-            ...(payload.receivedInputIds ? { receivedInputIds: payload.receivedInputIds } : {}),
-            ...(payload.queuedInputIds ? { queuedInputIds: payload.queuedInputIds } : {}),
-            // Message identity is a durable send ACK even when its document is
-            // reading another Session. Retain it without transmitting the body.
-            messages: payload.messages
-              .filter((change) => change.message.role === 'user')
-              .map((change) => ({
-                mode: 'metadata' as const,
-                message: change.message,
-                hasComments: change.hasComments,
-              })),
-            // A terminal context rejection is a body-free fact. Keep its
-            // identity for the App-level Error Toast even while another
-            // Session owns the visible Transcript.
-            runs: payload.runs
-              .filter((run) => run.status === 'failed' && run.failureKind === 'context_limit')
-              .map(({ failureMessage: _failureMessage, ...run }) => run),
-            activities: [],
-            activityStates: [],
-            ...(payload.forkOperation ? { forkOperation: payload.forkOperation } : {}),
-            ...(payload.forkBlocked !== undefined ? { forkBlocked: payload.forkBlocked } : {}),
-            ...(payload.forkOperation && payload.pendingNativeInteractions
-              ? { pendingNativeInteractions: payload.pendingNativeInteractions }
-              : {}),
-            ...(payload.latestRunId ? { latestRunId: payload.latestRunId } : {}),
-            ...(payload.loopBreaker ? { loopBreaker: payload.loopBreaker } : {}),
-            ...(filteredResync ? { resync: filteredResync } : {}),
-          }
+      const routed = interested ? payload : (backgroundPayload ??= projectBackgroundPatch(payload))
       window.webContents.send(IPC_CHANNELS.conversationChanged, routed)
     }
   })
 
   const unsubscribeCatalogPush =
-    utilityClient.subscribeSessionCatalogPush?.((event) => {
-      const payload = sessionCatalogPushEventSchema.parse(event)
+    utilityClient.subscribeSessionCatalogPush?.((payload) => {
       for (const window of trust.trustedWindows()) {
         window.webContents.send(IPC_CHANNELS.sessionCatalogChanged, payload)
       }
     }) ?? (() => undefined)
 
   const unsubscribeRuntimePreparationInvalidated =
-    utilityClient.subscribeRuntimePreparationInvalidated?.((event) => {
-      const payload = runtimePreparationInvalidatedEventSchema.parse(event)
+    utilityClient.subscribeRuntimePreparationInvalidated?.((payload) => {
       for (const window of trust.trustedWindows()) {
         window.webContents.send(IPC_CHANNELS.runtimePreparationInvalidated, payload)
       }

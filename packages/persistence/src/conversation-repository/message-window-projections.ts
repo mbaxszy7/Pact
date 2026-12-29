@@ -2,6 +2,7 @@ import { and, asc, eq, inArray, isNotNull, ne, or, sql } from 'drizzle-orm'
 
 import {
   LEAD_ROLE_ID,
+  pactSkillSchema,
   projectCodeTrailSummary,
   projectAssistantDisplayText,
   type ConversationPageMessage,
@@ -202,17 +203,7 @@ export function toRun(
   repo: ConversationRepositoryHost,
   row: Omit<
     typeof agentRuns.$inferSelect,
-    | 'handoffCursorSequence'
-    | 'handoffSourceIds'
-    | 'nativeInputIdsJson'
-    | 'answerFormat'
-    | 'automaticRecoveryRevoked'
-    | 'peerProposalId'
-    | 'peerProposalTargetAgentId'
-    | 'peerProposalKind'
-    | 'peerProposalReason'
-    | 'peerProposalState'
-    | 'peerProposalAcceptedMessageId'
+    'handoffCursorSequence' | 'handoffSourceIds' | 'nativeInputIdsJson' | 'automaticRecoveryRevoked'
   > & {
     responseMessageId?: string | null
     workflowTaskId?: string | null
@@ -256,7 +247,7 @@ export function toRun(
       ? {
           collaboration: {
             taskId: row.collaborationTaskId,
-            kind: row.collaborationKind,
+            kind: pactSkillSchema.parse(row.collaborationKind),
             stage: row.collaborationStage,
             ...(row.collaborationPlanVersion ? { planVersion: row.collaborationPlanVersion } : {}),
           },

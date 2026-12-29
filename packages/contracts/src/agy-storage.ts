@@ -12,6 +12,8 @@ import {
   nativeForkWitnessSchema,
 } from './native-fork.js'
 
+export { nativeForkWitnessSchema } from './native-fork.js'
+
 export const AGY_STORAGE_TEXT_BYTES = 8 * 1024 * 1024
 export const AGY_STORAGE_HISTORY_BYTES = NATIVE_FORK_BYTES
 export const AGY_STORAGE_MAX_RECORDS = NATIVE_FORK_RECORDS
@@ -463,6 +465,17 @@ export const agyConsumedInputReceiptSchema = z.strictObject({
 })
 export type AgyConsumedInputReceiptPayload = z.infer<typeof agyConsumedInputReceiptSchema>
 
+export const agyCompletedPactPublishPlanCallsSchema = z
+  .array(
+    z.strictObject({
+      serverName: z.string().min(1).max(128),
+      callId: z.string().min(1).max(256).optional(),
+      progressToken: z.string().min(1).max(256).optional(),
+      stepId: z.string().min(1).max(256).optional(),
+    }),
+  )
+  .max(256)
+
 export const agyColdInspectionResultSchema = z
   .strictObject({
     exists: z.boolean(),
@@ -489,18 +502,7 @@ export const agyColdInspectionResultSchema = z
           .optional(),
         planUnavailable: z.literal(true).optional(),
         hasCompletedPactPublishPlan: z.boolean().optional(),
-        completedPactPublishPlanTokens: z.array(nativeId).max(256).optional(),
-        completedPactPublishPlanCalls: z
-          .array(
-            z.strictObject({
-              serverName: z.string().min(1).max(128),
-              callId: z.string().min(1).max(256).optional(),
-              progressToken: z.string().min(1).max(256).optional(),
-              stepId: z.string().min(1).max(256).optional(),
-            }),
-          )
-          .max(256)
-          .optional(),
+        completedPactPublishPlanCalls: agyCompletedPactPublishPlanCallsSchema.optional(),
       })
       .refine(
         (state) => !(state.plan !== undefined && state.planUnavailable === true),

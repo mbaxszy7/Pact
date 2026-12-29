@@ -804,7 +804,6 @@ export const zhHansWorkspaceCatalog: LocaleCatalog<WorkspaceCatalog> = {
   'comment.error.location_unavailable': '评论位置暂不可用。',
   'composer.draft.kept': '已保留你之前的草稿。',
   'composer.draft.memory_budget': '打开的草稿和待发送消息占用内存过多，已保留你之前的草稿。',
-  'composer.draft.info_too_long': '附加信息过长，已保留你之前的草稿。',
   'composer.draft.too_many_images': '当前草稿图片数量已达上限，请先移除部分图片再添加。',
   'composer.draft.images_memory_budget': '这些图片同时准备占用内存过多，请分批添加。',
   'composer.draft.image_memory_budget': '草稿内存不足，无法处理这张图片，请移除后重试。',

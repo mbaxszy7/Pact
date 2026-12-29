@@ -1338,11 +1338,7 @@ export function settleDelegatedSpecialistRun(
     const suppressResume = input.status === 'cancelled' || input.suppressLeadResume === true
     const suppressFailureReason =
       input.suppressLeadResume === true && input.status !== 'cancelled'
-        ? (
-            input.pauseNotice ??
-            input.declineReason ??
-            'Delegated changes could not be recorded safely.'
-          )
+        ? (input.pauseNotice ?? input.declineReason ?? 'workspace_record_failed')
             .trim()
             .slice(0, MAX_DELEGATION_RESUME_FAILURE_REASON_CHARS)
         : undefined

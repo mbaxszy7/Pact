@@ -274,7 +274,7 @@ export interface ConversationOverlaysProps {
   readonly nativePresentationSuspended: boolean
   readonly respondingAgentId?: RuntimeAgentId | undefined
   readonly respondingRoleLabel?: string | undefined
-  readonly replacement: { readonly command: 'plan' | 'build' | 'review' } | undefined
+  readonly replacement: { readonly command: 'plan' | 'review' } | undefined
   readonly replacementTask: CollaborationTask | undefined
   readonly replacementDetails:
     | { readonly summary?: string | undefined; readonly unreviewedChanges?: boolean | undefined }

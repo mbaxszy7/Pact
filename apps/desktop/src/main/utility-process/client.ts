@@ -3,14 +3,7 @@ import { join } from 'node:path'
 
 import {
   LOCAL_TELEMETRY_SESSION_STATE_TIMEOUT_MS,
-  nativeAttentionPageSchema,
-  nativeJumpListSuppressionResultSchema,
   NATIVE_METADATA_TIMEOUT_MS,
-  nativePresenceSnapshotSchema,
-  nativeQuitCancelledResultSchema,
-  nativeQuitPreparationSchema,
-  nativeSessionOpenedResultSchema,
-  sessionCatalogChangeSchema,
   SESSION_WORKTREE_OPERATION_TIMEOUT_MS,
   WORKSPACE_OPERATION_TIMEOUT_MS as WORKSPACE_UNDO_TIMEOUT_MS,
   type RequestedAgentsInput,
@@ -210,7 +203,6 @@ import {
   type TerminalCreateInput,
   type TerminalListInput,
   type TerminalListResult,
-  type TerminalOutputEvent,
   type TerminalPortRevokedEvent,
   type TerminalReleaseRemoteControlInput,
   type TerminalReleaseRemoteControlResult,
@@ -305,8 +297,6 @@ const COLLABORATION_ACTION_TIMEOUT_MS: Record<CollaborationAction, number> = {
   retry: CONVERSATION_SEND_TIMEOUT_MS,
   recover_plan: CONVERSATION_PREPARATION_IPC_TIMEOUT_MS,
 }
-
-type SendArgs<T> = [input: T, ownerKey?: string, remoteRestricted?: boolean]
 
 type SkillRpc<I, O> = (
   input: I,
@@ -512,10 +502,7 @@ export interface UtilityProcessClient extends Partial<CodeReviewClientMethods> {
   installReviewedSkill: SkillRpc<InstallReviewedSkillInput, UniversalSkill>
   discardSkillImportReview: SkillRpc<DiscardSkillImportReviewInput, DiscardSkillImportReviewResult>
   readSkillCatalog: SkillRpc<SkillCatalogRead, SkillCatalogPage>
-  actOnCollaboration(
-    input: CollaborationActionInput,
-    remoteRestricted?: boolean,
-  ): Promise<RpcResult<ConversationPatch>>
+  actOnCollaboration(input: CollaborationActionInput): Promise<RpcResult<ConversationPatch>>
   respondRoleDelegation(input: RoleDelegationRespondInput): Promise<RpcResult<ConversationPatch>>
   revokeDelegationPolicy(input: RevokeDelegationPolicyInput): Promise<RpcResult<ConversationPatch>>
   resolveLeadHandoffProposal(
@@ -543,7 +530,8 @@ export interface UtilityProcessClient extends Partial<CodeReviewClientMethods> {
   ): Promise<RpcResult<ConversationInputState>>
   releaseConversationInputs(ownerKey: string): Promise<RpcResult<{ ready: true }>>
   sendConversationMessage(
-    ...args: SendArgs<ConversationSendInput>
+    input: ConversationSendInput,
+    ownerKey?: string,
   ): Promise<RpcResult<ConversationPatch>>
   stopConversation(input: ConversationStopInput): Promise<RpcResult<ConversationPatch>>
   recoverOccupiedNativeContext?(
@@ -590,7 +578,8 @@ export interface UtilityProcessClient extends Partial<CodeReviewClientMethods> {
     input: DiscardEmptySideChatInput,
   ): Promise<RpcResult<DiscardEmptySideChatResult>>
   syncSideChatToMain(
-    ...args: SendArgs<SideChatSyncMainInput>
+    input: SideChatSyncMainInput,
+    ownerKey?: string,
   ): Promise<RpcResult<SideChatSyncMainReceipt>>
   readSyncSideChatReceipt(
     input: ReadSideChatReceiptInput,
@@ -651,7 +640,6 @@ export interface UtilityProcessClient extends Partial<CodeReviewClientMethods> {
     input: ProjectScriptRunInput,
     ownerKey?: string,
   ): Promise<RpcResult<ProjectScriptRunResult>>
-  subscribeTerminalOutput(listener: (event: TerminalOutputEvent) => void): () => void
   subscribeTerminalState(listener: (event: TerminalStateEvent) => void): () => void
   subscribeTerminalPortRevoked?(listener: (event: TerminalPortRevokedEvent) => void): () => void
   subscribeUtilityExit?(listener: () => void): () => void
@@ -748,28 +736,24 @@ class ElectronUtilityProcessClient extends CodeReviewClientMethods implements Ut
     return this.transport.callNative(
       { type: 'native-presence.read.request' },
       'native-presence.read.response',
-      nativePresenceSnapshotSchema,
     )
   }
   readNativeAttention(input: NativeAttentionReadInput): Promise<RpcResult<NativeAttentionPage>> {
     return this.transport.callNative(
       { type: 'native-attention.read.request', input },
       'native-attention.read.response',
-      nativeAttentionPageSchema,
     )
   }
   resolveNativeSession(input: NativeSessionResolveInput): Promise<RpcResult<SessionCatalogChange>> {
     return this.transport.callNative(
       { type: 'native-session.resolve.request', input },
       'native-session.resolve.response',
-      sessionCatalogChangeSchema,
     )
   }
   recordNativeSessionOpened(input: NativeSessionOpenInput): Promise<RpcResult<{ recorded: true }>> {
     return this.transport.callNative(
       { type: 'native-session.opened.request', input },
       'native-session.opened.response',
-      nativeSessionOpenedResultSchema,
     )
   }
   updateNativeJumpListSuppression(
@@ -778,7 +762,6 @@ class ElectronUtilityProcessClient extends CodeReviewClientMethods implements Ut
     return this.transport.callNative(
       { type: 'native-jump-list.suppression.request', input },
       'native-jump-list.suppression.response',
-      nativeJumpListSuppressionResultSchema,
     )
   }
   async prepareNativeQuit(input: NativeQuitOperationInput): Promise<NativeQuitPreparationAttempt> {
@@ -797,11 +780,7 @@ class ElectronUtilityProcessClient extends CodeReviewClientMethods implements Ut
       ? result
       : {
           kind: 'attempted',
-          result: UtilityTransportCore.toNativeResult(
-            result,
-            'native-quit.prepare.response',
-            nativeQuitPreparationSchema,
-          ),
+          result: UtilityTransportCore.toNativeResult(result, 'native-quit.prepare.response'),
         }
   }
   cancelNativeQuit(
@@ -810,7 +789,6 @@ class ElectronUtilityProcessClient extends CodeReviewClientMethods implements Ut
     return this.transport.callNative(
       { type: 'native-quit.cancel.request', input },
       'native-quit.cancel.response',
-      nativeQuitCancelledResultSchema,
     )
   }
   subscribeNativePresence(listener: (version: NativePresenceVersion) => void): () => void {
@@ -836,9 +814,6 @@ class ElectronUtilityProcessClient extends CodeReviewClientMethods implements Ut
     listener: (event: RuntimePreparationInvalidatedEvent) => void,
   ): () => void {
     return this.transport.subscribeRuntimePreparationInvalidated(listener)
-  }
-  subscribeTerminalOutput(listener: (event: TerminalOutputEvent) => void): () => void {
-    return this.transport.subscribeTerminalOutput(listener)
   }
   subscribeTerminalState(listener: (event: TerminalStateEvent) => void): () => void {
     return this.transport.subscribeTerminalState(listener)
@@ -1566,9 +1541,9 @@ class ElectronUtilityProcessClient extends CodeReviewClientMethods implements Ut
       'Unexpected Skill document cancellation.',
     )
   }
-  actOnCollaboration(input: CollaborationActionInput, remoteRestricted = false) {
+  actOnCollaboration(input: CollaborationActionInput) {
     return this.transport.callPatch(
-      { type: 'collaboration.action.request', input, remoteRestricted },
+      { type: 'collaboration.action.request', input },
       COLLABORATION_ACTION_TIMEOUT_MS[input.action],
     )
   }
@@ -1663,13 +1638,13 @@ class ElectronUtilityProcessClient extends CodeReviewClientMethods implements Ut
     )
   }
   sendConversationMessage(
-    ...[input, ownerKey, remoteRestricted]: SendArgs<ConversationSendInput>
+    input: ConversationSendInput,
+    ownerKey?: string,
   ): Promise<RpcResult<ConversationPatch>> {
     return this.transport.callPatch(
       {
         type: 'conversation.send.request',
         input,
-        ...(remoteRestricted ? { remoteRestricted: true } : {}),
         ...(ownerKey ? { ownerKey } : {}),
       },
       CONVERSATION_SEND_TIMEOUT_MS + (input.inputId ? CONVERSATION_SEND_BODY_READ_MS : 0),
@@ -1867,13 +1842,13 @@ class ElectronUtilityProcessClient extends CodeReviewClientMethods implements Ut
     )
   }
   syncSideChatToMain(
-    ...[input, ownerKey, remoteRestricted]: SendArgs<SideChatSyncMainInput>
+    input: SideChatSyncMainInput,
+    ownerKey?: string,
   ): Promise<RpcResult<SideChatSyncMainReceipt>> {
     return this.transport.callUncertain(
       {
         type: 'side-chat.sync-main.request',
         input,
-        ...(remoteRestricted ? { remoteRestricted: true } : {}),
         ...(ownerKey ? { ownerKey } : {}),
       },
       'side-chat.sync-main.response',

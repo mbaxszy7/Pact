@@ -9,15 +9,32 @@ import type { DefaultSessionSettings, RuntimeAgentId } from '@pact/contracts'
 
 import { defaultBuiltInAdvisorRole } from '@pact/contracts'
 
+import { seedHistoricalAnswerAttempt } from './answer-attempt.test-support.js'
 import { HandoffTooLargeError } from './conversation-repository.js'
-import { seedHistoricalAnswerAttempt } from './legacy-database.test-support.js'
 import { PactDatabase } from './pact-database.js'
 import { agentRuns, anchoredComments, conversationMessages } from './schema/index.js'
 
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
 const settings: DefaultSessionSettings = {
   lead: { agentId: 'codex', model: null, effort: null },
-  roles: [defaultBuiltInAdvisorRole('claude')],
+  roles: [
+    defaultBuiltInAdvisorRole('claude'),
+    {
+      id: '00000000-0000-4000-8000-0000000000c1',
+      slug: 'claude-writer',
+      isBuiltin: false,
+      displayName: 'Claude Writer',
+      specialty: 'Implementation',
+      capability: 'write',
+      writeScope: null,
+      agentId: 'claude',
+      model: null,
+      effort: null,
+      speed: 'native',
+      instructions: '',
+      position: 1,
+    },
+  ],
 }
 
 async function fixture(filePath = ':memory:') {

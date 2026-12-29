@@ -74,12 +74,12 @@ Browser clients request only `pact-relay.v2.auth` and omit both token headers. A
 upgrade, send one UTF-8 JSON text message within five seconds (at most 1,024 bytes).
 
 ```json
-{ "type": "relay.auth", "version": 2, "token": "<access-token>" }
+{ "type": "relay.auth", "version": 3, "token": "<access-token>" }
 ```
 
 An open relay accepts an empty token in this message. Wait for `relay.challenge` before pairing
 or connecting to a host. Invalid authentication messages and timeouts produce `UNAUTHORIZED`
-and close code `4001`. Oversized messages close with `1009`. Keep tokens out of URLs and
+and close code `4001`. Authenticated version mismatches close with `4002`. Oversized messages close with `1009`. Keep tokens out of URLs and
 subprotocol names. Only desktop connections can register a host.
 
 Set `PACT_RELAY_ALLOWED_WEB_ORIGINS` to the origins serving the web app, for example

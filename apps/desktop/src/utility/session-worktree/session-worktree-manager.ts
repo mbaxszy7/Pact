@@ -84,7 +84,6 @@ import {
 } from './worktree-operations'
 import {
   defaultBranchName,
-  legacyProjectBucket,
   inspectManagedWorktreeCheckout,
   ManagedWorktreeRoots,
   parsePorcelainV1ZCount,
@@ -601,17 +600,14 @@ export class SessionWorktreeManager {
           )
         }
         const driverDisableArgs = await readRepoDriverDisableArgs(verifiedRoot.topLevel, signal)
-        const flat = this.managedRoots.usesFlatLayout()
-        const parent = flat ? managedRoot : join(managedRoot, legacyProjectBucket(project))
-        if (!flat) await mkdir(parent, { recursive: true, mode: 0o700 })
-        if ((await realpath(parent)) !== parent) throw archiveCheckoutPathConflict()
+        if ((await realpath(managedRoot)) !== managedRoot) throw archiveCheckoutPathConflict()
 
         let record: SessionWorktreeRecord | undefined
         let targetPath = ''
         for (let attempt = 0; attempt < 8; attempt += 1) {
           signal.throwIfAborted()
           const id = randomUUID()
-          targetPath = join(parent, `${flat ? 'w' : 'wt-'}${id.slice(0, 8)}`)
+          targetPath = join(managedRoot, 'w' + id.slice(0, 8))
           this.assertManagedPath(targetPath, managedRoot)
           if (this.options.worktrees.isCheckoutReserved(targetPath)) continue
           const candidate = this.options.worktrees.beginCreate({
@@ -621,7 +617,7 @@ export class SessionWorktreeManager {
             baseCommitOid,
             canonicalPath: join(targetPath, ...repoPrefixSegments(verifiedRoot.repoPrefix)),
             location: {
-              layoutVersion: flat ? 'flat-v2' : 'legacy',
+              layoutVersion: 'flat-v2',
               managedRoot,
               checkoutTopLevel: targetPath,
             },

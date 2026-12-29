@@ -12,14 +12,12 @@ import {
 import type {
   AgyConnectionDiagnostics,
   AgyIngress,
-  AgyLegacyRequestPhysicalCompletion,
   AgyOrderedSessionStream,
   AgyPermissionScope,
   AgyRequestOperation,
   AgyRequestPhysicalCompletion,
   AgyServerRequestOwnerHandle,
   AgySessionCloseResult,
-  AgySessionNotificationStream,
   PendingRequest,
   RegisteredServerRequestOwner,
   RequestFailureReason,
@@ -510,7 +508,7 @@ export class AgyAcpConnection {
       onDispatch?: (() => void) | undefined
       canDispatch?: (() => boolean) | undefined
       exemptFromPermissionWait?: boolean | undefined
-      replyTo?: AgyOrderedSessionStream | AgySessionNotificationStream | undefined
+      replyTo?: AgyOrderedSessionStream | undefined
     },
   ): Promise<object> {
     return this.requestOwned(method, params, options).result
@@ -525,7 +523,7 @@ export class AgyAcpConnection {
       onDispatch?: (() => void) | undefined
       canDispatch?: (() => boolean) | undefined
       exemptFromPermissionWait?: boolean | undefined
-      replyTo?: AgyOrderedSessionStream | AgySessionNotificationStream | undefined
+      replyTo?: AgyOrderedSessionStream | undefined
     },
   ): AgyRequestOperation {
     const id = this.nextRequestId
@@ -540,7 +538,6 @@ export class AgyAcpConnection {
             'cancelled',
           ),
         ),
-        physicalCompletion: Promise.resolve('not_sent'),
         physicalOutcome: Promise.resolve('not_sent'),
       }
     }
@@ -561,7 +558,6 @@ export class AgyAcpConnection {
             'protocol_error',
           ),
         ),
-        physicalCompletion: Promise.resolve('not_sent'),
         physicalOutcome: Promise.resolve('not_sent'),
       }
     }
@@ -578,7 +574,6 @@ export class AgyAcpConnection {
             'capacity',
           ),
         ),
-        physicalCompletion: Promise.resolve('not_sent'),
         physicalOutcome: Promise.resolve('not_sent'),
       }
     }
@@ -587,9 +582,6 @@ export class AgyAcpConnection {
     const physicalOutcome = new Promise<AgyRequestPhysicalCompletion>((resolve) => {
       physicalResolve = resolve
     })
-    const physicalCompletion: Promise<AgyLegacyRequestPhysicalCompletion> = physicalOutcome.then(
-      (outcome) => (outcome === 'invalid_reply' ? 'connection_closed' : outcome),
-    )
     this.observePhysicalOperation?.(options.signal, physicalOutcome)
 
     const exemptFromPermissionWait = options.exemptFromPermissionWait ?? method === 'session/close'
@@ -686,7 +678,7 @@ export class AgyAcpConnection {
     void writing.catch((error: unknown) => {
       this.settleRequest(id, error instanceof Error ? error : new Error(String(error)))
     })
-    return { requestId: id, result: response, physicalCompletion, physicalOutcome }
+    return { requestId: id, result: response, physicalOutcome }
   }
 
   async notify(
@@ -843,19 +835,8 @@ export class AgyAcpConnection {
     return this.permissionWait.begin()
   }
 
-  openSessionStream(sessionId: string): AgySessionNotificationStream
-  openSessionStream(sessionId: string, options: { readonly ordered: true }): AgyOrderedSessionStream
-  openSessionStream(
-    sessionId: string,
-    options?: { readonly ordered?: false | undefined },
-  ): AgySessionNotificationStream
-  openSessionStream(
-    sessionId: string,
-    options?: { readonly ordered?: boolean | undefined },
-  ): AgySessionNotificationStream | AgyOrderedSessionStream {
-    return options?.ordered === true
-      ? this.streams.openSessionStream(sessionId, { ordered: true })
-      : this.streams.openSessionStream(sessionId)
+  openSessionStream(sessionId: string): AgyOrderedSessionStream {
+    return this.streams.openSessionStream(sessionId)
   }
 
   nextNotification(timeoutMs: number | undefined, signal?: AbortSignal): Promise<object> {
@@ -1328,7 +1309,6 @@ export class AgyAcpConnection {
         pending.replyTerminal = 'reply'
         if (
           pending.replyConsumer &&
-          pending.replyConsumer.ordered &&
           !pending.replyConsumer.abandoned &&
           !pending.replyConsumer.producerSealed
         ) {
@@ -1355,7 +1335,7 @@ export class AgyAcpConnection {
         const rpcId = typeof id === 'string' || typeof id === 'number' ? id : undefined
         const reqSessionId = extractServerRequestSessionId(message)
         const enqueueOrderedServerRequest = (
-          consumer: NonNullable<ReturnType<AgySessionStreamRouter['getActiveOrderedConsumer']>>,
+          consumer: NonNullable<ReturnType<AgySessionStreamRouter['getActiveConsumer']>>,
         ): boolean => {
           if (rpcId === undefined) return false
           const serverReqIngress: Exclude<AgyIngress, { kind: 'end' }> = {
@@ -1393,7 +1373,7 @@ export class AgyAcpConnection {
             }
             return
           }
-          const orderedConsumer = this.streams.getActiveOrderedConsumer(reqSessionId)
+          const orderedConsumer = this.streams.getActiveConsumer(reqSessionId)
           if (orderedConsumer && enqueueOrderedServerRequest(orderedConsumer)) return
           if (matchedCount === 1 && matchedOwner?.handler(message, seq)) return
           if (this.serverRequestOwners.size > 0) {
@@ -1430,7 +1410,7 @@ export class AgyAcpConnection {
               }
               return
             }
-            const soleOrdered = this.streams.getActiveOrderedConsumer(soleOwner.knownSessionId)
+            const soleOrdered = this.streams.getActiveConsumer(soleOwner.knownSessionId)
             if (soleOrdered && enqueueOrderedServerRequest(soleOrdered)) return
             if (soleOwner.handler(message, seq)) return
             if (rpcId !== undefined) {
@@ -1628,9 +1608,7 @@ export class AgyAcpConnection {
 
   private hasDirectServerRequestOwner(): boolean {
     for (const owner of this.serverRequestOwners.values()) {
-      const routedViaOrderedStream = Boolean(
-        this.streams.getActiveOrderedConsumer(owner.knownSessionId),
-      )
+      const routedViaOrderedStream = Boolean(this.streams.getActiveConsumer(owner.knownSessionId))
       if (!routedViaOrderedStream) return true
     }
     return false

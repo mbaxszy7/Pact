@@ -10,14 +10,14 @@ import type {
 import type { AgentId } from './types.js'
 
 export type AgentSourceTarget = Omit<CollaborationSourceAnyRead, 'runId' | 'grant' | 'offset'>
-export type AgentSourceReadForm = 'legacy' | 'sourceReference' | 'nativeRoot'
+export type AgentSourceReadForm = 'explicitGrant' | 'sourceReference' | 'nativeRoot'
 export type AgentSourceReadCapabilityTier = 'none' | AgentSourceReadForm
 export type AgentSourceNavigation = (target: AgentSourceTarget) => CodexCollaborationSourceWireRead
 
 export interface AgentCollaborationSourceCapability {
   readonly tier: AgentSourceReadCapabilityTier
   readonly forms: readonly AgentSourceReadForm[]
-  readonly legacy: boolean
+  readonly explicitGrant: boolean
   readonly sourceReference: boolean
   readonly nativeRoot: boolean
 }
@@ -43,6 +43,7 @@ export interface AgentCollaborationSourceReader {
 }
 
 export function resolveAgentCollaborationSourceCapability(input: {
+  explicitGrant?: boolean
   sourceReader?: AgentCollaborationSourceReader | undefined
 }): AgentCollaborationSourceCapability {
   const reader = input.sourceReader
@@ -55,22 +56,25 @@ export function resolveAgentCollaborationSourceCapability(input: {
     (allowedForms === undefined || allowedForms.has('nativeRoot'))
   const hasSourceReader =
     Boolean(reader) && (allowedForms === undefined || allowedForms.has('sourceReference'))
-  const hasLegacy = Boolean(reader) && (allowedForms === undefined || allowedForms.has('legacy'))
+  const hasExplicitGrant =
+    input.explicitGrant !== false &&
+    Boolean(reader) &&
+    (allowedForms === undefined || allowedForms.has('explicitGrant'))
   const tier: AgentSourceReadCapabilityTier = hasNativeRoot
     ? 'nativeRoot'
     : hasSourceReader
       ? 'sourceReference'
-      : hasLegacy
-        ? 'legacy'
+      : hasExplicitGrant
+        ? 'explicitGrant'
         : 'none'
   const forms: AgentSourceReadForm[] = []
-  if (hasLegacy) forms.push('legacy')
+  if (hasExplicitGrant) forms.push('explicitGrant')
   if (hasSourceReader) forms.push('sourceReference')
   if (hasNativeRoot) forms.push('nativeRoot')
   return {
     tier,
     forms,
-    legacy: hasLegacy,
+    explicitGrant: hasExplicitGrant,
     sourceReference: hasSourceReader,
     nativeRoot: hasNativeRoot,
   }

@@ -11,6 +11,7 @@ import type {
 } from '@pact/agent-runtime'
 
 import {
+  agyCompletedPactPublishPlanCallsSchema,
   agyNativeForkCutMetadataSchema,
   collaborationRetainedPlanSchema,
   type AgyStorageAction,
@@ -459,12 +460,9 @@ function isAgyColdInspectionResult(
       (state.planUnavailable !== undefined && state.planUnavailable !== true) ||
       (state.hasCompletedPactPublishPlan !== undefined &&
         typeof state.hasCompletedPactPublishPlan !== 'boolean') ||
-      (state.completedPactPublishPlanTokens !== undefined &&
-        (!Array.isArray(state.completedPactPublishPlanTokens) ||
-          state.completedPactPublishPlanTokens.length > 256 ||
-          !state.completedPactPublishPlanTokens.every(
-            (token) => typeof token === 'string' && token.length > 0 && token.length <= 1024,
-          )))
+      (state.completedPactPublishPlanCalls !== undefined &&
+        !agyCompletedPactPublishPlanCallsSchema.safeParse(state.completedPactPublishPlanCalls)
+          .success)
     ) {
       return false
     }

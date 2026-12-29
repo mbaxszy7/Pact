@@ -17,7 +17,6 @@ import {
   collaborationTurnAuthorizationSchema,
   DEFAULT_COLLABORATION_LIMITS,
   defaultBuiltInAdvisorRole,
-  defaultTaskStageRoles,
 } from '@pact/contracts'
 
 import { PactDatabase } from './pact-database.js'
@@ -52,7 +51,7 @@ const settings: DefaultSessionSettings = {
   roles: [defaultBuiltInAdvisorRole('codex', { model: 'fixture-codex', effort: 'high' })],
 }
 
-async function fixture(filePath = ':memory:', withCollaboration = false, withStageRoles = false) {
+async function fixture(filePath = ':memory:', withCollaboration = false) {
   const db = await PactDatabase.open({ filePath, migrationsFolder })
   ownedDatabases.push(db)
   const projectId = randomUUID(),
@@ -97,14 +96,6 @@ async function fixture(filePath = ':memory:', withCollaboration = false, withSta
           nativeOutcome: 'completed',
           nativeEffectsState: 'settled',
           dispatchPhase: 'ended',
-          ...(index === 0
-            ? {
-                peerProposalId: randomUUID(),
-                peerProposalTargetAgentId: 'codex' as const,
-                peerProposalKind: 'review' as const,
-                peerProposalState: 'dismissed' as const,
-              }
-            : {}),
           createdAt: timestamp,
           updatedAt: timestamp,
         })
@@ -189,9 +180,6 @@ async function fixture(filePath = ':memory:', withCollaboration = false, withSta
       discussionRounds: 0,
       reviewCycles: 0,
       repairAttempts: 0,
-      ...(withStageRoles
-        ? { rolePolicy: 'split-stages-v1' as const, stageRoles: defaultTaskStageRoles('claude') }
-        : {}),
     })
     const finish = (runId: string, plan: string) => {
       const run = repo.findRun(runId)!
@@ -440,7 +428,7 @@ describe('Frozen Fork through ConversationRepository', () => {
     expect(f.repo.read(child.sessionId).runs).toHaveLength(f.runIds.length)
   })
   it('strips a parent Plan revision fence and its reply eligibility from inherited history', async () => {
-    const f = await fixture(':memory:', true, true)
+    const f = await fixture(':memory:', true)
     const source = f.repo.collaboration(f.sourceId)!
     const turn = f.db.drizzle
       .select()
@@ -488,7 +476,7 @@ describe('Frozen Fork through ConversationRepository', () => {
   })
 
   it('copies exact plan sources and Batch members as readonly history without dispatch authority', async () => {
-    const f = await fixture(':memory:', true, false)
+    const f = await fixture(':memory:', true)
     const sourceTask = f.repo.collaboration(f.sourceId)!
     expect(sourceTask).toMatchObject({ planVersion: 1 })
     const child = f.commit(),
@@ -552,14 +540,15 @@ describe('Frozen Fork through ConversationRepository', () => {
       .get()!
     const state = collaborationTaskSchema.parse(JSON.parse(frozen.stateJson))
     const coverage = {
+      origin: 'native' as const,
       reviewRunId: parent.review!.runId,
       planReference: parent.planReference!,
       fromInputSequence: 1,
       throughInputSequence: 2,
       producerRunId: parent.runId,
-      evaluationId: randomUUID(),
+      inputId: randomUUID(),
       handoffId: hash('parent handoff'),
-      sourceFingerprint: hash('parent-only sources'),
+      inputDigest: hash('parent-only sources'),
     }
     const control = {
       kind: 'repair_role_request' as const,
@@ -613,7 +602,7 @@ describe('Frozen Fork through ConversationRepository', () => {
     expect(
       f.db.drizzle.select().from(workflowTurns).where(eq(workflowTurns.runId, parent.runId)).get()
         ?.stateJson,
-    ).toContain(coverage.evaluationId)
+    ).toContain(coverage.inputId)
   })
 
   it('refuses a plan Comment whose source Run lies outside the frozen prefix', async () => {
@@ -950,8 +939,10 @@ it('admits a 9000-message frozen prefix when its actual complete material is bel
           id: randomUUID(),
           sessionId: f.sourceId,
           role: 'user' as const,
-          // Retain the original serialized workload after adding nullable message snapshot metadata.
-          content: 'x'.repeat(148),
+          // Retain the original serialized workload after adding stream length metadata.
+          content: 'x'.repeat(114),
+          contentBytes: 114,
+          contentChars: 114,
           state: 'complete' as const,
           sequence: start + index,
           createdAt: timestamp,

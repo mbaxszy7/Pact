@@ -29,6 +29,7 @@ class StreamBufferLimitError extends Error {}
 
 /** One Run's committed-only stream, with independent checkpoint/publication clocks. */
 export class AgentStreamBuffer {
+  private readonly trailingHighSurrogate = new Map<string, StreamDeltaEvent>()
   private readonly pending = new Map<string, PendingDelta>()
   private readonly committed: { patch: ConversationPatch; bytes: number }[] = []
   private pendingBytes = 0
@@ -60,25 +61,40 @@ export class AgentStreamBuffer {
       this.fail(new Error('The Agent supplied invalid Delta metadata.'))
       return
     }
+    const key = conversationStreamDeltaKey(event)
+    const tail = this.trailingHighSurrogate.get(key)
+    if (tail && !event.text) return
+    let text = tail ? tail.text + event.text : event.text
+    if (tail) this.trailingHighSurrogate.delete(key)
+    const last = text.charCodeAt(text.length - 1)
+    if (last >= 0xd800 && last <= 0xdbff) {
+      if (this.trailingHighSurrogate.size >= CONVERSATION_STREAM_BATCH_ITEMS) {
+        if (this.flush()) this.fail(new StreamBufferLimitError('Too many incomplete Agent Deltas.'))
+        return
+      }
+      this.trailingHighSurrogate.set(key, { ...event, text: text.slice(-1) })
+      text = text.slice(0, -1)
+      if (!text) return
+    }
     // Large Native facts cross the existing stream budget as ordered small segments.
-    for (let offset = 0; offset < event.text.length;) {
-      let end = Math.min(event.text.length, offset + 8192)
+    for (let offset = 0; offset < text.length;) {
+      let end = Math.min(text.length, offset + 8192)
       if (
-        end < event.text.length &&
-        event.text.charCodeAt(end - 1) >= 0xd800 &&
-        event.text.charCodeAt(end - 1) <= 0xdbff &&
-        event.text.charCodeAt(end) >= 0xdc00 &&
-        event.text.charCodeAt(end) <= 0xdfff
+        end < text.length &&
+        text.charCodeAt(end - 1) >= 0xd800 &&
+        text.charCodeAt(end - 1) <= 0xdbff &&
+        text.charCodeAt(end) >= 0xdc00 &&
+        text.charCodeAt(end) <= 0xdfff
       )
         end -= 1
-      this.pushPart({ ...event, text: event.text.slice(offset, end) })
+      this.pushPart({ ...event, text: text.slice(offset, end) })
       if (this.closed || this.failed) return
       offset = end
     }
-    if (!event.text.length) this.pushPart(event)
+    if (!text.length) this.pushPart(event)
   }
 
-  private pushPart(event: StreamDeltaEvent): void {
+  private pushPart(event: StreamDeltaEvent, flushing = false): void {
     const key = conversationStreamDeltaKey(event)
     const metadataBytes = Buffer.byteLength(JSON.stringify({ ...event, text: '' }), 'utf8')
     const textBytes = Buffer.byteLength(JSON.stringify(event.text), 'utf8') - 2
@@ -113,7 +129,7 @@ export class AgentStreamBuffer {
       metadataBytes,
     })
     const remaining = this.leadingEdge ? this.remainingCooldown() : 0
-    if (this.leadingEdge && event.text.length > 0 && remaining <= 0) {
+    if (!flushing && this.leadingEdge && event.text.length > 0 && remaining <= 0) {
       // checkpoint also cancels any trailing timer armed by an empty Delta.
       if (this.checkpoint('periodic')) this.publishPending()
       return
@@ -181,6 +197,12 @@ export class AgentStreamBuffer {
 
   dispose(): boolean {
     if (this.closed) return !this.failed
+    // Ordinary flushes can fall between the two halves of a surrogate pair.
+    for (const [key, event] of this.trailingHighSurrogate) {
+      this.trailingHighSurrogate.delete(key)
+      this.pushPart(event, true)
+      if (this.failed) break
+    }
     const flushed = this.flush()
     this.discard()
     return flushed
@@ -189,6 +211,7 @@ export class AgentStreamBuffer {
   /** Close a failed output lane without committing after its frozen prefix. */
   discard(): void {
     this.closed = true
+    this.trailingHighSurrogate.clear()
     this.clearDurableTimer()
     clearTimeout(this.visibleTimer)
     this.visibleTimer = undefined
@@ -244,6 +267,7 @@ export class AgentStreamBuffer {
   private fail(error: unknown): void {
     if (this.failed) return
     this.failed = true
+    this.trailingHighSurrogate.clear()
     this.clearDurableTimer()
     clearTimeout(this.visibleTimer)
     this.visibleTimer = undefined

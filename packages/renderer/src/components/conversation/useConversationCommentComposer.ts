@@ -190,7 +190,7 @@ export function useConversationCommentComposer({
             commentId: submitted.commentId,
             body: submitted.body,
           }
-        : submitted.anchor.type === 'unavailable' || submitted.anchor.type === 'cutoff_message'
+        : submitted.anchor.type === 'cutoff_message'
           ? undefined
           : {
               mode: 'create' as const,

@@ -184,6 +184,7 @@ import {
   localeUpdateInputSchema,
   type LocaleSnapshot,
   type LocaleUpdateInput,
+  type SupportedUiLocale,
 } from './locale.js'
 import {
   nativePermissionRespondInputSchema,
@@ -474,7 +475,6 @@ import {
   terminalCreateInputSchema,
   terminalListInputSchema,
   terminalListResultSchema,
-  terminalOutputEventSchema,
   terminalReleaseRemoteControlInputSchema,
   terminalReleaseRemoteControlResultSchema,
   terminalRemoteViewInputSchema,
@@ -602,97 +602,97 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     requestId: z.string().uuid(),
     input: workspaceArchiveOperationInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('skill-document.read.request'),
     ...documentOwnerFields,
     requestId: z.string().uuid(),
     input: skillDocumentReadSchema,
     remoteRestricted: z.boolean().optional(),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('skill-document.cancel.request'),
     ...documentOwnerFields,
     requestId: z.string().uuid(),
-    input: z.object({ requestId: z.string().uuid() }),
+    input: z.strictObject({ requestId: z.string().uuid() }),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session.fork.request'),
     requestId: z.string().uuid(),
     input: sessionForkInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('conversation.interests.request'),
     requestId: z.string().uuid(),
     input: conversationInterestsSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('runtime.shutdown.request'),
     requestId: z.string().uuid(),
     flushDeadlineAt: z.number().finite().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
   }),
-  z.object({ type: z.literal('native-presence.read.request'), requestId: z.string().uuid() }),
-  z.object({
+  z.strictObject({ type: z.literal('native-presence.read.request'), requestId: z.string().uuid() }),
+  z.strictObject({
     type: z.literal('native-attention.read.request'),
     requestId: z.string().uuid(),
     input: nativeAttentionReadInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('native-session.resolve.request'),
     requestId: z.string().uuid(),
     input: nativeSessionResolveInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('native-session.opened.request'),
     requestId: z.string().uuid(),
     input: nativeSessionOpenInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('native-jump-list.suppression.request'),
     requestId: z.string().uuid(),
     input: nativeJumpListSuppressionInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('native-quit.prepare.request'),
     requestId: z.string().uuid(),
     input: nativeQuitOperationInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('native-quit.cancel.request'),
     requestId: z.string().uuid(),
     input: nativeQuitOperationInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('runtime.health.request'),
     requestId: z.string().uuid(),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('comment-draft.save.request'),
     requestId: z.string().uuid(),
     input: commentDraftSaveInputSchema,
     remoteRestricted: z.boolean().optional(),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('comment-draft.remove.request'),
     requestId: z.string().uuid(),
     input: commentDraftRemoveInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('comment-source.resolve.request'),
     requestId: z.string().uuid(),
     sessionId: z.string().uuid(),
     commentId: z.string().uuid(),
     remoteRestricted: z.boolean().optional(),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('appearance.get.request'),
     requestId: z.string().uuid(),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('appearance.update.request'),
     requestId: z.string().uuid(),
     input: appearanceSettingsUpdateSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('appearance.reset.request'),
     requestId: z.string().uuid(),
     input: appearanceSettingsResetSchema,
@@ -706,12 +706,12 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     requestId: z.string().uuid(),
     input: localeUpdateInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('runtime-preparation.get.request'),
     requestId: z.string().uuid(),
     input: runtimePreparationGetInputSchema.optional(),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('runtime-preparation.path.update.request'),
     requestId: z.string().uuid(),
     input: runtimeExecutablePathUpdateSchema,
@@ -726,12 +726,12 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     requestId: z.string().uuid(),
     input: runtimeExecutablePathResetSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('default-session-settings.get.request'),
     requestId: z.string().uuid(),
     input: defaultSessionSettingsGetInputSchema.optional(),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('default-session-settings.save.request'),
     requestId: z.string().uuid(),
     input: defaultSessionSettingsSaveInputSchema,
@@ -756,121 +756,121 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     requestId: z.string().uuid(),
     input: providerUsageReleaseOwnerInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('project-catalog.get.request'),
     requestId: z.string().uuid(),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('project-context.read.request'),
     requestId: z.string().uuid(),
     input: projectContextInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('project-catalog.add.request'),
     requestId: z.string().uuid(),
     input: projectDirectoryAddInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('project-catalog.archive.request'),
     requestId: z.string().uuid(),
     input: projectArchiveInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('project-catalog.restore.request'),
     requestId: z.string().uuid(),
     input: projectArchiveInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('project-catalog.rename.request'),
     requestId: z.string().uuid(),
     input: projectNameChangeSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-catalog.get.request'),
     requestId: z.string().uuid(),
     input: sessionCatalogPageInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-page.get.request'),
     requestId: z.string().uuid(),
     input: sessionPageInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-groups.get.request'),
     requestId: z.string().uuid(),
     input: sessionGroupPageInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-group.get.request'),
     requestId: z.string().uuid(),
     input: sessionGroupDetailInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-membership.get.request'),
     requestId: z.string().uuid(),
     input: sessionMembershipInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-navigation.locate.request'),
     requestId: z.string().uuid(),
     input: locateSessionNavigationInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-creation.state.request'),
     requestId: z.string().uuid(),
     input: sessionCreationStateInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-group.create.request'),
     requestId: z.string().uuid(),
     input: createSessionGroupInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-group.update.request'),
     requestId: z.string().uuid(),
     input: updateSessionGroupInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-group.move.request'),
     requestId: z.string().uuid(),
     input: moveSessionGroupInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-group.dissolve.request'),
     requestId: z.string().uuid(),
     input: dissolveSessionGroupInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-group.set.request'),
     requestId: z.string().uuid(),
     input: setSessionGroupInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-creation.prepare.request'),
     requestId: z.string().uuid(),
     input: sessionCreationPrepareInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session.create.request'),
     requestId: z.string().uuid(),
     input: sessionCreateInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session.rename.request'),
     requestId: z.string().uuid(),
     input: sessionRenameInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session.mark-read.request'),
     requestId: z.string().uuid(),
     input: sessionMarkReadInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session.archive.request'),
     requestId: z.string().uuid(),
     input: sessionArchiveInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session.restore.request'),
     requestId: z.string().uuid(),
     input: sessionRestoreInputSchema,
@@ -885,7 +885,7 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     requestId: z.string().uuid(),
     input: sessionDeleteConfirmInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-sidebar-hidden.set.request'),
     requestId: z.string().uuid(),
     input: sessionSidebarHiddenInputSchema,
@@ -910,35 +910,35 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     requestId: z.string().uuid(),
     input: projectSessionDefaultsResetInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-settings.get.request'),
     requestId: z.string().uuid(),
     input: sessionSettingsInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-settings.save.request'),
     requestId: z.string().uuid(),
     input: sessionSettingsSaveInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-permission.save.request'),
     requestId: z.string().uuid(),
     input: sessionPermissionSaveInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-speed.save.request'),
     requestId: z.string().uuid(),
     input: sessionSpeedSaveInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-lead-model.save.request'),
     requestId: z.string().uuid(),
     input: sessionLeadModelSaveInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('skills.cancel.request'),
     requestId: z.string().uuid(),
-    input: z.object({ sessionId: z.string().uuid() }),
+    input: z.strictObject({ sessionId: z.string().uuid() }),
   }),
   skillRequest('skills.read.request', skillCatalogReadSchema),
   skillRequest('universal-skills.list.request', listUniversalSkillsInputSchema),
@@ -960,146 +960,144 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
   skillRequest('universal-skill-import.install.request', installReviewedSkillInputSchema),
   skillRequest('universal-skill-import.discard.request', discardSkillImportReviewInputSchema),
 
-  z.object({
+  z.strictObject({
     type: z.literal('conversation.image.write.request'),
     requestId: z.string().uuid(),
     input: imageWriteInputSchema,
     ownerKey: z.string().uuid(),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('conversation.image.choose.request'),
     requestId: z.string().uuid(),
     sessionId: z.string().uuid(),
     paths: z.array(z.string().min(1).max(4096)).max(128),
     ownerKey: z.string().uuid(),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('conversation.image.read.request'),
     requestId: z.string().uuid(),
     input: imageReadInputSchema,
     ownerKey: z.string().uuid(),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('conversation.input.request'),
     requestId: z.string().uuid(),
     input: conversationInputWriteSchema,
     ownerKey: z.string().uuid(),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('conversation.input.release-owner.request'),
     requestId: z.string().uuid(),
     ownerKey: z.string().uuid(),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('conversation.get.request'),
     requestId: z.string().uuid(),
     input: conversationGetInputSchema,
     remoteRestricted: z.literal(true).optional(),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('conversation.queue.steer.request'),
     requestId: z.string().uuid(),
     input: conversationQueueActionInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('conversation.queue.return.request'),
     requestId: z.string().uuid(),
     input: conversationQueueReturnInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('conversation.queue.remove.request'),
     requestId: z.string().uuid(),
     input: conversationQueueActionInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('conversation.queue.resume.request'),
     requestId: z.string().uuid(),
     input: conversationQueueActionInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('conversation.queue.enabled.request'),
     requestId: z.string().uuid(),
     input: conversationQueueEnabledInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('conversation.send.request'),
-    remoteRestricted: z.boolean().optional(),
     requestId: z.string().uuid(),
     input: conversationSendInputSchema,
     ownerKey: z.string().uuid().optional(),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('collaboration.action.request'),
     requestId: z.string().uuid(),
     input: collaborationActionInputSchema,
-    remoteRestricted: z.boolean().optional(),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('delegation.respond.request'),
     requestId: z.string().uuid(),
     input: roleDelegationRespondInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('delegation.policy.revoke.request'),
     requestId: z.string().uuid(),
     input: revokeDelegationPolicyInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('conversation.resolve-lead-handoff.request'),
     requestId: z.string().uuid(),
     input: resolveLeadHandoffProposalInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('conversation.returned-input.request'),
     requestId: z.string().uuid(),
     input: conversationReturnedInputActionSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('native-permission.respond.request'),
     requestId: z.string().uuid(),
     input: nativePermissionRespondInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('native-input.read.request'),
     requestId: z.string().uuid(),
     input: nativeInputReadSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('native-input.respond.request'),
     requestId: z.string().uuid(),
     input: nativeInputRespondSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('native-input.opened.request'),
     requestId: z.string().uuid(),
     input: nativeInputReadSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('conversation.stop.request'),
     requestId: z.string().uuid(),
     input: conversationStopInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('conversation.recover-occupied-context.request'),
     requestId: z.string().uuid(),
     input: recoverOccupiedContextInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('project-file.read.request'),
     requestId: z.string().uuid(),
     input: projectFileReadInputSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('project-image.read.request'),
     requestId: z.string().uuid(),
     input: projectImageReadInputSchema,
     remoteRestricted: z.boolean().optional(),
     streamGrant: z.boolean().optional(),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('project-preview.cancel.request'),
     requestId: z.string().uuid(),
-    input: z.object({ requestId: z.string().uuid() }),
+    input: z.strictObject({ requestId: z.string().uuid() }),
   }),
   ...workspaceChangeRequests,
   ...codeReviewRequests,
@@ -1189,7 +1187,6 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
   }),
   z.strictObject({
     type: z.literal('side-chat.sync-main.request'),
-    remoteRestricted: z.boolean().optional(),
     requestId: z.string().uuid(),
     input: sideChatSyncMainInputSchema,
     ownerKey: z.string().uuid().optional(),
@@ -1384,91 +1381,92 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
   skillResponse('universal-skill-import.read-file.response', readSkillImportReviewFileResultSchema),
   skillResponse('universal-skill-import.install.response', universalSkillSchema),
   skillResponse('universal-skill-import.discard.response', discardSkillImportReviewResultSchema),
-  z.object({
+  z.strictObject({
     type: z.literal('skill-document.read.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(skillDocumentSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('skill-document.cancel.response'),
     requestId: z.string().uuid(),
-    result: rpcResultSchema(z.object({ ready: z.literal(true) })),
+    result: rpcResultSchema(z.strictObject({ ready: z.literal(true) })),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('project-preview.cancel.response'),
     requestId: z.string().uuid(),
-    result: rpcResultSchema(z.object({ ready: z.literal(true) })),
+    result: rpcResultSchema(z.strictObject({ ready: z.literal(true) })),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session.fork.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(sessionForkResultSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('native-input.read.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(nativeInteractionDetailsSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('conversation.interests.response'),
     requestId: z.string().uuid(),
-    result: rpcResultSchema(z.object({ ready: z.literal(true) })),
+    result: rpcResultSchema(z.strictObject({ ready: z.literal(true) })),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('runtime.shutdown.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(
-      z.object({
+      z.strictObject({
         flushed: z.literal(true),
         unconfirmedTerminals: z.number().int().nonnegative().max(MAX_TOTAL_TERMINALS).optional(),
       }),
     ),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('native-presence.read.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(nativePresenceSnapshotSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('native-attention.read.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(nativeAttentionPageSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('native-session.resolve.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(sessionCatalogChangeSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('native-session.opened.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(nativeSessionOpenedResultSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('native-jump-list.suppression.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(nativeJumpListSuppressionResultSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('native-quit.prepare.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(nativeQuitPreparationSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('native-quit.cancel.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(nativeQuitCancelledResultSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('runtime.health.response'),
     requestId: z.string().uuid(),
     health: runtimeHealthSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('comment-source.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(commentSourceResolutionSchema),
   }),
+  // Meter the original clone (including unknown fields), then strip for consumers.
   z.object({
     type: z.literal('appearance.response'),
     requestId: z.string().uuid(),
@@ -1479,17 +1477,17 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
     requestId: z.string().uuid(),
     result: rpcResultSchema(localeSettingsSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('runtime-preparation.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(runtimePreparationSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('default-session-settings.get.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(defaultSessionSettingsEditorStateSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('default-session-settings.save.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(defaultSessionSettingsStateSchema),
@@ -1519,122 +1517,122 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
     requestId: z.string().uuid(),
     result: rpcResultSchema(providerUsageReadyResultSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('project-catalog.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(projectCatalogStateSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('project-context.read.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(projectContextSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('project-catalog.rename.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(projectNameChangeSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-catalog.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(sessionCatalogReplySchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-page.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(sessionPageSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-groups.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(sessionGroupPageSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-group.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(sessionGroupDetailSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-membership.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(sessionMembershipSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-navigation.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(locatedSessionNavigationSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-creation-state.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(sessionCreationStateSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-group-change.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(sessionGroupMutationSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-creation.prepare.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(defaultSessionSettingsEditorStateSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-settings.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(sessionSettingsEditorStateSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('session-settings.save.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(sessionSettingsSaveResultSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('skills.page.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(skillCatalogPageSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('conversation.image.write.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(imageWriteStateSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('conversation.image.choose.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(conversationImagesSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('conversation.image.read.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(imageReadPartSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('conversation.input.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(conversationInputStateSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('conversation.input.release-owner.response'),
     requestId: z.string().uuid(),
-    result: rpcResultSchema(z.object({ ready: z.literal(true) })),
+    result: rpcResultSchema(z.strictObject({ ready: z.literal(true) })),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('conversation.page.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(conversationPageSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('conversation.patch.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(conversationPatchSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('project-file.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(projectFileSchema),
   }),
-  z.object({
+  z.strictObject({
     type: z.literal('project-image.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(utilityProjectImageSchema),
@@ -1933,10 +1931,6 @@ export const utilityEventSchema = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('session-catalog.push.event'),
     event: sessionCatalogPushEventSchema,
-  }),
-  z.strictObject({
-    type: z.literal('terminal.output.event'),
-    event: terminalOutputEventSchema,
   }),
   z.strictObject({
     type: z.literal('terminal.state.event'),
@@ -2277,6 +2271,7 @@ export interface DesktopBridge extends CodeReviewBridge {
   updateAppearanceSettings(input: AppearanceSettingsUpdate): Promise<RpcResult<AppearanceSnapshot>>
   resetAppearanceSettings(input: AppearanceSettingsReset): Promise<RpcResult<AppearanceSnapshot>>
   onAppearanceSettingsChanged(listener: (snapshot: AppearanceSnapshot) => void): () => void
+  readonly initialLocale?: SupportedUiLocale | undefined
   getLocaleSettings(): Promise<RpcResult<LocaleSnapshot>>
   updateLocaleSettings(input: LocaleUpdateInput): Promise<RpcResult<LocaleSnapshot>>
   onLocaleChanged(listener: (snapshot: LocaleSnapshot) => void): () => void

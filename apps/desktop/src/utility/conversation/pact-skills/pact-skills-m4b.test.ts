@@ -347,23 +347,24 @@ describe('M4b Agent Skill CRUD Proposals, Staged Confirmation & Crash Reconcilia
     expect(deleteMultiErr.code).toBe('conflict')
     expect(deleteMultiErr.message).toContain('HAS_SUPPORTING_FILES')
 
-    // Remote read & resolve MUST return PERMISSION_DENIED
-    expect(
-      unwrapErr(
-        await conversation.readSkillChangeProposal(
-          { sessionId, proposalId: created.proposalId },
-          { remoteRestricted: true },
-        ),
-      ).code,
-    ).toBe('PERMISSION_DENIED')
-    expect(
-      unwrapErr(
-        await conversation.resolveSkillChangeProposal(
-          { sessionId, proposalId: created.proposalId, decision: 'confirm' },
-          { remoteRestricted: true },
-        ),
-      ).code,
-    ).toBe('PERMISSION_DENIED')
+    // Remote read & resolve MUST succeed identically to local (with coalesced read + R05 parity)
+    const [remoteDetail, localDetail] = await Promise.all([
+      conversation.readSkillChangeProposal(
+        { sessionId, proposalId: created.proposalId },
+        { remoteRestricted: true },
+      ),
+      conversation.readSkillChangeProposal({ sessionId, proposalId: created.proposalId }),
+    ])
+    expect(unwrapOk(remoteDetail).proposal.id).toBe(created.proposalId)
+    expect(unwrapOk(localDetail).proposal.id).toBe(created.proposalId)
+    const remoteResolved = unwrapOk(
+      await conversation.resolveSkillChangeProposal(
+        { sessionId, proposalId: created.proposalId, decision: 'confirm' },
+        { remoteRestricted: true },
+      ),
+    )
+    expect(remoteResolved.proposal.status).toBe('applied')
+    expect(existsSync(join(globalSkillsDir, 'agent-authored', 'SKILL.md'))).toBe(true)
 
     // Read-only @advisor role MUST NOT receive write proposal capability
     let advisorCanPropose: boolean | undefined = true
@@ -390,9 +391,9 @@ describe('M4b Agent Skill CRUD Proposals, Staged Confirmation & Crash Reconcilia
     expect(advisorCanPropose).toBeFalsy()
     expect(advisorHasSave).toBe(false)
 
-    // Remote-restricted Lead run MUST NOT receive write proposal capability
-    let remoteCanPropose: boolean | undefined = true
-    let remoteHasSave: boolean | undefined = true
+    // Paired remote callers invoke the same Lead send path and receive proposal tools identically.
+    let remoteCanPropose: boolean | undefined = false
+    let remoteHasSave: boolean | undefined = false
     runtime.onRun = async (input) => {
       remoteCanPropose = input.host?.sessionControl?.canProposeSkillChange
       remoteHasSave = typeof input.host?.sessionControl?.savePactSkill === 'function'
@@ -400,24 +401,20 @@ describe('M4b Agent Skill CRUD Proposals, Staged Confirmation & Crash Reconcilia
     const drafts2 = db.conversationRepository.readPage({ scope: 'drafts', sessionId })
     if (drafts2.scope !== 'drafts') throw new Error('Expected drafts')
     unwrapOk(
-      await conversation.send(
-        {
-          sessionId,
-          clientMessageId: randomUUID(),
-          content: 'Remote lead attempt',
-          expectedCommentsRevision: drafts2.commentsRevision,
-          commentIds: [],
-        },
-        undefined,
-        { remoteRestricted: true },
-      ),
+      await conversation.send({
+        sessionId,
+        clientMessageId: randomUUID(),
+        content: 'Paired lead proposal attempt',
+        expectedCommentsRevision: drafts2.commentsRevision,
+        commentIds: [],
+      }),
     )
     await waitFor(() => {
       const runs = db.conversationRepository.read(sessionId).runs
       return runs.length === 3 && runs[2]!.status === 'completed'
     })
-    expect(remoteCanPropose).toBeFalsy()
-    expect(remoteHasSave).toBe(false)
+    expect(remoteCanPropose).toBe(true)
+    expect(remoteHasSave).toBe(true)
   })
 
   it('confirms create/update (preserving references/scripts)/delete, blocks project confirm during active Run, detects CAS drift, declines cleanly, and scrubs proposedContent (R14)', async () => {
@@ -1025,5 +1022,313 @@ describe('Skill proposal detail single-flight and write coordination', () => {
     expect(
       readDuringDecline.ok || ['TIMEOUT', 'CONFLICT'].includes(readDuringDecline.error.code),
     ).toBe(true)
+  })
+
+  it('rejects update/delete proposals for unapproved, disabled, or Project-shadowed skills and conflicts on approval/shadow drift before confirm (Astra R1)', async () => {
+    const { conversation, db, sessionId, projectId, projectDir, globalSkillsDir } =
+      await createFixture()
+    // 1. Seed eligible Global, eligible Project, disabled Global, shadowed Global, and unapproved Project skills
+    const eligibleGlobal = unwrapOk(
+      await conversation.createBlankUniversalSkill({
+        scope: 'global',
+        name: 'drift-global',
+        description: 'Initially eligible global.',
+        body: '# Initial global\n',
+      }),
+    )
+    const midturnGlobal = unwrapOk(
+      await conversation.createBlankUniversalSkill({
+        scope: 'global',
+        name: 'midturn-global',
+        description: 'Mid-turn disable check.',
+        body: '# Mid-turn\n',
+      }),
+    )
+    const strayFileGlobal = unwrapOk(
+      await conversation.createBlankUniversalSkill({
+        scope: 'global',
+        name: 'stray-file-global',
+        description: 'Same-name stray file in project skills dir.',
+        body: '# Stray file\n',
+      }),
+    )
+    const strayDirGlobal = unwrapOk(
+      await conversation.createBlankUniversalSkill({
+        scope: 'global',
+        name: 'stray-dir-global',
+        description: 'Same-name helper dir without SKILL.md.',
+        body: '# Stray dir\n',
+      }),
+    )
+    mkdirSync(join(projectDir, '.agents', 'skills'), { recursive: true })
+    writeFileSync(
+      join(projectDir, '.agents', 'skills', 'stray-file-global'),
+      'not a skill\n',
+      'utf8',
+    )
+    mkdirSync(join(projectDir, '.agents', 'skills', 'stray-dir-global'), { recursive: true })
+    writeFileSync(
+      join(projectDir, '.agents', 'skills', 'stray-dir-global', 'README.md'),
+      '# Helper only\n',
+      'utf8',
+    )
+    const eligibleProj = unwrapOk(
+      await conversation.createBlankUniversalSkill({
+        scope: 'project',
+        projectId,
+        name: 'drift-proj',
+        description: 'Initially approved project.',
+        body: '# Initial project\n',
+      }),
+    )
+    const disabledGlobal = unwrapOk(
+      await conversation.createBlankUniversalSkill({
+        scope: 'global',
+        name: 'disabled-global',
+        description: 'Disabled global.',
+        body: '# Disabled\n',
+      }),
+    )
+    unwrapOk(
+      await conversation.setUniversalSkillEnabled({
+        scope: 'global',
+        name: 'disabled-global',
+        enabled: false,
+      }),
+    )
+    const shadowedGlobal = unwrapOk(
+      await conversation.createBlankUniversalSkill({
+        scope: 'global',
+        name: 'shadowed-skill',
+        description: 'Shadowed global.',
+        body: '# Global shadow\n',
+      }),
+    )
+    const shadowProjDir = join(projectDir, '.agents', 'skills', 'shadowed-skill')
+    mkdirSync(shadowProjDir, { recursive: true })
+    writeFileSync(
+      join(shadowProjDir, 'SKILL.md'),
+      '---\nname: shadowed-skill\ndescription: Shadow project.\n---\n# Project shadow\n',
+      'utf8',
+    )
+    const unapprovedProjDir = join(projectDir, '.agents', 'skills', 'unapproved-proj')
+    mkdirSync(unapprovedProjDir, { recursive: true })
+    const unapprovedProjBody =
+      '---\nname: unapproved-proj\ndescription: Unapproved project.\n---\n# Unapproved\n'
+    writeFileSync(join(unapprovedProjDir, 'SKILL.md'), unapprovedProjBody, 'utf8')
+    const unapprovedProjHash = validateUniversalSkill(
+      [{ path: 'SKILL.md', content: unapprovedProjBody }],
+      'unapproved-proj',
+    ).contentHash!
+
+    const results: Record<string, unknown> = {}
+    runtime.onRun = async (input) => {
+      const sc = input.host?.sessionControl
+      if (!sc?.savePactSkill || !sc?.deletePactSkill) return
+      if (input.promptEnvelope.message.content === 'turn-1') {
+        // Existing ineligible targets MUST fail even with exact live expectedHash
+        results.inelig1 = await sc.savePactSkill(
+          {
+            scope: 'project',
+            name: 'unapproved-proj',
+            content: '---\nname: unapproved-proj\ndescription: Mutated.\n---\n# Mutated\n',
+            expectedHash: unapprovedProjHash,
+          },
+          { nativeCallId: 'inelig-1' },
+        )
+        results.inelig2 = await sc.deletePactSkill(
+          { scope: 'global', name: 'disabled-global', expectedHash: disabledGlobal.contentHash },
+          { nativeCallId: 'inelig-2' },
+        )
+        results.inelig3 = await sc.savePactSkill(
+          {
+            scope: 'global',
+            name: 'shadowed-skill',
+            content: '---\nname: shadowed-skill\ndescription: Mutated.\n---\n# Mutated\n',
+            expectedHash: shadowedGlobal.contentHash,
+          },
+          { nativeCallId: 'inelig-3' },
+        )
+
+        // Valid proposals staged while eligible (for drift-before-confirm checks)
+        results.driftProj = await sc.savePactSkill(
+          {
+            scope: 'project',
+            name: 'drift-proj',
+            content: '---\nname: drift-proj\ndescription: Updated proj.\n---\n# Updated proj\n',
+            expectedHash: eligibleProj.contentHash,
+          },
+          { nativeCallId: 'drift-proj-1' },
+        )
+        results.driftGlobal = await sc.deletePactSkill(
+          { scope: 'global', name: 'drift-global', expectedHash: eligibleGlobal.contentHash },
+          { nativeCallId: 'drift-delete-1' },
+        )
+
+        // Disabling a clean initially-authorized skill (no existing pending proposal) mid-turn MUST reject staging!
+        unwrapOk(
+          await conversation.setUniversalSkillEnabled({
+            scope: 'global',
+            name: 'midturn-global',
+            enabled: false,
+          }),
+        )
+        results.midturnDisabled = await sc.savePactSkill(
+          {
+            scope: 'global',
+            name: 'midturn-global',
+            content: '---\nname: midturn-global\ndescription: Mid-turn disabled.\n---\n# Nope\n',
+            expectedHash: midturnGlobal.contentHash,
+          },
+          { nativeCallId: 'midturn-disabled-1' },
+        )
+      } else {
+        // Stray regular file / directory without SKILL.md MUST NOT falsely shadow valid Global skills
+        results.strayFile = await sc.savePactSkill(
+          {
+            scope: 'global',
+            name: 'stray-file-global',
+            content: '---\nname: stray-file-global\ndescription: Updated stray.\n---\n# Updated\n',
+            expectedHash: strayFileGlobal.contentHash,
+          },
+          { nativeCallId: 'stray-file-1' },
+        )
+        results.strayDir = await sc.savePactSkill(
+          {
+            scope: 'global',
+            name: 'stray-dir-global',
+            content: '---\nname: stray-dir-global\ndescription: Updated dir.\n---\n# Updated\n',
+            expectedHash: strayDirGlobal.contentHash,
+          },
+          { nativeCallId: 'stray-dir-1' },
+        )
+      }
+    }
+
+    unwrapOk(
+      await conversation.send({
+        sessionId,
+        clientMessageId: randomUUID(),
+        content: 'turn-1',
+        expectedCommentsRevision: 0,
+        commentIds: [],
+      }),
+    )
+    await waitFor(() => {
+      const runs = db.conversationRepository.read(sessionId).runs
+      return (
+        runs.length === 1 &&
+        runs[0]?.status === 'completed' &&
+        conversation.diagnostics().activeExecutions === 0
+      )
+    })
+
+    expect(results.inelig1).toMatchObject({ ok: false, code: 'PERMISSION_DENIED' })
+    expect(results.inelig2).toMatchObject({ ok: false, code: 'PERMISSION_DENIED' })
+    expect(results.inelig3).toMatchObject({ ok: false, code: 'PERMISSION_DENIED' })
+    expect(results.driftProj).toMatchObject({ ok: true, status: 'pending_user_confirmation' })
+    expect(results.driftGlobal).toMatchObject({ ok: true, status: 'pending_user_confirmation' })
+    expect(results.midturnDisabled).toMatchObject({ ok: false, code: 'conflict' })
+
+    const proposals = db.pactSkillsRepository.listBySession(sessionId)
+    expect(proposals.map((p) => p.name).toSorted()).toEqual(['drift-global', 'drift-proj'])
+    const projUpdateProp = proposals.find((p) => p.name === 'drift-proj')!
+    const globalDeleteProp = proposals.find((p) => p.name === 'drift-global')!
+    const originalProjBody = readFileSync(
+      join(projectDir, '.agents', 'skills', 'drift-proj', 'SKILL.md'),
+      'utf8',
+    )
+    const originalGlobalBody = readFileSync(
+      join(globalSkillsDir, 'drift-global', 'SKILL.md'),
+      'utf8',
+    )
+
+    // Revoke approval on drift-proj BEFORE confirm -> MUST conflict, clear proposedContent, keep disk unchanged
+    db.pactSkillsRepository.deletePreference(`project:${projectId}`, 'drift-proj')
+    expect(
+      unwrapErr(
+        await conversation.resolveSkillChangeProposal({
+          sessionId,
+          proposalId: projUpdateProp.id,
+          decision: 'confirm',
+        }),
+      ).code,
+    ).toBe('CONFLICT')
+    expect(db.pactSkillsRepository.getById(projUpdateProp.id)).toMatchObject({
+      status: 'conflict',
+      proposedContent: null,
+    })
+    expect(
+      readFileSync(join(projectDir, '.agents', 'skills', 'drift-proj', 'SKILL.md'), 'utf8'),
+    ).toBe(originalProjBody)
+
+    // Shadow drift-global with a Project skill BEFORE confirming delete -> MUST conflict, clear proposedContent, keep disk unchanged
+    const driftShadowDir = join(projectDir, '.agents', 'skills', 'drift-global')
+    mkdirSync(driftShadowDir, { recursive: true })
+    writeFileSync(
+      join(driftShadowDir, 'SKILL.md'),
+      '---\nname: drift-global\ndescription: Shadow.\n---\n# Shadow\n',
+      'utf8',
+    )
+    expect(
+      unwrapErr(
+        await conversation.resolveSkillChangeProposal({
+          sessionId,
+          proposalId: globalDeleteProp.id,
+          decision: 'confirm',
+        }),
+      ).code,
+    ).toBe('CONFLICT')
+    expect(db.pactSkillsRepository.getById(globalDeleteProp.id)).toMatchObject({
+      status: 'conflict',
+      proposedContent: null,
+    })
+    expect(readFileSync(join(globalSkillsDir, 'drift-global', 'SKILL.md'), 'utf8')).toBe(
+      originalGlobalBody,
+    )
+
+    // Turn 2 (now 0 pending proposals): stray file & helper dir without SKILL.md MUST NOT block Global update/confirm
+    const draftsPage = db.conversationRepository.readPage({ scope: 'drafts', sessionId })
+    const expectedCommentsRevision = draftsPage.scope === 'drafts' ? draftsPage.commentsRevision : 0
+    unwrapOk(
+      await conversation.send({
+        sessionId,
+        clientMessageId: randomUUID(),
+        content: 'turn-2',
+        expectedCommentsRevision,
+        commentIds: [],
+      }),
+    )
+    await waitFor(() => {
+      const runs = db.conversationRepository.read(sessionId).runs
+      return (
+        runs.length === 2 &&
+        runs[1]?.status === 'completed' &&
+        conversation.diagnostics().activeExecutions === 0
+      )
+    })
+    expect(results.strayFile).toMatchObject({ ok: true, status: 'pending_user_confirmation' })
+    expect(results.strayDir).toMatchObject({ ok: true, status: 'pending_user_confirmation' })
+    const allProposals = db.pactSkillsRepository.listBySession(sessionId)
+    const strayFileProp = allProposals.find((p) => p.name === 'stray-file-global')!
+    const strayDirProp = allProposals.find((p) => p.name === 'stray-dir-global')!
+    expect(
+      unwrapOk(
+        await conversation.resolveSkillChangeProposal({
+          sessionId,
+          proposalId: strayFileProp.id,
+          decision: 'confirm',
+        }),
+      ).proposal.status,
+    ).toBe('applied')
+    expect(
+      unwrapOk(
+        await conversation.resolveSkillChangeProposal({
+          sessionId,
+          proposalId: strayDirProp.id,
+          decision: 'confirm',
+        }),
+      ).proposal.status,
+    ).toBe('applied')
   })
 })

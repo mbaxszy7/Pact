@@ -34,7 +34,6 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.role.send_to_main_desc': '发送到主对话',
 
   // Comment source labels
-  'conversation.comment_source.unavailable': '来源不可用',
   'conversation.comment_source.plan_version': '方案 v{version}',
   'conversation.comment_source.review': '审查',
   'conversation.comment_source.message': '消息',
@@ -281,8 +280,6 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
     '因连续委派失败，已暂停主 Agent 自动续跑。请先查看专家结论再决定是否继续。',
   'conversation.delegation.resume_reason_restart':
     '应用在主 Agent 续跑前重启。请查看专家结果后，点击按钮继续汇总。',
-  'conversation.delegation.resume_reason_upgrade':
-    '升级前主 Agent 续跑曾失败。查看专家结果后可重试继续。',
   'conversation.delegation.resume_reason_workspace_record':
     '委派产生的文件改动未能安全记录。请先核查仓库变更后再决定是否继续。',
   'conversation.delegation.resume_reason_dispatch_not_started':
@@ -617,8 +614,6 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.skill.retired_all': '@all 已停用。请直接发送给主 Agent，或 @提及已配置的角色。',
   'conversation.skill.retired_agent':
     '@claude、@codex 和 @agy 已停用。请 @提及已配置的角色（例如 @advisor），或直接发送给主 Agent。',
-  'conversation.skill.retired_build':
-    '/build 已停用。请直接向主 Agent 发送需求，或使用 /plan、/review。',
   'conversation.skill.too_many': '一次选中的 Skill 数量过多（超出容量限制）。',
   'conversation.skill.changed_select_again': '所选 Skill 命令已变更，请重新选择。',
   'conversation.skill.choose_one_role': '一条消息只能指定一个目标角色。',
@@ -987,15 +982,6 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.question.no_code_auth': '提交回答不会直接授权修改代码。',
   'conversation.question.send_answers_title': '发送这些回答；你的消息草稿和附件会继续保留。',
   'conversation.question.send_answers': '发送回答',
-  'conversation.question.load_failed': '无法加载该请求。',
-  'conversation.question.original_unavailable': '原始请求暂不可用。',
-  'conversation.question.read_then_answer': '请先查看原始请求，然后在下方回答。',
-  'conversation.question.request_aria': '待回答的请求',
-  'conversation.question.loading_request': '正在加载请求…',
-  'conversation.question.your_answer': '你的回答',
-  'conversation.question.hide_original': '隐藏原始请求',
-  'conversation.question.read_original': '查看原始请求',
-  'conversation.question.send_answer': '发送回答',
 
   // DelegationProposalBar
   'conversation.delegation.aria': '角色委派审批',
@@ -1244,7 +1230,6 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   // Conversation actions notices (useConversationActions)
   'conversation.actions.stale_answers':
     '已保存的回答属于更早的请求。请先移入输入框或丢弃，再回答当前问题。',
-  'conversation.actions.saved_input_blocked': '此上下文无法发送该已保存的输入，已保留你的草稿。',
   'conversation.actions.wait_images': '请等待图片准备完成，或移除添加失败的图片。',
   'conversation.actions.confirm_previous': '发送不同内容前，请先确认上一条消息的状态。',
   'conversation.actions.send_cancelled_timeout': '发送已取消或超时，已保留你的草稿。',
@@ -1679,7 +1664,6 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.skill_proposal.decline': '拒绝',
   'conversation.skill_proposal.confirm_save': '确认保存',
   'conversation.skill_proposal.confirm_delete': '确认删除',
-  'conversation.skill_proposal.remote_only_local': '技能变更仅可在宿主机本地确认。',
   'conversation.skill_proposal.project_busy': '请等待当前运行结束后再保存到当前项目。',
   'conversation.skill_proposal.supporting_files_preserved':
     '已有的 references/ 与 scripts/ 附属文件会被保留。',

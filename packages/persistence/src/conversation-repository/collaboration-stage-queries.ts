@@ -489,8 +489,7 @@ export function setCollaborationState(
         (task.status === 'complete' ||
           task.stage !== current.stage ||
           task.actor !== current.actor ||
-          task.runId !== current.runId ||
-          !isDeepStrictEqual(current.pendingWork, task.pendingWork)))
+          task.runId !== current.runId))
     )
       throw new RunOperationConflictError('The collaboration changed before this action.')
     saveCollaboration(repo, task)
@@ -528,8 +527,7 @@ function collaborationUnreviewedWrite(
 ): boolean {
   // A current or interrupted write is reviewed before an earlier code Run it may supersede.
   const currentWrite =
-    task.pendingWork?.runId ??
-    (task.stage === 'implement' || task.stage === 'repair' ? task.runId : undefined)
+    task.stage === 'implement' || task.stage === 'repair' ? task.runId : undefined
   const currentRun = currentWrite ? repo.findRun(currentWrite) : undefined
   const lastWrite =
     currentRun && !workflowInputWasNotSent(repo, currentRun) ? currentRun.id : task.codeRunId
@@ -601,7 +599,6 @@ export function replaceCollaborationTask(
       nonce: input.clientMessageId,
       stage: task.stage,
       status: task.status,
-      pendingWorkStage: task.pendingWork?.stage ?? null,
       planRevision: Boolean(task.planRevision),
       unreviewedChanges,
       inputId: input.clientMessageId,
@@ -639,39 +636,29 @@ export function collaborationReplacementProjection(
   const review = task.review
   const summary = task.planRevision
     ? 'The requirement change has not been re-planned.'
-    : task.pendingWork
-      ? `${agentName(task.pendingWork.stage)}'s ${
-          task.pendingWork.stage === 'implement' ? 'implementation' : 'repair'
-        } was interrupted and will not be resumed.`
-      : task.status === 'running' && (task.stage === 'implement' || task.stage === 'repair')
-        ? `${agentName(task.stage)} is still working. That response finishes first; its changes will not be reviewed.`
-        : unreviewedChanges
-          ? `${agentName('implement')}'s changes have not been reviewed.`
-          : review?.stage === 'code_review' &&
-              review.verdict === 'changes_requested' &&
-              review.inputSequence === collaborationWorkflowInputBasis(task).inputSequence
-            ? `${agentName('code_review')} requested changes that have not been addressed.`
-            : collaborationPlanAccepted(task) && !task.codeRunId
-              ? `Plan v${task.planReference?.version ?? task.planVersion} is accepted but not implemented.`
-              : task.stage === 'plan'
-                ? 'The plan is still being prepared.'
-                : task.stage === 'plan_review'
-                  ? `Plan v${task.planReference?.version ?? task.planVersion} is still in review.`
-                  : 'This task is paused.'
+    : task.status === 'running' && (task.stage === 'implement' || task.stage === 'repair')
+      ? `${agentName(task.stage)} is still working. That response finishes first; its changes will not be reviewed.`
+      : unreviewedChanges
+        ? `${agentName('implement')}'s changes have not been reviewed.`
+        : review?.stage === 'code_review' &&
+            review.verdict === 'changes_requested' &&
+            review.inputSequence === collaborationWorkflowInputBasis(task).inputSequence
+          ? `${agentName('code_review')} requested changes that have not been addressed.`
+          : collaborationPlanAccepted(task) && !task.codeRunId
+            ? `Plan v${task.planReference?.version ?? task.planVersion} is accepted but not implemented.`
+            : task.stage === 'plan'
+              ? 'The plan is still being prepared.'
+              : task.stage === 'plan_review'
+                ? `Plan v${task.planReference?.version ?? task.planVersion} is still in review.`
+                : 'This task is paused.'
   return {
     summary: summary.slice(0, 512),
     unreviewedChanges,
   }
 }
 
-const LEGACY_0107_RECORDING_UNAVAILABLE_REASON = 'Recorded before upgrading to Git Checkpoints.'
-
 export const NON_GIT_RECORDING_UNAVAILABLE_REASON =
   'Checkpoints, Diff, and Undo require a Git repository. Initialize Git in this Project (and re-add it if needed) to enable them.'
-
-export function isLegacy0107CodeChangeRun(reason: string | null | undefined): boolean {
-  return reason === LEGACY_0107_RECORDING_UNAVAILABLE_REASON
-}
 
 export function isNonGitRecordingUnavailableReason(reason: string | null | undefined): boolean {
   return reason === NON_GIT_RECORDING_UNAVAILABLE_REASON
@@ -749,24 +736,13 @@ export function isBoundNonGitCodeFixRun(
     let previousRunId: string | undefined
     try {
       const basis: unknown = JSON.parse(receipt.basisJson)
-      if (basis && typeof basis === 'object') {
-        if ('sourceRunId' in basis && typeof basis.sourceRunId === 'string') {
-          previousRunId = basis.sourceRunId
-        } else if ('handoff' in basis) {
-          const { handoff } = basis
-          if (handoff && typeof handoff === 'object' && 'freshnessGuard' in handoff) {
-            const { freshnessGuard } = handoff
-            if (
-              freshnessGuard &&
-              typeof freshnessGuard === 'object' &&
-              'runId' in freshnessGuard &&
-              typeof freshnessGuard.runId === 'string'
-            ) {
-              previousRunId = freshnessGuard.runId
-            }
-          }
-        }
-      }
+      if (
+        basis &&
+        typeof basis === 'object' &&
+        'sourceRunId' in basis &&
+        typeof basis.sourceRunId === 'string'
+      )
+        previousRunId = basis.sourceRunId
     } catch {
       previousRunId = undefined
     }
@@ -1107,12 +1083,7 @@ export function finishCollaboration(
         run.sessionId,
         run.userMessageId,
       )
-      const hasCodeChanges =
-        leadHasCodeChanges ||
-        Boolean(delegatedCodeRunId) ||
-        (!isReadOnlyLeadRun &&
-          isLegacy0107CodeChangeRun(run.workspaceRecordingUnavailableReason)) ||
-        isBoundCodeFix
+      const hasCodeChanges = leadHasCodeChanges || Boolean(delegatedCodeRunId) || isBoundCodeFix
       const hasPublishedPlan = Boolean(planSettled && turn.planBodyId)
       const planCaptureFailed = !hasPublishedPlan && repo.workflowPlanCaptureFailed(runId)
       const unanswered = !supersededInput && repo.workflowPlanHasUnansweredInput(runId)
@@ -1219,8 +1190,6 @@ export function finishCollaboration(
       const hasCodeChanges =
         leadHasCodeChanges ||
         Boolean(delegatedCodeRunId) ||
-        (!isReadOnlyLeadRun &&
-          isLegacy0107CodeChangeRun(run.workspaceRecordingUnavailableReason)) ||
         (!isReadOnlyLeadRun &&
           (auth.stage === 'implement' || auth.stage === 'repair') &&
           isNonGitRecordingUnavailableReason(run.workspaceRecordingUnavailableReason))

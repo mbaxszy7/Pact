@@ -421,9 +421,7 @@ describe('conversation mentions persistence, search, snapshots & repository life
         id: task.id,
         sessionId: refSessionId,
         stateJson: JSON.stringify(task),
-        ledgerRevision: 2,
         inputSequence: 2,
-        processedWatermark: 2,
         active: false,
         updatedAt: nowIso,
       })

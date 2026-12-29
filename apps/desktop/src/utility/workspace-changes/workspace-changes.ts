@@ -1,6 +1,6 @@
 /* oxlint-disable no-await-in-loop -- Project Git operations and startup recovery pages are deliberately serialized to protect per-repo consistency and memory budgets. */
 import { mkdir, realpath, rm } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 
 import {
   WORKSPACE_OPERATION_TIMEOUT_MS,
@@ -43,7 +43,6 @@ import {
   WorkspaceChangesRepository,
   matchesPhysicalRoot,
   toPublicSessionCheckpoint,
-  type PersistedWorkspaceFileChange,
   type ProjectCatalogRepository,
   type SessionCheckpointRecord,
   type SessionRepository,
@@ -66,6 +65,7 @@ import {
   validateRemoteScopedRelativePath,
   verifyCheckpointRef,
   verifyGitWorktreeRoot,
+  verifyGitWorktreeRootWithMetadata,
   type ProtectedLiveDbScope,
   type SnapshotMetadata,
   type VerifiedGitRoot,
@@ -75,6 +75,8 @@ import { getRawTreeBaseline, getRawTreeBaselineEpoch } from './git-raw-snapshot-
 import {
   assertRootIdentityMatches,
   assertUndoEligible,
+  collectProtectedChildProjectDirs,
+  selectUndoTargets,
   createDeadlineController,
   directoryIdentity,
   findPrunableSessionCheckpoints,
@@ -99,7 +101,6 @@ import {
   type StagedCheckpoint,
 } from './workspace-checkpoint-ops'
 import { WorkspaceDiffReader } from './workspace-diff-reader'
-import { isPathInsideRoot } from './workspace-git'
 import { executeHunkRejectWriteOp, type RejectHunkCommitOptions } from './workspace-hunk-reject'
 import {
   CHECKPOINT_RESTORE_NOTICE,
@@ -107,7 +108,6 @@ import {
   executeCheckpointRestore,
   executeRoundUndo,
   previewCheckpointRestore,
-  validateSafeRelativePath,
 } from './workspace-restore-engine'
 
 export { WorkspaceChangeError } from './workspace-restore-engine'
@@ -273,26 +273,6 @@ export class WorkspaceChanges {
     rootInode?: string | null,
   ): boolean {
     return hasOverlappingRecoveryRoots(this.repository, canonicalRoot, rootDevice, rootInode)
-  }
-
-  /**
-   * Collects registered Project directories (and their ancestors up to `scopeRoot`) strictly inside
-   * `scopeRoot` so parent-Project Undo/Restore never removes a child Project's physical anchor dir.
-   */
-  private collectProtectedChildProjectDirs(scopeRoot: string): ReadonlySet<string> {
-    const protectedDirs = new Set<string>()
-    for (const project of this.projects.read().projects) {
-      const candidate = project.directoryPath
-      if (candidate === scopeRoot || !isPathInsideRoot(candidate, scopeRoot)) continue
-      let current = candidate
-      while (current !== scopeRoot && isPathInsideRoot(current, scopeRoot)) {
-        protectedDirs.add(current)
-        const parent = dirname(current)
-        if (parent === current) break
-        current = parent
-      }
-    }
-    return protectedDirs
   }
 
   async initialize(): Promise<WorkspaceChangeSet[]> {
@@ -462,9 +442,11 @@ export class WorkspaceChanges {
     signal: AbortSignal,
     sessionId?: string,
     projectId?: string,
+    initialHeadCommitOid?: string | null,
   ) {
     const { scopeRoot, topLevel, repoPrefix, gitDir, gitCommonDir } = root
     return captureTreeSnapshot(scopeRoot, this.storageRoot, signal, {
+      ...(initialHeadCommitOid !== undefined ? { initialHeadCommitOid } : {}),
       topLevel,
       repoPrefix,
       gitDir,
@@ -518,7 +500,7 @@ export class WorkspaceChanges {
     const warmEpoch = getRawTreeBaselineEpoch()
     const done = (async () => {
       try {
-        const verifiedRoot = await verifyGitWorktreeRoot(
+        const { verifiedRoot, headCommitOid } = await verifyGitWorktreeRootWithMetadata(
           workspace.effectiveCwd,
           controller.signal,
           { allowSubdirectory: true, requireCanonicalMatch: true },
@@ -555,6 +537,7 @@ export class WorkspaceChanges {
             protectedLiveDbScope: protectedDb,
             persistedSeedTreeOid,
             readOnlyWarmOnly: true,
+            initialHeadCommitOid: headCommitOid,
             baselineWarmEpoch: warmEpoch,
           },
         )
@@ -586,7 +569,7 @@ export class WorkspaceChanges {
     try {
       return await this.withLockedGitRoot(
         directoryPath,
-        async ({ verifiedRoot, protectedDb, signal }) => {
+        async ({ verifiedRoot, protectedDb, signal, initialHeadCommitOid }) => {
           preparation.verifiedRoot = verifiedRoot
           const callbacks = preparation.onVerifiedRootCallbacks?.splice(0) ?? []
           for (const cb of callbacks) cb(verifiedRoot)
@@ -615,6 +598,7 @@ export class WorkspaceChanges {
             signal,
             run.sessionId,
             projectId,
+            initialHeadCommitOid,
           )
           const latest = this.repository.findLatestCheckpoint(run.sessionId, {
             root: verifiedRoot,
@@ -835,6 +819,7 @@ export class WorkspaceChanges {
     verifiedRoot: VerifiedGitRoot,
     protectedDb: ProtectedLiveDbScope,
     signal: AbortSignal,
+    initialHeadCommitOid: string | null,
   ) {
     const runId = active.run.id
     const postSnapshot = await this.captureCheckpointTree(
@@ -843,6 +828,7 @@ export class WorkspaceChanges {
       signal,
       active.run.sessionId,
       active.projectId,
+      initialHeadCommitOid,
     )
     const diff = await diffTrees(
       verifiedRoot.topLevel,
@@ -899,6 +885,11 @@ export class WorkspaceChanges {
           postTreeOid: postSnapshot.treeOid,
           files: diff.files,
           undoUnavailableReason: roundWideReason,
+          undoUnavailableCode: wasOverlapped
+            ? 'concurrent_write_overlap'
+            : diff.truncated
+              ? 'file_limit_exceeded'
+              : null,
           effectsUncertain: active.effectsUncertain || wasOverlapped,
         })
       },
@@ -926,14 +917,20 @@ export class WorkspaceChanges {
     const boundary = active
       ? await this.withLockedGitRoot(
           active.root,
-          async ({ verifiedRoot, protectedDb, signal }) => {
+          async ({ verifiedRoot, protectedDb, signal, initialHeadCommitOid }) => {
             assertRootIdentityMatches(
               active.root,
               active.rootDevice,
               active.rootInode,
               verifiedRoot,
             )
-            const end = await this.prepareRecordingEnd(active, verifiedRoot, protectedDb, signal)
+            const end = await this.prepareRecordingEnd(
+              active,
+              verifiedRoot,
+              protectedDb,
+              signal,
+              initialHeadCommitOid,
+            )
             let staged = end.staged
             if (!staged) {
               const existingCheckpoint = active.preCheckpointId
@@ -1043,7 +1040,7 @@ export class WorkspaceChanges {
     try {
       const result = await this.withLockedGitRoot(
         active.root,
-        async ({ verifiedRoot, protectedDb, signal }) => {
+        async ({ verifiedRoot, protectedDb, signal, initialHeadCommitOid }) => {
           let discarded = false
           let settled: WorkspaceChangeSet | undefined
           try {
@@ -1059,7 +1056,13 @@ export class WorkspaceChanges {
               persisted = true
               return recovered
             }
-            const end = await this.prepareRecordingEnd(active, verifiedRoot, protectedDb, signal)
+            const end = await this.prepareRecordingEnd(
+              active,
+              verifiedRoot,
+              protectedDb,
+              signal,
+              initialHeadCommitOid,
+            )
             const checkpoint = end.staged && (await this.saveCheckpoint(end.staged))
             settled = end.settle(checkpoint?.id ?? active.preCheckpointId)
             discarded = settled === undefined
@@ -1205,35 +1208,15 @@ export class WorkspaceChanges {
             'An earlier Undo or Checkpoint Restore did not finish cleanly in this Project. Restore from a Session Checkpoint or verify your files before running Undo again.',
           )
         }
-        const allFiles = this.repository.files(changeSetId)
-        let targets: PersistedWorkspaceFileChange[]
-        if (targetPath !== undefined) {
-          const safePath = validateSafeRelativePath(targetPath)
-          const match = allFiles.find((file) => !file.hidden && file.path === safePath)
-          if (!match) fail('VALIDATION', 'The requested file does not belong to this round.')
-          if (match.undone) fail('WORKSPACE_UNDO_UNAVAILABLE', 'This file has already been undone.')
-          targets = [match]
-        } else {
-          targets = allFiles.filter((file) => !file.hidden && !file.undone)
-        }
-        if (options?.remoteRestricted) {
-          for (const target of targets) {
-            const checkedPath = validateRemoteScopedRelativePath(
-              target.path,
-              verifiedRoot.repoPrefix,
-            )
-            if (!checkedPath.ok) fail('PERMISSION_DENIED', checkedPath.reason)
-            if (target.previousPath) {
-              const checkedPrev = validateRemoteScopedRelativePath(
-                target.previousPath,
-                verifiedRoot.repoPrefix,
-              )
-              if (!checkedPrev.ok) fail('PERMISSION_DENIED', checkedPrev.reason)
-            }
-          }
-        }
-
-        const protectedDirs = this.collectProtectedChildProjectDirs(verifiedRoot.scopeRoot)
+        const targets = selectUndoTargets(
+          this.repository.files(changeSetId),
+          targetPath,
+          options?.remoteRestricted ? verifiedRoot.repoPrefix : undefined,
+        )
+        const protectedDirs = collectProtectedChildProjectDirs(
+          this.projects.read().projects,
+          verifiedRoot.scopeRoot,
+        )
         const outcome = await executeRoundUndo({
           canonicalRoot: verifiedRoot.scopeRoot,
           topLevel: verifiedRoot.topLevel,
@@ -1440,7 +1423,10 @@ export class WorkspaceChanges {
           rootInode: verifiedRoot.rootInode,
           storageRoot: this.storageRoot,
           protectedLiveDbScope: protectedDb,
-          protectedDirs: this.collectProtectedChildProjectDirs(verifiedRoot.scopeRoot),
+          protectedDirs: collectProtectedChildProjectDirs(
+            this.projects.read().projects,
+            verifiedRoot.scopeRoot,
+          ),
           checkpoint,
           ...(parsed.expectedLiveTreeOid !== undefined
             ? { expectedLiveTreeOid: parsed.expectedLiveTreeOid }
@@ -1600,7 +1586,8 @@ export class WorkspaceChanges {
         this.repository.findBaselineCheckpoint(id, root) ?? null,
       hasOverlappingRecovery: (root, dev, ino) => this.hasOverlappingRecovery(root, dev, ino),
       assertRootIdentityMatches,
-      collectProtectedDirs: (root) => this.collectProtectedChildProjectDirs(root),
+      collectProtectedDirs: (root) =>
+        collectProtectedChildProjectDirs(this.projects.read().projects, root),
       createCheckpointLocked: (root, cpInput) => this.createCheckpointLocked(root, cpInput),
       completeHunkRejectOp: (p) => this.repository.completeHunkRejectOp(p),
       runWriteOperation: (spec) =>
@@ -2054,6 +2041,7 @@ export class WorkspaceChanges {
   private async withLockedGitRoot<T>(
     directoryPath: string,
     task: (ctx: {
+      initialHeadCommitOid: string | null
       verifiedRoot: VerifiedGitRoot
       protectedDb: ProtectedLiveDbScope
       signal: AbortSignal
@@ -2070,8 +2058,17 @@ export class WorkspaceChanges {
         canonicalRoot,
         async () => {
           deadline.signal.throwIfAborted()
-          const verifiedRoot = await this.resolveCanonicalGitRoot(directoryPath, deadline.signal)
-          return await task({ verifiedRoot, protectedDb, signal: deadline.signal })
+          const { verifiedRoot, headCommitOid } = await verifyGitWorktreeRootWithMetadata(
+            await this.requireCanonicalRoot(directoryPath),
+            deadline.signal,
+            { allowSubdirectory: true },
+          )
+          return await task({
+            verifiedRoot,
+            initialHeadCommitOid: headCommitOid,
+            protectedDb,
+            signal: deadline.signal,
+          })
         },
         deadline.signal,
       )
@@ -2365,11 +2362,17 @@ export class WorkspaceChanges {
     directoryPath: string,
     signal: AbortSignal,
   ): Promise<VerifiedGitRoot> {
+    return verifyGitWorktreeRoot(await this.requireCanonicalRoot(directoryPath), signal, {
+      allowSubdirectory: true,
+    })
+  }
+
+  private async requireCanonicalRoot(directoryPath: string): Promise<string> {
     const resolved = await realpath(directoryPath)
     if (resolved !== directoryPath) {
       fail('VALIDATION', 'The registered Project root was replaced or redirected.')
     }
-    return await verifyGitWorktreeRoot(resolved, signal, { allowSubdirectory: true })
+    return resolved
   }
 
   private async createCheckpointLocked(

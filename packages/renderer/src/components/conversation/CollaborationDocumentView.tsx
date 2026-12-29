@@ -834,16 +834,7 @@ function PagedDocumentView({
     }
     // Context values are immutable identities; a new wrapper object must not reinterpret the page.
     // oxlint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    tree,
-    runId,
-    source.id,
-    source.sha256,
-    displayContext?.taskId,
-    displayContext?.todoId,
-    displayContext?.questionId,
-    t,
-  ])
+  }, [tree, runId, source.id, source.sha256, displayContext?.taskId, t])
   if (state?.key !== key)
     return (
       <p aria-busy="true" className="text-caption text-secondary">

@@ -39,7 +39,6 @@ export const enConversationCatalog = {
   'conversation.role.send_to_main_desc': 'Send to the main chat',
 
   // Comment source labels
-  'conversation.comment_source.unavailable': 'Source unavailable',
   'conversation.comment_source.plan_version': 'Plan v{version}',
   'conversation.comment_source.review': 'Review',
   'conversation.comment_source.message': 'Message',
@@ -306,8 +305,6 @@ export const enConversationCatalog = {
     'Repeated delegation failures paused automatic Lead resumption. Review the findings before retrying.',
   'conversation.delegation.resume_reason_restart':
     'Application restarted before Lead could resume. Review the findings and continue when ready.',
-  'conversation.delegation.resume_reason_upgrade':
-    'Previous Lead resumption failed before this upgrade. Review the findings and retry when ready.',
   'conversation.delegation.resume_reason_workspace_record':
     'Delegated changes could not be recorded safely. Inspect the repository before continuing.',
   'conversation.delegation.resume_reason_dispatch_not_started':
@@ -693,8 +690,6 @@ export const enConversationCatalog = {
     '@all has been retired. Send directly to the Lead Agent or mention a configured @role.',
   'conversation.skill.retired_agent':
     '@claude, @codex, and @agy have been retired. Mention a configured @role (for example @advisor) or send directly to the Lead Agent.',
-  'conversation.skill.retired_build':
-    '/build has been retired. Send your request directly to the Lead Agent, or use /plan or /review.',
   'conversation.skill.too_many': 'Too many skills selected at once (over capacity).',
   'conversation.skill.changed_select_again': 'The selected skill command changed. Select it again.',
   'conversation.skill.choose_one_role': 'Choose one target role for this message.',
@@ -1100,15 +1095,6 @@ export const enConversationCatalog = {
   'conversation.question.send_answers_title':
     'Sends these answers; your message draft and attachments stay saved.',
   'conversation.question.send_answers': 'Send answers',
-  'conversation.question.load_failed': 'The request could not be loaded.',
-  'conversation.question.original_unavailable': 'The original request is unavailable.',
-  'conversation.question.read_then_answer': 'Read the original request, then answer below.',
-  'conversation.question.request_aria': 'Request to answer',
-  'conversation.question.loading_request': 'Loading the request…',
-  'conversation.question.your_answer': 'Your answer',
-  'conversation.question.hide_original': 'Hide original request',
-  'conversation.question.read_original': 'Read original request',
-  'conversation.question.send_answer': 'Send answer',
 
   // DelegationProposalBar
   'conversation.delegation.aria': 'Role delegation approval',
@@ -1381,8 +1367,6 @@ export const enConversationCatalog = {
   // Conversation actions notices (useConversationActions)
   'conversation.actions.stale_answers':
     'Saved answers belong to an earlier request. Keep them in your message or discard them before answering the current questions.',
-  'conversation.actions.saved_input_blocked':
-    'This saved input cannot be sent in this context. Your draft was kept.',
   'conversation.actions.wait_images':
     'Wait for images to finish preparing, or remove an image that could not be added.',
   'conversation.actions.confirm_previous':
@@ -1872,8 +1856,6 @@ export const enConversationCatalog = {
   'conversation.skill_proposal.decline': 'Decline',
   'conversation.skill_proposal.confirm_save': 'Confirm & save',
   'conversation.skill_proposal.confirm_delete': 'Confirm delete',
-  'conversation.skill_proposal.remote_only_local':
-    'Skill changes can only be confirmed on the local host.',
   'conversation.skill_proposal.project_busy':
     'Wait for the active run to finish before saving to this project.',
   'conversation.skill_proposal.supporting_files_preserved':

@@ -10,21 +10,17 @@ import type {
   SideChatSyncMainReceipt,
   ComposerSkillSelection,
   TerminalSummary,
-  UserInformationDeclaration,
 } from '@pact/contracts'
 
 import {
   agentDisplayName,
-  collaborationActor,
   isCollaborationOpenMode,
   MAX_CONVERSATION_ATTACHMENTS_PER_MESSAGE,
   MAX_TERMINAL_ATTACHMENT_TAIL_BYTES,
   MAX_TERMINAL_ATTACHMENTS_PER_MESSAGE,
-  otherAgent,
   parseComposerCommandPrefix,
   resolveActiveRoles,
   resolveAdvisorRole,
-  resolveLegacyCompatibleTaskStageRoles,
   resolveRoleById,
   resolveRoleBySlug,
   validateSideChatMainSyncContent,
@@ -88,7 +84,6 @@ export interface UseConversationComposerControllerOptions {
   composerMention?: ConversationComposerMention | undefined
   composerRoute?: ComposerDocument['route']
   composerReturnedInputOperationId?: string | undefined
-  composerUserInformation?: UserInformationDeclaration | undefined
   composerRevision: number
   composerImages: readonly DraftImage[]
   composerTerminals: readonly ComposerTerminalAttachmentDraft[]
@@ -200,7 +195,6 @@ export function useConversationComposerController({
   composerMention,
   composerRoute,
   composerReturnedInputOperationId,
-  composerUserInformation,
   composerRevision,
   composerImages,
   composerTerminals,
@@ -260,7 +254,7 @@ export function useConversationComposerController({
   const [replacement, setReplacement] = useState<{
     sessionId: string
     taskId: string
-    command: 'plan' | 'build' | 'review'
+    command: 'plan' | 'review'
     draftToken: object
   }>()
   const [replacementBusy, setReplacementBusy] = useState(false)
@@ -864,7 +858,7 @@ export function useConversationComposerController({
       unfinishedTask &&
       !unfinishedTask.ending &&
       isCollaborationOpenMode(unfinishedTask) &&
-      (unfinishedTask.kind === 'plan' || unfinishedTask.kind === 'build')
+      unfinishedTask.kind === 'plan'
     if (inTaskReviewHint) {
       if (explicitRole && explicitRoleLabel) {
         return t('conversation.hint.role_reviews_code_ro', {
@@ -872,25 +866,13 @@ export function useConversationComposerController({
           slug: explicitRole.slug,
         })
       }
-      const taskRoles = resolveLegacyCompatibleTaskStageRoles(unfinishedTask)
-      const taskPair: readonly [RuntimeAgentId, RuntimeAgentId] =
-        unfinishedTask.owner !== unfinishedTask.reviewer
-          ? [unfinishedTask.owner, unfinishedTask.reviewer]
-          : [taskRoles.planAuthor, taskRoles.planReviewer]
-      const fallbackReviewer = otherAgent(
-        unfinishedTask.unreviewedCodeActor ??
-          unfinishedTask.lastCodeActor ??
-          collaborationActor(unfinishedTask, 'implement'),
-        taskPair,
-      )
-      const fallbackLabel =
-        advisorRole && advisorRole.agentId === fallbackReviewer
-          ? advisorLabel
-          : resolveSessionRoleLabel(
-              session.settings,
-              { agentId: fallbackReviewer },
-              { preferAdvisor: true, t },
-            )
+      const fallbackLabel = advisorRole
+        ? advisorLabel
+        : resolveSessionRoleLabel(
+            session.settings,
+            { agentId: unfinishedTask.reviewer },
+            { preferAdvisor: true, t },
+          )
       return t('conversation.hint.fallback_reviews_code', { label: fallbackLabel })
     }
     if (!composerPrefix.roleSlug) return undefined
@@ -1318,8 +1300,7 @@ export function useConversationComposerController({
       if (
         composerReturnedInputOperationId ||
         returnedInput?.state === 'installed' ||
-        queue?.returnedInput?.operationId ||
-        composerUserInformation
+        queue?.returnedInput?.operationId
       ) {
         onNotice(t('conversation.composer.btw_clear_saved'))
         return
@@ -1420,7 +1401,7 @@ export function useConversationComposerController({
       unfinishedTask &&
       !unfinishedTask.ending &&
       isCollaborationOpenMode(unfinishedTask) &&
-      (unfinishedTask.kind === 'plan' || unfinishedTask.kind === 'build'),
+      unfinishedTask.kind === 'plan',
     )
     if (prefix.pact && unfinishedTask && !inTaskReview) {
       setReplacementFailed(false)

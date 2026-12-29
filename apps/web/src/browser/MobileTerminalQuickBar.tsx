@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 
 import type { SupportedUiLocale } from '@pact/contracts'
 
-import { createI18n } from '@pact/i18n'
+import { createI18n } from '@pact/i18n/renderer'
 
 interface QuickKeyItem {
   readonly label: string

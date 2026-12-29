@@ -83,7 +83,6 @@ import { buildWorkspaceChangeSetSummary } from '../workspace-changes-repository.
 import {
   consumeReturnedInputReceiptTx,
   isBoundNonGitCodeFixRun,
-  isLegacy0107CodeChangeRun,
   isNonGitRecordingUnavailableReason,
 } from './collaboration-stage-queries.js'
 import { sessionHasActiveWritableRoleTx } from './cross-session-inbox-queries.js'
@@ -103,6 +102,7 @@ import { supersedeUnconfirmedNativeRebuildsTx } from './native-rebuild-queries.j
 import { verifyQueuedStopTargetSettledTx } from './queue-and-steer-queries.js'
 import { advanceIntent } from './result-delivery.js'
 import { resolveDelegationResumeTargetTx } from './role-delegation-queries.js'
+import { inlineMessage } from './stream-chunks.js'
 import { hasConflictingActiveRun } from './task-control-queries.js'
 import {
   activeRunStatuses,
@@ -116,23 +116,6 @@ import {
 } from './types.js'
 
 export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput): BeginRunResult {
-  if (
-    input.userInformation &&
-    (input.collaboration ||
-      input.receivedInputId ||
-      input.sourceMessageId ||
-      input.preserveDraftComments ||
-      input.skillInvocation ||
-      input.skills?.length ||
-      input.imageIds?.length ||
-      input.terminalAttachmentSnapshots?.length ||
-      input.conversationAttachmentSnapshots?.length ||
-      input.returnedInputOperationId ||
-      input.queueReturnOperationId ||
-      input.replyToDecision ||
-      input.route?.type === 'all')
-  )
-    throw new RunOperationConflictError('Declared information belongs to a new ordinary Send only.')
   const existing = repo.submittedRunReceipt(input)
   if (existing) return existing
   const receipt = input.receivedInputId
@@ -462,12 +445,22 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         reason: input.returnedInputOperationId ? 'returned_input_sent' : 'new_input_sent',
       })
     }
+    const reviewerRoleId =
+      input.collaboration?.stage === 'plan_review' ||
+      input.collaboration?.stage === 'code_review' ||
+      ((input.collaboration?.stage === 'reply' || input.collaboration?.stage === 'collaborate') &&
+        input.collaboration.owner !== input.agentId &&
+        input.collaboration.reviewer === input.agentId)
+        ? (input.collaboration.reviewerRoleId ?? BUILTIN_ADVISOR_ROLE_ID)
+        : undefined
     const runRoleId =
       input.roleId ??
+      reviewerRoleId ??
       (revRowForAgents?.leadAgentId === input.agentId
         ? LEAD_ROLE_ID
-        : (resolvePersistentRoleId(transaction, input.sessionId, input.agentId) ??
-          `legacy:${input.agentId}`))
+        : resolvePersistentRoleId(transaction, input.sessionId, input.agentId))
+    if (!runRoleId)
+      throw new RunOperationConflictError('The active role for this CLI is unavailable.')
     const ordinaryLead =
       runRoleId === LEAD_ROLE_ID &&
       revRowForAgents?.leadAgentId === input.agentId &&
@@ -500,7 +493,9 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         ? 'read_only'
         : 'write'
     const runRoleCapability =
-      runRoleId === LEAD_ROLE_ID ? effectiveLeadCapability : (input.roleCapability ?? 'write')
+      runRoleId === LEAD_ROLE_ID
+        ? effectiveLeadCapability
+        : (input.roleCapability ?? (reviewerRoleId === runRoleId ? 'read_only' : 'write'))
     const runTurnWriteAccess =
       input.turnWriteAccess === 'read_only' || runRoleCapability === 'read_only'
         ? 'read_only'
@@ -599,7 +594,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
             .get()
         : undefined
     const needsCarryoverHeal = targetContextRow?.state === 'missing'
-    const needsLegacyMissingBump = needsCarryoverHeal && targetContextRow.nativeSessionId !== null
+    const missingBindingHasSession = needsCarryoverHeal && targetContextRow.nativeSessionId !== null
     const needsRecoveryReset = Boolean(
       !needsCarryoverHeal &&
       targetContextRow &&
@@ -619,7 +614,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           role: 'system',
           agentId: input.agentId,
           roleId: runRoleId,
-          content: CONTEXT_CARRYOVER_MARKER,
+          ...inlineMessage(CONTEXT_CARRYOVER_MARKER),
           state: 'complete',
           isVisible: true,
           sequence: dividerSequence,
@@ -785,9 +780,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
               (task.stage !== 'reply' &&
                 (task.actor !== collaborationActor(current, task.stage) ||
                   (task.stage !== 'implement' &&
-                    task.stage !== collaborationNextStage(current)))) ||
-              (task.stage !== 'implement' &&
-                !isDeepStrictEqual(task.pendingWork, current.pendingWork)))) ||
+                    task.stage !== collaborationNextStage(current)))))) ||
           current.status === 'running' ||
           (!['reply', 'collaborate'].includes(task.stage) &&
             !openModeInTaskReview &&
@@ -902,7 +895,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           ? JSON.stringify(effectiveConversationAttachments)
           : null,
         contextMode: independentReview ? 'clean_brief' : null,
-        content: input.content,
+        ...inlineMessage(input.content),
         state: 'complete',
         sequence: messageSequence,
         createdAt,
@@ -930,7 +923,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
       )
     }
     const wait = receivedMeta?.writeLeaseWait
-    if (usesLiveSettings && runRoleId !== LEAD_ROLE_ID && !runRoleId.startsWith('legacy:')) {
+    if (usesLiveSettings && runRoleId !== LEAD_ROLE_ID) {
       const liveRoleRow = transaction
         .select({
           agentId: sessionRoles.agentId,
@@ -956,26 +949,6 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           'The target role configuration changed before this Run started.',
         )
       }
-    }
-    const isLegacyPendingWriteRetry = Boolean(
-      currentTask &&
-      !currentTask.openMode &&
-      currentTask.pendingWork &&
-      input.collaboration &&
-      (input.collaboration.stage === 'implement' || input.collaboration.stage === 'repair') &&
-      currentTask.pendingWork.stage === input.collaboration.stage,
-    )
-    const legacyPendingOrigRun =
-      isLegacyPendingWriteRetry && currentTask?.pendingWork
-        ? repo.findRun(currentTask.pendingWork.runId)
-        : undefined
-    if (
-      isLegacyPendingWriteRetry &&
-      (!legacyPendingOrigRun || legacyPendingOrigRun.agentId !== input.agentId)
-    ) {
-      throw new RunOperationConflictError(
-        'The original interrupted write execution could not be verified for this Retry.',
-      )
     }
     const liveAgentModelSettings =
       Boolean(input.receivedInputId) && input.settingsRevision !== session.settingsRevision
@@ -1007,25 +980,18 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
             return { model: revRow.leadModel, effort: revRow.leadEffort }
           })()
         : undefined
-    const resolvedRunSettings = legacyPendingOrigRun
-      ? {
-          permissionMode: isStrictFrozenRun
-            ? ('ask' as const)
-            : legacyPendingOrigRun.permissionMode,
-          speed: legacyPendingOrigRun.speed ?? ('native' as const),
-        }
-      : (() => {
-          const resolved = repo.runSettingsAt(
-            input.sessionId,
-            input.agentId,
-            effectiveSettingsRevision,
-            runRoleId,
-          )
-          return {
-            permissionMode: isStrictFrozenRun ? ('ask' as const) : resolved.permissionMode,
-            speed: resolved.speed,
-          }
-        })()
+    const resolvedRunSettings = (() => {
+      const resolved = repo.runSettingsAt(
+        input.sessionId,
+        input.agentId,
+        effectiveSettingsRevision,
+        runRoleId,
+      )
+      return {
+        permissionMode: isStrictFrozenRun ? ('ask' as const) : resolved.permissionMode,
+        speed: resolved.speed,
+      }
+    })()
     if (
       input.receivedInputId &&
       (effectiveOriginCrossSession?.sourcePermissionMode ||
@@ -1075,7 +1041,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
     }
     let resolvedDirectResumeRunId: string | null = null
     if (effectiveResumeFromRunId) {
-      if (runRoleId === LEAD_ROLE_ID || runRoleId.startsWith('legacy:')) {
+      if (runRoleId === LEAD_ROLE_ID) {
         throw new RunOperationConflictError(
           'Resuming a read-only review thread requires an active read-only role.',
         )
@@ -1127,7 +1093,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           runRolePersistence === 'ephemeral_cold'
             ? 1
             : (repo.nativeContext(input.sessionId, input.agentId, runRoleId)?.bindingGeneration ??
-                1) + (needsLegacyMissingBump ? 1 : 0),
+                1) + (missingBindingHasSession ? 1 : 0),
         nativeEffectsState: 'not_dispatched',
         attemptCount: 1,
         settingsRevision: effectiveSettingsRevision,
@@ -1146,7 +1112,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
       supersedeUnconfirmedNativeRebuildsTx(transaction, input.sessionId, runRoleId, createdAt)
     }
     if (needsCarryoverHeal && targetContextRow) {
-      const nextGeneration = targetContextRow.bindingGeneration + (needsLegacyMissingBump ? 1 : 0)
+      const nextGeneration = targetContextRow.bindingGeneration + (missingBindingHasSession ? 1 : 0)
       transaction
         .update(nativeAgentContexts)
         .set(
@@ -1305,7 +1271,6 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           ? { pendingReceiptId: userMessageId }
           : {}),
       preserveDraftComments: clonedResendCommentCount > 0 ? false : !freezeDrafts,
-      ...(input.userInformation ? { userInformation: input.userInformation } : {}),
     })
     if (supersededDelegations?.length && runRoleId === LEAD_ROLE_ID) {
       input.assertSupersededDelegationsFit?.(supersededDelegations, {
@@ -1328,24 +1293,6 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
     }
     repo.sealInputBatchSources(batch.id, runId)
     repo.freezeRunSources(runId, input.handoffSourceRefs ?? [])
-    if (userAuthority?.purpose === 'write_continuation' && currentTask?.pendingWork) {
-      const original = repo.unfinishedWriteSource(currentTask, currentTask.pendingWork.runId)
-      const source = repo.quotedSource(input.sessionId, original.run.userMessageId)
-      if (source.batchId !== original.auth.inputBatchRef?.id)
-        throw new RunOperationConflictError(
-          'The original write input Batch could not be inherited.',
-        )
-      // Controller Batches from older versions need not belong to the task input cursor.
-      // Carry their exact existing read grant forward without changing those frozen facts.
-      transaction
-        .insert(conversationRunSourceRefs)
-        .values({ runId, ...source })
-        .onConflictDoNothing()
-        .run()
-      transaction.run(sql`INSERT OR IGNORE INTO conversation_run_source_refs(run_id,source_message_id,source_revision,batch_id,documents_json)
-            SELECT ${runId},source_message_id,source_revision,batch_id,documents_json
-            FROM conversation_run_source_refs WHERE run_id=${original.run.id}`)
-    }
     if (input.collaboration)
       repo.freezeCollaborationAuthorization(
         {
@@ -1471,9 +1418,6 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         route,
         ...(images.length ? { images } : {}),
         sourceMessageId: input.sourceMessageId ?? null,
-        ...(input.remoteRestricted || receivedMeta?.remoteRestricted
-          ? { remoteRestricted: true }
-          : {}),
         comments: [],
         freezeDrafts,
         inputBatchRef: batch,
@@ -1608,9 +1552,9 @@ export function beginRoutedContinuation(
     if (priorSecond) throw new RunOperationConflictError('The peer stage already exists.')
 
     const continuationRoleId =
-      input.roleId ??
-      resolvePersistentRoleId(transaction, input.sessionId, input.agentId) ??
-      `legacy:${input.agentId}`
+      input.roleId ?? resolvePersistentRoleId(transaction, input.sessionId, input.agentId)
+    if (!continuationRoleId)
+      throw new RunOperationConflictError('The active role for this CLI is unavailable.')
     const continuationLeadCap =
       continuationRoleId === LEAD_ROLE_ID
         ? transaction
@@ -1872,7 +1816,7 @@ export function failPendingRoutedContinuation(
         id: systemMessageId,
         sessionId,
         role: 'system',
-        content: message,
+        ...inlineMessage(message),
         state: 'complete',
         sequence: messageSequence,
         createdAt: now,
@@ -2038,7 +1982,6 @@ export function recordWorkspaceChanges(
               entry.changeState !== 'undone' &&
               ((entry.fileCount ?? 0) > 0 ||
                 repo.runHasRecordedCodeChanges(run.sessionId, entry.runId))) ||
-              isLegacy0107CodeChangeRun(entry.recordingUnavailableReason) ||
               (isNonGitRecordingUnavailableReason(entry.recordingUnavailableReason) &&
                 entry.runStatus === 'completed' &&
                 (entry.stage === 'implement' ||
@@ -2288,7 +2231,7 @@ export function recordWorkspaceRestoreOutcomeInTx(
       id: dividerId,
       sessionId: input.sessionId,
       role: 'system',
-      content,
+      ...inlineMessage(content),
       workspaceRestoreJson: JSON.stringify(meta),
       state: 'complete',
       sequence,

@@ -1,1 +1,0 @@
-ALTER TABLE `conversation_messages` ADD `terminal_attachments_json` text;

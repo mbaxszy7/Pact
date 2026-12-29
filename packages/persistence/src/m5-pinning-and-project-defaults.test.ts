@@ -1,10 +1,6 @@
-import Database from 'better-sqlite3'
 import { eq, sql } from 'drizzle-orm'
-import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import {
@@ -26,7 +22,6 @@ import {
 import { WorkspaceArchiveConflictError } from './workspace-archive-repository.js'
 
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
-const tempDirs: string[] = []
 
 function makeSettings(overrides: Partial<DefaultSessionSettings> = {}): DefaultSessionSettings {
   return {
@@ -94,68 +89,18 @@ function seedSession(
 describe('M5-1 persistence: 5B session pinning & 5C project session defaults', () => {
   let db: PactDatabase | undefined
 
-  afterEach(async () => {
+  afterEach(() => {
     db?.close()
     db = undefined
-    await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
   })
 
-  it('0120 upgrade from 0119 preserves existing data, enforces constraints/triggers, and uses sessions_project_pinned_idx without temp sort', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'pact-m5-upgrade-'))
-    tempDirs.push(dir)
-    const filePath = join(dir, 'pact.sqlite')
-    const allMigrations = readMigrationFiles({ migrationsFolder })
-    expect(allMigrations.length).toBeGreaterThanOrEqual(121)
-
-    // Seed a database stopped at 0119 (one migration before 0120).
-    const prior = new Database(filePath)
-    const existingProjectId = randomUUID()
-    const existingSessionId = randomUUID()
-    const now = '2026-12-08T01:00:00.000Z'
-    try {
-      prior.pragma('foreign_keys = ON')
-      prior.exec(
-        'CREATE TABLE __drizzle_migrations (id SERIAL PRIMARY KEY, hash TEXT NOT NULL, created_at NUMERIC)',
-      )
-      prior.transaction(() => {
-        for (const migration of allMigrations.slice(0, 120)) {
-          for (const statement of migration.sql) prior.exec(statement)
-          prior
-            .prepare('INSERT INTO __drizzle_migrations(hash, created_at) VALUES (?, ?)')
-            .run(migration.hash, migration.folderMillis)
-        }
-        prior
-          .prepare(
-            `INSERT INTO projects(id, name, directory_path, kind, created_at) VALUES (?, 'Legacy Repo', '/tmp/legacy-repo', 'git', ?)`,
-          )
-          .run(existingProjectId, now)
-        prior
-          .prepare(
-            `INSERT INTO sessions(id, project_id, title, title_source, status, settings_revision, created_at, updated_at) VALUES (?, ?, 'Pre-0120 Session', 'user', 'idle', 1, ?, ?)`,
-          )
-          .run(existingSessionId, existingProjectId, now, now)
-        prior
-          .prepare(
-            `INSERT INTO session_settings_revisions(session_id, revision, lead_agent_id, lead_speed, lead_permission_mode, lead_capability, running_message_policy, created_at) VALUES (?, 1, 'claude', 'native', 'ask', 'write', 'next_round', ?)`,
-          )
-          .run(existingSessionId, now)
-        prior
-          .prepare(
-            `INSERT INTO session_roles(id, session_id, slug, is_builtin, definition_revision, display_name, specialty, capability, agent_id, speed, instructions, position, created_at, updated_at) VALUES ('builtin:advisor', ?, 'advisor', 1, 1, 'Chief Advisor', 'Review', 'read_only', 'codex', 'native', '', 0, ?, ?)`,
-          )
-          .run(existingSessionId, now, now)
-      })()
-    } finally {
-      prior.close()
-    }
-
-    db = await PactDatabase.open({ filePath, migrationsFolder })
-    const project = db.projectCatalogRepository.find(existingProjectId)
-    expect(project).toBeDefined()
-    expect(project?.hasCustomSessionDefaults).toBeUndefined()
-    const session = db.sessionRepository.find(existingSessionId)
-    expect(session).toBeDefined()
-    expect(session?.pinnedAt).toBeUndefined()
+  it('enforces project default constraints/triggers and uses sessions_project_pinned_idx without temp sort on baseline schema', async () => {
+    db = await PactDatabase.open({ filePath: ':memory:', migrationsFolder })
+    const project = seedProject(db, 'Baseline Repo')
+    const existingProjectId = project.id
+    const session = seedSession(db, existingProjectId, { title: 'Baseline Session' }).session
+    expect(project.hasCustomSessionDefaults).toBeUndefined()
+    expect(session.pinnedAt).toBeUndefined()
 
     // Save a custom project override, then verify SQLite triggers guard @advisor while cascade reset succeeds.
     db.defaultSessionSettingsRepository.saveProjectOverride(existingProjectId, makeSettings())

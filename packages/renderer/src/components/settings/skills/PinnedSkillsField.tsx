@@ -13,7 +13,6 @@ interface PinnedSkillsFieldProps {
   idPrefix: string
   pinnedSkills: readonly UniversalSkillRef[]
   availableSkills: readonly UniversalSkill[]
-  hideMissingGlobal?: boolean | undefined
   disabled?: boolean | undefined
   readOnly?: boolean | undefined
   onChange: (next: UniversalSkillRef[]) => void
@@ -27,7 +26,6 @@ export function PinnedSkillsField({
   idPrefix,
   pinnedSkills,
   availableSkills,
-  hideMissingGlobal = false,
   disabled = false,
   readOnly = false,
   onChange,
@@ -66,10 +64,7 @@ export function PinnedSkillsField({
         {pinnedSkills.map((ref) => {
           const key = refKey(ref)
           const resolved = availableByKey.get(key)
-          const missing =
-            availableSkills.length > 0 &&
-            !resolved &&
-            !(hideMissingGlobal && ref.scope === 'global')
+          const missing = availableSkills.length > 0 && !resolved
           return (
             <span
               key={key}

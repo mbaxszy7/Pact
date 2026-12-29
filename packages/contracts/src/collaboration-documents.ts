@@ -1,5 +1,7 @@
 import { z } from 'zod'
 
+import { jsonUtf8WithinBytes } from './utf8.js'
+
 /** Transport limits apply to each physical page, never to complete durable content. */
 export const COLLABORATION_PAGE_ITEMS = 24
 export const COLLABORATION_PAGE_BYTES = 48 * 1024
@@ -122,12 +124,7 @@ export const collaborationSourceWireReadSchema = sourceRequest
 export type CollaborationSourceWireRead = z.infer<typeof collaborationSourceWireReadSchema>
 
 const nativeSource = z.enum([...sourceKind.options, 'root_batch', 'root_document'])
-const nativePart = z.enum([
-  ...sourcePart.options,
-  'body',
-  'user_information',
-  'clarification_answer',
-])
+const nativePart = z.enum([...sourcePart.options, 'body', 'clarification_answer'])
 const nativeSelection = z.strictObject({
   context: z.literal('native-root-v1'),
   source: nativeSource,
@@ -187,8 +184,7 @@ export function validSourceSelection(
   if (source === 'root_document')
     return part === 'comment'
       ? ordinal !== undefined
-      : ordinal === undefined &&
-          (part === 'body' || part === 'user_information' || part === 'clarification_answer')
+      : ordinal === undefined && (part === 'body' || part === 'clarification_answer')
   return !part && ordinal === undefined && (source !== 'search' || !!query)
 }
 
@@ -236,16 +232,14 @@ const collaborationSourcePageShape = {
 export const collaborationSourceReadResultSchema = z
   .strictObject(collaborationSourcePageShape)
   .refine(
-    (value) =>
-      new TextEncoder().encode(JSON.stringify(value)).byteLength <= COLLABORATION_PAGE_BYTES,
+    (value) => jsonUtf8WithinBytes(value, COLLABORATION_PAGE_BYTES),
     'Source page exceeds its byte budget.',
   )
 export type CollaborationSourceReadResult = z.infer<typeof collaborationSourceReadResultSchema>
 
-/** Direct navigation mirrors the legacy index text; it carries no new authority. */
+/** Direct navigation mirrors the index text; it carries no new authority. */
 export const collaborationSourceIndexNavigationSchema = z.strictObject({
   bodyRead: codexCollaborationSourceWireReadSchema.optional(),
-  userInformationRead: codexCollaborationSourceWireReadSchema.optional(),
   clarificationAnswerRead: codexCollaborationSourceWireReadSchema.optional(),
   members: z
     .array(
@@ -334,9 +328,6 @@ export function collaborationSourceIndexNavigation(
     const members = z.array(object).parse(index['members'])
     return collaborationSourceIndexNavigationSchema.parse({
       ...(index['bodyRead'] === undefined ? {} : { bodyRead: index['bodyRead'] }),
-      ...(index['userInformationRead'] === undefined
-        ? {}
-        : { userInformationRead: index['userInformationRead'] }),
       ...(index['clarificationAnswerRead'] === undefined
         ? {}
         : { clarificationAnswerRead: index['clarificationAnswerRead'] }),
@@ -368,7 +359,7 @@ export const collaborationSourceWireResultSchema = z
     ...collaborationSourcePageShape,
     ...collaborationSourceIndexNavigationSchema.shape,
     binding: z.strictObject({
-      submitted: z.enum(['legacy', 'sourceReference', 'nativeRoot']),
+      submitted: z.enum(['explicitGrant', 'sourceReference', 'nativeRoot']),
       callerRunId: z.string().uuid(),
       grantSha256: z.string().regex(/^[a-f0-9]{64}$/u),
       referenceSha256: z
@@ -387,9 +378,6 @@ export const collaborationSourceWireResultSchema = z
   .superRefine((value, ctx) => {
     const actual = collaborationSourceIndexNavigationSchema.parse({
       ...(value.bodyRead === undefined ? {} : { bodyRead: value.bodyRead }),
-      ...(value.userInformationRead === undefined
-        ? {}
-        : { userInformationRead: value.userInformationRead }),
       ...(value.clarificationAnswerRead === undefined
         ? {}
         : { clarificationAnswerRead: value.clarificationAnswerRead }),
@@ -412,8 +400,7 @@ export const collaborationSourceWireResultSchema = z
     }
   })
   .refine(
-    (value) =>
-      new TextEncoder().encode(JSON.stringify(value)).byteLength <= COLLABORATION_PAGE_BYTES,
+    (value) => jsonUtf8WithinBytes(value, COLLABORATION_PAGE_BYTES),
     'Source page exceeds its byte budget.',
   )
 export type CollaborationSourceWireResult = z.infer<typeof collaborationSourceWireResultSchema>

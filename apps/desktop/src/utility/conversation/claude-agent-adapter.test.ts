@@ -1818,14 +1818,14 @@ describe('Claude Agent lifecycle', () => {
               recordPlan: record,
               sourceReader: {
                 identity: input.promptEnvelope.sourceGrant!,
-                supportedForms: ['legacy'],
+                supportedForms: ['explicitGrant'],
                 navigation: (target) => ({
                   ...input.promptEnvelope.sourceGrant!,
                   ...target,
                   offset: 0,
                 }),
                 read: () => ({
-                  submitted: 'legacy',
+                  submitted: 'explicitGrant',
                   request: {
                     ...input.promptEnvelope.sourceGrant!,
                     source: 'document',
@@ -1837,7 +1837,7 @@ describe('Claude Agent lifecycle', () => {
                     text: 'Complete source',
                     nextOffset: null,
                     binding: {
-                      submitted: 'legacy',
+                      submitted: 'explicitGrant',
                       callerRunId: input.promptEnvelope.sourceGrant!.runId,
                       grantSha256: createHash('sha256')
                         .update(input.promptEnvelope.sourceGrant!.grant)
@@ -4726,7 +4726,7 @@ it('registers the complete strict source schema on the actual SDK before native 
   >((raw) => {
     expect(raw).toEqual(reference)
     return {
-      submitted: 'legacy',
+      submitted: 'explicitGrant',
       request: { ...identity, source: 'document', document, offset: 0 },
       page: {
         source: 'document',
@@ -4735,7 +4735,7 @@ it('registers the complete strict source schema on the actual SDK before native 
         offset: 0,
         nextOffset: null,
         binding: {
-          submitted: 'legacy',
+          submitted: 'explicitGrant',
           callerRunId: identity.runId,
           grantSha256: createHash('sha256').update(identity.grant).digest('hex'),
           referenceSha256: null,
@@ -4837,7 +4837,7 @@ it('encodes Claude Steer with exact legacy arguments and keeps ordinary root ref
       NonNullable<NonNullable<AgentRunInput['host']>['workflow']>['sourceReader']
     >['navigation']
   >((target, form) => {
-    if (target.batchId === nextBatch && form !== 'legacy')
+    if (target.batchId === nextBatch && form !== 'explicitGrant')
       throw Error('Prepared Batch is not reference-authorized')
     return form === 'sourceReference'
       ? { sourceReference: 'controlled-root-reference', offset: 0 }
@@ -4993,7 +4993,7 @@ it('encodes Claude Steer with exact legacy arguments and keeps ordinary root ref
       navigation.mock.calls
         .filter(([target]) => target.batchId === nextBatch)
         .map(([, form]) => form),
-    ).toEqual(['legacy'])
+    ).toEqual(['explicitGrant'])
     finish.resolve()
     expect(await outcome).toBeUndefined()
   } finally {
@@ -5124,7 +5124,24 @@ it('roundtrips actual immutable current and historical Sources through SDK and n
       { id: sessionId, projectId, title: 'SDK source seam', createdAt },
       {
         lead: { agentId: 'claude', model: null, effort: null },
-        roles: [defaultBuiltInAdvisorRole('codex')],
+        roles: [
+          defaultBuiltInAdvisorRole('codex'),
+          {
+            id: '00000000-0000-4000-8000-0000000000c2',
+            slug: 'codex-writer',
+            isBuiltin: false,
+            displayName: 'Codex Writer',
+            specialty: 'Implementation',
+            capability: 'write',
+            writeScope: null,
+            agentId: 'codex',
+            model: null,
+            effort: null,
+            speed: 'native',
+            instructions: '',
+            position: 1,
+          },
+        ],
       },
     )
     const repo = db.conversationRepository
@@ -5198,15 +5215,6 @@ it('roundtrips actual immutable current and historical Sources through SDK and n
           digest: createHash('sha256').update(history.content).digest('hex'),
         },
       ],
-      userInformation: {
-        version: 'user-information-v1',
-        id: randomUUID(),
-        kind: 'user_supplied_value',
-        question: 'What launch date should be used?',
-        input: 'text',
-        options: [],
-        state: { status: 'answered', value: '2027-04-12' },
-      },
     }).run
     const batch = repo.inputBatchForRun(started.id)!,
       identity = { runId: started.id, grant: randomUUID() }
@@ -5323,7 +5331,7 @@ it('roundtrips actual immutable current and historical Sources through SDK and n
     const traverse = async (
       read: (args: unknown) => Promise<Record<string, unknown>>,
       initial: unknown,
-      form: 'legacy' | 'sourceReference' | 'nativeRoot',
+      form: 'explicitGrant' | 'sourceReference' | 'nativeRoot',
     ) => {
       const pending: unknown[] = [initial, reader!.navigation({ source: 'handoff_sources' }, form)]
       const seen = new Set<string>(),
@@ -5359,7 +5367,7 @@ it('roundtrips actual immutable current and historical Sources through SDK and n
           const index = JSON.parse(value.text) as Record<string, unknown>
           if (value.source === 'batch') {
             batches.push(index)
-            for (const field of ['bodyRead', 'userInformationRead', 'clarificationAnswerRead'])
+            for (const field of ['bodyRead', 'clarificationAnswerRead'])
               if (index[field] !== undefined) pending.push(index[field])
             for (const member of (index['members'] ?? []) as Array<Record<string, unknown>>)
               pending.push(member['bodyRead'])
@@ -5378,14 +5386,13 @@ it('roundtrips actual immutable current and historical Sources through SDK and n
       expect([...documents.values()].some((value) => value.text === content)).toBe(true)
       expect([...documents.values()].some((value) => value.text === comment)).toBe(true)
       expect([...documents.values()].some((value) => value.text === history.content)).toBe(true)
-      expect(batches.some((value) => value['userInformationRead'] !== undefined)).toBe(true)
-      const historical = batches.find((value) => value['userInformationRead'] === undefined)!
+      const historical = batches[0]!
       expect(historical).toBeDefined()
       expect(historical['clarificationAnswerRead']).toBeUndefined()
       return { calls, documents: documents.size, historical }
     }
-    for (const form of ['legacy', 'nativeRoot'] as const) {
-      const read = form === 'legacy' ? call : http
+    for (const form of ['explicitGrant', 'nativeRoot'] as const) {
+      const read = form === 'explicitGrant' ? call : http
       const catalogArgs = reader.navigation({ source: 'session_history', part: 'catalog' }, form)
       // oxlint-disable-next-line no-await-in-loop -- Each transport must supply its own navigation.
       const catalogPage = decode(await read(catalogArgs))
@@ -5407,7 +5414,7 @@ it('roundtrips actual immutable current and historical Sources through SDK and n
     expect(actualBodyPage.source).toBe('document')
     expect(() => JSON.parse(actualBodyPage.text)).toThrow(SyntaxError)
     const handoffPage = decode(
-      await call(reader.navigation({ source: 'handoff_sources' }, 'legacy')),
+      await call(reader.navigation({ source: 'handoff_sources' }, 'explicitGrant')),
     )
     expect(handoffPage.source).toBe('handoff_sources')
     const handoffIndex = JSON.parse(handoffPage.text) as Record<string, unknown>
@@ -5417,7 +5424,7 @@ it('roundtrips actual immutable current and historical Sources through SDK and n
     expect(() =>
       JSON.parse((missingHandoffBody['content'] as Array<{ text: string }>)[0]!.text),
     ).toThrow(SyntaxError)
-    const sdkResult = await traverse(call, context['sourceReadArguments'], 'legacy')
+    const sdkResult = await traverse(call, context['sourceReadArguments'], 'explicitGrant')
     const referenceResult = await traverse(
       http,
       reader.navigation({ source: 'batch', batchId: batch.id }, 'sourceReference'),

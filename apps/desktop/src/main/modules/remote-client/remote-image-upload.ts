@@ -14,7 +14,6 @@ import {
   flushImageChunks,
   invalidImageWriteReply,
   validateSealedImageWriteReply,
-  parseImageWriteStateReply,
   IMAGE_UPLOAD_STEP_TIMEOUT_MS,
 } from '@pact/remote-client'
 
@@ -22,7 +21,6 @@ import type { RemoteClientTransport } from './remote-client-transport'
 
 export {
   flushImageChunks,
-  parseImageWriteStateReply,
   decodedBase64ByteLength,
   IMAGE_UPLOAD_BUFFER_TTL_MS,
   IMAGE_UPLOAD_STEP_TIMEOUT_MS,
@@ -154,7 +152,7 @@ async function uploadSingleLocalImage(
     if (timedOut || beginTimeout <= 0 || !isEpochAlive()) {
       return interruptedUpload(timedOut || beginTimeout <= 0)
     }
-    const beginRes = await transport.call(
+    const begun = await transport.call(
       'conversation.image.write.request',
       {
         input: {
@@ -167,7 +165,6 @@ async function uploadSingleLocalImage(
       beginTimeout,
       signal,
     )
-    const begun = parseImageWriteStateReply(beginRes, 'Couldn’t start adding this image.')
     if (!begun.ok) return begun
     if (begun.value.offset !== 0 || begun.value.ready) {
       return invalidImageWriteReply('Couldn’t start adding this image.')

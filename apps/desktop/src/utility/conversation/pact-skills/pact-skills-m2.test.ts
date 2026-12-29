@@ -269,35 +269,36 @@ describe('M2 Universal Skills management RPCs & Remote Control gate', () => {
       'utf8',
     )
 
-    expect(
-      unwrapErr(
-        await conversation.listUniversalSkills({ scope: 'global' }, { remoteRestricted: true }),
-      ).code,
-    ).toBe('PERMISSION_DENIED')
+    // Remote callers see Host's Global and Project skills identically to local, while management mutations stay local-only.
+    const remoteGlobal = unwrapOk(
+      await conversation.listUniversalSkills({ scope: 'global' }, { remoteRestricted: true }),
+    )
+    expect(remoteGlobal.skills.map((s) => s.name)).toEqual(['shared-name'])
 
-    expect(
-      unwrapOk(
-        await conversation.listUniversalSkills(
-          { scope: 'all', projectId },
-          { remoteRestricted: true },
-        ),
-      ).skills,
-    ).toEqual([])
+    const remoteAllBeforeApprove = unwrapOk(
+      await conversation.listUniversalSkills(
+        { scope: 'all', projectId },
+        { remoteRestricted: true },
+      ),
+    )
+    expect(remoteAllBeforeApprove.skills.map((s) => `${s.scope}:${s.name}:${s.approved}`)).toEqual([
+      'project:shared-name:false',
+      'global:shared-name:true',
+    ])
 
-    expect(
-      unwrapErr(
-        await conversation.readUniversalSkillPreview(
-          {
-            scope: 'project',
-            projectId,
-            name: 'shared-name',
-            activeFile: 'SKILL.md',
-            requestId: randomUUID(),
-          },
-          { remoteRestricted: true },
-        ),
-      ).code,
-    ).toBe('PERMISSION_DENIED')
+    const remotePreview = unwrapOk(
+      await conversation.readUniversalSkillPreview(
+        {
+          scope: 'project',
+          projectId,
+          name: 'shared-name',
+          activeFile: 'SKILL.md',
+          requestId: randomUUID(),
+        },
+        { remoteRestricted: true },
+      ),
+    )
+    expect(remotePreview.content).toContain('Initial project body')
 
     const preview = unwrapOk(
       await conversation.readUniversalSkillPreview({
@@ -349,9 +350,11 @@ describe('M2 Universal Skills management RPCs & Remote Control gate', () => {
         { remoteRestricted: true },
       ),
     )
-    expect(remoteAfterApprove.skills).toHaveLength(1)
+    expect(remoteAfterApprove.skills).toHaveLength(2)
     expect(remoteAfterApprove.skills[0]?.scope).toBe('project')
-    expect(remoteAfterApprove.skills[0]?.overridesGlobal).toBeUndefined()
+    expect(remoteAfterApprove.skills[0]?.overridesGlobal).toBe(true)
+    expect(remoteAfterApprove.skills[1]?.scope).toBe('global')
+    expect(remoteAfterApprove.skills[1]?.shadowedByProject).toBe(true)
 
     expect(
       unwrapErr(
@@ -612,7 +615,6 @@ it('keeps a revoked Turn unsettled until its physical read finishes', async () =
     skills: [skill],
     pins: [],
     signal: new AbortController().signal,
-    remoteRestricted: false,
     isCurrent: () => true,
     onLoaded: () => {
       loading.resolve()

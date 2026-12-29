@@ -37,6 +37,9 @@ import type {
 
 import {
   agentDisplayName,
+  isRemoteSensitivePath,
+  isUncOrDevicePath,
+  hasWindowsReservedDeviceSegment,
   listUniversalSkillsResultSchema,
   type ListUniversalSkillsResult,
   persistedSkillInvocationSchema,
@@ -93,9 +96,16 @@ export interface SkillAccess {
 function documentCaller(options?: SkillAccess) {
   return options?.remoteRestricted ? (options.callerKey ?? 'remote:unknown') : 'local'
 }
-function isRemoteAllowedNativeSkill(entry: SkillBinding) {
-  return entry.source === 'project'
+function isRemoteSkillDocumentPath(path: string): boolean {
+  return (
+    isAbsolute(path) &&
+    !isUncOrDevicePath(path) &&
+    !(process.platform === 'win32' && hasWindowsReservedDeviceSegment(path)) &&
+    basename(path).toLowerCase() === 'skill.md' &&
+    !isRemoteSensitivePath(path)
+  )
 }
+
 type SkillTarget = { sessionId?: string | undefined; projectId?: string | undefined }
 
 export type UniversalDiscovery = SkillReadOwner & { sessionId: string | undefined } & (
@@ -236,8 +246,8 @@ export class SkillsCoordinator {
     }
   }
 
-  private async listCatalog(workspace: SkillWorkspace, remoteRestricted: boolean) {
-    const key = JSON.stringify([workspace.globalSkillsDir, workspace.project, remoteRestricted])
+  private async listCatalog(workspace: SkillWorkspace) {
+    const key = JSON.stringify([workspace.globalSkillsDir, workspace.project])
     let active = this.core.universalDiscovery
     if (active && !active.reserved && active.controller.signal.aborted) {
       await awaitSettlement(active.task, 3000)
@@ -256,24 +266,20 @@ export class SkillsCoordinator {
       active.readers++
       return active.promise
     }
-    return discoverUniversalSkills(
-      workspace,
-      (owner, promise) => {
-        this.core.universalDiscovery = {
-          ...owner,
-          sessionId: workspace.project?.sessionId,
-          reserved: false,
-          key,
-          promise,
-          readers: 1,
-        }
-        void owner.task.finally(() => {
-          if (this.core.universalDiscovery?.controller === owner.controller)
-            this.core.universalDiscovery = undefined
-        })
-      },
-      remoteRestricted,
-    )
+    return discoverUniversalSkills(workspace, (owner, promise) => {
+      this.core.universalDiscovery = {
+        ...owner,
+        sessionId: workspace.project?.sessionId,
+        reserved: false,
+        key,
+        promise,
+        readers: 1,
+      }
+      void owner.task.finally(() => {
+        if (this.core.universalDiscovery?.controller === owner.controller)
+          this.core.universalDiscovery = undefined
+      })
+    })
   }
 
   async prepareSkillTurn(input: {
@@ -282,13 +288,12 @@ export class SkillsCoordinator {
     cwd: string
     canProposeSkillChange?: boolean
     pins: readonly UniversalSkillRef[]
-    remoteRestricted: boolean
     signal: AbortSignal
     isCurrent: () => boolean
     onLoaded: (skill: UniversalSkill) => Promise<void>
   }): Promise<PactSkillTurn | undefined> {
     if (!this.core.pactSkills || this.turns.size >= MAX_AGENT_OPERATIONS) return undefined
-    const { sessionId, signal, remoteRestricted } = input
+    const { sessionId, signal } = input
     const workspace = this.skillWorkspace('all', { sessionId })
     const isCurrent = () => {
       if (this.core.disposed || signal.aborted || !input.isCurrent()) return false
@@ -319,20 +324,15 @@ export class SkillsCoordinator {
     const admission = AbortSignal.any([signal, timeout])
     const listing = this.turnDiscovery
       ? Promise.resolve({ skills: [] })
-      : discoverUniversalSkills(
-          workspace,
-          (owner) => {
-            this.turnDiscovery = { ...owner, sessionId }
-            const abort = () => owner.controller.abort()
-            admission.addEventListener('abort', abort, { once: true })
-            void owner.task.finally(() => {
-              admission.removeEventListener('abort', abort)
-              if (this.turnDiscovery?.controller === owner.controller)
-                this.turnDiscovery = undefined
-            })
-          },
-          remoteRestricted,
-        )
+      : discoverUniversalSkills(workspace, (owner) => {
+          this.turnDiscovery = { ...owner, sessionId }
+          const abort = () => owner.controller.abort()
+          admission.addEventListener('abort', abort, { once: true })
+          void owner.task.finally(() => {
+            admission.removeEventListener('abort', abort)
+            if (this.turnDiscovery?.controller === owner.controller) this.turnDiscovery = undefined
+          })
+        })
     const skills = await listing.then(
       (value) => value.skills,
       () => [],
@@ -357,12 +357,10 @@ export class SkillsCoordinator {
     return turn
   }
 
-  listUniversalSkills(input: ListUniversalSkillsInput, options?: SkillAccess) {
+  listUniversalSkills(input: ListUniversalSkillsInput) {
     return this.result(async () => {
-      if (options?.remoteRestricted && input.scope === 'global')
-        throw new SkillFailure('PERMISSION_DENIED', 'Global Skills are local only.')
       const workspace = this.skillWorkspace(input.scope, input)
-      const { skills } = await this.listCatalog(workspace, options?.remoteRestricted === true)
+      const { skills } = await this.listCatalog(workspace)
       const generation = createHash('sha256').update(JSON.stringify(skills)).digest('hex')
       if (input.generation && input.generation !== generation)
         throw new SkillFailure('CONFLICT', 'Skill catalog changed. Search again.')
@@ -446,32 +444,21 @@ export class SkillsCoordinator {
     input: ReadUniversalSkillPreviewInput,
     options?: SkillAccess,
   ): Promise<RpcResult<UniversalSkillDocument>> {
-    if (options?.remoteRestricted && input.scope === 'global')
-      return Promise.resolve({
-        ok: false,
-        error: { code: 'PERMISSION_DENIED', message: 'Global Skills are local only.' },
-      })
     return this.withDocumentSlot(input, documentCaller(options), () =>
       this.result(async () => {
         const workspace = this.skillWorkspace(input.scope, input)
-        return readUniversalSkillDocument(
-          workspace,
-          input,
-          input.activeFile,
-          (owner) => {
-            this.core.skillDocumentOwner = {
-              callerKey: documentCaller(options),
-              ...(input.sessionId ? { sessionId: input.sessionId } : {}),
-              requestId: input.requestId,
-              ...owner,
-            }
-            void owner.task.finally(() => {
-              if (this.core.skillDocumentOwner?.controller === owner.controller)
-                this.core.skillDocumentOwner = undefined
-            })
-          },
-          options?.remoteRestricted,
-        )
+        return readUniversalSkillDocument(workspace, input, input.activeFile, (owner) => {
+          this.core.skillDocumentOwner = {
+            callerKey: documentCaller(options),
+            ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+            requestId: input.requestId,
+            ...owner,
+          }
+          void owner.task.finally(() => {
+            if (this.core.skillDocumentOwner?.controller === owner.controller)
+              this.core.skillDocumentOwner = undefined
+          })
+        })
       }),
     )
   }
@@ -485,6 +472,12 @@ export class SkillsCoordinator {
         ok: false,
         error: { code: 'PERMISSION_DENIED', message: 'Skill management requires the local host.' },
       })
+    return this.exclusiveSkillOperation(work)
+  }
+
+  private exclusiveSkillOperation<T>(
+    work: (signal: AbortSignal) => Promise<T>,
+  ): Promise<RpcResult<T>> {
     return this.result(async () => {
       const activeRead = this.core.skillProposalRead
       if (activeRead) {
@@ -513,15 +506,7 @@ export class SkillsCoordinator {
     this.core.publish(patch)
   }
 
-  readSkillChangeProposal(input: ReadSkillChangeProposalInput, options?: SkillAccess) {
-    if (options?.remoteRestricted)
-      return Promise.resolve({
-        ok: false as const,
-        error: {
-          code: 'PERMISSION_DENIED' as const,
-          message: 'Skill management requires the local host.',
-        },
-      })
+  readSkillChangeProposal(input: ReadSkillChangeProposalInput) {
     return this.result(async () => {
       const key = JSON.stringify([input.sessionId, input.proposalId])
       let active = this.core.skillProposalRead
@@ -583,8 +568,8 @@ export class SkillsCoordinator {
     })
   }
 
-  resolveSkillChangeProposal(input: ResolveSkillChangeProposalInput, options?: SkillAccess) {
-    return this.local(options, async (signal) => {
+  resolveSkillChangeProposal(input: ResolveSkillChangeProposalInput) {
+    return this.exclusiveSkillOperation(async (signal) => {
       const workspace = this.skillWorkspace('all', input)
       const repo = workspace.repository
       const row = requireProposal(repo, input)
@@ -848,7 +833,9 @@ export class SkillsCoordinator {
         true,
       )
       controller.signal.throwIfAborted()
-      const binding = catalog.find((entry) => entry.id === input.skillId)
+      const binding = catalog.find(
+        (entry) => entry.agentId === input.agentId && entry.id === input.skillId,
+      )
       if (!binding)
         return {
           ok: false,
@@ -857,15 +844,6 @@ export class SkillsCoordinator {
             message: 'This Skill changed in its native catalog. Select it again.',
           },
         }
-      if (options?.remoteRestricted && !isRemoteAllowedNativeSkill(binding)) {
-        return {
-          ok: false,
-          error: {
-            code: 'PERMISSION_DENIED',
-            message: 'Only project-scoped Skill documents can be read remotely.',
-          },
-        }
-      }
       if (!binding.path)
         return {
           ok: true,
@@ -888,33 +866,37 @@ export class SkillsCoordinator {
           },
         }
       let readPath = binding.path
-      let workspaceOnly = false
+      const workspaceOnly = options?.remoteRestricted && binding.source === 'project'
       if (options?.remoteRestricted) {
-        const session = this.core.sessions.find(input.sessionId)
-        const project = session && this.core.projects.find(session.projectId)
-        if (!session || !project) {
-          return {
-            ok: false,
-            error: { code: 'VALIDATION', message: 'Session workspace is unavailable.' },
-          }
-        }
-        const effectiveCwd = this.core.resolveSessionWorkspaceRoot(session, project).effectiveCwd
-        const canonicalRoot = await realpath(effectiveCwd)
+        const denied = {
+          ok: false,
+          error: {
+            code: 'PERMISSION_DENIED',
+            message: 'This Skill document cannot be read remotely.',
+          },
+        } as const
+        const allowed = (path: string) =>
+          isRemoteSkillDocumentPath(path) &&
+          !this.core.projectFiles.isExternalPreviewPathDenied(input.sessionId, path)
+        if (!allowed(binding.path)) return denied
         const canonicalDoc = await realpath(binding.path)
         controller.signal.throwIfAborted()
-        const rel = relative(canonicalRoot, canonicalDoc).replaceAll(sep, '/')
-        const checked = validateRemoteWorkspaceRelativePath(rel)
-        if (!checked.ok) {
-          return {
-            ok: false,
-            error: {
-              code: 'PERMISSION_DENIED',
-              message: 'Skill document outside the project workspace cannot be read remotely.',
-            },
-          }
+        if (!allowed(canonicalDoc)) return denied
+        readPath = canonicalDoc
+        if (workspaceOnly) {
+          const target = this.availableTarget(input)
+          if (!target?.session) return denied
+          const { effectiveCwd } = this.core.resolveSessionWorkspaceRoot(
+            target.session,
+            target.project,
+          )
+          const canonicalRoot = await realpath(effectiveCwd)
+          controller.signal.throwIfAborted()
+          const rel = relative(canonicalRoot, canonicalDoc).replaceAll(sep, '/')
+          const checked = validateRemoteWorkspaceRelativePath(rel)
+          if (!checked.ok) return denied
+          readPath = checked.normalized
         }
-        readPath = checked.normalized
-        workspaceOnly = true
       }
       const file = await this.core.projectFiles.read({
         sessionId: input.sessionId,
@@ -922,7 +904,27 @@ export class SkillsCoordinator {
         ...(workspaceOnly ? { workspaceOnly: true } : {}),
       })
       controller.signal.throwIfAborted()
-      if (!file.ok) return file
+      if (!file.ok) {
+        if (!options?.remoteRestricted) return file
+        return {
+          ok: false,
+          error: { code: file.error.code, message: 'The native Skill document could not be read.' },
+        }
+      }
+      // ProjectFileReader resolves the target again during the bounded read. Reject a changed link.
+      if (
+        options?.remoteRestricted &&
+        (workspaceOnly ? file.value.relativePath.replaceAll(sep, '/') : file.value.absolutePath) !==
+          readPath
+      ) {
+        return {
+          ok: false,
+          error: {
+            code: 'CONFLICT',
+            message: 'The native Skill document changed. Select it again.',
+          },
+        }
+      }
       return {
         ok: true,
         value: skillDocumentSchema.parse({
@@ -960,10 +962,7 @@ export class SkillsCoordinator {
     return Promise.race([task, cancelled.promise])
   }
 
-  async readSkillCatalog(
-    input: SkillCatalogRead,
-    options?: SkillAccess,
-  ): Promise<RpcResult<SkillCatalogPage>> {
+  async readSkillCatalog(input: SkillCatalogRead): Promise<RpcResult<SkillCatalogPage>> {
     if (this.core.gate.nativeQuitSealed()) return this.core.quitPrepared()
     try {
       const entries = await this.skillBindings(
@@ -982,12 +981,10 @@ export class SkillsCoordinator {
         }
       const query = input.query.toLocaleLowerCase()
       const names = input.names ? new Set(input.names) : undefined
-      const filtered = entries.filter(
-        (entry) =>
-          (!options?.remoteRestricted || isRemoteAllowedNativeSkill(entry)) &&
-          (names
-            ? names.has(entry.name)
-            : `${entry.name} ${entry.description}`.toLocaleLowerCase().includes(query)),
+      const filtered = entries.filter((entry) =>
+        names
+          ? names.has(entry.name)
+          : `${entry.name} ${entry.description}`.toLocaleLowerCase().includes(query),
       )
       const page: SkillCatalogPage = {
         agentId: input.agentId,
@@ -1259,7 +1256,6 @@ export class SkillsCoordinator {
   async freezeUniversal(
     input: Pick<ConversationSendInput, 'sessionId' | 'content' | 'skills'>,
     signal?: AbortSignal,
-    remoteRestricted = false,
     partition = partitionSkillTokens(input),
   ) {
     const { universal, bare } = partition
@@ -1279,23 +1275,17 @@ export class SkillsCoordinator {
     if (this.core.universalDiscovery || this.core.disposed || this.core.gate.nativeQuitSealed())
       throw new RunOperationConflictError('Skill discovery is busy. Your draft was preserved.')
     const workspace = this.skillWorkspace('all', input)
-    const frozen = await freezeUniversalSkills(
-      workspace,
-      universal,
-      bare,
-      remoteRestricted,
-      (owner) => {
-        const abort = () => owner.controller.abort()
-        this.core.universalDiscovery = { ...owner, sessionId: input.sessionId, reserved: true }
-        if (signal?.aborted) abort()
-        else signal?.addEventListener('abort', abort, { once: true })
-        void owner.task.finally(() => {
-          signal?.removeEventListener('abort', abort)
-          if (this.core.universalDiscovery?.controller === owner.controller)
-            this.core.universalDiscovery = undefined
-        })
-      },
-    )
+    const frozen = await freezeUniversalSkills(workspace, universal, bare, (owner) => {
+      const abort = () => owner.controller.abort()
+      this.core.universalDiscovery = { ...owner, sessionId: input.sessionId, reserved: true }
+      if (signal?.aborted) abort()
+      else signal?.addEventListener('abort', abort, { once: true })
+      void owner.task.finally(() => {
+        signal?.removeEventListener('abort', abort)
+        if (this.core.universalDiscovery?.controller === owner.controller)
+          this.core.universalDiscovery = undefined
+      })
+    })
     signal?.throwIfAborted()
     const current = this.skillWorkspace('all', input)
     if (
@@ -1311,9 +1301,8 @@ export class SkillsCoordinator {
     targets: RuntimeAgentId[],
     signal: AbortSignal,
     options: {
-      remoteRestricted: boolean
       frozenUniversal?: FrozenUniversalSkillInvocation | null | undefined
-    },
+    } = {},
   ): Promise<PersistedSkillInvocation | undefined> {
     const partition = partitionSkillTokens(input)
     const { native, universal, bare } = partition
@@ -1327,10 +1316,8 @@ export class SkillsCoordinator {
     // native commands cannot be rebound by installing a Skill after receipt.
     const frozen =
       options.frozenUniversal === undefined
-        ? await this.freezeUniversal(input, signal, options.remoteRestricted, partition)
+        ? await this.freezeUniversal(input, signal, partition)
         : options.frozenUniversal
-    if (options.remoteRestricted && frozen?.entries.some((entry) => entry.scope === 'global'))
-      throw new RunOperationConflictError('Global Skills are unavailable remotely.')
     for (const selected of universal) {
       if (
         !frozen?.entries.some(
@@ -1361,11 +1348,7 @@ export class SkillsCoordinator {
       // oxlint-disable-next-line no-await-in-loop -- The routed Send reuses one reservation for serial Native preparation.
       const catalog = await this.skillBindings(input.sessionId, target, signal, true, true)
       for (const name of names) {
-        const entry = catalog.find(
-          (candidate) =>
-            candidate.name === name &&
-            (!options.remoteRestricted || isRemoteAllowedNativeSkill(candidate)),
-        )
+        const entry = catalog.find((candidate) => candidate.name === name)
         if (!entry)
           throw new RunOperationConflictError(
             `/${name} is unavailable for ${agentDisplayName(target)}.`,

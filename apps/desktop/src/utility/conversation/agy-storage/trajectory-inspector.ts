@@ -8,7 +8,7 @@ import {
   encodeBoundedCollaborationIdentity,
   encodeBoundedOpenPlanCallKey,
   encodeBoundedOpenPlanProgressToken,
-} from '@pact/contracts'
+} from '@pact/contracts/collaboration'
 
 import { AgentExecutionError } from '../agent-execution-error'
 import {
@@ -472,7 +472,7 @@ function evaluateColdPlanArtifact(
 
 const PACT_WRAPPED_PUBLISH_PLAN_SERVER_RE = /^pact_lead(?:_[a-f0-9]{8,16})?$/u
 const PACT_PUBLISH_PLAN_NAME_RE =
-  /^(?:mcp_(pact_lead(?:_[a-f0-9]{8,16})?|pact_peer_[a-f0-9]{16,32})_|mcp__(pact_lead(?:_[a-f0-9]{8,16})?|pact_peer_[a-f0-9]{16,32})__|(pact_lead(?:_[a-f0-9]{8,16})?|pact_peer_[a-f0-9]{16,32})\/)publish_plan$/u
+  /^(?:mcp_(pact_lead(?:_[a-f0-9]{8,16})?)_|mcp__(pact_lead(?:_[a-f0-9]{8,16})?)__|(pact_lead(?:_[a-f0-9]{8,16})?)\/)publish_plan$/u
 const CALL_MCP_TOOL_ALLOWED_KEYS = new Set([
   'ServerName',
   'ToolName',
@@ -524,7 +524,7 @@ function extractCompletedPactPublishPlanStepCall(
   rowStatus: number,
   decodedStep: DecodedAgyStep,
   columnPayloadMatches: boolean,
-): { readonly call: AgyCompletedPactPublishPlanCall; readonly legacyTokens: string[] } | undefined {
+): AgyCompletedPactPublishPlanCall | undefined {
   if (
     !columnPayloadMatches ||
     rowStatus !== CORTEX_STEP_STATUS_DONE ||
@@ -539,8 +539,8 @@ function extractCompletedPactPublishPlanStepCall(
     return undefined
   }
   const isWrappedCall = call.name === 'call_mcp_tool'
-  const legacyNameMatch = isWrappedCall ? null : PACT_PUBLISH_PLAN_NAME_RE.exec(call.name)
-  if (!isWrappedCall && !legacyNameMatch) {
+  const directNameMatch = isWrappedCall ? null : PACT_PUBLISH_PLAN_NAME_RE.exec(call.name)
+  if (!isWrappedCall && !directNameMatch) {
     return undefined
   }
   let parsedRecord: Record<string, unknown>
@@ -590,16 +590,16 @@ function extractCompletedPactPublishPlanStepCall(
           ? innerPt.value
           : undefined
   } else {
-    serverName = legacyNameMatch?.[1] ?? legacyNameMatch?.[2] ?? legacyNameMatch?.[3]
+    serverName = directNameMatch?.[1] ?? directNameMatch?.[2] ?? directNameMatch?.[3]
     if (!serverName) {
       return undefined
     }
     argsRecord = parsedRecord
-    const legacyPt = parseMetaProgressToken(argsRecord)
-    if (legacyPt.kind === 'invalid') {
+    const directPt = parseMetaProgressToken(argsRecord)
+    if (directPt.kind === 'invalid') {
       return undefined
     }
-    rawProgressToken = legacyPt.kind === 'valid' ? legacyPt.value : undefined
+    rawProgressToken = directPt.kind === 'valid' ? directPt.value : undefined
   }
 
   const { _meta: _ignoredMeta, ...toolArgs } = argsRecord
@@ -623,25 +623,11 @@ function extractCompletedPactPublishPlanStepCall(
       : undefined
   const stepId = rawStepId !== undefined ? encodeBoundedCollaborationIdentity(rawStepId) : undefined
 
-  const legacyTokens: string[] = []
-  const pushLegacyToken = (token: string | undefined): void => {
-    if (!token || legacyTokens.includes(token)) return
-    legacyTokens.push(token)
-  }
-  if (rawCallId !== undefined) {
-    pushLegacyToken(rawCallId.length <= 256 ? rawCallId : callId)
-  }
-  pushLegacyToken(progressToken)
-  pushLegacyToken(stepId)
-
   return {
-    call: {
-      serverName,
-      ...(callId !== undefined ? { callId } : {}),
-      ...(progressToken !== undefined ? { progressToken } : {}),
-      ...(stepId !== undefined ? { stepId } : {}),
-    },
-    legacyTokens,
+    serverName,
+    ...(callId !== undefined ? { callId } : {}),
+    ...(progressToken !== undefined ? { progressToken } : {}),
+    ...(stepId !== undefined ? { stepId } : {}),
   }
 }
 
@@ -1061,7 +1047,6 @@ export function inspectAgyTrajectory(input: AgyColdInspectionInput): AgyColdInsp
     const plannerItems: Array<{ id: string; text: string }> = []
     let retainedPlannerBytes = 0
     let hasCompletedPactPublishPlan = false
-    const completedPactPublishPlanTokens: string[] = []
     const completedPactPublishPlanCalls: AgyCompletedPactPublishPlanCall[] = []
     let seenExecutionSteps = 0
     let maxSeenExecutionStepIdx = -1
@@ -1143,27 +1128,17 @@ export function inspectAgyTrajectory(input: AgyColdInspectionInput): AgyColdInsp
         hasCompletedPactPublishPlan = true
         const existingCallIdx = completedPactPublishPlanCalls.findIndex(
           (entry) =>
-            entry.serverName === publishPlanEntry.call.serverName &&
-            entry.callId === publishPlanEntry.call.callId &&
-            entry.progressToken === publishPlanEntry.call.progressToken &&
-            entry.stepId === publishPlanEntry.call.stepId,
+            entry.serverName === publishPlanEntry.serverName &&
+            entry.callId === publishPlanEntry.callId &&
+            entry.progressToken === publishPlanEntry.progressToken &&
+            entry.stepId === publishPlanEntry.stepId,
         )
         if (existingCallIdx >= 0) {
           completedPactPublishPlanCalls.splice(existingCallIdx, 1)
         }
-        completedPactPublishPlanCalls.push(publishPlanEntry.call)
+        completedPactPublishPlanCalls.push(publishPlanEntry)
         if (completedPactPublishPlanCalls.length > 256) {
           completedPactPublishPlanCalls.splice(0, completedPactPublishPlanCalls.length - 256)
-        }
-        for (const token of publishPlanEntry.legacyTokens) {
-          const existingIdx = completedPactPublishPlanTokens.indexOf(token)
-          if (existingIdx >= 0) {
-            completedPactPublishPlanTokens.splice(existingIdx, 1)
-          }
-          completedPactPublishPlanTokens.push(token)
-        }
-        if (completedPactPublishPlanTokens.length > 256) {
-          completedPactPublishPlanTokens.splice(0, completedPactPublishPlanTokens.length - 256)
         }
       }
 
@@ -1330,7 +1305,6 @@ export function inspectAgyTrajectory(input: AgyColdInspectionInput): AgyColdInsp
         ...(hasCompletedPactPublishPlan
           ? {
               hasCompletedPactPublishPlan: true,
-              completedPactPublishPlanTokens,
               completedPactPublishPlanCalls,
             }
           : {}),

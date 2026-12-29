@@ -158,19 +158,6 @@ function stripInternalChangeSetFields(row: typeof workspaceChangeSets.$inferSele
   return { persisted, internal: { root, rootDevice, rootInode, preTreeOid, postTreeOid } }
 }
 
-// Older Run summaries store only the English reason. Derive the code on every
-// projection, including inherited summaries whose reason supersedes the original.
-function undoUnavailableCode(reason: string | null): WorkspaceUndoUnavailableCode | null {
-  if (reason === null) return null
-  if (reason.startsWith('Another Session or Run overlapped')) return 'concurrent_write_overlap'
-  if (reason === 'Inherited history is read-only.') return 'inherited_history'
-  if (reason === 'Changes from an earlier workspace are read-only.') return 'earlier_workspace'
-  if (reason.startsWith('This round changed more than 256 files')) return 'file_limit_exceeded'
-  if (reason.startsWith('This round was interrupted before')) return 'recording_interrupted'
-  if (reason.startsWith('This round aged out of')) return 'snapshot_aged_out'
-  return 'snapshot_unavailable'
-}
-
 export function projectChangeSetGeneration(
   summary: WorkspaceChangeSet,
   generation: number,
@@ -183,7 +170,7 @@ export function projectChangeSetGeneration(
     ...summary,
     ...(earlier ? { undoableFileCount: 0 } : {}),
     undoUnavailableReason: reason,
-    undoUnavailableCode: undoUnavailableCode(reason),
+    undoUnavailableCode: earlier ? 'earlier_workspace' : (summary.undoUnavailableCode ?? null),
   }
 }
 
@@ -215,6 +202,8 @@ export function buildWorkspaceChangeSetSummary(
       ...persisted,
       undoableFileCount,
       undoUnavailableReason,
+      undoUnavailableCode:
+        persisted.undoUnavailableCode ?? (undoUnavailableReason ? 'snapshot_unavailable' : null),
       countsAvailable: !stats.incompleteCounts,
     }),
     current?.generation ?? -1,
@@ -1141,6 +1130,7 @@ export class WorkspaceChangesRepository {
               id: workspaceChangeSets.id,
               state: workspaceChangeSets.state,
               undoUnavailableReason: workspaceChangeSets.undoUnavailableReason,
+              undoUnavailableCode: workspaceChangeSets.undoUnavailableCode,
               rootDevice: workspaceChangeSets.rootDevice,
               rootInode: workspaceChangeSets.rootInode,
               preTreeOid: workspaceChangeSets.preTreeOid,
@@ -1180,6 +1170,7 @@ export class WorkspaceChangesRepository {
             this.bumpChangeSet(setRow.id, {
               state: 'mixed',
               undoUnavailableReason: setRow.undoUnavailableReason ?? agedOutReason,
+              undoUnavailableCode: setRow.undoUnavailableCode ?? 'snapshot_aged_out',
             })
             affectedIds.add(setRow.id)
           }
@@ -1414,6 +1405,8 @@ export class WorkspaceChangesRepository {
           this.bumpChangeSet(op.changeSetId, {
             state: 'recovery_required',
             undoUnavailableReason: setRow.undoUnavailableReason ?? sanitized,
+            undoUnavailableCode:
+              setRow.undoUnavailableCode ?? (sanitized ? 'snapshot_unavailable' : null),
           })
           updatedChangeSetId = op.changeSetId
         }
@@ -1518,6 +1511,7 @@ export class WorkspaceChangesRepository {
       this.bumpChangeSet(setRow.id, {
         state: nextState,
         undoUnavailableReason: null,
+        undoUnavailableCode: null,
       })
       updatedSetIds.push(setRow.id)
     }
@@ -1590,6 +1584,7 @@ export class WorkspaceChangesRepository {
       fileCount: 0,
       additions: 0,
       deletions: 0,
+      undoUnavailableCode: input.overlapped ? 'concurrent_write_overlap' : null,
       undoUnavailableReason: input.overlapped
         ? WorkspaceChangesRepository.CONCURRENT_OVERLAP_REASON
         : null,
@@ -1618,6 +1613,7 @@ export class WorkspaceChangesRepository {
     postTreeOid: string | null
     files: PersistedWorkspaceFileChange[]
     undoUnavailableReason?: string | null
+    undoUnavailableCode?: WorkspaceUndoUnavailableCode | null
     effectsUncertain?: boolean
   }): WorkspaceChangeSet {
     if (input.files.length > WORKSPACE_CHANGE_FILES) {
@@ -1680,6 +1676,10 @@ export class WorkspaceChangesRepository {
         additions: visible.reduce((total, file) => total + (file.additions ?? 0), 0),
         deletions: visible.reduce((total, file) => total + (file.deletions ?? 0), 0),
         undoUnavailableReason: nextState === 'undone' ? null : effectiveReason,
+        undoUnavailableCode:
+          nextState === 'undone' || effectiveReason === null
+            ? null
+            : (current.undoUnavailableCode ?? input.undoUnavailableCode ?? 'snapshot_unavailable'),
         effectsUncertain: Boolean(current.effectsUncertain || input.effectsUncertain),
         finalizedAt: current.finalizedAt ?? new Date().toISOString(),
         projectionPending:
@@ -1694,8 +1694,7 @@ export class WorkspaceChangesRepository {
     return this.database.transaction(() => {
       const r = this.find(id)
       if (!r || r.state !== 'recording') return false
-      const overlapped =
-        r.undoUnavailableReason === WorkspaceChangesRepository.CONCURRENT_OVERLAP_REASON
+      const overlapped = r.undoUnavailableCode === 'concurrent_write_overlap'
       if (r.undoUnavailableReason !== null && !overlapped) return false
       // A peer can mark overlap during preparation. Only proven non-dispatch
       // permits discarding such a baseline, never a verified-unchanged receipt.
@@ -1728,7 +1727,7 @@ export class WorkspaceChangesRepository {
 
   observeConcurrentOverlap(id: string): void {
     this.database.run(sql`UPDATE workspace_change_sets SET effects_uncertain=1,
-      undo_unavailable_reason=${WorkspaceChangesRepository.CONCURRENT_OVERLAP_REASON},
+      undo_unavailable_code='concurrent_write_overlap',undo_unavailable_reason=${WorkspaceChangesRepository.CONCURRENT_OVERLAP_REASON},
       projection_pending=1, revision=revision+1 WHERE id=${id} AND state='recording'`)
   }
 
@@ -1751,6 +1750,7 @@ export class WorkspaceChangesRepository {
           this.recordingRun(current.runId)?.summary != null ||
           Boolean(reason),
         undoUnavailableReason: current.undoUnavailableReason ?? reason,
+        undoUnavailableCode: current.undoUnavailableCode ?? 'recording_interrupted',
         finalizedAt: current.finalizedAt ?? new Date().toISOString(),
       })
     })
@@ -1810,6 +1810,7 @@ export class WorkspaceChangesRepository {
       this.bumpChangeSet(changeSetId, {
         state: nextState,
         undoUnavailableReason: nextState === 'undone' ? null : current.undoUnavailableReason,
+        undoUnavailableCode: nextState === 'undone' ? null : current.undoUnavailableCode,
         finalizedAt: current.finalizedAt ?? now,
       })
       if (appliedPaths && appliedPaths.length > 0) {

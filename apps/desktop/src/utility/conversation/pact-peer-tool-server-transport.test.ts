@@ -1,4 +1,4 @@
-import { request as httpRequest, type ClientRequest } from 'node:http'
+import { Agent as HttpAgent, request as httpRequest, type ClientRequest } from 'node:http'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { PactPeerToolServer } from './pact-peer-tool-server.js'
@@ -282,12 +282,35 @@ describe('PactPeerToolServer transport and admission', () => {
     expect(titleReceipt(accepted)?.accepted).toBe(true)
   }, 15_000)
 
-  it('closes the endpoint with dispose', async () => {
+  it('closes the endpoint promptly on dispose even with an idle HTTP keep-alive socket', async () => {
     const server = new PactPeerToolServer()
     started.push(server)
     const url = await server.start()
     expect(server.beginTurn('claude', false, undefined, true)).toBeTruthy()
-    await server.dispose()
+    const agent = new HttpAgent({ keepAlive: true, keepAliveMsecs: 30_000 })
+    try {
+      await new Promise<void>((resolveReq, rejectReq) => {
+        const req = httpRequest(
+          url,
+          {
+            method: 'POST',
+            agent,
+            headers: { 'content-type': 'application/json', connection: 'keep-alive' },
+          },
+          (res) => {
+            res.resume()
+            res.once('end', resolveReq)
+          },
+        )
+        req.once('error', rejectReq)
+        req.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }))
+      })
+      const startedDisposeAt = Date.now()
+      await server.dispose()
+      expect(Date.now() - startedDisposeAt).toBeLessThan(2_000)
+    } finally {
+      agent.destroy()
+    }
     await expect(callTool(url, { title: 'Closed endpoint' })).rejects.toThrow(/ECONNREFUSED/u)
   })
 })

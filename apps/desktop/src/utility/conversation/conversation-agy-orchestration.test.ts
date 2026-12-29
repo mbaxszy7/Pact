@@ -8,6 +8,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import type { AgentNativeForkWitness, AgentRunInput } from '@pact/agent-runtime'
 
 import {
+  PACT_MCP_SERVER_NAMES,
   buildBoundedNativePlanId,
   encodeBoundedOpenPlanCallKey,
   encodeBoundedOpenPlanProgressToken,
@@ -22,7 +23,7 @@ import { ProjectFileReader } from '../project-file/project-file-reader.js'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation.js'
 import { runDirectoryWorker } from '../workspace-changes/directory-worker.test-support.js'
 import { AgyAcpConnectionPool } from './agy-acp-connection.js'
-import { buildAgyPactMcpServerName } from './agy-agent-adapter.js'
+import { buildAgyTieredMcpServerName } from './agy-agent-adapter.js'
 import {
   CORTEX_STEP_STATUS_DONE,
   CORTEX_STEP_TYPE_PLANNER_RESPONSE,
@@ -1857,12 +1858,12 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
             workflow: {
               sourceReader: {
                 identity: { runId, grant: grantId },
-                supportedForms: ['legacy'],
+                supportedForms: ['explicitGrant'],
                 navigation: () => ({ runId, grant: grantId, source: 'inputs', offset: 0 }),
                 read: () => {
                   sourceReaderCalls += 1
                   return {
-                    submitted: 'legacy',
+                    submitted: 'explicitGrant',
                     request: { runId, grant: grantId, source: 'inputs', offset: 0 },
                     page: {
                       source: 'inputs',
@@ -1870,7 +1871,7 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
                       nextOffset: null,
                       text: 'Frozen collaboration source page',
                       binding: {
-                        submitted: 'legacy',
+                        submitted: 'explicitGrant',
                         callerRunId: runId,
                         grantSha256: createHash('sha256').update(grantId).digest('hex'),
                         referenceSha256: null,
@@ -2359,7 +2360,12 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
     const sessionId = randomUUID()
     const requestId = randomUUID()
     let hasCompleted = true
-    let completedTokens: readonly string[] = ['traj-1:42']
+    let completedCalls: ReadonlyArray<{ serverName: string; progressToken: string }> = [
+      {
+        serverName: buildAgyTieredMcpServerName(PACT_MCP_SERVER_NAMES.lead, runId),
+        progressToken: 'traj-1:42',
+      },
+    ]
     const fakeForkFiles = {
       execute: async () => {
         throw new Error('unused')
@@ -2397,7 +2403,7 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
           answer: 'Updated the plan.',
           responseHash: 'a'.repeat(64),
           hasCompletedPactPublishPlan: hasCompleted,
-          completedPactPublishPlanTokens: completedTokens,
+          completedPactPublishPlanCalls: completedCalls,
         },
       }),
     }
@@ -2408,7 +2414,9 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
       (_probeRunId, terminalState) => {
         if (
           terminalState.hasCompletedPactPublishPlan &&
-          terminalState.completedPactPublishPlanTokens?.includes('traj-1:42')
+          terminalState.completedPactPublishPlanCalls?.some(
+            (call) => call.progressToken === 'traj-1:42',
+          )
         ) {
           return {
             plan: {
@@ -2451,7 +2459,7 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
 
     // 2. Unconfirmed / mismatched token -> cold probe NEVER invents a plan!
     hasCompleted = false
-    completedTokens = []
+    completedCalls = []
     const unconfirmed = await storageClient.probeSessionStatus!(
       {
         agentId: 'agy',
@@ -2528,7 +2536,12 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
               text: '# Stale Brain Plan (MUST NOT SHADOW OPEN MODE)',
             },
             hasCompletedPactPublishPlan: true,
-            completedPactPublishPlanTokens: ['traj-open:77'],
+            completedPactPublishPlanCalls: [
+              {
+                serverName: buildAgyTieredMcpServerName(PACT_MCP_SERVER_NAMES.lead, runId),
+                progressToken: 'traj-open:77',
+              },
+            ],
           },
         }
       },
@@ -2645,7 +2658,7 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
       throw new Error('Expected resolveColdOpenPlanIntent method on ConversationRuntimeCore')
     }
 
-    // Empty tokens -> MUST return planUnavailable (NO weak intents.length === 1 fallback)!
+    // Empty calls -> MUST return planUnavailable (NO weak intents.length === 1 fallback)!
     expect(
       Reflect.apply(rawResolver, flowCore, [
         openRunId,
@@ -2653,7 +2666,7 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
           executionId: 'exec-long-1',
           status: 'completed',
           hasCompletedPactPublishPlan: true,
-          completedPactPublishPlanTokens: [],
+          completedPactPublishPlanCalls: [],
         },
         nativeSessionId,
       ]),
@@ -2667,7 +2680,12 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
           executionId: 'exec-long-1',
           status: 'completed',
           hasCompletedPactPublishPlan: true,
-          completedPactPublishPlanTokens: [longCallId],
+          completedPactPublishPlanCalls: [
+            {
+              serverName: buildAgyTieredMcpServerName(PACT_MCP_SERVER_NAMES.lead, openRunId),
+              callId: boundedCallKey,
+            },
+          ],
         },
         nativeSessionId,
       ]),
@@ -2876,8 +2894,8 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
     const repo = f.db.conversationRepository
     const nativeSessionId = randomUUID()
     const openRunId = randomUUID()
-    const expectedServerName = buildAgyPactMcpServerName(openRunId)
-    const wrongServerName = buildAgyPactMcpServerName(randomUUID())
+    const expectedServerName = buildAgyTieredMcpServerName(PACT_MCP_SERVER_NAMES.lead, openRunId)
+    const wrongServerName = buildAgyTieredMcpServerName(PACT_MCP_SERVER_NAMES.lead, randomUUID())
 
     const longCallId = `tc-w6-${'a'.repeat(300)}`
     const boundedCallKey = encodeBoundedOpenPlanCallKey(`call:${longCallId}`)

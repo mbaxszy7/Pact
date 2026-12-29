@@ -305,7 +305,6 @@ export function SideChatDetailView({
             composerMention={sideChatConversation.composerMention}
             composerRoute={sideChatConversation.composerRoute}
             composerReturnedInputOperationId={sideChatConversation.composerReturnedInputOperationId}
-            composerUserInformation={sideChatConversation.composerUserInformation}
             composerRevision={sideChatConversation.composerRevision}
             onClearSubmittedDraft={(expectedRevision) =>
               sideChatConversation.clearSubmittedComposerDraft(sideChatId, expectedRevision)

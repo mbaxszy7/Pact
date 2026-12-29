@@ -1,11 +1,20 @@
 import type { ReactNode } from 'react'
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import type { LocalePreference, SupportedUiLocale } from '@pact/contracts'
 
-import { createI18n, resolveLocale } from '@pact/i18n'
-import { PactAppRoot } from '@pact/renderer'
+import {
+  createI18n,
+  isLocaleCatalogLoaded,
+  preloadLocaleCatalog,
+  resolveLocale,
+} from '@pact/i18n/renderer'
+
+const LazyPactAppRoot = lazy(async () => {
+  const mod = await import('@pact/renderer')
+  return { default: mod.PactAppRoot }
+})
 
 import {
   fetchAuthSession,
@@ -13,8 +22,8 @@ import {
   touchAuthActivity,
   type WebAuthSessionState,
 } from './auth-client.js'
+import { forgetBrowserStorage } from './browser-storage-reset.js'
 import { checkBrowserCapabilities, type BrowserCapabilities } from './capability-check.js'
-import { forgetBrowserStorage } from './device-keystore.js'
 import { WebMediaResourcePool } from './media-pool.js'
 import { MobileTerminalQuickBar } from './MobileTerminalQuickBar.js'
 import {
@@ -99,8 +108,24 @@ export function WebRootShell(props: WebRootShellProps = {}) {
   const [localePreference, setLocalePreference] = useState<LocalePreference>(() =>
     loadStoredLocalePreference(),
   )
+  const [localeCatalogRev, setLocaleCatalogRev] = useState(0)
   const locale = useMemo(() => resolveLocaleFromPreference(localePreference), [localePreference])
   const localeRef = useRef<SupportedUiLocale>(locale)
+  const signInLocaleSeqRef = useRef(0)
+
+  useEffect(() => {
+    if (isLocaleCatalogLoaded(locale)) return undefined
+    let active = true
+    void preloadLocaleCatalog(locale)
+      .then(() => {
+        if (active) setLocaleCatalogRev((rev) => rev + 1)
+        return undefined
+      })
+      .catch(() => undefined)
+    return () => {
+      active = false
+    }
+  }, [locale])
 
   const pwaController = useMemo(() => new PwaController(), [])
   const [pwaState, setPwaState] = useState<PwaStateSnapshot>(() => pwaController.getState())
@@ -470,8 +495,23 @@ export function WebRootShell(props: WebRootShellProps = {}) {
   ])
 
   const handleChangeSignInLocale = (next: SupportedUiLocale) => {
+    const seq = ++signInLocaleSeqRef.current
     saveStoredLocalePreference(next)
-    setLocalePreference(next)
+    if (isLocaleCatalogLoaded(next)) {
+      setLocalePreference(next)
+      return
+    }
+    void (async () => {
+      try {
+        await preloadLocaleCatalog(next)
+        setLocaleCatalogRev((rev) => rev + 1)
+      } catch {
+        // Fall back to default catalog on preload error.
+      }
+      if (seq === signInLocaleSeqRef.current) {
+        setLocalePreference(next)
+      }
+    })()
   }
 
   const handleRetryServerLogout = async () => {
@@ -502,13 +542,25 @@ export function WebRootShell(props: WebRootShellProps = {}) {
     setWorkerRetryNonce((n) => n + 1)
   }
 
+  void localeCatalogRev
   const { t } = createI18n(locale)
 
   if (!authChecked || !capabilities) {
     return (
-      <div className="flex min-h-full w-full items-center justify-center bg-[var(--pact-canvas)] text-sm text-[var(--pact-text-secondary)]">
-        Pact Web
-      </div>
+      <output
+        className="flex min-h-full w-full items-center justify-center bg-[var(--pact-canvas)] p-6 text-sm text-[var(--pact-text-secondary)]"
+        aria-busy="true"
+      >
+        <div className="w-full max-w-sm space-y-4 rounded-2xl border border-[var(--pact-border)] bg-[var(--pact-surface-raised)] p-6">
+          <div className="flex items-center gap-2.5">
+            <span className="primary-action-spinner" aria-hidden="true" />
+            <span>{t('web.loading.connecting')}</span>
+          </div>
+          <div className="pact-skeleton-shimmer h-5 w-40 rounded-md" />
+          <div className="pact-skeleton-shimmer h-10 w-full rounded-lg" />
+          <div className="pact-skeleton-shimmer h-10 w-full rounded-lg" />
+        </div>
+      </output>
     )
   }
 
@@ -600,9 +652,48 @@ export function WebRootShell(props: WebRootShellProps = {}) {
     )
   }
 
+  const workspaceLoadingSkeleton = (
+    <output
+      className="flex min-h-full w-full bg-[var(--pact-canvas)] text-[var(--pact-text-secondary)]"
+      aria-busy="true"
+    >
+      <aside className="hidden w-64 shrink-0 flex-col gap-3 border-r border-[var(--pact-border)] p-4 sm:flex">
+        <div className="pact-skeleton-shimmer h-8 w-full rounded-lg" />
+        <div className="pact-skeleton-shimmer mt-2 h-4 w-24 rounded-md" />
+        <div className="pact-skeleton-shimmer h-9 w-full rounded-lg" />
+        <div className="pact-skeleton-shimmer h-9 w-5/6 rounded-lg" />
+        <div className="pact-skeleton-shimmer h-9 w-4/5 rounded-lg" />
+      </aside>
+      <main className="flex min-w-0 flex-1 flex-col justify-between p-6">
+        <div className="mx-auto w-full max-w-3xl space-y-5">
+          <div className="flex items-center gap-2.5 text-sm">
+            <span className="primary-action-spinner" aria-hidden="true" />
+            <span>{t('web.loading.workspace')}</span>
+          </div>
+          <div className="pact-skeleton-shimmer h-16 w-2/3 rounded-2xl" />
+          <div className="pact-skeleton-shimmer h-36 w-full rounded-2xl" />
+          <div className="pact-skeleton-shimmer h-24 w-4/5 rounded-2xl" />
+        </div>
+        <div className="mx-auto mt-6 w-full max-w-3xl">
+          <div className="pact-skeleton-shimmer h-20 w-full rounded-2xl" />
+        </div>
+      </main>
+    </output>
+  )
+
   return (
     <>
-      {bridgeReady ? renderApp ? renderApp() : <PactAppRoot /> : null}
+      {bridgeReady ? (
+        renderApp ? (
+          renderApp()
+        ) : (
+          <Suspense fallback={workspaceLoadingSkeleton}>
+            <LazyPactAppRoot />
+          </Suspense>
+        )
+      ) : (
+        workspaceLoadingSkeleton
+      )}
 
       {workerFaulted && bridgeReady ? (
         <div

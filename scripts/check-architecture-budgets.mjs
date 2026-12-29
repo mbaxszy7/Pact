@@ -5,16 +5,6 @@ import { isScriptEntry } from './script-entry.mjs'
 
 export const MAX_PRODUCTION_FILE_LINES = 2500
 
-/**
- * Monotonic shrinking ratchet for legacy oversized production files.
- * Rules:
- * - No new file may exceed MAX_PRODUCTION_FILE_LINES.
- * - Existing allowlisted files may never grow above their recorded cap.
- * - Once an allowlisted file drops to <= MAX_PRODUCTION_FILE_LINES (or is deleted),
- *   its entry MUST be removed from this ratchet immediately.
- */
-export const LEGACY_FILE_LINE_RATCHET = Object.freeze({})
-
 const IGNORED_DIRS = new Set([
   'node_modules',
   'dist',
@@ -56,34 +46,13 @@ export function checkArchitectureBudgets(rootDir = resolve(import.meta.dirname, 
   for (const top of ['apps', 'packages']) {
     walkProductionSourceFiles(rootDir, resolve(rootDir, top), files)
   }
-  const seen = new Set(files)
   const problems = []
-
   for (const relPath of files.toSorted((left, right) => left.localeCompare(right))) {
     const lineCount = countLines(readFileSync(resolve(rootDir, relPath), 'utf8'))
-    const cap = LEGACY_FILE_LINE_RATCHET[relPath]
-    if (cap !== undefined) {
-      if (lineCount > cap) {
-        problems.push(
-          `${relPath}: ${lineCount} lines exceeds legacy ratchet cap ${cap} (monolith files may only shrink)`,
-        )
-      } else if (lineCount <= MAX_PRODUCTION_FILE_LINES) {
-        problems.push(
-          `${relPath}: ${lineCount} lines is now <= ${MAX_PRODUCTION_FILE_LINES}; remove it from LEGACY_FILE_LINE_RATCHET`,
-        )
-      }
-      continue
-    }
     if (lineCount > MAX_PRODUCTION_FILE_LINES) {
       problems.push(
         `${relPath}: ${lineCount} lines exceeds MAX_PRODUCTION_FILE_LINES (${MAX_PRODUCTION_FILE_LINES})`,
       )
-    }
-  }
-
-  for (const relPath of Object.keys(LEGACY_FILE_LINE_RATCHET)) {
-    if (!seen.has(relPath)) {
-      problems.push(`${relPath}: no longer exists; remove it from LEGACY_FILE_LINE_RATCHET`)
     }
   }
 
@@ -94,9 +63,7 @@ if (isScriptEntry(import.meta.url)) {
   const { checkedFiles, problems } = checkArchitectureBudgets()
   for (const problem of problems) console.error(problem)
   if (problems.length === 0) {
-    console.log(
-      `Architecture budgets passed for ${checkedFiles} production source files (${Object.keys(LEGACY_FILE_LINE_RATCHET).length} legacy ratchet entries remaining).`,
-    )
+    console.log(`Architecture budgets passed for ${checkedFiles} production source files.`)
     process.exitCode = 0
   } else {
     process.exitCode = 1

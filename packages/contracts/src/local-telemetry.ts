@@ -170,7 +170,6 @@ export const LOCAL_TELEMETRY_CANONICAL_REASON_CODES = [
   'task_checkpoint_changed',
   'target_role_changed',
   'plan_reviewer_changed',
-  'retired_build_task',
   'ask_only_stage_mismatch',
   'dynamic_error_redacted',
 ] as const

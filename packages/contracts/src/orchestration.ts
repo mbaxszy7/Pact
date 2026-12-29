@@ -1,4 +1,6 @@
 import { z } from 'zod'
+
+import { jsonUtf8WithinBytes } from './utf8.js'
 /** A task keeps the original delegation id across attempts and Lead turns. */
 export const resultDeliveryStates = [
   'pending',
@@ -201,7 +203,7 @@ export const triageDecisionSchema = z
     }),
     z.strictObject({ action: z.literal('escalate_to_lead'), summary: observation, evidenceIds }),
   ])
-  .refine((d) => new TextEncoder().encode(JSON.stringify(d)).length <= TRIAGE_LIMITS.outputBytes)
+  .refine((d) => jsonUtf8WithinBytes(d, TRIAGE_LIMITS.outputBytes))
 export type TriageDecision = z.infer<typeof triageDecisionSchema>
 export interface TriageMember {
   id: string

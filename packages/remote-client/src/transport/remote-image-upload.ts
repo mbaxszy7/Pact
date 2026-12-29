@@ -1,7 +1,5 @@
 import type { ConversationImage, ImageWriteState, RpcResult } from '@pact/contracts'
 
-import { imageWriteStateSchema } from '@pact/contracts/images'
-
 import type { RemoteClientTransport } from './remote-client-transport.js'
 export const IMAGE_UPLOAD_BUFFER_TTL_MS = 60_000
 export const IMAGE_UPLOAD_STEP_TIMEOUT_MS = 35_000
@@ -24,26 +22,14 @@ export function invalidImageWriteReply(message: string): RpcResult<never> {
   return { ok: false, error: { code: 'UNCERTAIN', message, remoteFailure: 'invalid_response' } }
 }
 
-export function parseImageWriteStateReply(
-  res: RpcResult<unknown>,
-  fallbackMessage: string,
-): RpcResult<ImageWriteState> {
-  if (!res.ok) return res
-  const checked = imageWriteStateSchema.safeParse(res.value)
-  return checked.success
-    ? { ok: true, value: checked.data }
-    : invalidImageWriteReply(fallbackMessage)
-}
-
 export function validateSealedImageWriteReply(
-  res: RpcResult<unknown>,
+  res: RpcResult<ImageWriteState>,
   expectedImageId: string,
   expectedByteLength: number | undefined,
   fallbackMessage: string,
 ): RpcResult<ImageWriteState & { ready: true; image: ConversationImage }> {
-  const checked = parseImageWriteStateReply(res, fallbackMessage)
-  if (!checked.ok) return checked
-  const { imageId, ready, image, offset } = checked.value
+  if (!res.ok) return res
+  const { imageId, ready, image, offset } = res.value
   if (
     imageId !== expectedImageId ||
     !ready ||
@@ -97,15 +83,14 @@ export async function flushImageChunks(
           timeoutMs,
           signal,
         )
-  const checked = parseImageWriteStateReply(res, 'Couldn’t finish uploading this image.')
-  if (!checked.ok) return checked
+  if (!res.ok) return res
   const expectedBytes = chunks.reduce((sum, chunk) => sum + decodedBase64ByteLength(chunk), 0)
   if (
-    checked.value.imageId !== imageId ||
-    checked.value.offset !== startOffset + expectedBytes ||
-    checked.value.ready
+    res.value.imageId !== imageId ||
+    res.value.offset !== startOffset + expectedBytes ||
+    res.value.ready
   ) {
     return invalidImageWriteReply('Couldn’t finish uploading this image.')
   }
-  return checked
+  return res
 }

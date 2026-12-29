@@ -56,7 +56,6 @@ export interface DecisionReplyContext {
   questions: CollaborationDecisionQuestions
 }
 export interface DecisionAnswerDraft extends DecisionReplyContext {
-  originalReply?: string | undefined
   answers: Record<string, { optionIds: string[]; text: string }>
 }
 export const sameDecision = (
@@ -66,13 +65,11 @@ export const sameDecision = (
 export const hasDecisionAnswers = (draft: DecisionAnswerDraft | undefined): boolean =>
   Boolean(
     draft &&
-    (draft.originalReply?.trim() ||
-      Object.values(draft.answers).some((answer) => answer.optionIds.length || answer.text.trim())),
+    Object.values(draft.answers).some((answer) => answer.optionIds.length || answer.text.trim()),
   )
 const decisionAnswerMarkdownText = (text: string) => text.replace(/[\\`*_[\]<>]/gu, '\\$&')
 
 export function formatDecisionAnswers(draft: DecisionAnswerDraft): string {
-  if (!draft.questions.length) return draft.originalReply?.trim() ?? ''
   return draft.questions
     .flatMap((question, index) => {
       const answer = draft.answers[question.id]
@@ -252,7 +249,6 @@ export interface PendingSyncMain {
   imageIds: string[]
   commentIds: string[]
   skills: ComposerSkillSelection[]
-  userInformation?: import('@pact/contracts').UserInformationDeclaration | undefined
   expectedRevision: number
   expectedCommentsRevision: number
   sourceDocument?: ConversationComposerDraft | undefined
@@ -275,8 +271,7 @@ export function sameSyncMainPayload(
     left.imageIds.every((id, index) => id === right.imageIds[index]) &&
     left.commentIds.length === right.commentIds.length &&
     left.commentIds.every((id, index) => id === right.commentIds[index]) &&
-    JSON.stringify(left.skills) === JSON.stringify(right.skills) &&
-    JSON.stringify(left.userInformation ?? null) === JSON.stringify(right.userInformation ?? null)
+    JSON.stringify(left.skills) === JSON.stringify(right.skills)
   )
 }
 
@@ -1010,11 +1005,6 @@ export function retainLiveNativeInputDrafts(
 export interface ConversationFlow {
   snapshot: ConversationViewProjection | undefined
   composer: string
-  /** Legacy draft metadata remains available to in-flight receipts, without a Composer control. */
-  composerUserInformation: import('@pact/contracts').UserInformationDeclaration | undefined
-  setComposerUserInformation(
-    value: import('@pact/contracts').UserInformationDeclaration | undefined,
-  ): boolean
   choosingImages: boolean
   composerImages: readonly DraftImage[]
   addComposerImages(this: void, files: readonly File[]): Promise<void>
@@ -1152,7 +1142,6 @@ export function liveNativeDraft(
 export type ConversationComposerMention = ComposerMention
 
 export interface ConversationComposerDraft {
-  userInformation?: import('@pact/contracts').UserInformationDeclaration | undefined
   decisionAnswers?: DecisionAnswerDraft | undefined
   text: string
   images?: DraftImage[] | undefined
@@ -1198,7 +1187,6 @@ export interface PendingSubmission {
   askOnly?: ConversationSendInput['askOnly']
   replyToDecision?: ConversationSendInput['replyToDecision'] | undefined
   replaceTask?: ConversationSendInput['replaceTask'] | undefined
-  userInformation?: import('@pact/contracts').UserInformationDeclaration | undefined
   sourceDocument: ConversationComposerDraft
   imageIds: string[]
   terminalAttachments?: TerminalAttachmentDraft[] | undefined
@@ -1229,7 +1217,6 @@ export interface ReturnedInputRead {
 
 export function emptyComposerDraft(value: ConversationComposerDraft): boolean {
   return (
-    !value.userInformation &&
     !hasDecisionAnswers(value.decisionAnswers) &&
     !value.images?.length &&
     !value.terminalAttachments?.length &&

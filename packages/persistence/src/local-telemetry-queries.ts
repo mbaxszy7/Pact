@@ -87,8 +87,6 @@ const STATIC_QUEUE_PAUSE_REASON_MAP: Readonly<Record<string, LocalTelemetryReaso
     'target_role_changed',
   'The selected plan reviewer changed or was retired after this /plan was queued. Edit or remove the queued message.':
     'plan_reviewer_changed',
-  '/build has been retired; historical /build tasks are read-only. Edit or remove this queued message.':
-    'retired_build_task',
   'Ask-only questions require a read-only reply stage.': 'ask_only_stage_mismatch',
 }
 
@@ -103,20 +101,10 @@ const PLAN_REVIEWER_CHANGED_RE =
  * Any unknown value — even if formatted like snake_case — is projected to
  * `'dynamic_error_redacted'` so dynamic error prose or identifiers never leak.
  */
-function sanitizeReasonCode(
-  value: string | null | undefined,
-  options?: { readonly decodeLegacyResume?: boolean },
-): LocalTelemetryReasonCode | null {
+function sanitizeReasonCode(value: string | null | undefined): LocalTelemetryReasonCode | null {
   if (typeof value !== 'string') return null
   const trimmed = value.trim()
   if (trimmed.length === 0) return null
-  if (options?.decodeLegacyResume) {
-    const decoded = decodeDelegationResumeFailure(trimmed).code
-    if (decoded) {
-      const parsedDecoded = localTelemetryReasonCodeSchema.safeParse(decoded)
-      if (parsedDecoded.success) return parsedDecoded.data
-    }
-  }
   const parsed = localTelemetryReasonCodeSchema.safeParse(trimmed)
   return parsed.success ? parsed.data : 'dynamic_error_redacted'
 }
@@ -573,9 +561,9 @@ export function readLocalTelemetrySessionState(
         declineReason:
           sanitizeReasonCode(row.declineCode) ??
           (row.hasDeclineDetail ? 'dynamic_error_redacted' : null),
-        resumeFailureReason: sanitizeReasonCode(row.resumeFailureReason, {
-          decodeLegacyResume: true,
-        }),
+        resumeFailureReason: sanitizeReasonCode(
+          decodeDelegationResumeFailure(row.resumeFailureReason).code ?? row.resumeFailureReason,
+        ),
         createdAt: row.createdAt,
         updatedAt: row.updatedAt,
       }

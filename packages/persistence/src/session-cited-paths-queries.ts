@@ -2,6 +2,12 @@ import { and, desc, eq, inArray, lt, sql } from 'drizzle-orm'
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
+import {
+  hasMessageChunks,
+  messageBytes,
+  messageText,
+  readMessageByteWindow,
+} from './conversation-repository/stream-chunks.js'
 import { conversationMessages, sessions } from './schema/index.js'
 
 export const SESSION_CITATION_SLICE_BYTES = 64 * 1024
@@ -152,7 +158,7 @@ export function readSessionAssistantCitationSnapshot(
         sequence: conversationMessages.sequence,
         contentRevision: conversationMessages.contentRevision,
         updatedAt: conversationMessages.updatedAt,
-        byteLength: sql<number>`octet_length(${conversationMessages.content})`,
+        byteLength: messageBytes,
       })
       .from(conversationMessages)
       .where(
@@ -240,7 +246,7 @@ export interface SessionAssistantMessageHeader {
   readonly id: string
   readonly sequence: number
   readonly contentRevision: number
-  /** Exact UTF-8 byte length read in O(1) from SQLite record header via `octet_length(content)`. */
+  /** Logical UTF-8 length, including any live streaming tail. */
   readonly byteLength: number
 }
 
@@ -254,8 +260,7 @@ export interface SessionAssistantBatchedHeadRow {
 
 /**
  * Fetches a metadata-only keyset page of visible `role = 'assistant'` messages using
- * `conversation_messages_session_visible_sequence_idx` plus O(1) `octet_length(content)`
- * (reads record-header serial type without loading overflow pages).
+ * `conversation_messages_session_visible_sequence_idx` and logical byte counts without loading overflow pages.
  */
 export function readSessionAssistantMessageHeaderPage(
   database: PactDrizzleDatabase,
@@ -282,7 +287,7 @@ export function readSessionAssistantMessageHeaderPage(
       id: conversationMessages.id,
       sequence: conversationMessages.sequence,
       contentRevision: conversationMessages.contentRevision,
-      byteLength: sql<number>`octet_length(${conversationMessages.content})`,
+      byteLength: messageBytes,
     })
     .from(conversationMessages)
     .where(whereClause)
@@ -292,9 +297,8 @@ export function readSessionAssistantMessageHeaderPage(
 }
 
 /**
- * Reads up to 16 confirmed-small (`octet_length(content) <= 32 KiB`) assistant messages in ONE
- * batched SQL query (`<= 512 KiB` aggregate). Enforces `octet_length(content) <= 32768` inside SQL
- * so large/overflow rows are NEVER materialized by the batch query.
+ * Read up to 16 messages in one batch (512 KiB aggregate). Check the logical
+ * 32 KiB limit before joining any live tail.
  */
 export function readSessionAssistantBatchedHeads(
   database: PactDrizzleDatabase,
@@ -306,14 +310,14 @@ export function readSessionAssistantBatchedHeads(
   const rows = database
     .select({
       id: conversationMessages.id,
-      byteLength: sql<number>`octet_length(${conversationMessages.content})`,
-      content: conversationMessages.content,
+      byteLength: messageBytes,
+      content: messageText,
     })
     .from(conversationMessages)
     .where(
       and(
         inArray(conversationMessages.id, batchIds),
-        sql`octet_length(${conversationMessages.content}) <= ${SESSION_CITATION_BATCH_HEAD_BYTES}`,
+        sql`${messageBytes} <= ${SESSION_CITATION_BATCH_HEAD_BYTES}`,
       ),
     )
     .all()
@@ -331,8 +335,7 @@ export function readSessionAssistantBatchedHeads(
 }
 
 /**
- * Reads a single medium-large assistant message (`32 KiB < byteLength <= 4 MiB`) in ONE SQLite
- * `OP_Column` call (1.0x linear instead of quadratic repeated `substr` re-evaluation).
+ * Read one logical message up to 32 MiB in a single query.
  */
 export function readSessionAssistantFullMessageText(
   database: PactDrizzleDatabase,
@@ -340,17 +343,22 @@ export function readSessionAssistantFullMessageText(
 ): string | undefined {
   const row = database
     .select({
-      content: conversationMessages.content,
+      content: messageText,
     })
     .from(conversationMessages)
-    .where(eq(conversationMessages.id, messageId))
+    .where(
+      and(
+        eq(conversationMessages.id, messageId),
+        sql`${messageBytes}<=${SESSION_CITATION_SINGLE_READ_MAX_BYTES}`,
+      ),
+    )
     .get()
   return row?.content
 }
 
 /**
- * Reads the leading and trailing 2 MiB slices of an extreme (`> 32 MiB`) assistant message in ONE
- * single SQLite query (1x `OP_Column`, zero multi-iteration quadratic column re-evaluation).
+ * Reads the leading and trailing 2 MiB slices of an extreme (`> 32 MiB`) assistant message using one
+ * inline query plus indexed tail windows for live chunked messages.
  */
 export function readSessionAssistantGiantMessageHeadAndTail(
   database: PactDrizzleDatabase,
@@ -360,14 +368,28 @@ export function readSessionAssistantGiantMessageHeadAndTail(
   const safeWindow = Math.max(64, Math.min(2 * 1024 * 1024, Math.trunc(windowBytes)))
   const row = database
     .select({
+      hasChunks: hasMessageChunks,
+      byteLength: messageBytes,
       headChunk: sql<Uint8Array>`substr(CAST(${conversationMessages.content} AS BLOB), 1, ${safeWindow})`,
-      tailChunk: sql<Uint8Array>`substr(CAST(${conversationMessages.content} AS BLOB), max(1, octet_length(${conversationMessages.content}) - ${safeWindow} + 1), ${safeWindow})`,
+      tailChunk: sql<Uint8Array>`substr(CAST(${conversationMessages.content} AS BLOB), max(1, ${messageBytes} - ${safeWindow} + 1), ${safeWindow})`,
     })
     .from(conversationMessages)
     .where(eq(conversationMessages.id, messageId))
     .get()
-  const headBuf = toBuffer(row?.headChunk)
-  const tailBuf = toBuffer(row?.tailChunk)
+  const head = toBuffer(row?.headChunk),
+    tail = toBuffer(row?.tailChunk)
+  const headBuf = row?.hasChunks
+    ? readMessageByteWindow(database, messageId, 0, safeWindow, head)
+    : head
+  const tailBuf = row?.hasChunks
+    ? readMessageByteWindow(
+        database,
+        messageId,
+        Math.max(0, row.byteLength - safeWindow),
+        safeWindow,
+        tail,
+      )
+    : tail
   return {
     head:
       headBuf.byteLength > 0
@@ -395,14 +417,7 @@ export function readSessionAssistantGiantMessageSlice(
     64,
     Math.min(SESSION_CITATION_GIANT_SLICE_BYTES, Math.trunc(requestBytes)),
   )
-  const row = database
-    .select({
-      chunk: sql<Uint8Array>`substr(CAST(${conversationMessages.content} AS BLOB), ${safeOffset}, ${safeRequest})`,
-    })
-    .from(conversationMessages)
-    .where(eq(conversationMessages.id, messageId))
-    .get()
-  const rawBuf = toBuffer(row?.chunk)
+  const rawBuf = readCitationSlice(database, messageId, safeOffset, safeRequest)
   const fetchedBytes = rawBuf.byteLength
   const hitEof = fetchedBytes < safeRequest
   const text =
@@ -410,6 +425,26 @@ export function readSessionAssistantGiantMessageSlice(
       ? decodeUtf8SliceSafely(rawBuf, { trimLeading: safeOffset > 1, trimTrailing: !hitEof })
       : ''
   return { text, fetchedBytes, hitEof }
+}
+
+function readCitationSlice(
+  database: PactDrizzleDatabase,
+  messageId: string,
+  offset: number,
+  count: number,
+) {
+  const row = database
+    .select({
+      hasChunks: hasMessageChunks,
+      chunk: sql<Uint8Array>`substr(CAST(${conversationMessages.content} AS BLOB),${offset},${count})`,
+    })
+    .from(conversationMessages)
+    .where(eq(conversationMessages.id, messageId))
+    .get()
+  const inline = toBuffer(row?.chunk)
+  return row?.hasChunks
+    ? readMessageByteWindow(database, messageId, offset - 1, count, inline)
+    : inline
 }
 
 export interface SessionAssistantCitationCursor {
@@ -519,14 +554,7 @@ export function scanSessionAssistantCitationSlices(
         }
       }
       const requestBytes = Math.min(sliceBytes, remainingBytes)
-      const row = database
-        .select({
-          chunk: sql<Uint8Array>`substr(CAST(${conversationMessages.content} AS BLOB), ${byteOffset}, ${requestBytes})`,
-        })
-        .from(conversationMessages)
-        .where(eq(conversationMessages.id, messageId))
-        .get()
-      const rawBuf = toBuffer(row?.chunk)
+      const rawBuf = readCitationSlice(database, messageId, byteOffset, requestBytes)
       const fetchedBytes = rawBuf.byteLength
       bytesScanned += fetchedBytes
       const hitEof = fetchedBytes < requestBytes

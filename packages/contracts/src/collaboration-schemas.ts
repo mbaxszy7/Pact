@@ -15,6 +15,7 @@ import {
   reviewFindingsSummarySchema,
   selectedReviewFindingIdsSchema,
 } from './review-findings.js'
+import { utf8ByteLength, jsonUtf8WithinBytes } from './utf8.js'
 
 export const AGENTS = ['claude', 'codex', 'agy'] as const
 const agent = z.enum(AGENTS)
@@ -51,9 +52,6 @@ export function resolveActiveAgentPair(settings: {
 export const PACT_SKILLS = ['plan', 'review'] as const
 export type PactSkill = (typeof PACT_SKILLS)[number]
 export const pactSkillSchema = z.enum(PACT_SKILLS)
-export const HISTORICAL_PACT_SKILLS = ['plan', 'build', 'review'] as const
-export type HistoricalPactSkill = (typeof HISTORICAL_PACT_SKILLS)[number]
-export const historicalPactSkillSchema = z.enum(HISTORICAL_PACT_SKILLS)
 export const COLLABORATION_PROTOCOL = 'native-workflow-v1' as const
 export const DEFAULT_PLAN_REVIEW_LIMIT = 3
 export const DEFAULT_COLLABORATION_LIMITS = {
@@ -76,8 +74,6 @@ export const collaborationStageSchema = z.enum([
 export type CollaborationStage = z.infer<typeof collaborationStageSchema>
 export const collaborationWorkStageSchema = collaborationStageSchema.exclude(['reply'])
 
-const utf8Bytes = (value: string): number => new TextEncoder().encode(value).byteLength
-
 export const COLLABORATION_PLAN_CHUNK_BYTES = 48 * 1024
 export const COLLABORATION_PUBLISHED_PLAN_MAX_BYTES = 2 * 1024 * 1024
 export const COLLABORATION_PLAN_SYNC_FAILURE_NOTICE =
@@ -87,7 +83,7 @@ export const collaborationPublishPlanInputShape = {
     .string()
     .max(COLLABORATION_PLAN_CHUNK_BYTES)
     .refine(
-      (value) => utf8Bytes(value) <= COLLABORATION_PLAN_CHUNK_BYTES,
+      (value) => utf8ByteLength(value) <= COLLABORATION_PLAN_CHUNK_BYTES,
       'Plan chunk exceeds 48 KiB.',
     ),
   offset: z.number().int().nonnegative().optional(),
@@ -111,7 +107,7 @@ export const collaborationOpenPlanFinalIntentInputSchema = z.strictObject({
     .min(1)
     .refine((value) => Boolean(value.trim()), 'Provide non-empty plan markdown.')
     .refine(
-      (value) => utf8Bytes(value) <= COLLABORATION_PUBLISHED_PLAN_MAX_BYTES,
+      (value) => utf8ByteLength(value) <= COLLABORATION_PUBLISHED_PLAN_MAX_BYTES,
       'Candidate plan exceeds 2 MiB.',
     ),
 })
@@ -139,27 +135,6 @@ export type CollaborationOpenPlanPublishIntent = z.infer<
   typeof collaborationOpenPlanPublishIntentSchema
 >
 
-export const taskStageRolesSchema = z
-  .strictObject({
-    version: z.literal('task-stage-roles-v1'),
-    revision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
-    planAuthor: agent,
-    planReviewer: agent,
-    codeAuthor: agent,
-    codeReviewer: agent,
-  })
-  .refine(
-    (roles) => roles.planAuthor !== roles.planReviewer && roles.codeAuthor !== roles.codeReviewer,
-    'Each author requires a distinct reviewer.',
-  )
-  .refine(
-    (roles) =>
-      new Set([roles.planAuthor, roles.planReviewer, roles.codeAuthor, roles.codeReviewer]).size ===
-      2,
-    'All stage roles must belong to a single 2-member Agent pair.',
-  )
-export type TaskStageRoles = z.infer<typeof taskStageRolesSchema>
-
 export function otherAgent(id: AgentId, pair?: readonly [AgentId, AgentId]): AgentId {
   if (pair) {
     if (pair[0] === pair[1]) {
@@ -174,47 +149,8 @@ export function otherAgent(id: AgentId, pair?: readonly [AgentId, AgentId]): Age
   throw new Error('Cannot resolve peer of Antigravity without an explicit 2-member Agent pair.')
 }
 
-export function defaultTaskStageRoles(
-  primary: AgentId,
-  secondary: AgentId = defaultSecondaryAgent(primary),
-): TaskStageRoles {
-  if (primary === secondary) {
-    throw new Error('Primary and Secondary Agents must be distinct.')
-  }
-  return {
-    version: 'task-stage-roles-v1',
-    revision: 0,
-    planAuthor: primary,
-    planReviewer: secondary,
-    codeAuthor: secondary,
-    codeReviewer: primary,
-  }
-}
-
-export function resolveLegacyCompatibleTaskStageRoles(task: {
-  owner: AgentId
-  reviewer: AgentId
-  stageRoles?: TaskStageRoles | undefined
-}): TaskStageRoles {
-  if (task.stageRoles !== undefined) {
-    return task.stageRoles
-  }
-  if (task.owner !== task.reviewer) {
-    return defaultTaskStageRoles(task.owner, task.reviewer)
-  }
-  const peer = otherAgent(task.owner)
-  return {
-    version: 'task-stage-roles-v1',
-    revision: 0,
-    planAuthor: task.owner,
-    planReviewer: peer,
-    codeAuthor: peer,
-    codeReviewer: task.owner,
-  }
-}
-
 export function pactEntryPrimary(
-  kind: HistoricalPactSkill,
+  kind: PactSkill,
   primary: AgentId,
   entryActor?: AgentId,
   secondary?: AgentId,
@@ -228,7 +164,7 @@ export function pactEntryPrimary(
 }
 
 export function pactSessionEntryPrimary(
-  kind: HistoricalPactSkill,
+  kind: PactSkill,
   pair: readonly [AgentId, AgentId],
   entryActor?: AgentId,
 ): AgentId {
@@ -248,8 +184,8 @@ export function pactCommandRouteAllowed(
       route.agentId === prefixRoute.agentId)
   )
 }
-export function collaborationInitialStage(kind: HistoricalPactSkill): CollaborationStage {
-  return kind === 'plan' ? 'plan' : kind === 'build' ? 'implement' : 'code_review'
+export function collaborationInitialStage(kind: PactSkill): CollaborationStage {
+  return kind === 'plan' ? 'plan' : 'code_review'
 }
 
 /** Native current-root submission intent to retain the frozen plan; no model-chosen reference. */
@@ -285,20 +221,12 @@ const collaborationPlanCoverageBasisSchema = z.strictObject({
   handoffId: z.string().regex(/^[a-f0-9]{64}$/u),
 })
 const workflowInputDigest = z.string().regex(/^[a-f0-9]{64}$/u)
-export const collaborationPlanAcceptanceCoverageSchema = z.union([
-  collaborationPlanCoverageBasisSchema.extend({
-    origin: z.literal('relay').optional(),
-    evaluationId: z.string().uuid(),
-    sourceFingerprint: workflowInputDigest,
-  }),
+export const collaborationPlanAcceptanceCoverageSchema =
   collaborationPlanCoverageBasisSchema.extend({
     origin: z.literal('native'),
-    evaluationId: z.never().optional(),
-    sourceFingerprint: z.never().optional(),
     inputId: z.string().uuid(),
     inputDigest: workflowInputDigest,
-  }),
-])
+  })
 
 export const collaborationPlanSettlementSchema = z.strictObject({
   kind: z.enum(['published', 'retained']),
@@ -357,12 +285,11 @@ export const collaborationReplyIntentBasisSchema = z
     priorInputSequence: z.number().int().nonnegative(),
     taskRevision: z.number().int().nonnegative(),
     review: collaborationReviewSchema.optional(),
-    stageRoles: taskStageRolesSchema.optional(),
     planReference: collaborationPlanReferenceSchema.optional(),
     /** Settled task state frozen before the Ask's pending input; restored when it finishes. */
     askCheckpoint: z
       .strictObject({
-        runId: z.string().uuid().optional(),
+        runId: z.string().uuid(),
         stage: collaborationStageSchema,
         actor: agent,
         status: z.enum(['waiting', 'questions', 'ready', 'failed']),
@@ -393,7 +320,7 @@ export const collaborationReplyIntentBasisSchema = z
     message: 'Non-question reply intents keep their immutable review basis.',
     path: ['review'],
   })
-  .refine((value) => value.kind !== 'explanation_only' || Boolean(value.askCheckpoint), {
+  .refine((value) => value.kind === 'repair_role_request' || Boolean(value.askCheckpoint), {
     message: 'An explanation basis requires its frozen checkpoint.',
     path: ['askCheckpoint'],
   })
@@ -510,7 +437,6 @@ export const collaborationTurnAuthorizationSchema = z.strictObject({
   actor: agent,
   roleId: z.string().min(1).max(64).optional(),
   stage: collaborationStageSchema,
-  stageRoles: taskStageRolesSchema.optional(),
   /** Host-frozen reply execution mode. Missing on historical Runs retains their original policy. */
   replyMode: z.enum(['plan', 'read_only']).optional(),
   /** Host-verified original write source for an ordinary reply's revision intent. */
@@ -535,7 +461,6 @@ export const collaborationTurnAuthorizationSchema = z.strictObject({
   /** Fork history retains the source type without inheriting the reply grant. */
   historicalInputKind: z.literal('ask_only').optional(),
   sourceManifestRef: collaborationDocumentSchema.optional(),
-  relayWorkRef: collaborationDocumentSchema.optional(),
   selectedFindingIds: selectedReviewFindingIdsSchema.optional(),
   targetedRepairRef: collaborationDocumentSchema.optional(),
   /** Host-frozen review run ID targeted by an explicit fix (or its retry) turn. */
@@ -545,12 +470,7 @@ export const collaborationTurnAuthorizationSchema = z.strictObject({
     .strictObject({
       receiptId: z.string().uuid(),
       rootReceiptId: z.string().uuid(),
-      purpose: z.enum([
-        'action',
-        'write_continuation',
-        'supplement_plan',
-        'supplement_code_response',
-      ]),
+      purpose: z.enum(['action', 'supplement_plan', 'supplement_code_response']),
       returnStage: z.enum(['plan_review', 'code_review']).optional(),
       returnActor: agent.optional(),
     })
@@ -565,153 +485,78 @@ export const collaborationReplacementSchema = z.strictObject({
 })
 export type CollaborationReplacement = z.infer<typeof collaborationReplacementSchema>
 
-export const collaborationTaskSchema = z
-  .strictObject({
-    protocol: z.literal(COLLABORATION_PROTOCOL),
-    id: z.string().uuid(),
-    sessionId: z.string().uuid(),
-    kind: historicalPactSkillSchema,
-    revision: z.number().int().nonnegative(),
-    /** With split stages these are the frozen Primary and Secondary identities. */
-    owner: agent,
-    reviewer: agent,
-    rolePolicy: z.literal('split-stages-v1').optional(),
-    stageRoles: taskStageRolesSchema.optional(),
-    task: z.string(),
-    taskDocument: collaborationDocumentSchema.optional(),
-    taskMessageId: z.string().uuid(),
-    latestUserMessageId: z.string().uuid().optional(),
-    stage: collaborationStageSchema,
-    actor: agent,
-    status: z.enum(['running', 'waiting', 'questions', 'ready', 'complete', 'failed']),
-    /** Persistent pause intent; inputProcessing separately gates unanswered or pending input. */
-    automation: z.enum(['active', 'paused']),
-    pauseReason: z
-      .enum(['user_message', 'user', 'needs_user', 'restart', 'limit', 'failure', 'stopped'])
-      .optional(),
-    runId: z.string().uuid(),
-    sourceMessageId: z.string().uuid().optional(),
-    authorization: collaborationTurnAuthorizationSchema.optional(),
-    inputSequence: z.number().int().nonnegative(),
-    handledInputSequence: z.number().int().nonnegative(),
-    inputProcessing: collaborationInputProcessingSchema.optional(),
-    planVersion: z.number().int().nonnegative(),
-    planReference: collaborationPlanReferenceSchema.optional(),
-    planInputSequence: z.number().int().nonnegative().optional(),
-    review: collaborationReviewSchema.optional(),
-    planAcceptanceCoverage: collaborationPlanAcceptanceCoverageSchema.optional(),
-    reviewControlCoverage: collaborationReviewControlCoverageSchema.optional(),
-    reviewScopeRef: collaborationDocumentSchema.optional(),
-    codeRunId: z.string().uuid().optional(),
-    /** Only an already-authorized unfinished write may be resumed without a new Repair action. */
-    pendingWork: z
-      .strictObject({
-        stage: z.enum(['implement', 'repair']),
-        runId: z.string().uuid(),
-        inputSequence: z.number().int().nonnegative(),
-        planReference: collaborationPlanReferenceSchema.optional(),
-        repairReservationReleased: z.boolean().optional(),
-      })
-      .optional(),
-    /** A material scope change fences off prior write authority until a new Implement admission. */
-    planRevision: collaborationPlanRevisionSchema.optional(),
-    nextStage: collaborationWorkStageSchema.optional(),
-    discussionRounds: z.number().int().nonnegative(),
-    reviewCycles: z.number().int().nonnegative(),
-    repairAttempts: z.number().int().nonnegative(),
-    notice: z.string().max(512).optional(),
-    /** Tracks whether the current pause was established specifically by a Plan-sync failure. */
-    planSyncPaused: z.boolean().optional(),
-    openMode: z.boolean().optional(),
-    planAuthor: agent.optional(),
-    unreviewedCodeActor: agent.optional(),
-    unreviewedPlanActor: agent.optional(),
-    lastCodeActor: agent.optional(),
-    /** Pending role delegation pausing Phase 1 /plan drafting without failing or spending review rounds. */
-    awaitingDelegationId: z.string().uuid().optional(),
-    /** Deterministic frozen read-only reviewer role for Phase 1 /plan review (defaults to builtin:advisor). */
-    reviewerRoleId: z.string().min(1).max(64).optional(),
-    reviewerRoleSlug: z
-      .string()
-      .regex(/^[a-z0-9][a-z0-9-]{0,31}$/u)
-      .optional(),
-    reviewerRoleDisplayName: z.string().min(1).max(48).optional(),
-    /** True when an explicit /plan @role reviewer was retired or changed to write mid-review and needs rebind to @advisor. */
-    reviewerRebindRequired: z.boolean().optional(),
-    /** Terminal lifecycle record; distinct from a successful Complete outcome. */
-    ending: z
-      .strictObject({
-        clientMessageId: z.string().uuid(),
-        taskRevision: z.number().int().nonnegative(),
-        endedAt: z.string().datetime(),
-        reason: z.enum(['ended', 'replaced']),
-        replacementMessageId: z.string().uuid().optional(),
-        unreviewedChanges: z.boolean(),
-      })
-      .optional(),
-  })
-  .refine((task) => !task.rolePolicy || task.owner !== task.reviewer, {
-    message: 'Split collaboration stages require two distinct Agents.',
-  })
-  .refine((task) => !task.stageRoles || task.rolePolicy === 'split-stages-v1', {
-    message: 'Explicit stage roles require frozen Primary and Secondary identities.',
-  })
-  .refine(
-    (task) => {
-      const participants: AgentId[] = [task.owner, task.reviewer, task.actor]
-      const pushOptional = (id: AgentId | undefined) => {
-        if (id) participants.push(id)
-      }
-      const pushRoles = (roles: TaskStageRoles | undefined) => {
-        if (!roles) return
-        participants.push(
-          roles.planAuthor,
-          roles.planReviewer,
-          roles.codeAuthor,
-          roles.codeReviewer,
-        )
-      }
-      pushRoles(task.stageRoles)
-      pushOptional(task.planAuthor)
-      pushOptional(task.unreviewedCodeActor)
-      pushOptional(task.unreviewedPlanActor)
-      pushOptional(task.lastCodeActor)
-      pushOptional(task.planReference?.author)
-      pushOptional(task.review?.actor)
-      pushOptional(task.review?.planReference?.author)
-      pushOptional(task.pendingWork?.planReference?.author)
-      pushOptional(task.planRevision?.planReference?.author)
-      pushOptional(task.planAcceptanceCoverage?.planReference.author)
-      pushOptional(task.inputProcessing?.decision?.actor)
-      if (task.authorization) {
-        participants.push(task.authorization.actor)
-        pushRoles(task.authorization.stageRoles)
-        pushOptional(task.authorization.planReference?.author)
-        pushOptional(task.authorization.userAuthority?.returnActor)
-        pushOptional(task.authorization.inputProcessing?.decision?.actor)
-        pushOptional(task.authorization.replyIntentBasis?.askCheckpoint?.actor)
-        pushOptional(task.authorization.replyIntentBasis?.review?.actor)
-        pushOptional(task.authorization.replyIntentBasis?.review?.planReference?.author)
-        pushOptional(task.authorization.replyIntentBasis?.planReference?.author)
-        pushRoles(task.authorization.replyIntentBasis?.stageRoles)
-      }
-      if (!task.rolePolicy) {
-        return true
-      }
-      if (task.owner !== task.reviewer) {
-        const pair: readonly [AgentId, AgentId] = [task.owner, task.reviewer]
-        return participants.every((id) => isAgentInPair(id, pair))
-      }
-      const distinct = new Set(participants)
-      if (distinct.size > 2) return false
-      if (distinct.has('agy') && distinct.size > 1) return false
-      return true
-    },
-    {
-      message:
-        'All collaboration task roles and participants must belong to its frozen 2-member Agent pair.',
-    },
-  )
+export const collaborationTaskSchema = z.strictObject({
+  protocol: z.literal(COLLABORATION_PROTOCOL),
+  id: z.string().uuid(),
+  sessionId: z.string().uuid(),
+  kind: pactSkillSchema,
+  revision: z.number().int().nonnegative(),
+  /** Frozen workflow owner and reviewer identities. */
+  owner: agent,
+  reviewer: agent,
+  task: z.string(),
+  taskDocument: collaborationDocumentSchema.optional(),
+  taskMessageId: z.string().uuid(),
+  latestUserMessageId: z.string().uuid().optional(),
+  stage: collaborationStageSchema,
+  actor: agent,
+  status: z.enum(['running', 'waiting', 'questions', 'ready', 'complete', 'failed']),
+  /** Persistent pause intent; inputProcessing separately gates unanswered or pending input. */
+  automation: z.enum(['active', 'paused']),
+  pauseReason: z
+    .enum(['user_message', 'user', 'needs_user', 'restart', 'limit', 'failure', 'stopped'])
+    .optional(),
+  runId: z.string().uuid(),
+  sourceMessageId: z.string().uuid().optional(),
+  authorization: collaborationTurnAuthorizationSchema.optional(),
+  inputSequence: z.number().int().nonnegative(),
+  handledInputSequence: z.number().int().nonnegative(),
+  inputProcessing: collaborationInputProcessingSchema.optional(),
+  planVersion: z.number().int().nonnegative(),
+  planReference: collaborationPlanReferenceSchema.optional(),
+  planInputSequence: z.number().int().nonnegative().optional(),
+  review: collaborationReviewSchema.optional(),
+  planAcceptanceCoverage: collaborationPlanAcceptanceCoverageSchema.optional(),
+  reviewControlCoverage: collaborationReviewControlCoverageSchema.optional(),
+  reviewScopeRef: collaborationDocumentSchema.optional(),
+  codeRunId: z.string().uuid().optional(),
+  /** A material scope change fences off prior write authority until a new Implement admission. */
+  planRevision: collaborationPlanRevisionSchema.optional(),
+  nextStage: collaborationWorkStageSchema.optional(),
+  discussionRounds: z.number().int().nonnegative(),
+  reviewCycles: z.number().int().nonnegative(),
+  repairAttempts: z.number().int().nonnegative(),
+  notice: z.string().max(512).optional(),
+  /** Tracks whether the current pause was established specifically by a Plan-sync failure. */
+  planSyncPaused: z.boolean().optional(),
+  openMode: z.boolean().optional(),
+  planAuthor: agent.optional(),
+  unreviewedCodeActor: agent.optional(),
+  unreviewedPlanActor: agent.optional(),
+  lastCodeActor: agent.optional(),
+  /** Pending role delegation pausing Phase 1 /plan drafting without failing or spending review rounds. */
+  awaitingDelegationId: z.string().uuid().optional(),
+  /** Deterministic frozen read-only reviewer role for Phase 1 /plan review (defaults to builtin:advisor). */
+  reviewerRoleId: z.string().min(1).max(64).optional(),
+  reviewerRoleSlug: z
+    .string()
+    .regex(/^[a-z0-9][a-z0-9-]{0,31}$/u)
+    .optional(),
+  reviewerRoleDisplayName: z.string().min(1).max(48).optional(),
+  /** True when an explicit /plan @role reviewer was retired or changed to write mid-review and needs rebind to @advisor. */
+  reviewerRebindRequired: z.boolean().optional(),
+  /** Terminal lifecycle record; distinct from a successful Complete outcome. */
+  ending: z
+    .strictObject({
+      clientMessageId: z.string().uuid(),
+      taskRevision: z.number().int().nonnegative(),
+      endedAt: z.string().datetime(),
+      reason: z.enum(['ended', 'replaced']),
+      replacementMessageId: z.string().uuid().optional(),
+      unreviewedChanges: z.boolean(),
+    })
+    .optional(),
+})
 export type CollaborationTask = z.infer<typeof collaborationTaskSchema>
 
 /** Compact notification boundary projected from the current collaboration facts. */
@@ -798,11 +643,8 @@ export const collaborationActionInputSchema = z
 export type CollaborationActionInput = z.infer<typeof collaborationActionInputSchema>
 
 export const collaborationActionBasisSchema = z.strictObject({
-  handoffId: z
-    .string()
-    .regex(/^[a-f0-9]{64}$/u)
-    .optional(),
-  sourceRunId: z.string().uuid().optional(),
+  handoffId: z.string().regex(/^[a-f0-9]{64}$/u),
+  sourceRunId: z.string().uuid(),
   taskId: z.string().uuid(),
   inputSequence: z.number().int().nonnegative(),
   stage: collaborationStageSchema,
@@ -810,7 +652,6 @@ export const collaborationActionBasisSchema = z.strictObject({
   planReference: collaborationPlanReferenceSchema.nullable(),
   review: collaborationReviewSchema.nullable(),
   reviewScopeRef: collaborationDocumentSchema.nullable(),
-  previousRunId: z.string().uuid().nullable(),
   planRevision: collaborationPlanRevisionSchema.optional(),
   actorBinding: z.strictObject({
     generation: z.number().int().positive(),
@@ -862,7 +703,7 @@ export const collaborationViewSchema = z
     reviewFindings: reviewFindingsSummarySchema.optional(),
   })
   .refine(
-    (value) => new TextEncoder().encode(JSON.stringify(value)).byteLength <= COLLABORATION_BYTES,
+    (value) => jsonUtf8WithinBytes(value, COLLABORATION_BYTES),
     'Collaboration view exceeds 48 KiB.',
   )
 export type CollaborationView = z.infer<typeof collaborationViewSchema>

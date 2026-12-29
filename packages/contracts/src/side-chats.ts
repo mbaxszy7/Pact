@@ -1,9 +1,13 @@
 import { z } from 'zod'
 
 import { MAX_COMMENT_QUOTE_LENGTH } from './anchored-comments.js'
+import { SIDE_CHAT_SYNC_INLINE_BYTES } from './channels.js'
 import { titlePlaceholderKindSchema } from './locale.js'
-import { userInformationDeclarationSchema } from './prepared-input.js'
 import { composerSkillSelectionsSchema } from './skills.js'
+import { utf8ByteLength, jsonUtf8WithinBytes } from './utf8.js'
+
+export { utf8ByteLength } from './utf8.js'
+export { SIDE_CHAT_SYNC_INLINE_BYTES } from './channels.js'
 
 export const SIDE_CHAT_LIST_PAGE_ITEMS = 5
 export const SIDE_CHAT_LIST_PAGE_BYTES = 64 * 1024
@@ -12,13 +16,6 @@ export const SIDE_CHAT_LIST_RESIDENT_BYTES = 256 * 1024
 export const SIDE_CHAT_QUOTE_PREVIEW_MAX_CHARS = 240
 export const CUTOFF_INLINE_TAIL_MAX_BYTES = 12 * 1024
 export const CONVERSATION_ACTIVE_SESSIONS_PER_VIEWER = 2
-export const SIDE_CHAT_SYNC_INLINE_BYTES = 64 * 1024
-
-const utf8Encoder = new TextEncoder()
-export const utf8ByteLength = (text: string): number => utf8Encoder.encode(text).byteLength
-
-const fits = (value: unknown, bytes: number): boolean =>
-  utf8ByteLength(JSON.stringify(value)) <= bytes
 
 const sideChatSessionStatusSchema = z.enum([
   'draft',
@@ -139,7 +136,7 @@ export const listSideChatsPageSchema = z
     attentionCount: z.number().int().nonnegative(),
     unreadCount: z.number().int().nonnegative().default(0),
   })
-  .refine((value) => fits(value, SIDE_CHAT_LIST_PAGE_BYTES), {
+  .refine((value) => jsonUtf8WithinBytes(value, SIDE_CHAT_LIST_PAGE_BYTES), {
     message: 'Side chat list page exceeds its byte budget.',
   })
 export type ListSideChatsPage = z.infer<typeof listSideChatsPageSchema>
@@ -157,7 +154,6 @@ export const sideChatSyncMainInputSchema = z
     imageIds: z.array(z.string().uuid()).max(128).default([]),
     commentIds: z.array(z.string().uuid()).default([]),
     skills: composerSkillSelectionsSchema.default([]),
-    userInformation: userInformationDeclarationSchema.optional(),
     expectedCommentsRevision: z.number().int().nonnegative(),
   })
   .superRefine((input, context) => {

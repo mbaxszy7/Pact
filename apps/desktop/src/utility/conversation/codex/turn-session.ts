@@ -753,7 +753,7 @@ export class CodexTurnSession {
         capabilities?.nativeSourceRead === 'supported' &&
         input.host?.workflow?.sourceReader?.readNativeRoot
           ? 'nativeRoot'
-          : 'legacy'
+          : 'explicitGrant'
       peerReceipt = this.runtime.peerToolServer.beginTurn(
         'claude',
         false,
@@ -1453,7 +1453,7 @@ export class CodexTurnSession {
         workflow,
         authorization: input.promptEnvelope.collaborationAuthorization,
         sourceReader: input.host?.workflow?.sourceReader,
-        sourceReadForm: background.sourceReadForm ?? 'legacy',
+        sourceReadForm: background.sourceReadForm ?? 'explicitGrant',
         withSourceCallable: (text) => this.runtime.withSourceCallable(text, mcpServerName),
         phasePolicy,
         readOnly: effectiveReadOnly,

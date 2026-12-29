@@ -230,6 +230,8 @@ export class ConversationProjectionController {
     | undefined
   private lastActivityRestoreKey: string | undefined
   private nativeDraftExpiryTimer: ReturnType<typeof setTimeout> | undefined
+  private streamEmitRafId: number | undefined
+  private streamEmitDeferred = false
   private unsubscribeChanged: (() => void) | undefined
   private disposed = false
 
@@ -1010,7 +1012,9 @@ export class ConversationProjectionController {
         this.pendingHydrationRunIds,
         collectRetainedActivityRunIds(merged.window.view.runs, merged.window.view.fanoutBatches),
       )
-      this.commitWindow(merged.window)
+      this.commitWindow(merged.window, {
+        deferStreamingEmit: this.isPureStreamingDeltaPatch(patch, merged),
+      })
     }
     if (merged.resyncMessages) {
       this.resyncGeneration += 1
@@ -1972,6 +1976,7 @@ export class ConversationProjectionController {
 
   dispose(): void {
     this.disposed = true
+    this.cancelStreamEmitFrame()
     this.stopListening()
     this.cancelActiveInitialRead()
     this.clearInitialPatches()
@@ -2128,7 +2133,92 @@ export class ConversationProjectionController {
     return resolveLatestCompleteAssistantSequence(resident, this.gapRecoveryPending, headerSequence)
   }
 
-  private commitWindow(next: ConversationWindow | undefined): void {
+  private isPureStreamingDeltaPatch(
+    patch: ConversationPatch,
+    merged: ReturnType<typeof mergeConversationPatch>,
+  ): boolean {
+    if (
+      this.listeners.size === 0 ||
+      merged.resyncMessages ||
+      merged.resyncActivitySegments.length > 0 ||
+      patch.runs.length > 0 ||
+      patch.activities.length > 0 ||
+      patch.activityStates.length > 0 ||
+      (patch.removedMessageIds?.length ?? 0) > 0 ||
+      patch.comments !== undefined ||
+      patch.resync !== undefined ||
+      patch.delegations !== undefined ||
+      patch.fanoutBatch !== undefined ||
+      patch.terminalPreStartDelegations !== undefined ||
+      patch.sessionControlActions !== undefined ||
+      patch.skillChangeProposals !== undefined ||
+      patch.forkOperation !== undefined ||
+      patch.forkBlocked !== undefined ||
+      patch.writerActiveReadOnly !== undefined ||
+      patch.workspaceMutationBlocked !== undefined ||
+      patch.activeWriteLease !== undefined ||
+      patch.rebuildInputRecovery !== undefined ||
+      patch.latestRunId !== undefined ||
+      patch.nativeContexts !== undefined ||
+      patch.pendingNativeInteractions !== undefined ||
+      patch.rebuildOperations !== undefined ||
+      patch.sessionIssues !== undefined ||
+      patch.queue !== undefined ||
+      patch.loopBreaker !== undefined ||
+      patch.collaborationNotification !== undefined ||
+      patch.messages.length === 0
+    ) {
+      return false
+    }
+    return patch.messages.every(
+      (change) => change.mode === 'append' && change.message.state === 'streaming',
+    )
+  }
+
+  private cancelStreamEmitFrame(): void {
+    if (this.streamEmitRafId !== undefined) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.streamEmitRafId)
+      }
+      this.streamEmitRafId = undefined
+    }
+    this.streamEmitDeferred = false
+  }
+
+  private scheduleStreamEmit(): void {
+    if (typeof requestAnimationFrame !== 'function') {
+      this.emit()
+      return
+    }
+    if (this.streamEmitRafId === undefined) {
+      // Leading edge: paint the first streaming token with 0 ms latency, then arm a 1-frame
+      // coalescing window so bursts within the same 16 ms frame collapse into one React render.
+      const generationBeforeEmit = this.requestGeneration
+      this.emitNow()
+      if (
+        this.disposed ||
+        this.requestGeneration !== generationBeforeEmit ||
+        this.listeners.size === 0 ||
+        this.streamEmitRafId !== undefined
+      ) {
+        return
+      }
+      this.streamEmitRafId = requestAnimationFrame(() => {
+        this.streamEmitRafId = undefined
+        if (this.streamEmitDeferred && !this.disposed) {
+          this.streamEmitDeferred = false
+          this.emitNow()
+        }
+      })
+      return
+    }
+    this.streamEmitDeferred = true
+  }
+
+  private commitWindow(
+    next: ConversationWindow | undefined,
+    options?: { readonly deferStreamingEmit?: boolean | undefined },
+  ): void {
     if (next) {
       const cleaned = clearCompletedManualActivitySegments(this.window, next)
       next = cleaned.window
@@ -2145,7 +2235,11 @@ export class ConversationProjectionController {
         this.rescheduleNativeDraftExpiry()
       }
     }
-    this.emit()
+    if (options?.deferStreamingEmit) {
+      this.scheduleStreamEmit()
+    } else {
+      this.emit()
+    }
     if (next) {
       this.callbacks.onWindowCommitted?.(next)
       this.commentsSync.syncDraftsLoad()
@@ -2315,8 +2409,13 @@ export class ConversationProjectionController {
     }
   }
 
-  private emit(): void {
+  private emitNow(): void {
     this.snapshot = this.buildSnapshot()
     for (const listener of this.listeners) listener()
+  }
+
+  private emit(): void {
+    this.cancelStreamEmitFrame()
+    this.emitNow()
   }
 }

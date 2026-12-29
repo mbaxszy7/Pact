@@ -4,10 +4,10 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { createRemoteRelayServer } from '@pact/remote-relay'
-import { generateDeviceIdentity } from '@pact/remote-relay/crypto'
 
 import type { UtilityProcessClient } from '../../utility-process/client'
 
+import { generateDeviceIdentity } from './crypto'
 import {
   createLocalFileSecretStorage,
   RemoteControlStore,

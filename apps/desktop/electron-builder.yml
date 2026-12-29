@@ -11,6 +11,7 @@ extraResources:
     to: persistence-migrations
     filter:
       - '**/*'
+      - '!meta/*_snapshot.json'
 files:
   - out/**
   - '!out/native/**'

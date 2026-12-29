@@ -388,4 +388,29 @@ describe('native Composer editing boundary', () => {
       value.editor.querySelector('[data-pact-file-mention="apps/desktop/src/index.ts"]'),
     ).not.toBeNull()
   })
+
+  it('W6: updates plain single-line text in place without replacing the underlying DOM Text node', () => {
+    const value = mount({ text: 'hello', skills: [] })
+    expect(value.editor.childNodes).toHaveLength(1)
+    const initialNode = value.editor.firstChild
+    expect(initialNode?.nodeType).toBe(Node.TEXT_NODE)
+
+    value.rerender(
+      <ComposerEditor
+        value={{ text: 'hello world', skills: [] }}
+        disabled={false}
+        placeholder="Message"
+        onChange={value.onChange}
+        onNotice={value.onNotice}
+        onCursor={value.onCursor}
+        onKeyDown={vi.fn<(event: KeyboardEvent) => void>()}
+        onSkillOpen={value.onSkillOpen}
+        onFileMentionOpen={value.onFileMentionOpen}
+        expanded={false}
+        editorRef={value.ref}
+      />,
+    )
+    expect(value.editor.firstChild).toBe(initialNode)
+    expect(initialNode?.textContent).toBe('hello world')
+  })
 })

@@ -1,6 +1,7 @@
 import { z } from 'zod'
 
 import { nativePermissionActionSchema } from './native-permissions.js'
+import { utf8ByteLength, jsonUtf8WithinBytes } from './utf8.js'
 
 export const NATIVE_INPUT_FIELDS = 32
 export const NATIVE_INPUT_BYTES = 32 * 1024
@@ -15,7 +16,7 @@ export const nativeInputValuesSchema = z
   .refine(
     (values) =>
       Object.keys(values).length <= NATIVE_INPUT_FIELDS &&
-      new TextEncoder().encode(JSON.stringify(values)).byteLength <= NATIVE_INPUT_BYTES,
+      jsonUtf8WithinBytes(values, NATIVE_INPUT_BYTES),
     'Native answers exceed the response budget.',
   )
 export type NativeInputValues = z.infer<typeof nativeInputValuesSchema>
@@ -50,7 +51,7 @@ export const nativeInputDetailsSchema = z
     url: z.string().max(8192).optional(),
   })
   .refine(
-    (details) => new TextEncoder().encode(JSON.stringify(details)).byteLength <= NATIVE_INPUT_BYTES,
+    (details) => jsonUtf8WithinBytes(details, NATIVE_INPUT_BYTES),
     'Native input details exceed the display budget.',
   )
 export type NativeInputDetails = z.infer<typeof nativeInputDetailsSchema>
@@ -65,7 +66,7 @@ export const nativeApprovalDetailsSchema = z
     defaultToNo: z.boolean().optional(),
   })
   .refine(
-    (details) => new TextEncoder().encode(JSON.stringify(details)).byteLength <= 4096,
+    (details) => jsonUtf8WithinBytes(details, 4096),
     'Native approval details exceed the display budget.',
   )
 export type NativeApprovalDetails = z.infer<typeof nativeApprovalDetailsSchema>
@@ -139,7 +140,7 @@ export function compileNativeFormValidator(
 ): (values: NativeInputValues) => boolean {
   const text = JSON.stringify(requestedSchema)
   if (
-    new TextEncoder().encode(text).byteLength > NATIVE_INPUT_BYTES ||
+    utf8ByteLength(text) > NATIVE_INPUT_BYTES ||
     /"(?:\$ref|pattern|patternProperties)"\s*:/u.test(text)
   )
     throw new Error('The native form requires unsupported or unbounded schema validation.')

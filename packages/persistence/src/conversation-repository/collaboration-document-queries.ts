@@ -5,11 +5,8 @@ import { isDeepStrictEqual } from 'node:util'
 import {
   COLLABORATION_PROTOCOL,
   collaborationInputGate,
-  collaborationMarkdownNodeSchema,
-  collaborationMarkdownTreeWithinBudget,
   collaborationTaskSchema,
   parseComposerCommandPrefix,
-  stripRetiredCollaborationFields,
   type AgentRun,
   type AnchoredComment,
   type CollaborationDocument,
@@ -21,6 +18,7 @@ import {
 
 import type { ConversationRepositoryHost } from './context.js'
 
+import { encodeMarkdownTree } from '../markdown-tree-codec.js'
 import {
   collaborationActionReceipts,
   collaborationInputs,
@@ -156,7 +154,7 @@ export function decodedCollaboration(
   state: string,
   _hydrate?: boolean,
 ): CollaborationTask {
-  return collaborationTaskSchema.parse(stripRetiredCollaborationFields(JSON.parse(state)))
+  return collaborationTaskSchema.parse(JSON.parse(state))
 }
 
 export function collaboration(
@@ -438,11 +436,7 @@ export function recordMarkdownPage(
   },
 ): void {
   collaborationDocumentRow(repo, sessionId, source)
-  const tree = collaborationMarkdownNodeSchema.parse(page.tree)
-  const json = JSON.stringify(tree)
   if (
-    Buffer.byteLength(json) > 40 * 1024 ||
-    !collaborationMarkdownTreeWithinBudget(tree) ||
     page.visibleText.length > 4096 ||
     page.visibleText.length !== page.visibleEnd - page.visibleStart
   )
@@ -450,7 +444,7 @@ export function recordMarkdownPage(
       'Invalid Markdown projection page. Original content is preserved.',
     )
   const prior = repo.database
-    .select()
+    .select({ visibleEnd: collaborationMarkdownPages.visibleEnd })
     .from(collaborationMarkdownPages)
     .where(
       and(
@@ -471,7 +465,7 @@ export function recordMarkdownPage(
       ordinal: page.ordinal,
       visibleStart: page.visibleStart,
       visibleEnd: page.visibleEnd,
-      treeJson: json,
+      treeBlob: encodeMarkdownTree(page.tree),
       visibleText: page.visibleText,
     })
     .run()

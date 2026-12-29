@@ -41,9 +41,15 @@ async function main(): Promise<void> {
 
   const shutdown = (signal: string): void => {
     console.log(`[pact-relay] received ${signal}, shutting down...`)
-    void handle.close().finally(() => {
-      process.exit(0)
-    })
+    void handle.close().then(
+      () => process.exit(0),
+      () => {
+        console.error(
+          '[pact-relay] shutdown failed while closing relay or persisting monthly usage.',
+        )
+        process.exit(1)
+      },
+    )
   }
   process.once('SIGINT', () => shutdown('SIGINT'))
   process.once('SIGTERM', () => shutdown('SIGTERM'))

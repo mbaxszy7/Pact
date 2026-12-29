@@ -196,7 +196,7 @@ const TranscriptVirtualRowItem = memo(function TranscriptVirtualRowItem({
  * indicator, and the Turn Timeline rail so scroll frames never re-render `ConversationView`
  * or `ComposerIsland`.
  */
-export function ConversationTranscriptList({
+export const ConversationTranscriptList = memo(function ConversationTranscriptList({
   handleRef,
   queueDockRef,
   visible,
@@ -478,7 +478,7 @@ export function ConversationTranscriptList({
             aria-hidden="true"
             className="pointer-events-none absolute inset-x-0 top-2.5 z-10 flex justify-center"
           >
-            <span className="inline-flex items-center gap-1.5 rounded-pill border border-border/80 bg-surface-raised/90 px-2.5 py-1 text-[11px] font-medium text-tertiary shadow-xs backdrop-blur-xs">
+            <span className="inline-flex items-center gap-1.5 rounded-pill border border-border/80 bg-surface-raised/96 px-2.5 py-1 text-[11px] font-medium text-tertiary shadow-xs">
               <LoaderCircle
                 className="size-3 animate-spin motion-reduce:animate-none"
                 strokeWidth={2}
@@ -816,7 +816,7 @@ export function ConversationTranscriptList({
             {showFloatingJumpLatest ? (
               <button
                 data-pact-transcript-pill="jump-latest"
-                className="pact-pressable pointer-events-auto inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-pill border border-border-strong/80 bg-surface-raised/95 px-3.5 py-1 text-caption font-medium text-primary shadow-md backdrop-blur-sm transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-55"
+                className="pact-pressable pointer-events-auto inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-pill border border-border-strong/80 bg-surface-raised/96 px-3.5 py-1 text-caption font-medium text-primary shadow-md transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-55"
                 type="button"
                 disabled={history.loadingPage}
                 onClick={() => void loadLatest()}
@@ -837,7 +837,7 @@ export function ConversationTranscriptList({
             ) : showFloatingScrollBottom ? (
               <button
                 data-pact-transcript-pill="scroll-bottom"
-                className="pact-pressable pointer-events-auto inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-pill border border-border-strong/80 bg-surface-raised/95 px-3.5 py-1 text-caption font-medium text-primary shadow-md backdrop-blur-sm transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus"
+                className="pact-pressable pointer-events-auto inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-pill border border-border-strong/80 bg-surface-raised/96 px-3.5 py-1 text-caption font-medium text-primary shadow-md transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus"
                 type="button"
                 onClick={scrollToBottom}
               >
@@ -858,4 +858,4 @@ export function ConversationTranscriptList({
       <ConversationTurnTimeline session={session} bindings={timelineBindings} />
     </>
   )
-}
+})

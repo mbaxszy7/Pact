@@ -86,7 +86,6 @@ interface Atom {
 class ComposerAdmissionRefused extends Error {}
 const encoder = new TextEncoder()
 const HISTORY_ITEMS = 100
-const CLIPBOARD_TYPE = 'application/x-pact-composer-skills-v1'
 const CLIPBOARD_V2_TYPE = 'application/x-pact-composer-skills-v2'
 const CLIPBOARD_METADATA_BYTES = 64 * 1024
 
@@ -346,19 +345,27 @@ export function ComposerEditor({
       selected?.removeAllRanges()
       selected?.addRange(range)
       lastRange.current = { start, end }
-      let caret = range.getBoundingClientRect()
-      if (!caret.height) {
-        const anchor =
-          range.endContainer instanceof Element
-            ? range.endContainer
-            : range.endContainer.parentElement
-        if (anchor) caret = anchor.getBoundingClientRect()
+      // Avoid synchronous forced reflow (getBoundingClientRect) on short single-line typing
+      // when the composer is not scrolled.
+      if (
+        host.scrollTop > 0 ||
+        model.current.text.length > 60 ||
+        model.current.text.includes('\n')
+      ) {
+        let caret = range.getBoundingClientRect()
+        if (!caret.height) {
+          const anchor =
+            range.endContainer instanceof Element
+              ? range.endContainer
+              : range.endContainer.parentElement
+          if (anchor) caret = anchor.getBoundingClientRect()
+        }
+        const viewport = host.getBoundingClientRect()
+        if (caret.height && caret.bottom > viewport.bottom - 8)
+          host.scrollTop += caret.bottom - viewport.bottom + 8
+        else if (caret.height && caret.top < viewport.top + 8)
+          host.scrollTop -= viewport.top - caret.top + 8
       }
-      const viewport = host.getBoundingClientRect()
-      if (caret.height && caret.bottom > viewport.bottom - 8)
-        host.scrollTop += caret.bottom - viewport.bottom + 8
-      else if (caret.height && caret.top < viewport.top + 8)
-        host.scrollTop -= viewport.top - caret.top + 8
     },
     [nodeLength, offsetAt],
   )
@@ -471,6 +478,27 @@ export function ComposerEditor({
           nodes.push(row)
         }
       } else {
+        // Plain-text single-TextNode fast path: update Text.data in place instead of tearing down
+        // and rebuilding host childNodes on every keystroke.
+        if (
+          tokens.length === 0 &&
+          !documentValue.text.endsWith('\n') &&
+          host.childNodes.length === 1 &&
+          host.firstChild instanceof Text
+        ) {
+          if (host.firstChild.data !== documentValue.text) {
+            host.firstChild.data = documentValue.text
+          }
+          if (atomNodes.current.length > 0) {
+            atomNodes.current = []
+            setAtoms([])
+          }
+          if (range) {
+            select(range.start, range.end)
+            selectAfterCommit.current = undefined
+          }
+          return
+        }
         const fragment = document.createDocumentFragment()
         append(fragment, 0, documentValue.text.length)
         nodes.push(...fragment.childNodes)
@@ -482,11 +510,14 @@ export function ComposerEditor({
         }
       }
       host.replaceChildren(...nodes)
+      const atomsChanged = atomNodes.current.length > 0 || nextAtoms.length > 0
       atomNodes.current = nextAtoms
-      setAtoms(nextAtoms)
+      if (atomsChanged) {
+        setAtoms(nextAtoms)
+      }
       if (range) {
         select(range.start, range.end)
-        selectAfterCommit.current = range
+        selectAfterCommit.current = atomsChanged ? range : undefined
       }
     },
     [allowPactCommands, select, notifyEditingFailure],
@@ -502,15 +533,18 @@ export function ComposerEditor({
       assertComposerInverseCapacity(before.text.slice(edit.start, edit.end), edit.text)
       // A compressed text splice may enclose unchanged atoms between two real edits.
       // Keep their complete facts so replay cannot delete identities inside that splice.
+      const hasAnySkills = before.skills.length > 0 || after.skills.length > 0
       const skillsChanged =
-        JSON.stringify(before.skills) !== JSON.stringify(after.skills) ||
-        before.skills.some((skill) => skill.start < edit.end && skill.end > edit.start) ||
-        after.skills.some(
-          (skill) => skill.start < edit.start + edit.text.length && skill.end > edit.start,
-        )
+        hasAnySkills &&
+        (JSON.stringify(before.skills) !== JSON.stringify(after.skills) ||
+          before.skills.some((skill) => skill.start < edit.end && skill.end > edit.start) ||
+          after.skills.some(
+            (skill) => skill.start < edit.start + edit.text.length && skill.end > edit.start,
+          ))
+      const deletedSlice = before.text.slice(edit.start, edit.end)
       const entry: HistoryEntry = {
         start: edit.start,
-        deleted: before.text.slice(edit.start, edit.end),
+        deleted: deletedSlice,
         inserted: edit.text,
         ...(skillsChanged ? { beforeSkills: before.skills, afterSkills: after.skills } : {}),
         beforeMention: before.mention,
@@ -521,7 +555,15 @@ export function ComposerEditor({
         afterRange,
         bytes: 0,
       }
-      entry.bytes = encoder.encode(JSON.stringify(entry)).byteLength
+      entry.bytes =
+        !skillsChanged &&
+        before.mention === undefined &&
+        after.mention === undefined &&
+        before.route === undefined &&
+        after.route === undefined &&
+        deletedSlice.length + edit.text.length <= 256
+          ? 160 + (deletedSlice.length + edit.text.length) * 3
+          : encoder.encode(JSON.stringify(entry)).byteLength
       if (entry.bytes > COMPOSER_HISTORY_BYTES)
         throw new Error(callbacks.current.t('conversation.composer.undo_too_large'))
       return () => {
@@ -552,7 +594,7 @@ export function ComposerEditor({
       const projectedRange = options?.preserveExternalFocus && !hostFocused ? undefined : range
       const fallbackRange =
         options?.preserveExternalFocus && !hostFocused ? undefined : lastRange.current
-      if (!composerSkillSelectionsSchema.safeParse(next.skills).success) {
+      if (next.skills.length > 0 && !composerSkillSelectionsSchema.safeParse(next.skills).success) {
         if (!options?.rethrowCapacity) {
           notifyEditingFailure(callbacks.current.t('conversation.composer.exceeds_capacity'))
         }
@@ -1025,21 +1067,50 @@ export function ComposerEditor({
             ...(pact ? [pact] : []),
             ...extractComposerFileMentions(edited.document.text, { requireTrailingSpace: true }),
           ].toSorted((a, b) => a.start - b.start)
-          repaint ||=
-            JSON.stringify(
-              [...ownedAtoms.current.values()].filter(
-                (atom) => !('agentId' in atom) && !('origin' in atom),
-              ),
-            ) !== JSON.stringify(expectedNonSkillAtoms)
+          const currentNonSkillAtoms: ComposerAtom[] = []
+          for (const atom of ownedAtoms.current.values()) {
+            if (!('agentId' in atom) && !('origin' in atom)) currentNonSkillAtoms.push(atom)
+          }
+          if (currentNonSkillAtoms.length !== expectedNonSkillAtoms.length) {
+            repaint = true
+          } else {
+            for (let i = 0; i < expectedNonSkillAtoms.length; i += 1) {
+              const cur = currentNonSkillAtoms[i]!
+              const exp = expectedNonSkillAtoms[i]!
+              if (
+                cur.start !== exp.start ||
+                cur.end !== exp.end ||
+                cur.name !== exp.name ||
+                ('kind' in cur ? cur.kind : '') !== ('kind' in exp ? exp.kind : '') ||
+                ('path' in cur ? cur.path : '') !== ('path' in exp ? exp.path : '')
+              ) {
+                repaint = true
+                break
+              }
+            }
+          }
           try {
             const index = indexComposerLists(edited.document.text)
-            const markers = index.rows
-              .filter((row) => row.group !== undefined)
-              .map((row) => edited.document.text.slice(row.start, row.contentStart))
-            repaint ||=
+            if (
               Boolean(ownedRows.current.size) !== Boolean(index.groups.length) ||
-              (index.groups.length > 0 && ownedRows.current.size !== index.rows.length) ||
-              JSON.stringify([...ownedMarkers.current.values()]) !== JSON.stringify(markers)
+              (index.groups.length > 0 && ownedRows.current.size !== index.rows.length)
+            ) {
+              repaint = true
+            } else if (index.groups.length > 0 || ownedMarkers.current.size > 0) {
+              let markerIdx = 0
+              const ownedMarkerIter = ownedMarkers.current.values()
+              for (const row of index.rows) {
+                if (row.group === undefined) continue
+                const expectedMarker = edited.document.text.slice(row.start, row.contentStart)
+                const nextOwned = ownedMarkerIter.next()
+                if (nextOwned.done || nextOwned.value !== expectedMarker) {
+                  repaint = true
+                  break
+                }
+                markerIdx += 1
+              }
+              if (!repaint && markerIdx !== ownedMarkers.current.size) repaint = true
+            }
           } catch {
             /* Capacity is handled by the document edit and projection. */
           }
@@ -1206,22 +1277,21 @@ export function ComposerEditor({
       const text = event.clipboardData?.getData('text/plain') ?? ''
       let skills: ComposerSkillSelection[] = []
       try {
-        const modern = event.clipboardData?.getData(CLIPBOARD_V2_TYPE) ?? ''
-        const raw = modern || (event.clipboardData?.getData(CLIPBOARD_TYPE) ?? '')
+        const raw = event.clipboardData?.getData(CLIPBOARD_V2_TYPE) ?? ''
         if (raw) {
-          const byteLimit = modern ? CLIPBOARD_METADATA_BYTES : 512 * 1024
-          if (raw.length > byteLimit || encoder.encode(raw).byteLength > byteLimit)
+          if (
+            raw.length > CLIPBOARD_METADATA_BYTES ||
+            encoder.encode(raw).byteLength > CLIPBOARD_METADATA_BYTES
+          )
             throw new Error(callbacks.current.t('conversation.composer.clipboard_capacity_short'))
           const fragment: unknown = JSON.parse(raw)
           if (
             fragment &&
             typeof fragment === 'object' &&
-            (modern
-              ? Reflect.get(fragment, 'version') === 2 &&
-                Reflect.get(fragment, 'encoding') === 'sha256-utf16le' &&
-                Reflect.get(fragment, 'textLength') === text.length &&
-                Reflect.get(fragment, 'digest') === composerClipboardDigest(text)
-              : Reflect.get(fragment, 'version') === 1 && Reflect.get(fragment, 'text') === text)
+            Reflect.get(fragment, 'version') === 2 &&
+            Reflect.get(fragment, 'encoding') === 'sha256-utf16le' &&
+            Reflect.get(fragment, 'textLength') === text.length &&
+            Reflect.get(fragment, 'digest') === composerClipboardDigest(text)
           ) {
             const parsed = composerSkillSelectionsSchema.safeParse(Reflect.get(fragment, 'skills'))
             if (

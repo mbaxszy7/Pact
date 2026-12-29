@@ -3,11 +3,8 @@ import { constants, type BigIntStats } from 'node:fs'
 import { link, lstat, open, realpath, unlink, type FileHandle } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 
-import {
-  claudePlanCheckpointSchema,
-  nativeForkBoundarySchema,
-  nativeForkWitnessSchema,
-} from '@pact/contracts'
+import { claudePlanCheckpointSchema } from '@pact/contracts/claude-plan-checkpoint'
+import { nativeForkBoundarySchema, nativeForkWitnessSchema } from '@pact/contracts/native-fork'
 
 import type { NativeForkFileInput } from './native-fork-files'
 

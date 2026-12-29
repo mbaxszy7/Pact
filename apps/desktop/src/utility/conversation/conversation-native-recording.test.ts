@@ -217,11 +217,29 @@ async function fixture(agentId: RuntimeAgentId, kind: 'git' | 'directory' = 'git
     kind,
     createdAt: timestamp,
   })
+  const peerAgentId = agentId === 'claude' ? 'codex' : 'claude'
   db.sessionRepository.create(
     { id: sessionId, projectId, title: 'Fixture', createdAt: timestamp },
     {
       lead: { agentId, model: null, effort: null },
-      roles: [defaultBuiltInAdvisorRole(agentId === 'claude' ? 'codex' : 'claude')],
+      roles: [
+        defaultBuiltInAdvisorRole(peerAgentId),
+        {
+          id: '00000000-0000-4000-8000-0000000000c3',
+          slug: 'peer-writer',
+          isBuiltin: false,
+          displayName: 'Peer Writer',
+          specialty: 'Implementation',
+          capability: 'write',
+          writeScope: null,
+          agentId: peerAgentId,
+          model: null,
+          effort: null,
+          speed: 'native',
+          instructions: '',
+          position: 1,
+        },
+      ],
     },
   )
   const preparation = new RuntimePreparation(db.runtimePreparationRepository)

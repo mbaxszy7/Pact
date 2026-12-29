@@ -322,6 +322,10 @@ function acquireThumbnail(key: string): ImageResource | undefined {
   }
 }
 
+function wakeNextThumbnailWaiter(): void {
+  if (activeThumbnailReads < 4) thumbnailWaiters.values().next().value?.()
+}
+
 async function thumbnailSlot(signal: AbortSignal): Promise<() => void> {
   // oxlint-disable-next-line no-unmodified-loop-condition -- Other readers release this module-owned semaphore across the awaited capacity signal.
   while (activeThumbnailReads >= 4) {
@@ -331,6 +335,11 @@ async function thumbnailSlot(signal: AbortSignal): Promise<() => void> {
       const resume = () => {
         signal.removeEventListener('abort', abort)
         thumbnailWaiters.delete(resume)
+        if (signal.aborted) {
+          wakeNextThumbnailWaiter()
+          reject(new Error('Image preview was cancelled.'))
+          return
+        }
         resolve()
       }
       const abort = () => {
@@ -342,11 +351,14 @@ async function thumbnailSlot(signal: AbortSignal): Promise<() => void> {
       if (signal.aborted) abort()
     })
   }
-  cancelled(signal)
+  if (signal.aborted) {
+    wakeNextThumbnailWaiter()
+    cancelled(signal)
+  }
   activeThumbnailReads += 1
   return () => {
     activeThumbnailReads -= 1
-    thumbnailWaiters.values().next().value?.()
+    wakeNextThumbnailWaiter()
   }
 }
 

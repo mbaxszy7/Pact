@@ -8,7 +8,7 @@ import {
   isRuntimeAgentEnabled,
   RUNTIME_MINIMUM_VERSIONS,
 } from '@pact/contracts'
-import { createI18n } from '@pact/i18n'
+import { createI18n } from '@pact/i18n/renderer'
 
 import { useI18n } from '../../i18n/LocaleProvider'
 import { ScrollArea } from '../ui/ScrollArea'

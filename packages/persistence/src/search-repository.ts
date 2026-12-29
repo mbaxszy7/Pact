@@ -1,4 +1,4 @@
-import { and, asc, gt, isNotNull, sql } from 'drizzle-orm'
+import { and, asc, eq, inArray, gt, isNotNull, sql } from 'drizzle-orm'
 
 import {
   projectAssistantDisplayText,
@@ -578,6 +578,7 @@ export class SearchRepository {
           completed: searchBackfillState.completed,
         })
         .from(searchBackfillState)
+        .where(inArray(searchBackfillState.sourceKind, [...SEARCH_BACKFILL_SOURCES]))
         .all()
       const stateByKind = new Map(states.map((row) => [row.sourceKind, row]))
 
@@ -592,16 +593,40 @@ export class SearchRepository {
         }
       }
 
+      const fork = tx.get<{
+        key: string
+        ids: string
+      }>(sql`SELECT source_kind AS key,cursor_key AS ids
+        FROM search_backfill_state WHERE source_kind GLOB 'fork:*' ORDER BY source_kind LIMIT 1`)
+      let forkIds: string[] | undefined
+      if (fork) {
+        const kind = fork.key.split(':')[1]
+        const ids: unknown = JSON.parse(fork.ids)
+        if (
+          (kind !== 'message' &&
+            kind !== 'comment' &&
+            kind !== 'plan' &&
+            kind !== 'review_finding') ||
+          !Array.isArray(ids) ||
+          ids.length > 100 ||
+          !ids.every((id) => typeof id === 'string')
+        )
+          throw new Error('Invalid fork search page.')
+        targetSource = kind
+        forkIds = ids
+      }
       if (!targetSource) {
         return { done: true, sourceKind: null, rowsProcessed: 0, bytesProcessed: 0 }
       }
 
       let candidateIds: string[]
       const repairIds = new Set<string>()
-      switch (targetSource) {
-        case 'assistant_display': {
-          // Limit the index walk BEFORE filtering so a sparse repair never scans a whole table.
-          const page = tx.all<{ id: string; dirty: number }>(sql`
+      if (forkIds) candidateIds = forkIds.slice(0, maxRows)
+      else
+        switch (targetSource) {
+          case 'assistant_display': {
+            // Limit the index walk BEFORE filtering so a sparse repair never scans a whole table.
+            const page = tx.all<{ id: string; dirty: number }>(sql`
             SELECT d.entity_id AS id, m.role = 'assistant' AND
               (${isSilentClarification(sql`m`)} OR instr(d.body_text, '<pact_') > 0) AS dirty
             FROM search_documents d INDEXED BY search_documents_entity_unique
@@ -609,71 +634,71 @@ export class SearchRepository {
             WHERE d.entity_kind = 'message' AND d.entity_id > ${cursorKey}
             ORDER BY d.entity_id LIMIT ${maxRows}
           `)
-          candidateIds = page.map((row) => row.id)
-          for (const row of page) if (row.dirty) repairIds.add(row.id)
-          break
+            candidateIds = page.map((row) => row.id)
+            for (const row of page) if (row.dirty) repairIds.add(row.id)
+            break
+          }
+          case 'session':
+            candidateIds = tx
+              .select({ id: sessions.id })
+              .from(sessions)
+              .where(gt(sessions.id, cursorKey))
+              .orderBy(asc(sessions.id))
+              .limit(maxRows)
+              .all()
+              .map((r) => r.id)
+            break
+          case 'worktree':
+            candidateIds = tx
+              .select({ id: sessionWorktrees.id })
+              .from(sessionWorktrees)
+              .where(gt(sessionWorktrees.id, cursorKey))
+              .orderBy(asc(sessionWorktrees.id))
+              .limit(maxRows)
+              .all()
+              .map((r) => r.id)
+            break
+          case 'plan':
+            candidateIds = tx
+              .select({ id: workflowTurns.runId })
+              .from(workflowTurns)
+              .where(and(isNotNull(workflowTurns.planBodyId), gt(workflowTurns.runId, cursorKey)))
+              .orderBy(asc(workflowTurns.runId))
+              .limit(maxRows)
+              .all()
+              .map((r) => r.id)
+            break
+          case 'review_finding':
+            candidateIds = tx
+              .select({ id: workflowReviewFindings.runId })
+              .from(workflowReviewFindings)
+              .where(gt(workflowReviewFindings.runId, cursorKey))
+              .orderBy(asc(workflowReviewFindings.runId))
+              .limit(maxRows)
+              .all()
+              .map((r) => r.id)
+            break
+          case 'comment':
+            candidateIds = tx
+              .select({ id: anchoredComments.id })
+              .from(anchoredComments)
+              .where(gt(anchoredComments.id, cursorKey))
+              .orderBy(asc(anchoredComments.id))
+              .limit(maxRows)
+              .all()
+              .map((r) => r.id)
+            break
+          case 'message':
+            candidateIds = tx
+              .select({ id: conversationMessages.id })
+              .from(conversationMessages)
+              .where(gt(conversationMessages.id, cursorKey))
+              .orderBy(asc(conversationMessages.id))
+              .limit(maxRows)
+              .all()
+              .map((r) => r.id)
+            break
         }
-        case 'session':
-          candidateIds = tx
-            .select({ id: sessions.id })
-            .from(sessions)
-            .where(gt(sessions.id, cursorKey))
-            .orderBy(asc(sessions.id))
-            .limit(maxRows)
-            .all()
-            .map((r) => r.id)
-          break
-        case 'worktree':
-          candidateIds = tx
-            .select({ id: sessionWorktrees.id })
-            .from(sessionWorktrees)
-            .where(gt(sessionWorktrees.id, cursorKey))
-            .orderBy(asc(sessionWorktrees.id))
-            .limit(maxRows)
-            .all()
-            .map((r) => r.id)
-          break
-        case 'plan':
-          candidateIds = tx
-            .select({ id: workflowTurns.runId })
-            .from(workflowTurns)
-            .where(and(isNotNull(workflowTurns.planBodyId), gt(workflowTurns.runId, cursorKey)))
-            .orderBy(asc(workflowTurns.runId))
-            .limit(maxRows)
-            .all()
-            .map((r) => r.id)
-          break
-        case 'review_finding':
-          candidateIds = tx
-            .select({ id: workflowReviewFindings.runId })
-            .from(workflowReviewFindings)
-            .where(gt(workflowReviewFindings.runId, cursorKey))
-            .orderBy(asc(workflowReviewFindings.runId))
-            .limit(maxRows)
-            .all()
-            .map((r) => r.id)
-          break
-        case 'comment':
-          candidateIds = tx
-            .select({ id: anchoredComments.id })
-            .from(anchoredComments)
-            .where(gt(anchoredComments.id, cursorKey))
-            .orderBy(asc(anchoredComments.id))
-            .limit(maxRows)
-            .all()
-            .map((r) => r.id)
-          break
-        case 'message':
-          candidateIds = tx
-            .select({ id: conversationMessages.id })
-            .from(conversationMessages)
-            .where(gt(conversationMessages.id, cursorKey))
-            .orderBy(asc(conversationMessages.id))
-            .limit(maxRows)
-            .all()
-            .map((r) => r.id)
-          break
-      }
 
       let rowsProcessed = 0
       let bytesProcessed = 0
@@ -714,6 +739,16 @@ export class SearchRepository {
         }
       }
 
+      if (fork && forkIds) {
+        const match = eq(searchBackfillState.sourceKind, sql`${fork.key}`)
+        if (rowsProcessed === forkIds.length) tx.delete(searchBackfillState).where(match).run()
+        else
+          tx.update(searchBackfillState)
+            .set({ cursorKey: JSON.stringify(forkIds.slice(rowsProcessed)), updatedAt: now })
+            .where(match)
+            .run()
+        return { done: false, sourceKind: targetSource, rowsProcessed, bytesProcessed }
+      }
       const sourceCompleted = exhaustedBatch && candidateIds.length < maxRows
       tx.insert(searchBackfillState)
         .values({

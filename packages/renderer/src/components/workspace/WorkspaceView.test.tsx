@@ -66,7 +66,17 @@ function ConversationFixture(props: {
       decisionInputSequence: 1,
       expectedInputSequence: 1,
     },
-    questions: [],
+    questions: [
+      {
+        id: 'q1',
+        prompt: 'How should we proceed?',
+        selection: 'single' as const,
+        options: [
+          { id: 'yes', label: 'Keep current scope' },
+          { id: 'no', label: 'Split into stages' },
+        ],
+      },
+    ],
   }))
   const [draft, setDraft] = useState<DecisionAnswerDraft>()
   return (
@@ -78,8 +88,6 @@ function ConversationFixture(props: {
         content: (
           <div style={{ visibility: 'visible' }}>
             <CollaborationQuestionCard
-              sessionId="session"
-              runId={decision.reference.runId}
               actor="codex"
               disabled={false}
               decision={decision}
@@ -88,7 +96,6 @@ function ConversationFixture(props: {
                 setDraft(value)
                 return true
               }}
-              onOpenProjectFile={() => {}}
               onSubmit={() => {}}
               canSubmit
             />
@@ -266,7 +273,9 @@ it('hides pending input on every settings page and preserves both drafts when re
       <QueryClientProvider client={client}>{children}</QueryClientProvider>
     ),
   })
-  const reply = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Your answer' })
+  const reply = screen.getByRole<HTMLTextAreaElement>('textbox', {
+    name: 'Your answer or additional context',
+  })
   const message = screen.getByLabelText<HTMLTextAreaElement>('Message')
   const replyPane = reply.closest<HTMLElement>('[style]')!
   const messagePane = message.closest<HTMLElement>('.input-replacement-pane')!
@@ -286,7 +295,7 @@ it('hides pending input on every settings page and preserves both drafts when re
     expect(isPainted(messagePane)).toBe(false)
     expect(view.container.contains(reply)).toBe(true)
     view.rerender(<WorkspaceFixture {...props} />)
-    expect(screen.getByRole('textbox', { name: 'Your answer' })).toBe(reply)
+    expect(screen.getByRole('textbox', { name: 'Your answer or additional context' })).toBe(reply)
     expect(isPainted(replyPane)).toBe(true)
     expect(reply.value).toBe('Unsent reply')
     expect(message.value).toBe('Ordinary message draft')

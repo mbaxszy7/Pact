@@ -6,10 +6,9 @@ import {
   fstatSync,
   lstatSync,
   openSync,
-  readFileSync,
   readSync,
 } from 'node:fs'
-import { access, realpath, stat } from 'node:fs/promises'
+import { access, lstat, readFile, realpath, stat } from 'node:fs/promises'
 import { userInfo } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
@@ -21,6 +20,8 @@ import {
   MIN_TERMINAL_ROWS,
   TERMINAL_STARTUP_DEADLINE_MS,
 } from '@pact/contracts'
+
+import { computeMachoPreSignatureSha256 } from '../macho-pre-signature'
 
 // oxlint-disable-next-line eslint/no-underscore-dangle -- Build-time Vite define constant embedded inside ASAR bundle.
 declare const __PACT_TERMINAL_HELPER_META__: unknown
@@ -44,9 +45,6 @@ const MAX_BINARY_BYTES = 4 * 1024 * 1024
 const MAX_METADATA_BYTES = 4096
 const STDERR_CAP_BYTES = 4096
 const SHA256_RE = /^[a-f0-9]{64}$/u
-const LC_SEGMENT_64 = 0x19
-const LC_CODE_SIGNATURE = 0x1d
-const LINKEDIT_SEGNAME = Buffer.from('__LINKEDIT\0\0\0\0\0\0', 'ascii')
 
 interface TerminalHelperActivity {
   hasActiveChild: boolean
@@ -145,67 +143,6 @@ function parseHelperMetadata(
   }
 }
 
-function computeMachoPreSignatureSha256(bytes: Buffer, arch: string): string | null {
-  if (bytes.byteLength < 32) return null
-  const expectedCpu = arch === 'arm64' ? 0x0100000c : arch === 'x64' ? 0x01000007 : 0
-  if (expectedCpu === 0) return null
-  if (bytes.readUInt32LE(0) !== 0xfeedfacf || bytes.readUInt32LE(4) !== expectedCpu) return null
-  const ncmds = bytes.readUInt32LE(16)
-  const sizeofcmds = bytes.readUInt32LE(20)
-  if (ncmds === 0 || ncmds > 1024 || sizeofcmds < 16 || sizeofcmds > bytes.byteLength - 32) {
-    return null
-  }
-  const commandsEnd = 32 + sizeofcmds
-  let offset = 32
-  let linkeditOffset = -1
-  let linkeditFileoff = 0n
-  let linkeditFilesize = 0n
-  let codeSigOffset = -1
-  let dataoff = 0
-  let datasize = 0
-
-  for (let i = 0; i < ncmds; i += 1) {
-    if (offset + 8 > commandsEnd) return null
-    const cmd = bytes.readUInt32LE(offset)
-    const cmdsize = bytes.readUInt32LE(offset + 4)
-    if (cmdsize < 8 || cmdsize % 8 !== 0 || cmdsize > commandsEnd - offset) return null
-    if (cmd === LC_SEGMENT_64) {
-      if (cmdsize < 72) return null
-      if (bytes.subarray(offset + 8, offset + 24).equals(LINKEDIT_SEGNAME)) {
-        if (linkeditOffset !== -1) return null
-        linkeditOffset = offset
-        linkeditFileoff = bytes.readBigUInt64LE(offset + 40)
-        linkeditFilesize = bytes.readBigUInt64LE(offset + 48)
-      }
-    } else if (cmd === LC_CODE_SIGNATURE) {
-      if (cmdsize !== 16 || codeSigOffset !== -1) return null
-      codeSigOffset = offset
-      dataoff = bytes.readUInt32LE(offset + 8)
-      datasize = bytes.readUInt32LE(offset + 12)
-    }
-    offset += cmdsize
-  }
-
-  if (linkeditOffset === -1 || codeSigOffset === -1) return null
-  if (dataoff < commandsEnd || datasize === 0 || dataoff > bytes.byteLength - datasize) return null
-  if (
-    BigInt(dataoff) < linkeditFileoff ||
-    linkeditFileoff + linkeditFilesize !== BigInt(bytes.byteLength)
-  ) {
-    return null
-  }
-  const trailing = bytes.byteLength - (dataoff + datasize)
-  if (trailing < 0 || trailing >= 16) return null
-  for (let i = dataoff + datasize; i < bytes.byteLength; i += 1) {
-    if (bytes[i] !== 0) return null
-  }
-  const normalized = Buffer.from(bytes.subarray(0, dataoff))
-  normalized.fill(0, linkeditOffset + 32, linkeditOffset + 40)
-  normalized.fill(0, linkeditOffset + 48, linkeditOffset + 56)
-  normalized.fill(0, codeSigOffset + 8, codeSigOffset + 16)
-  return createHash('sha256').update(normalized).digest('hex')
-}
-
 function readPinnedBytes(filePath: string, minBytes: number, maxBytes: number): Buffer {
   const pre = lstatSync(filePath, { bigint: true })
   if (!pre.isFile() || pre.isSymbolicLink()) {
@@ -270,11 +207,6 @@ async function isRegularExecutableFile(filePath: string): Promise<boolean> {
   } catch {
     return false
   }
-}
-
-async function lstat(path: string) {
-  const { lstat: fsLstat } = await import('node:fs/promises')
-  return fsLstat(path)
 }
 
 export async function resolveTerminalHelperExecutable(explicitPath?: string): Promise<string> {
@@ -364,7 +296,7 @@ export async function resolveUserShell(): Promise<{ executable: string; login: b
   }
   let etcShells = new Set<string>()
   try {
-    const raw = readFileSync('/etc/shells', 'utf8')
+    const raw = await readFile('/etc/shells', 'utf8')
     etcShells = new Set(
       raw
         .split(/\r?\n/u)
@@ -382,7 +314,7 @@ export async function resolveUserShell(): Promise<{ executable: string; login: b
     '/bin/sh',
   ]
   const checks = await Promise.all(
-    candidates.map(async (candidate) =>
+    [...new Set(candidates)].map(async (candidate) =>
       (await isRegularExecutableFile(candidate)) ? candidate : undefined,
     ),
   )

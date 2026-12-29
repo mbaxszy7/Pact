@@ -1,6 +1,16 @@
 import { EventEmitter } from 'node:events'
 import { existsSync } from 'node:fs'
-import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises'
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  realpath,
+  rm,
+  utimes,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -20,6 +30,13 @@ vi.mock('node:child_process', async (importOriginal) => {
 })
 
 import {
+  captureTreeSnapshot,
+  clearRawBlobCache,
+  diffTrees,
+  verifyGitWorktreeRootWithMetadata,
+} from './git-checkpoint-store'
+import { parseCombinedDiffTreeRawAndNumstatZ } from './git-raw-snapshot-helpers'
+import {
   acquireIsolatedGitNullFileLease,
   buildHardenedGitConfigArgs,
   CancellableSemaphore,
@@ -27,6 +44,7 @@ import {
   formatGitConfigNativePath,
   isPathInsideRoot,
   readRepoDriverDisableArgs,
+  readRepoSnapshotConfig,
   resolveTrustedGitExecutable,
   workspaceGit,
   workspaceGitBuffer,
@@ -574,6 +592,166 @@ it('R06: passes windowsHide=true to both stdin and non-stdin hardened Git spawn 
     expect(seenOptions[1]).toMatchObject({ windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
   } finally {
     spawnOverride.fn = undefined
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('W5: readRepoSnapshotConfig merges driver neutralization + effective autocrlf and falls back past 64 KiB budget', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'pact-w5-config-')))
+  const signal = new AbortController().signal
+  try {
+    await workspaceGitBuffer(['init', '-b', 'main'], dir, signal)
+    await workspaceGitBuffer(['config', 'core.autocrlf', 'true'], dir, signal)
+    await workspaceGitBuffer(['config', 'filter.custom.clean', 'line1\nline2'], dir, signal)
+    await workspaceGitBuffer(['config', 'diff.doc.textconv', 'cat'], dir, signal)
+    await workspaceGitBuffer(['config', 'merge.special.driver', 'true'], dir, signal)
+
+    const merged = await readRepoSnapshotConfig(dir, signal)
+    expect(merged.effectiveAutocrlf).toBe('true')
+    expect(merged.driverDisableArgs).toContain('filter.custom.clean=')
+    expect(merged.driverDisableArgs).toContain('filter.custom.required=false')
+    expect(merged.driverDisableArgs).toContain('diff.doc.textconv=')
+    expect(merged.driverDisableArgs).toContain('merge.special.recursive=text')
+
+    // Oversized driver value (>64 KiB) triggers budget fallback cleanly without losing autocrlf or driver neutralization.
+    await workspaceGitBuffer(['config', 'filter.huge.clean', 'x'.repeat(70 * 1024)], dir, signal)
+    const fallback = await readRepoSnapshotConfig(dir, signal)
+    expect(fallback.effectiveAutocrlf).toBe('true')
+    expect(fallback.driverDisableArgs).toContain('filter.huge.clean=')
+    expect(fallback.driverDisableArgs).toContain('filter.custom.clean=')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('W5: verifyGitWorktreeRootWithMetadata preserves empty root prefix, unborn HEAD, and Unicode subdirs', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'pact-w5-meta-项目-')))
+  const signal = new AbortController().signal
+  const commitEnv = {
+    GIT_AUTHOR_NAME: 'Test',
+    GIT_AUTHOR_EMAIL: 'test@pact.local',
+    GIT_COMMITTER_NAME: 'Test',
+    GIT_COMMITTER_EMAIL: 'test@pact.local',
+  }
+  try {
+    await workspaceGitBuffer(['init', '-b', 'main'], dir, signal)
+    const unborn = await verifyGitWorktreeRootWithMetadata(dir, signal, { allowSubdirectory: true })
+    expect(unborn.headCommitOid).toBeNull()
+    expect(unborn.gitPrefixBytes.length).toBe(0)
+    expect(unborn.verifiedRoot.topLevel).toBe(dir)
+    expect(unborn.objectFormat).toBe('sha1')
+
+    const unicodeSub = join(dir, '子目录')
+    await mkdir(unicodeSub, { recursive: true })
+    await writeFile(join(unicodeSub, 'a.txt'), 'hello\n', 'utf8')
+    await workspaceGitBuffer(['add', '.'], dir, signal)
+    await workspaceGitBuffer(['commit', '-m', 'init'], dir, signal, { env: commitEnv })
+
+    const subMeta = await verifyGitWorktreeRootWithMetadata(unicodeSub, signal, {
+      allowSubdirectory: true,
+    })
+    expect(subMeta.headCommitOid).toMatch(/^[a-f0-9]{40}$/u)
+    expect(subMeta.verifiedRoot.scopeRoot).toBe(unicodeSub)
+    expect(subMeta.verifiedRoot.topLevel).toBe(dir)
+    expect(subMeta.verifiedRoot.repoPrefix).toBe('子目录/')
+    expect(subMeta.gitPrefixBytes.toString('utf8')).toBe('子目录/')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('W5: combined diff-tree handles leading-colon renamed filenames and -w whitespace filtering', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'pact-w5-difftree-')))
+  const signal = new AbortController().signal
+  const commitEnv = {
+    GIT_AUTHOR_NAME: 'Test',
+    GIT_AUTHOR_EMAIL: 'test@pact.local',
+    GIT_COMMITTER_NAME: 'Test',
+    GIT_COMMITTER_EMAIL: 'test@pact.local',
+  }
+  try {
+    await workspaceGitBuffer(['init', '-b', 'main'], dir, signal)
+    await writeFile(join(dir, ':old-name.txt'), 'line 1\nline 2\nline 3\n', 'utf8')
+    await writeFile(join(dir, 'ws.txt'), 'hello world\n', 'utf8')
+    await workspaceGitBuffer(['add', '.'], dir, signal)
+    await workspaceGitBuffer(['commit', '-m', 'c1'], dir, signal, { env: commitEnv })
+    const t1 = (await workspaceGitBuffer(['rev-parse', 'HEAD^{tree}'], dir, signal)).stdout
+      .toString('utf8')
+      .trim()
+
+    await rm(join(dir, ':old-name.txt'))
+    await writeFile(join(dir, ':new:name.txt'), 'line 1\nline 2\nline 3\n', 'utf8')
+    await writeFile(join(dir, 'ws.txt'), 'hello   world\n', 'utf8')
+    await workspaceGitBuffer(['add', '-A'], dir, signal)
+    await workspaceGitBuffer(['commit', '-m', 'c2'], dir, signal, { env: commitEnv })
+    const t2 = (await workspaceGitBuffer(['rev-parse', 'HEAD^{tree}'], dir, signal)).stdout
+      .toString('utf8')
+      .trim()
+
+    const normal = await diffTrees(dir, t1, t2, signal)
+    expect(normal.files.map((f) => `${f.kind}:${f.previousPath ?? ''}->${f.path}`)).toEqual([
+      'renamed::old-name.txt->:new:name.txt',
+      'modified:->ws.txt',
+    ])
+
+    const ignoreWs = await diffTrees(dir, t1, t2, signal, { ignoreWhitespace: true })
+    expect(ignoreWs.files.map((f) => `${f.kind}:${f.previousPath ?? ''}->${f.path}`)).toEqual([
+      'renamed::old-name.txt->:new:name.txt',
+    ])
+
+    // Direct parser boundary verification with truncated output failing closed.
+    expect(() => parseCombinedDiffTreeRawAndNumstatZ(Buffer.from(':100644'))).toThrow(/Truncated/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('W5: warm RawTreeBaseline detects equal-size rewrite with restored mtime via ctimeNs', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'pact-w5-ctime-')))
+  const storage = join(dir, '.pact-storage')
+  const signal = new AbortController().signal
+  const commitEnv = {
+    GIT_AUTHOR_NAME: 'Test',
+    GIT_AUTHOR_EMAIL: 'test@pact.local',
+    GIT_COMMITTER_NAME: 'Test',
+    GIT_COMMITTER_EMAIL: 'test@pact.local',
+  }
+  try {
+    await workspaceGitBuffer(['init', '-b', 'main'], dir, signal)
+    await writeFile(join(dir, '.gitattributes'), '* text=auto eol=lf\n', 'utf8')
+    await writeFile(join(dir, '.gitignore'), '.pact-storage/\n', 'utf8')
+    const target = join(dir, 'sample.txt')
+    await writeFile(target, 'AAAA\n', 'utf8')
+    await workspaceGitBuffer(['add', '.'], dir, signal)
+    await workspaceGitBuffer(['commit', '-m', 'init'], dir, signal, { env: commitEnv })
+
+    clearRawBlobCache(dir)
+    const meta1 = await verifyGitWorktreeRootWithMetadata(dir, signal, { allowSubdirectory: true })
+    const snap1 = await captureTreeSnapshot(dir, storage, signal, {
+      ...meta1.verifiedRoot,
+      initialHeadCommitOid: meta1.headCommitOid,
+    })
+    await snap1.cleanup()
+
+    const beforeStat = await lstat(target, { bigint: true })
+    // Equal-size overwrite followed by restoring exact atime/mtime leaves mtime unchanged while advancing ctimeNs.
+    await writeFile(target, 'BBBB\n', 'utf8')
+    const restoredSec = Number(beforeStat.mtimeNs) / 1e9
+    await utimes(target, restoredSec, restoredSec)
+    const afterStat = await lstat(target, { bigint: true })
+    expect(afterStat.size).toBe(beforeStat.size)
+    expect(afterStat.ctimeNs).not.toBe(beforeStat.ctimeNs)
+
+    const snap2 = await captureTreeSnapshot(dir, storage, signal, {
+      ...meta1.verifiedRoot,
+      initialHeadCommitOid: meta1.headCommitOid,
+    })
+    await snap2.cleanup()
+    expect(snap2.treeOid).not.toBe(snap1.treeOid)
+    const diff = await diffTrees(dir, snap1.treeOid, snap2.treeOid, signal)
+    expect(diff.files.map((f) => f.path)).toEqual(['sample.txt'])
+  } finally {
+    clearRawBlobCache(dir)
     await rm(dir, { recursive: true, force: true })
   }
 })

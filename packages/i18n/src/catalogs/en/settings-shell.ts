@@ -857,6 +857,8 @@ export const enSettingsShellCatalog = {
   'web.notification.attention_body': 'A remote session has a new update or approval request.',
   'web.appearance.subtitle':
     'Choose theme, language, text size, and conversation width for Pact Web in this browser.',
+  'web.loading.connecting': 'Preparing Pact Web…',
+  'web.loading.workspace': 'Loading workspace…',
 
   // Universal Skills (Global Settings, Project Defaults, Centered Modal, Role Pinning)
   'skills.title': 'Skills',

@@ -37,7 +37,6 @@ import type {
   SessionForkOperation,
   SessionPermissionMode,
   TerminalAttachmentSnapshot,
-  UserInformationDeclaration,
 } from '@pact/contracts'
 import type { ConversationImage } from '@pact/contracts/images'
 
@@ -55,7 +54,7 @@ import type {
   workflowTurns,
 } from '../schema/index.js'
 import type { WorkspaceArchiveRepository } from '../workspace-archive-repository.js'
-import type { SourceQueries } from './helpers.js'
+import type { createStreamQueries, SourceQueries } from './helpers.js'
 import type { readAssistantSection } from './message-window-queries.js'
 import type {
   NativeRecoveryBlockMode,
@@ -87,6 +86,7 @@ export interface ConversationRepositoryHost {
     text: { queries: number; returnedRows: number }
     activity: { queries: number; returnedRows: number }
   }
+  readonly streamQueries: ReturnType<typeof createStreamQueries>
   readonly sourceQueries: SourceQueries
 
   nativeIssueMetadata(sessionId: string): import('@pact/contracts').SessionIssues
@@ -136,16 +136,6 @@ export interface ConversationRepositoryHost {
     messageId: string,
   ): CollaborationInputBatchReference | undefined
   inputBatchForRun(runId: string): CollaborationInputBatchReference | undefined
-  userInformation(
-    batch: typeof conversationInputBatches.$inferSelect,
-  ):
-    | { document: CollaborationDocument; declaration: UserInformationDeclaration; text: string }
-    | undefined
-  freezeUserInformation(
-    batchId: string,
-    declaration: UserInformationDeclaration,
-    runId?: string,
-  ): void
   freezeInputBatch(input: {
     sessionId: string
     clientMessageId: string
@@ -157,7 +147,6 @@ export interface ConversationRepositoryHost {
     inputId?: string
     pendingReceiptId?: string
     preserveDraftComments?: boolean
-    userInformation?: UserInformationDeclaration
     batchId?: string
     check?: () => void
   }): InputBatchReference
@@ -254,7 +243,7 @@ export interface ConversationRepositoryHost {
   registerWorkflowInput(sessionId: string, messageId: string, askOnly?: boolean): void
   isInTaskReviewCommand(
     task: CollaborationTask | undefined,
-    command: 'plan' | 'build' | 'review' | undefined,
+    command: 'plan' | 'review' | undefined,
   ): boolean
   collaborationTurnAuthorization(runId: string): FrozenCollaborationAuthorization | undefined
   quotedSource(
@@ -320,7 +309,6 @@ export interface ConversationRepositoryHost {
     options?: {
       originSideChat?: OriginSideChat
       originCrossSession?: OriginCrossSession
-      remoteRestricted?: boolean | undefined
       initialQueueState?: 'queued' | 'paused'
       initialQueueReason?: string
       initialQueueReasonCode?: 'cross_session_permission'
@@ -419,23 +407,12 @@ export interface ConversationRepositoryHost {
   unfinishedWriteSource(
     task: CollaborationTask,
     runId: string,
-    forPlanRevision?: boolean,
   ): {
     run: AgentRun
     turn: typeof workflowTurns.$inferSelect
     auth: CollaborationTurnAuthorization
     frozen: CollaborationTask
   }
-  originalWriteAuthority(
-    task: CollaborationTask,
-    preserveLegacy?: boolean,
-  ): typeof collaborationActionReceipts.$inferSelect
-  originalWriteReceipt(
-    task: CollaborationTask,
-    source: ReturnType<ConversationRepositoryHost['unfinishedWriteSource']>,
-    preserveLegacy: boolean,
-    forPlanRevision?: boolean,
-  ): typeof collaborationActionReceipts.$inferSelect
   cancelPreparedCollaborationAction(id: string): void
   admitCollaborationAction(
     input: BeginRunInput,
@@ -560,14 +537,7 @@ export interface ConversationRepositoryHost {
       | 'handoffCursorSequence'
       | 'handoffSourceIds'
       | 'nativeInputIdsJson'
-      | 'answerFormat'
       | 'automaticRecoveryRevoked'
-      | 'peerProposalId'
-      | 'peerProposalTargetAgentId'
-      | 'peerProposalKind'
-      | 'peerProposalReason'
-      | 'peerProposalState'
-      | 'peerProposalAcceptedMessageId'
     > & {
       responseMessageId?: string | null
       workflowTaskId?: string | null

@@ -740,7 +740,7 @@ export class AgySessionBootstrapper {
   ): Promise<void> {
     const connection = lease.connection
     const canonicalCwd = lease.canonicalCwd
-    const stream = connection.openSessionStream(sessionId, { ordered: true })
+    const stream = connection.openSessionStream(sessionId)
     let sawObservedReplay = false
     let sawUserChunk = false
     let sawAgentChunk = false

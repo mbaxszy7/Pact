@@ -1,7 +1,7 @@
 import { eq, sql } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
 import { realpathSync } from 'node:fs'
-import { isAbsolute, resolve } from 'node:path'
+import { resolve } from 'node:path'
 
 import type { ExpectedBackgroundHandoff, WorkspaceIdentity } from '@pact/contracts'
 
@@ -17,13 +17,11 @@ import { recordNativeEffects } from './native-control-queries.js'
 import { repointOrClearAwaitingDelegationOnPlanTx } from './role-delegation-queries.js'
 import { RunOperationConflictError } from './types.js'
 
-// Bound the materialized set by checkout, including legacy nested roots.
-function checkoutScope(root: string, checkoutId?: string, legacyRoot = root) {
+function checkoutScope(root: string, checkoutId?: string) {
   const dir = sql`lower(rtrim(replace(${root},char(92),'/'),'/')||'/')`
   const held = sql`lower(rtrim(replace(canonical_root,char(92),'/'),'/')||'/')`
-  const ancestor = sql`lower(rtrim(replace(${legacyRoot},char(92),'/'),'/')||'/')`
   return sql`checkout_id=${checkoutId ?? null} OR instr(${held},${dir})=1 OR instr(${dir},${held})=1
-   OR (checkout_id GLOB 'legacy:*' AND (canonical_root='' OR instr(${held},${ancestor})=1))`
+   `
 }
 type Owner = typeof leases.$inferSelect
 type Evidence = typeof evidence.$inferInsert
@@ -38,18 +36,13 @@ export class WorkspaceWriteLeaseQueries {
   }
   // Utility is the sole execution owner. No pre-dispatch preparation survives startup.
   private resolveIdentity?: (root: string) => WorkspaceIdentity
-  private checkoutRoot?: ((root: string) => string | undefined) | undefined
   private intersects?: ((a: WorkspaceIdentity, b: WorkspaceIdentity) => boolean) | undefined
-  private legacyCursor = ''
   recover(
     identity?: (root: string) => WorkspaceIdentity,
     held: ReadonlySet<string> = new Set(),
-    checkoutRoot?: (root: string) => string | undefined,
     intersects?: (a: WorkspaceIdentity, b: WorkspaceIdentity) => boolean,
   ) {
-    this.checkoutRoot = checkoutRoot
     this.intersects = intersects
-    this.legacyCursor = ''
     if (identity) this.resolveIdentity = identity
     // No pre-restart execution or reservation survives. Native recovery and
     // destructive-operation guards consult agent_runs, never the lease table.
@@ -59,36 +52,10 @@ export class WorkspaceWriteLeaseQueries {
       for (const id of held) {
         const row = this.owner(id)
         if (!row) continue
-        if (row.checkoutId.startsWith('legacy:')) this.normalizeLegacy(row)
         if (row.effectRunId === 'unconfirmed')
           tx.update(leases).set({ effectRunId: null }).where(eq(leases.token, row.token)).run()
       }
     })
-  }
-  private normalizeLegacy(row: Owner) {
-    if (!this.resolveIdentity || !isAbsolute(row.canonicalRoot)) return
-    let current: WorkspaceIdentity
-    try {
-      current = this.resolveIdentity(realpathSync(row.canonicalRoot))
-    } catch {
-      return
-    } // Retain the saved root across unmounts.
-    this.db.update(leases).set(current).where(eq(leases.token, row.token)).run()
-  }
-  private scope(root: string, checkoutId?: string) {
-    // Probe remounts in bounded batches. SQL always checks *all* saved roots,
-    // including sibling subdirectories beneath the target's Git checkout.
-    const rows = this.db
-      .select()
-      .from(leases)
-      .where(sql`checkout_id GLOB 'legacy:*' AND token>${this.legacyCursor}`)
-      .orderBy(leases.token)
-      .limit(8)
-      .all()
-    for (const row of rows) this.normalizeLegacy(row)
-    const legacy = rows.length || this.legacyCursor
-    this.legacyCursor = rows.length === 8 ? rows[7]!.token : ''
-    return checkoutScope(root, checkoutId, legacy ? this.checkoutRoot?.(root) : undefined)
   }
   recordingSettled(runId: string) {
     return (
@@ -192,7 +159,7 @@ export class WorkspaceWriteLeaseQueries {
     return this.db
       .select()
       .from(leases)
-      .where(root ? this.scope(root, checkoutId) : undefined)
+      .where(root ? checkoutScope(root, checkoutId) : undefined)
       .limit(65)
       .all()
   }

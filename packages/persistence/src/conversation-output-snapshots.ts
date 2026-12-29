@@ -7,6 +7,7 @@ import { agentRunSchema, CONVERSATION_MARKDOWN_BYTES } from '@pact/contracts'
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
+import { materializeRun } from './conversation-repository/stream-chunks.js'
 import {
   agentRunActivities,
   agentRuns,
@@ -433,6 +434,7 @@ export function freezeOutputAtSteer(
     syncSearchDoc?: (messageId: string) => void
   },
 ): { frozenSourceId: string | undefined; movedActivities: boolean } {
+  materializeRun(database, run.id)
   const previous = database
     .select()
     .from(conversationOutputSnapshots)
@@ -757,6 +759,7 @@ export type SteerSegmentContentResolution =
   | { kind: 'empty'; seamChars: number }
   | {
       kind: 'content'
+      skipChars?: number
       seamChars: number
       deltaText: string
       nextContent: string | ReturnType<typeof sql<string>>
@@ -837,7 +840,7 @@ export function resolveSteerSegmentContent(
   input: {
     eventType: 'text.delta' | 'text.completed'
     text: string
-    previousContent: string | undefined
+    previousBytes: number
     hasPrevious: boolean
     sealedBodyInputId?: string | undefined
   },
@@ -849,7 +852,7 @@ export function resolveSteerSegmentContent(
     let deltaText = input.text
     if (
       mayStripSeam &&
-      (!input.hasPrevious || !input.previousContent) &&
+      (!input.hasPrevious || !input.previousBytes) &&
       deltaText.startsWith('\n\n')
     ) {
       deltaText = deltaText.slice(2)
@@ -872,7 +875,7 @@ export function resolveSteerSegmentContent(
       kind: 'content',
       seamChars,
       deltaText,
-      nextContent: `${input.previousContent ?? ''}${deltaText}`,
+      nextContent: deltaText,
     }
   }
   if (input.sealedBodyInputId) {
@@ -966,6 +969,7 @@ export function resolveSteerSegmentContent(
           kind: 'content',
           seamChars,
           deltaText: '',
+          skipChars: startOffset + readSealedSlice(seen, intraSkip).toString('utf8').length,
           nextContent: sql<string>`(SELECT group_concat(chunk_text, '') FROM (
             SELECT CASE WHEN offset = ${startOffset} THEN CAST(substr(CAST(text AS BLOB), ${intraSkip + 1}) AS TEXT) ELSE text END AS chunk_text
             FROM conversation_body_parts

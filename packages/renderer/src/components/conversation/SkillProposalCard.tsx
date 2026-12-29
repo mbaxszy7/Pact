@@ -20,7 +20,7 @@ import type {
   UniversalSkillStaticFinding,
 } from '@pact/contracts'
 
-import { useIsRemoteHost } from '../../app/remote-host-scope'
+import { useWorkspaceHostKey } from '../../app/remote-host-scope'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { ScrollArea } from '../ui/ScrollArea'
 
@@ -31,6 +31,7 @@ const inFlightProposalDetailsByBridge = new WeakMap<
 >()
 
 function readSkillChangeProposalCoalesced(
+  hostKey: string,
   sessionId: string,
   proposalId: string,
 ): Promise<RpcResult<SkillChangeProposalDetail> | undefined> {
@@ -41,13 +42,17 @@ function readSkillChangeProposalCoalesced(
     inFlight = new Map()
     inFlightProposalDetailsByBridge.set(bridge, inFlight)
   }
-  const key = `${sessionId}:${proposalId}`
+  const key = `${hostKey}:${sessionId}:${proposalId}`
   const existing = inFlight.get(key)
   if (existing) return existing
   const map = inFlight
   let raw: Promise<RpcResult<SkillChangeProposalDetail>> | undefined
   try {
-    raw = bridge.readSkillChangeProposal?.({ sessionId, proposalId })
+    raw = bridge.readSkillChangeProposal?.({
+      sessionId,
+      proposalId,
+      targetHostKey: hostKey,
+    })
   } catch (error) {
     return Promise.reject(error instanceof Error ? error : new Error(String(error)))
   }
@@ -149,6 +154,7 @@ function ProposalFindings({
 }
 
 function SkillProposalDetailModal({
+  hostKey,
   proposal,
   projectRunActive,
   busy,
@@ -156,6 +162,7 @@ function SkillProposalDetailModal({
   onClose,
   onResolve,
 }: {
+  hostKey: string
   proposal: SkillChangeProposalSummary
   projectRunActive: boolean
   busy: boolean
@@ -197,41 +204,48 @@ function SkillProposalDetailModal({
     }
   }, [busy, onClose])
 
-  const loadProposalDetail = useEffectEvent((sessionId: string, proposalId: string) => {
-    const seq = ++loadSeqRef.current
-    void readSkillChangeProposalCoalesced(sessionId, proposalId)
-      .then((result) => {
-        if (loadSeqRef.current !== seq) return undefined
-        if (!result) {
+  const loadProposalDetail = useEffectEvent(
+    (targetHostKey: string, sessionId: string, proposalId: string) => {
+      const seq = ++loadSeqRef.current
+      void readSkillChangeProposalCoalesced(targetHostKey, sessionId, proposalId)
+        .then((result) => {
+          if (loadSeqRef.current !== seq) return undefined
+          if (!result) {
+            setLoadError(fallbackError())
+          } else if (
+            result.ok &&
+            result.value.proposal.id === proposalId &&
+            result.value.proposal.sessionId === sessionId
+          ) {
+            setDetail(result.value)
+            setLoadError(undefined)
+          } else {
+            setDetail(undefined)
+            setLoadError(result.ok ? fallbackError() : result.error.message)
+          }
+          setLoading(false)
+          return undefined
+        })
+        .catch(() => {
+          if (loadSeqRef.current !== seq) return
           setLoadError(fallbackError())
-        } else if (result.ok) {
-          setDetail(result.value)
-          setLoadError(undefined)
-        } else {
-          setLoadError(result.error.message)
-        }
-        setLoading(false)
-        return undefined
-      })
-      .catch(() => {
-        if (loadSeqRef.current !== seq) return
-        setLoadError(fallbackError())
-        setLoading(false)
-      })
-  })
+          setLoading(false)
+        })
+    },
+  )
 
   useEffect(() => {
-    loadProposalDetail(proposal.sessionId, proposal.id)
+    loadProposalDetail(hostKey, proposal.sessionId, proposal.id)
     return () => {
       loadSeqRef.current += 1
     }
-  }, [proposal.id, proposal.sessionId])
+  }, [hostKey, proposal.id, proposal.sessionId])
 
   const handleRetry = (): void => {
     setDetail(undefined)
     setLoadError(undefined)
     setLoading(true)
-    loadProposalDetail(proposal.sessionId, proposal.id)
+    loadProposalDetail(hostKey, proposal.sessionId, proposal.id)
   }
 
   const activeDetail = detail?.proposal.id === proposal.id ? detail : undefined
@@ -672,19 +686,33 @@ export function SkillProposalCard({
   projectRunActive?: boolean | undefined
 }): React.JSX.Element {
   const { t } = useI18n()
-  const isRemoteHost = useIsRemoteHost()
-  const [resolvedOverride, setResolvedOverride] = useState<SkillChangeProposalSummary | undefined>()
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | undefined>()
-  const [detailsOpen, setDetailsOpen] = useState(false)
-  const handleCloseDetails = useCallback(() => setDetailsOpen(false), [])
+  const hostKey = useWorkspaceHostKey()
+  const instanceKey = `${hostKey}:${proposal.sessionId}:${proposal.id}`
+  const [resolvedOverride, setResolvedOverride] = useState<
+    { readonly key: string; readonly proposal: SkillChangeProposalSummary } | undefined
+  >()
+  const [busyKey, setBusyKey] = useState<string | undefined>()
+  const [errorState, setErrorState] = useState<
+    { readonly key: string; readonly message: string } | undefined
+  >()
+  const [detailsOpenKey, setDetailsOpenKey] = useState<string | undefined>()
+  const instanceKeyRef = useRef(instanceKey)
+  useEffect(() => {
+    instanceKeyRef.current = instanceKey
+  }, [instanceKey])
+  const busy = busyKey === instanceKey
+  const error = errorState?.key === instanceKey ? errorState.message : undefined
+  const detailsOpen = detailsOpenKey === instanceKey
+  const handleCloseDetails = useCallback(() => setDetailsOpenKey(undefined), [])
 
   const current =
     resolvedOverride &&
-    resolvedOverride.id === proposal.id &&
+    resolvedOverride.key === instanceKey &&
+    resolvedOverride.proposal.id === proposal.id &&
+    resolvedOverride.proposal.sessionId === proposal.sessionId &&
     proposal.status === 'pending' &&
-    resolvedOverride.status !== 'pending'
-      ? resolvedOverride
+    resolvedOverride.proposal.status !== 'pending'
+      ? resolvedOverride.proposal
       : proposal
 
   const isPending = current.status === 'pending'
@@ -749,25 +777,42 @@ export function SkillProposalCard({
   })()
 
   const handleResolve = async (decision: 'confirm' | 'decline'): Promise<void> => {
-    if (busy || isRemoteHost || !window.pact?.resolveSkillChangeProposal) return
-    setBusy(true)
-    setError(undefined)
+    if (busy || !window.pact?.resolveSkillChangeProposal) return
+    const requestKey = instanceKey
+    setBusyKey(requestKey)
+    setErrorState(undefined)
     try {
       const result = await window.pact.resolveSkillChangeProposal({
         sessionId: current.sessionId,
         proposalId: current.id,
         decision,
+        targetHostKey: hostKey,
       })
-      if (result.ok) {
-        setResolvedOverride(result.value.proposal)
-        setDetailsOpen(false)
+      if (instanceKeyRef.current !== requestKey) return
+      const expectedStatus = decision === 'confirm' ? 'applied' : 'declined'
+      if (
+        result.ok &&
+        result.value.proposal.id === current.id &&
+        result.value.proposal.sessionId === current.sessionId &&
+        result.value.proposal.status === expectedStatus &&
+        typeof result.value.proposal.resolvedAt === 'string' &&
+        result.value.proposal.resolvedAt.length > 0
+      ) {
+        setResolvedOverride({ key: requestKey, proposal: result.value.proposal })
+        setDetailsOpenKey(undefined)
       } else {
-        setError(result.error.message)
+        setErrorState({
+          key: requestKey,
+          message: result.ok
+            ? t('conversation.skill_proposal.action_failed')
+            : result.error.message,
+        })
       }
     } catch {
-      setError(t('conversation.skill_proposal.action_failed'))
+      if (instanceKeyRef.current !== requestKey) return
+      setErrorState({ key: requestKey, message: t('conversation.skill_proposal.action_failed') })
     } finally {
-      setBusy(false)
+      setBusyKey((active) => (active === requestKey ? undefined : active))
     }
   }
 
@@ -831,13 +876,7 @@ export function SkillProposalCard({
         <p className="mt-1.5 text-caption text-secondary">{current.failureReason}</p>
       ) : null}
 
-      {isPending && isRemoteHost ? (
-        <p className="mt-2 text-caption text-tertiary">
-          {t('conversation.skill_proposal.remote_only_local')}
-        </p>
-      ) : null}
-
-      {isPending && !isRemoteHost && current.scope === 'project' && projectRunActive ? (
+      {isPending && current.scope === 'project' && projectRunActive ? (
         <p className="mt-2 text-caption text-status-warning-foreground">
           {t('conversation.skill_proposal.project_busy')}
         </p>
@@ -849,11 +888,11 @@ export function SkillProposalCard({
         </p>
       ) : null}
 
-      {isPending && !isRemoteHost ? (
+      {isPending ? (
         <div className="mt-3 flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => setDetailsOpen(true)}
+            onClick={() => setDetailsOpenKey(instanceKey)}
             className="pact-pressable inline-flex h-7 cursor-pointer items-center rounded-control border border-border bg-surface px-2.5 text-caption font-medium text-secondary transition-colors hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
           >
             {t('conversation.skill_proposal.view_details')}
@@ -892,7 +931,8 @@ export function SkillProposalCard({
 
       {detailsOpen ? (
         <SkillProposalDetailModal
-          key={`${current.sessionId}:${current.id}`}
+          key={instanceKey}
+          hostKey={hostKey}
           proposal={current}
           projectRunActive={projectRunActive}
           busy={busy}
@@ -912,12 +952,13 @@ export function SkillProposalList({
   proposals: readonly SkillChangeProposalSummary[]
   projectRunActive?: boolean | undefined
 }): React.JSX.Element | null {
+  const hostKey = useWorkspaceHostKey()
   if (proposals.length === 0) return null
   return (
     <div className="mt-2 space-y-2">
       {proposals.map((proposal) => (
         <SkillProposalCard
-          key={proposal.id}
+          key={`${hostKey}:${proposal.sessionId}:${proposal.id}`}
           proposal={proposal}
           projectRunActive={projectRunActive}
         />

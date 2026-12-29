@@ -618,7 +618,8 @@ it.each(['no-output', 'structured-only', 'changes-only', 'answered-changes'] as 
       sessionId: props.session.id,
       runId: run.id,
       taskMessageId: user.id,
-      kind: 'build',
+      kind: 'plan',
+      openMode: true,
       revision: 1,
 
       reviewer: 'claude',
@@ -634,7 +635,7 @@ it.each(['no-output', 'structured-only', 'changes-only', 'answered-changes'] as 
 
       ...(mode === 'no-output' ? { notice: 'Failed before output.' } : {}),
     })
-    run.collaboration = { taskId: task.id, kind: 'build', stage: 'implement' }
+    run.collaboration = { taskId: task.id, kind: 'plan', stage: 'implement' }
     run.nativeEffectsState = 'settled'
     run.status = mode === 'no-output' ? 'failed' : 'completed'
     user.runId = run.id
@@ -1605,53 +1606,34 @@ it.each([
 
 it.each([
   {
-    kind: 'review',
-    rolePolicy: 'split-stages-v1',
-    openMode: true,
-    lastCodeActor: undefined,
-    actor: 'claude',
-  },
-  {
     kind: 'plan',
-    rolePolicy: 'split-stages-v1',
     openMode: false,
     lastCodeActor: undefined,
     actor: 'claude',
   },
   {
     kind: 'plan',
-    rolePolicy: 'split-stages-v1',
-    openMode: true,
-    lastCodeActor: 'codex',
-    actor: 'codex',
-  },
-  {
-    kind: 'build',
-    rolePolicy: 'split-stages-v1',
     openMode: true,
     lastCodeActor: 'codex',
     actor: 'codex',
   },
   {
     kind: 'review',
-    rolePolicy: undefined,
     openMode: true,
     lastCodeActor: undefined,
     actor: 'codex',
   },
   {
-    kind: 'build',
-    rolePolicy: undefined,
+    kind: 'plan',
     openMode: true,
     lastCodeActor: 'claude',
     actor: 'claude',
   },
 ] as const)(
   'preserves implicit primary routing on unmentioned $kind feedback while deriving $actor fallback (open: $openMode)',
-  async ({ kind, rolePolicy, openMode, lastCodeActor, actor }) => {
+  async ({ kind, openMode, lastCodeActor, actor }) => {
     const { task, run } = collaborationFixture()
     task.kind = kind
-    task.rolePolicy = rolePolicy
     task.openMode = openMode
     task.owner = 'claude'
     task.reviewer = 'codex'
@@ -2681,7 +2663,7 @@ it('adapts the /review composer slash hint between new task and Open Mode in-tas
     }),
   })
   const openView = render(<ConversationView {...openProps} />)
-  expect(await screen.findByText('Lead reviews code.')).toBeDefined()
+  expect(await screen.findByText('Chief Advisor reviews code.')).toBeDefined()
   openView.rerender(
     <ConversationView {...openProps} composer="/review @advisor Audit the Open Mode fix" />,
   )
@@ -3299,10 +3281,9 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     }
     view.rerender(<ConversationView {...commonProps} composer="/build do work" />)
     expect(document.querySelector('[data-pact-command]')).toBeNull()
-    expect(screen.getByText(/\/build has been retired\./)).toBeTruthy()
-    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Send message' }).disabled).toBe(
-      true,
-    )
+    expect(
+      screen.queryByText('Pact commands (/plan, /review, /btw) can only be used in the main chat.'),
+    ).toBeNull()
   })
 
   it('scopes main-chat @ mentions and footer controls to the active (claude, agy) pair and hands off /btw @agy', async () => {
@@ -3451,15 +3432,6 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
       expect(
         screen.getByText('Lead drafts plan · Chief Advisor (@advisor) reviews plan.'),
       ).toBeTruthy()
-
-      view.rerender(
-        <ConversationView
-          {...base}
-          session={sessionForPair}
-          composer="/build @advisor ship parity"
-        />,
-      )
-      expect(screen.getByText(/\/build has been retired\./)).toBeTruthy()
 
       view.rerender(
         <ConversationView
@@ -9007,4 +8979,66 @@ describe('virtual scroll state machine review regression guards (F1/F3)', () => 
     const sendBtn = screen.queryByRole<HTMLButtonElement>('button', { name: /^Send/u })
     expect(sendBtn?.disabled ?? true).toBe(true)
   })
+
+  it.each<{
+    readonly name: string
+    readonly owner: 'claude' | 'agy'
+    readonly reviewer: 'claude' | 'codex' | 'agy'
+    readonly unreviewedCodeActor: 'claude' | 'agy'
+  }>([
+    {
+      name: 'single-CLI claude',
+      owner: 'claude',
+      reviewer: 'claude',
+      unreviewedCodeActor: 'claude',
+    },
+    {
+      name: 'single-CLI agy',
+      owner: 'agy',
+      reviewer: 'agy',
+      unreviewedCodeActor: 'agy',
+    },
+    {
+      name: '3-CLI open mode',
+      owner: 'claude',
+      reviewer: 'codex',
+      unreviewedCodeActor: 'agy',
+    },
+  ])(
+    'renders /review hint without crashing for open-mode /plan task ($name)',
+    async ({ owner, reviewer, unreviewedCodeActor }) => {
+      const { task, run } = collaborationFixture()
+      task.kind = 'plan'
+      task.openMode = true
+      task.stage = 'implement'
+      task.owner = owner
+      task.reviewer = reviewer
+      task.actor = owner
+      task.lastCodeActor = unreviewedCodeActor
+      task.unreviewedCodeActor = unreviewedCodeActor
+      const openProps = fixture()
+      openProps.session.id = task.sessionId
+      openProps.session.settings = {
+        ...openProps.session.settings,
+        lead: { agentId: owner, model: null, effort: null },
+        roles: [defaultBuiltInSessionAdvisorRole(reviewer)],
+      }
+      openProps.snapshot!.sessionId = task.sessionId
+      openProps.composer = '/review Audit the open-mode changes'
+      vi.stubGlobal('pact', {
+        ...composerBridgeFixture(),
+        getConversation: vi.fn<DesktopBridge['getConversation']>().mockResolvedValue({
+          ok: true,
+          value: reportPage(task, { planSource: { runId: run.id, messageId: run.userMessageId } }),
+        }),
+      })
+      const { unmount } = render(
+        <LocaleProvider>
+          <ConversationView {...openProps} />
+        </LocaleProvider>,
+      )
+      expect(await screen.findByText('Chief Advisor reviews code.')).toBeDefined()
+      unmount()
+    },
+  )
 })

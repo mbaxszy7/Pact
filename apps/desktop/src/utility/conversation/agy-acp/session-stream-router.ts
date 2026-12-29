@@ -3,7 +3,6 @@ import type { NativeMemoryReservation } from '../native-working-memory'
 import type {
   AgyIngress,
   AgyOrderedSessionStream,
-  AgySessionNotificationStream,
   IngressWaiter,
   NotificationWaiter,
   QueuedIngressItem,
@@ -36,7 +35,7 @@ export interface AgyIngressRouterHost {
 
 /**
  * Deep bounded ingress router for Antigravity ACP connections.
- * Owns ordered & legacy per-session streams, global pre-stream notification buffering,
+ * Owns ordered per-session streams, global pre-stream notification buffering,
  * 4 MiB / 2 MiB hysteresis backpressure accounting, 8 MiB / 4096-item hard bounds,
  * producer sealing without dropping buffered tail frames, and unconsumed server-request cancellation.
  */
@@ -78,7 +77,7 @@ export class AgySessionStreamRouter {
   get hasWaitingConsumer(): boolean {
     if (this.notificationWaiter) return true
     for (const consumer of this.sessionConsumers.values()) {
-      if (consumer.waiter || consumer.ingressWaiter) return true
+      if (consumer.ingressWaiter) return true
     }
     return false
   }
@@ -92,28 +91,21 @@ export class AgySessionStreamRouter {
   }
 
   lookupConsumerForStream(
-    stream: AgyOrderedSessionStream | AgySessionNotificationStream,
+    stream: AgyOrderedSessionStream,
   ): SessionNotificationConsumer | undefined {
     return this.streamHandleToConsumer.get(stream)
   }
 
-  getActiveConsumer(sessionId: string): SessionNotificationConsumer | undefined {
-    const consumer = this.sessionConsumers.get(sessionId)
-    return consumer && !consumer.abandoned && !consumer.producerSealed ? consumer : undefined
-  }
-
-  getActiveOrderedConsumer(sessionId: string | undefined): SessionNotificationConsumer | undefined {
+  getActiveConsumer(sessionId: string | undefined): SessionNotificationConsumer | undefined {
     if (sessionId === undefined) return undefined
     const consumer = this.sessionConsumers.get(sessionId)
-    return consumer && consumer.ordered && !consumer.abandoned && !consumer.producerSealed
-      ? consumer
-      : undefined
+    return consumer && !consumer.abandoned && !consumer.producerSealed ? consumer : undefined
   }
 
   listActiveOrderedConsumers(): SessionNotificationConsumer[] {
     const result: SessionNotificationConsumer[] = []
     for (const consumer of this.sessionConsumers.values()) {
-      if (consumer.ordered && !consumer.abandoned && !consumer.producerSealed) {
+      if (!consumer.abandoned && !consumer.producerSealed) {
         result.push(consumer)
       }
     }
@@ -131,16 +123,7 @@ export class AgySessionStreamRouter {
     return this.queuePaused
   }
 
-  openSessionStream(sessionId: string): AgySessionNotificationStream
-  openSessionStream(sessionId: string, options: { readonly ordered: true }): AgyOrderedSessionStream
-  openSessionStream(
-    sessionId: string,
-    options?: { readonly ordered?: false | undefined },
-  ): AgySessionNotificationStream
-  openSessionStream(
-    sessionId: string,
-    options?: { readonly ordered?: boolean | undefined },
-  ): AgySessionNotificationStream | AgyOrderedSessionStream {
+  openSessionStream(sessionId: string): AgyOrderedSessionStream {
     if (!sessionId || sessionId.length > 1024) {
       throw new AgentExecutionError('protocol_error', 'Invalid ACP session identity.', false)
     }
@@ -155,14 +138,11 @@ export class AgySessionStreamRouter {
       throw new NativeCapacityError('Antigravity session stream capacity is full.')
     }
 
-    const ordered = options?.ordered === true
     const consumer: SessionNotificationConsumer = {
       sessionId,
-      ordered,
       queue: [],
       head: 0,
       latestEnqueuedSeq: 0,
-      waiter: undefined,
       ingressWaiter: undefined,
       producerSealed: false,
       endItem: undefined,
@@ -203,41 +183,25 @@ export class AgySessionStreamRouter {
       this.abandonSessionConsumer(consumer)
     }
 
-    if (ordered) {
-      const stream: AgyOrderedSessionStream = {
-        sessionId,
-        shift: () => this.shiftSessionIngress(consumer),
-        nextIngress: (timeoutMs?: number, signal?: AbortSignal) =>
-          this.nextSessionIngress(consumer, timeoutMs, signal),
-        latestEnqueuedSeq: () => consumer.latestEnqueuedSeq,
-        next: () => this.nextOrderedIteratorResult(consumer),
-        return: () => {
-          abandon()
-          return Promise.resolve({ value: undefined, done: true })
-        },
-        close: abandon,
-        abandon,
-        [Symbol.asyncIterator]() {
-          return stream
-        },
-      }
-      this.streamHandleToConsumer.set(stream, consumer)
-      return stream
-    }
-
-    const legacyStream: AgySessionNotificationStream = {
+    const stream: AgyOrderedSessionStream = {
       sessionId,
-      shift: () => {
-        const item = this.shiftQueuedConsumerItem(consumer)
-        return item ? item.ingress.message : undefined
+      shift: () => this.shiftSessionIngress(consumer),
+      nextIngress: (timeoutMs?: number, signal?: AbortSignal) =>
+        this.nextSessionIngress(consumer, timeoutMs, signal),
+      latestEnqueuedSeq: () => consumer.latestEnqueuedSeq,
+      next: () => this.nextOrderedIteratorResult(consumer),
+      return: () => {
+        abandon()
+        return Promise.resolve({ value: undefined, done: true })
       },
-      next: (timeoutMs?: number, signal?: AbortSignal) =>
-        this.nextSessionNotification(consumer, timeoutMs, signal),
       close: abandon,
       abandon,
+      [Symbol.asyncIterator]() {
+        return stream
+      },
     }
-    this.streamHandleToConsumer.set(legacyStream, consumer)
-    return legacyStream
+    this.streamHandleToConsumer.set(stream, consumer)
+    return stream
   }
 
   enqueueSessionIngress(
@@ -250,29 +214,11 @@ export class AgySessionStreamRouter {
     if (ingress.seq > consumer.latestEnqueuedSeq) {
       consumer.latestEnqueuedSeq = ingress.seq
     }
-    if (consumer.ordered) {
-      if (consumer.ingressWaiter) {
-        const waiter = consumer.ingressWaiter
-        consumer.ingressWaiter = undefined
-        this.cleanupIngressWaiter(waiter)
-        waiter.resolve(ingress)
-        return false
-      }
-      this.admitQueuedNotification(wireBytes, heldBytes, reservation)
-      consumer.queue.push({
-        sessionId: consumer.sessionId,
-        ingress,
-        bytes: wireBytes,
-        reservation,
-      })
-      this.host.onBackpressureChanged()
-      return true
-    }
-    if (consumer.waiter) {
-      const waiter = consumer.waiter
-      consumer.waiter = undefined
-      this.cleanupNotificationWaiter(waiter)
-      waiter.resolve(ingress.message)
+    if (consumer.ingressWaiter) {
+      const waiter = consumer.ingressWaiter
+      consumer.ingressWaiter = undefined
+      this.cleanupIngressWaiter(waiter)
+      waiter.resolve(ingress)
       return false
     }
     this.admitQueuedNotification(wireBytes, heldBytes, reservation)
@@ -473,12 +419,6 @@ export class AgySessionStreamRouter {
     if (this.sessionConsumers.get(consumer.sessionId) === consumer) {
       this.sessionConsumers.delete(consumer.sessionId)
     }
-    if (consumer.waiter) {
-      const waiter = consumer.waiter
-      consumer.waiter = undefined
-      this.cleanupNotificationWaiter(waiter)
-      waiter.reject(new AgentExecutionError('agent_process_crash', 'Session stream closed.', false))
-    }
     if (consumer.ingressWaiter) {
       const waiter = consumer.ingressWaiter
       consumer.ingressWaiter = undefined
@@ -537,13 +477,6 @@ export class AgySessionStreamRouter {
     const hasQueued =
       consumer.head < consumer.queue.length && consumer.queue[consumer.head] !== undefined
     if (hasQueued) return
-    if (consumer.waiter) {
-      const waiter = consumer.waiter
-      consumer.waiter = undefined
-      consumer.endDelivered = true
-      this.cleanupNotificationWaiter(waiter)
-      waiter.reject(error)
-    }
     if (consumer.ingressWaiter) {
       const waiter = consumer.ingressWaiter
       consumer.ingressWaiter = undefined
@@ -551,71 +484,6 @@ export class AgySessionStreamRouter {
       this.cleanupIngressWaiter(waiter)
       waiter.resolve(endItem)
     }
-  }
-
-  private nextSessionNotification(
-    consumer: SessionNotificationConsumer,
-    timeoutMs: number | undefined,
-    signal?: AbortSignal,
-  ): Promise<object> {
-    if (signal?.aborted || consumer.abandoned) {
-      return Promise.reject(
-        new AgentExecutionError('agent_process_crash', 'Antigravity was interrupted.', false),
-      )
-    }
-    const queued = this.shiftQueuedConsumerItem(consumer)
-    if (queued) return Promise.resolve(queued.ingress.message)
-    if (consumer.producerSealed) {
-      consumer.endDelivered = true
-      return Promise.reject(
-        consumer.endError ??
-          this.host.getCloseError() ??
-          new Error('Antigravity ACP server is unavailable.'),
-      )
-    }
-    if (this.host.isClosed()) {
-      return Promise.reject(
-        this.host.getCloseError() ?? new Error('Antigravity ACP server is unavailable.'),
-      )
-    }
-    if (consumer.waiter) {
-      return Promise.reject(
-        new AgentExecutionError(
-          'protocol_error',
-          'Antigravity session stream already has an active waiter.',
-          false,
-        ),
-      )
-    }
-    return this.createWaiter(
-      timeoutMs,
-      signal,
-      (waiter) => {
-        consumer.waiter = waiter
-      },
-      () => {
-        const waiter = consumer.waiter
-        if (!waiter) return
-        consumer.waiter = undefined
-        this.cleanupNotificationWaiter(waiter)
-        waiter.reject(
-          new AgentExecutionError(
-            'transient_transport',
-            'Antigravity did not accept or advance the session before its deadline.',
-            true,
-          ),
-        )
-      },
-      () => {
-        const waiter = consumer.waiter
-        if (!waiter) return
-        consumer.waiter = undefined
-        this.cleanupNotificationWaiter(waiter)
-        waiter.reject(
-          new AgentExecutionError('agent_process_crash', 'Antigravity was interrupted.', false),
-        )
-      },
-    )
   }
 
   private nextSessionIngress(

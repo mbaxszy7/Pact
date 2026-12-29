@@ -34,11 +34,7 @@ import { PactDatabase } from '@pact/persistence'
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation.js'
 import { AgyAcpConnectionPool } from './agy-acp-connection.js'
-import {
-  AgyAgentAdapter,
-  buildAgyPactMcpServerName,
-  buildAgyTieredMcpServerName,
-} from './agy-agent-adapter.js'
+import { AgyAgentAdapter, buildAgyTieredMcpServerName } from './agy-agent-adapter.js'
 import { configureAgyStorageChildScriptForTesting } from './agy-storage-runner.js'
 import {
   buildCompactArgsFingerprint,
@@ -2744,7 +2740,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
           mode === 'new_pact_lead'
             ? buildAgyTieredMcpServerName(PACT_MCP_SERVER_NAMES.lead, started.run.id)
             : mode === 'legacy_pact_peer'
-              ? buildAgyPactMcpServerName(started.run.id)
+              ? `pact_peer_${started.run.id.slice(0, 16)}`
               : buildAgyTieredMcpServerName(PACT_MCP_SERVER_NAMES.specialistSource, started.run.id)
         const resolved = core.resolveColdOpenPlanIntent(
           started.run.id,
@@ -2782,9 +2778,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         {
           mode: 'legacy_pact_peer',
           intentDefined: true,
-          resolved: expect.objectContaining({
-            plan: expect.objectContaining({ text: '# Recovered legacy_pact_peer' }),
-          }),
+          resolved: { planUnavailable: true },
         },
         {
           mode: 'foreign_specialist',

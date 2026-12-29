@@ -6,12 +6,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { markdownVisibleProjection } from '@pact/shared/message-anchor-text'
 
 import { selectedTextRange } from './message-selection'
-import { MessageMarkdown, type ProjectFileTarget } from './MessageMarkdown'
+import {
+  MessageMarkdown,
+  splitSafeStreamingBlocks,
+  type ProjectFileTarget,
+} from './MessageMarkdown'
 
 afterEach(cleanup)
 
 describe('MessageMarkdown Pact badges', () => {
-  it.each(['plan', 'review', 'build'])(
+  it.each(['plan', 'review'])(
     'decorates /%s while preserving original text and comment coordinates',
     (command) => {
       const content = `/${command} Inspect this change.`
@@ -45,19 +49,19 @@ describe('MessageMarkdown Pact badges', () => {
     },
   )
 
-  it('decorates a completed command without trailing whitespace and uppercase historical /BUILD', () => {
-    const { rerender } = render(
+  it('decorates a completed command without trailing whitespace and leaves unknown /BUILD plain', () => {
+    const { container, rerender } = render(
       <MessageMarkdown content="/review" skills={[]} onOpenProjectFile={() => undefined} />,
     )
     expect(screen.getByTitle('Pact · review').textContent).toBe('/review')
     rerender(
       <MessageMarkdown
-        content="/BUILD Ship legacy task"
+        content="/BUILD Ship task"
         skills={[]}
         onOpenProjectFile={() => undefined}
       />,
     )
-    expect(screen.getByTitle('Pact · build').textContent).toBe('/BUILD')
+    expect(container.querySelector('[data-pact-command]')).toBeNull()
   })
 
   it.each([
@@ -349,6 +353,120 @@ describe('MessageMarkdown workspace file mention pills', () => {
     }
   })
 })
+
+describe('W6 MessageMarkdown incremental streaming & static components', () => {
+  it('splits safe streaming blocks with exact markdown-visible-v2 projection parity and preserves prefix DOM node identity across tail updates', () => {
+    const prefix1 =
+      '### Section One\n\nParagraph one explains the streaming architecture with **bold text**, `inline_code`, and enough content to cross the block split threshold cleanly without link reference definitions.'
+    const prefix2 =
+      '```ts\nexport function stablePrefixBlock(x: number): number {\n  return x * 2\n}\n```'
+    const tail1 = 'Streaming tail chunk one is arriving now'
+    const tail2 = `${tail1} and more tokens arrive cleanly.`
+    const doc1 = `${prefix1}\n\n${prefix2}\n\n${tail1}`
+    const doc2 = `${prefix1}\n\n${prefix2}\n\n${tail2}`
+
+    const split = splitSafeStreamingBlocks(doc2, undefined)
+    expect(split).not.toBeNull()
+    expect(split!.prefix.length).toBeGreaterThanOrEqual(2)
+
+    const onOpenProjectFile = vi.fn<(target: ProjectFileTarget) => void>()
+    const { container, rerender } = render(
+      <MessageMarkdown content={doc1} streaming onOpenProjectFile={onOpenProjectFile} />,
+    )
+    const firstHeadingBefore = container.querySelector('h3')
+    const firstCodeBefore = container.querySelector('pre')
+    expect(firstHeadingBefore).not.toBeNull()
+    expect(firstCodeBefore).not.toBeNull()
+
+    rerender(<MessageMarkdown content={doc2} streaming onOpenProjectFile={onOpenProjectFile} />)
+    // Immutable prefix blocks MUST keep exact DOM identity (no unmount/remount bomb!).
+    expect(container.querySelector('h3')).toBe(firstHeadingBefore)
+    expect(container.querySelector('pre')).toBe(firstCodeBefore)
+
+    // Compare streaming data-pact-projection-start/end spans against full single-pass render.
+    const streamingSpans = collectProjectionSpans(container)
+
+    const full = render(
+      <MessageMarkdown content={doc2} streaming={false} onOpenProjectFile={onOpenProjectFile} />,
+    )
+    const fullSpans = collectProjectionSpans(full.container)
+    expect(streamingSpans).toEqual(fullSpans)
+  })
+
+  it('bails out cleanly on link reference definitions, footnotes, HTML blocks, and never splits inside open fences', () => {
+    const pad = 'A'.repeat(280)
+    expect(
+      splitSafeStreamingBlocks(`${pad}\n\n[ref]: https://example.com\n\nTail`, undefined),
+    ).toBeNull()
+    expect(
+      splitSafeStreamingBlocks(`${pad}\n\nText with footnote[^1]\n\n[^1]: note`, undefined),
+    ).toBeNull()
+    expect(splitSafeStreamingBlocks(`${pad}\n\n<div>raw html</div>\n\nTail`, undefined)).toBeNull()
+
+    // An open code fence containing blank lines must stay intact in `tail` while preserving completed prefix blocks.
+    const openFence = '```ts\nconst a = 1\n\nconst b = 2'
+    const split = splitSafeStreamingBlocks(`${pad}\n\n${openFence}`, undefined)
+    expect(split?.prefix).toHaveLength(1)
+    expect(split?.tail.text).toBe(openFence)
+
+    // Streaming loose list ending in bare `-` (empty list item before trailing space) must NOT split
+    // between list items or drift projection offsets (+1).
+    const looseList = `${pad}\n\n- item one with enough text\n\n-`
+    expect(splitSafeStreamingBlocks(looseList, undefined)).toBeNull()
+
+    const multiBlockLooseList = `${pad}\n\nSecond completed paragraph.\n\n- item one\n\n-`
+    const looseSplit = splitSafeStreamingBlocks(multiBlockLooseList, undefined)
+    expect(looseSplit?.prefix).toHaveLength(1)
+    expect(looseSplit?.tail.text).toBe('Second completed paragraph.\n\n- item one\n\n-')
+    const onOpen = vi.fn<(target: ProjectFileTarget) => void>()
+    const streamView = render(
+      <MessageMarkdown content={multiBlockLooseList} streaming onOpenProjectFile={onOpen} />,
+    )
+    const fullView = render(
+      <MessageMarkdown
+        content={multiBlockLooseList}
+        streaming={false}
+        onOpenProjectFile={onOpen}
+      />,
+    )
+    expect(collectProjectionSpans(streamView.container)).toEqual(
+      collectProjectionSpans(fullView.container),
+    )
+  })
+
+  it('W6 R1: keeps prefix @file pill DOM node identity stable across streaming tail updates', () => {
+    const prefix =
+      'Check @src/auth/token-store.ts for the full validation logic and verify every boundary condition across streaming updates in this paragraph so it exceeds the split threshold.'
+    const block2 = 'Second completed paragraph with additional streaming explanation text here.'
+    const onOpenProjectFile = vi.fn<(target: ProjectFileTarget) => void>()
+    const { container, rerender } = render(
+      <MessageMarkdown
+        content={`${prefix}\n\n${block2}\n\nTail one`}
+        streaming
+        onOpenProjectFile={onOpenProjectFile}
+      />,
+    )
+    const filePillBefore = container.querySelector('button[title="src/auth/token-store.ts"]')
+    expect(filePillBefore).not.toBeNull()
+
+    rerender(
+      <MessageMarkdown
+        content={`${prefix}\n\n${block2}\n\nTail one with more streaming tokens`}
+        streaming
+        onOpenProjectFile={onOpenProjectFile}
+      />,
+    )
+    expect(container.querySelector('button[title="src/auth/token-store.ts"]')).toBe(filePillBefore)
+  })
+})
+
+function collectProjectionSpans(root: HTMLElement) {
+  return [...root.querySelectorAll<HTMLElement>('[data-pact-projection-start]')].map((el) => ({
+    start: Number(el.dataset.pactProjectionStart),
+    end: Number(el.dataset.pactProjectionEnd),
+    text: el.textContent ?? '',
+  }))
+}
 
 function installRangeGeometry(range: Range): void {
   Object.defineProperties(range, {

@@ -20,6 +20,8 @@ export const REMOTE_WORKSPACE_RPC_METHODS: Readonly<
   },
   inspectWorktreeForExit: { rpc: 'session-worktree.inspect-exit.request', wrapInput: true },
   listUniversalSkills: { rpc: 'universal-skills.list.request', wrapInput: true },
+  readSkillChangeProposal: { rpc: 'universal-skill-proposal.read.request', wrapInput: true },
+  resolveSkillChangeProposal: { rpc: 'universal-skill-proposal.resolve.request', wrapInput: true },
   readUniversalSkillPreview: { rpc: 'universal-skill-preview.read.request', wrapInput: true },
   getProjectCatalog: { rpc: 'project-catalog.get.request', wrapInput: false },
   getSessionCatalog: { rpc: 'session-catalog.get.request', wrapInput: true },

@@ -2460,18 +2460,9 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
       const infoSend = await f.flow.send({
         sessionId: f.sessionId,
         clientMessageId: randomUUID(),
-        content: 'Recover with userInformation',
+        content: 'Recover after failed turn',
         expectedCommentsRevision: drafts1.commentsRevision,
         commentIds: [],
-        userInformation: {
-          version: 'user-information-v1',
-          id: randomUUID(),
-          kind: 'user_supplied_value',
-          question: 'Which release channel?',
-          input: 'text',
-          options: [],
-          state: { status: 'unanswered' },
-        },
       })
       expect(infoSend.ok ? 'ok' : infoSend.error).toBe('ok')
       await nextRunFinalized.promise

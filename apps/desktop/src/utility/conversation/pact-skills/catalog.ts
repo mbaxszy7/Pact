@@ -383,7 +383,6 @@ function markOverrides(project: UniversalSkill, global: UniversalSkill) {
 export function discoverUniversalSkills(
   workspace: SkillWorkspace,
   track?: (owner: SkillReadOwner, result: Promise<UniversalSkillCatalog>) => void,
-  projectOnly = false,
   admission?: {
     names: ReadonlySet<string>
     capture: (skill: UniversalSkill, markdown: Buffer) => void
@@ -398,7 +397,6 @@ export function discoverUniversalSkills(
       let visited = 0
       let bytes = 0
       for (const scope of ['project', 'global'] as const) {
-        if (projectOnly && scope === 'global') continue
         let root: SkillRoot | undefined
         try {
           // oxlint-disable-next-line no-await-in-loop -- Project precedence and a single scan budget.
@@ -441,7 +439,6 @@ export function discoverUniversalSkills(
             continue
           }
           let { skill } = inspected
-          if (projectOnly && !skill.approved) continue
           if (admission && skill.enabled && skill.approved)
             admission.capture(
               skill,

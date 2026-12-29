@@ -1,4 +1,6 @@
-import { sanitizeDiagnosticFailureText, type ConfirmedUnsentBoundary } from '@pact/contracts'
+import type { ConfirmedUnsentBoundary } from '@pact/contracts'
+
+import { sanitizeDiagnosticFailureText } from '@pact/contracts/diagnostics'
 
 import type { BoundedWorkLedgerOptions } from './bounded-work-ledger.js'
 import type { AgentId } from './types.js'

@@ -1,5 +1,7 @@
 import { z } from 'zod'
 
+import { jsonUtf8WithinBytes } from './utf8.js'
+
 export const MAX_PINNED_SKILLS_PER_ROLE = 8
 export const nameSchema = z
   .string()
@@ -46,7 +48,4 @@ export const pinnedSkillsSchema = z
   .array(universalSkillRefSchema)
   .max(MAX_PINNED_SKILLS_PER_ROLE)
   .overwrite(normalizePinnedSkills)
-  .refine(
-    (refs) => new TextEncoder().encode(JSON.stringify(refs)).byteLength <= 4096,
-    'Pinned Skills exceed their byte limit.',
-  )
+  .refine((refs) => jsonUtf8WithinBytes(refs, 4096), 'Pinned Skills exceed their byte limit.')

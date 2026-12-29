@@ -16,7 +16,6 @@ import {
 } from '@pact/contracts'
 
 import { outputTimelineSql } from './conversation-output-snapshots.js'
-import { copyLegacyDatabase } from './legacy-database.test-support.js'
 import { nativeSessionIssueMetadata } from './native-presence-metadata.js'
 import { PactDatabase } from './pact-database.js'
 import {
@@ -62,7 +61,24 @@ async function fixture(persistent = false, measurePerformance = false) {
     { id: sessionId, projectId, title: 'Reports', createdAt: now },
     {
       lead: { agentId: 'claude', model: null, effort: null },
-      roles: [defaultBuiltInAdvisorRole('codex')],
+      roles: [
+        defaultBuiltInAdvisorRole('codex'),
+        {
+          id: '00000000-0000-4000-8000-0000000000c2',
+          slug: 'codex-writer',
+          isBuiltin: false,
+          displayName: 'Codex Writer',
+          specialty: 'Implementation',
+          capability: 'write',
+          writeScope: null,
+          agentId: 'codex',
+          model: null,
+          effort: null,
+          speed: 'native',
+          instructions: '',
+          position: 1,
+        },
+      ],
     },
   )
   const revision = () => {
@@ -1218,30 +1234,12 @@ it('keeps immutable report bytes and Comment sources through two successive Fork
   copy(child, 2)
 })
 
-it('preserves existing report records and installs the 0101 index on a real 0100 upgrade', async () => {
+it('provisions the archived background report index on the baseline schema', async () => {
   const f = await fixture(),
     report = f.report()
   await f.repo.recordBackgroundReport(report, parts(report.text), new AbortController().signal)
-  const before = f.db.drizzle.select().from(conversationMessages).all()
-  const directory = await mkdtemp(join(tmpdir(), 'pact-report-upgrade-'))
-  directories.push(directory)
-  const path = join(directory, 'legacy.sqlite')
-  copyLegacyDatabase(f.db, path, migrationsFolder, 100)
-  const upgraded = await PactDatabase.open({ filePath: path, migrationsFolder })
-  databases.push(upgraded)
-  // 0100 predates message modes. Upgrading fills the Run, never the historical messages.
-  expect(upgraded.drizzle.select().from(conversationMessages).all()).toEqual(
-    before.map((row) => Object.assign({}, row, { contextMode: null })),
-  )
   expect(
-    upgraded.drizzle
-      .select()
-      .from(agentRuns)
-      .all()
-      .map((row) => row.contextMode),
-  ).toContain('incremental_handoff')
-  expect(
-    upgraded.drizzle.get(
+    f.db.drizzle.get(
       sql`SELECT name FROM sqlite_master WHERE type='index' AND name='conversation_messages_archived_background_idx'`,
     ),
   ).toBeDefined()

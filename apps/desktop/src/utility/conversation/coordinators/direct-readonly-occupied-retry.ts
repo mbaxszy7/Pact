@@ -63,7 +63,6 @@ export function createRunDelegationPortHelpers(params: {
 }
 
 export function buildRunSessionControlPort(params: {
-  readonly remoteRestricted?: boolean | undefined
   readonly skillTurn?: import('../pact-skills/skill-mcp').PactSkillTurn | undefined
   readonly core: ConversationRuntimeCore
   readonly run: AgentRun
@@ -103,7 +102,6 @@ export function buildRunSessionControlPort(params: {
     ) &&
     core.conversations.readRunTriggerOriginHopDepth(run.id) === 0
   return core.sessionControlTools.createPortForRun({
-    remoteRestricted: params.remoteRestricted,
     skillTurn: params.skillTurn,
     sameSessionThroughSequence: params.maxSearchSequence,
     sessionId: run.sessionId,
@@ -366,7 +364,6 @@ export async function tryPrepareDirectReadOnlyOccupiedFreshRetry(
           },
           sessionControl: core.sessionControlTools.createPortForRun({
             skillTurn: ctx.skillTurn,
-            remoteRestricted: ctx.skillTurn?.remoteRestricted,
             sameSessionThroughSequence: access.maxSearchSequence,
             sessionId: run.sessionId,
             runId: run.id,

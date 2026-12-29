@@ -186,6 +186,29 @@ describe('@pact/web WebMediaResourcePool', () => {
     expect(pool.getResidentBytes()).toBe(0)
     expect(revoked).toHaveLength(4)
   })
+
+  it('W6: promotes LRU entry on touch() so recently read media survives eviction', () => {
+    const revoked: string[] = []
+    let counter = 0
+    const pool = new WebMediaResourcePool({
+      maxBytes: 1000,
+      createObjectURL: () => `blob:https://pact.example.com/lru-${++counter}`,
+      revokeObjectURL: (url) => {
+        revoked.push(url)
+      },
+    })
+
+    const first = pool.mint(new ArrayBuffer(450), 'image/png')!
+    const second = pool.mint(new ArrayBuffer(450), 'image/png')!
+    // Promote first so second becomes LRU
+    expect(pool.touch(first.mediaLease.resourceId!)).toBe(true)
+    expect(pool.touch('missing-id')).toBe(false)
+
+    // Minting 450 bytes must evict second (not first)
+    pool.mint(new ArrayBuffer(450), 'image/png')
+    expect(revoked).toEqual([second.blobUrl])
+    expect(pool.getLeaseCount()).toBe(2)
+  })
 })
 
 describe('@pact/web device-keystore', () => {
@@ -640,6 +663,21 @@ describe('@pact/web WorkerTransportClient & WebBridge', () => {
         }),
       },
       {
+        method: 'readSkillChangeProposal',
+        promise: bridge.readSkillChangeProposal({
+          sessionId,
+          proposalId: trailId,
+        }),
+      },
+      {
+        method: 'resolveSkillChangeProposal',
+        promise: bridge.resolveSkillChangeProposal({
+          sessionId,
+          proposalId: trailId,
+          decision: 'decline',
+        }),
+      },
+      {
         method: 'listProjectDirectory',
         promise: bridge.listProjectDirectory!({ sessionId, relativePath: '' }),
       },
@@ -719,7 +757,7 @@ describe('@pact/web WorkerTransportClient & WebBridge', () => {
       )
     }
 
-    // All 12 local-only Universal Skills methods must fail deterministically with PERMISSION_DENIED
+    // All 10 local-only Universal Skills management/import methods must fail deterministically with PERMISSION_DENIED
     const blockedSkillsResults = await Promise.all([
       bridge.setUniversalSkillEnabled({ scope: 'global', name: 's', enabled: false }),
       bridge.approveUniversalSkill({
@@ -727,12 +765,6 @@ describe('@pact/web WorkerTransportClient & WebBridge', () => {
         projectId,
         name: 's',
         expectedContentHash: hash,
-      }),
-      bridge.readSkillChangeProposal({ sessionId, proposalId: trailId }),
-      bridge.resolveSkillChangeProposal({
-        sessionId,
-        proposalId: trailId,
-        decision: 'decline',
       }),
       bridge.deleteUniversalSkill({ scope: 'global', name: 's' }),
       bridge.createBlankUniversalSkill({
@@ -751,10 +783,47 @@ describe('@pact/web WorkerTransportClient & WebBridge', () => {
       bridge.discardSkillImportReview({ reviewId: trailId }),
       bridge.openGlobalSkillsFolder(),
     ])
-    expect(blockedSkillsResults).toHaveLength(12)
+    expect(blockedSkillsResults).toHaveLength(10)
     for (const blocked of blockedSkillsResults) {
       expect(blocked).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
     }
+    client.dispose()
+  })
+
+  it('explicitly settles resolveSkillChangeProposal as UNCERTAIN and readSkillChangeProposal as RUNTIME_UNAVAILABLE on Worker crash', async () => {
+    const mock = createMockWorker()
+    const pool = new WebMediaResourcePool({
+      createObjectURL: () => 'blob:https://pact.local/1',
+      revokeObjectURL: () => undefined,
+    })
+    const client = new WorkerTransportClient({
+      mediaPool: pool,
+      workerFactory: () => mock.worker,
+    })
+    const bridge = createWebBridge({
+      worker: client,
+      mediaPool: pool,
+      webSession: createStubWebSession(),
+      isStandalonePwa: () => false,
+    })
+    const sessionId = '11111111-1111-4111-8111-111111111111'
+    const proposalId = '22222222-2222-4222-8222-222222222222'
+
+    const readPromise = bridge.readSkillChangeProposal({ sessionId, proposalId })
+    const resolvePromise = bridge.resolveSkillChangeProposal({
+      sessionId,
+      proposalId,
+      decision: 'confirm',
+    })
+    expect(mock.posted.map((msg) => (msg.type === 'rpc' ? msg.method : msg.type))).toEqual([
+      'readSkillChangeProposal',
+      'resolveSkillChangeProposal',
+    ])
+
+    mock.emitError()
+
+    expect(await readPromise).toMatchObject({ ok: false, error: { code: 'RUNTIME_UNAVAILABLE' } })
+    expect(await resolvePromise).toMatchObject({ ok: false, error: { code: 'UNCERTAIN' } })
     client.dispose()
   })
 })

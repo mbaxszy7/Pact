@@ -15,12 +15,7 @@ import type {
 } from '@pact/contracts'
 import type { ConversationImage } from '@pact/contracts/images'
 
-import {
-  parseComposerCommandPrefix,
-  resolveActiveRoles,
-  resolveRoleById,
-  userInformationDeclarationSchema,
-} from '@pact/contracts'
+import { resolveActiveRoles, resolveRoleById } from '@pact/contracts'
 
 import type { SessionCatalogCache } from '../workspace/session-catalog-cache'
 import type { ComposerResidencyStore } from './composer-residency-store'
@@ -232,32 +227,6 @@ export function useConversationActions(host: ConversationActionsHost) {
     const content = decision ? `**Replies to your questions**\n\n${answers}` : original
     const submissionSkills = decision ? undefined : skills
     const selectedRoute = decision ? undefined : route
-    const userInformation =
-      decision || standalone
-        ? undefined
-        : composerStore.getDraftsBySession()[sessionId]?.userInformation
-    if (userInformation) {
-      const validation = userInformationDeclarationSchema.safeParse(userInformation)
-      const prefix = parseComposerCommandPrefix(content, submissionSkills)
-      if (
-        !validation.success ||
-        decision ||
-        (userInformation &&
-          (submissionSkills?.length ||
-            selectedRoute?.type === 'all' ||
-            prefix.pact ||
-            prefix.skills.length ||
-            prefix.error ||
-            composerStore.getDraftsBySession()[sessionId]?.returnedInputOperationId ||
-            composerStore.getDraftsBySession()[sessionId]?.queueReturnOperationId ||
-            composerStore.getDraftsBySession()[sessionId]?.images?.length ||
-            composerStore.getDraftsBySession()[sessionId]?.terminalAttachments?.length ||
-            composerStore.getDraftsBySession()[sessionId]?.conversationAttachments?.length))
-      ) {
-        onNotice(t('conversation.actions.saved_input_blocked'))
-        return false
-      }
-    }
     const images =
       decision || standalone ? [] : (composerStore.getDraftsBySession()[sessionId]?.images ?? [])
     if (images.some((image) => image.status !== 'ready' || !image.image)) {
@@ -347,7 +316,6 @@ export function useConversationActions(host: ConversationActionsHost) {
         !samePendingTerminalAttachments ||
         !samePendingConversationAttachments ||
         pending.content !== content ||
-        JSON.stringify(pending.userInformation) !== JSON.stringify(userInformation) ||
         JSON.stringify(pending.route) !== JSON.stringify(selectedRoute) ||
         JSON.stringify(pending.skills ?? []) !== JSON.stringify(submissionSkills ?? []) ||
         !sameDecision(pending.replyToDecision, decision?.reference) ||
@@ -478,9 +446,6 @@ export function useConversationActions(host: ConversationActionsHost) {
         ? { resendFreshFromRunId: requestedResendFreshFromRunId }
         : {}),
       ...(resendFreshRoleId ? { resendFreshRoleId } : {}),
-      userInformation: decision
-        ? undefined
-        : (preserved?.userInformation ?? sourceDocument.userInformation),
       sourceDocument,
       imageIds: preserved?.imageIds ?? imageIds,
       ...(preserved?.terminalAttachments?.length
@@ -539,7 +504,6 @@ export function useConversationActions(host: ConversationActionsHost) {
       expectedCommentsRevision,
       routeIntent: frozen.routeIntent,
       composerRevision: frozen.composerRevision,
-      ...(frozen.userInformation ? { userInformation: frozen.userInformation } : {}),
       ...(frozen.replyToDecision ? { replyToDecision: frozen.replyToDecision } : {}),
       ...(frozen.replaceTask ? { replaceTask: frozen.replaceTask } : {}),
       commentIds: [],
@@ -776,7 +740,6 @@ export function useConversationActions(host: ConversationActionsHost) {
       imageIds: [...imageIds],
       commentIds: [...commentIds],
       skills: normalizedSkills,
-      ...(draft?.userInformation ? { userInformation: draft.userInformation } : {}),
       expectedRevision,
       expectedCommentsRevision: currentRevision,
     }
@@ -937,9 +900,6 @@ export function useConversationActions(host: ConversationActionsHost) {
               content: currentPayload.content,
               commentIds: currentPayload.commentIds,
               skills: currentPayload.skills,
-              ...(currentPayload.userInformation
-                ? { userInformation: currentPayload.userInformation }
-                : {}),
               expectedRevision: currentPayload.expectedRevision,
               expectedCommentsRevision: currentPayload.expectedCommentsRevision,
             },
@@ -964,7 +924,6 @@ export function useConversationActions(host: ConversationActionsHost) {
         imageIds: pendingEntry.imageIds,
         commentIds: pendingEntry.commentIds,
         skills: pendingEntry.skills,
-        ...(pendingEntry.userInformation ? { userInformation: pendingEntry.userInformation } : {}),
         expectedCommentsRevision: pendingEntry.expectedCommentsRevision,
       }
       const encodedContentBytes = bodyTextEncoder.encode(pendingEntry.content).byteLength

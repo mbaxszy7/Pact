@@ -164,7 +164,24 @@ async function seedMainGitSessionWithCheckpoints(fixture: RuntimeFixture): Promi
       { id: sessionId, projectId, title: sessionTitle, createdAt: seededCreatedAt },
       {
         lead: { agentId: 'codex', model: 'gpt-fixture', effort: 'medium' },
-        roles: [defaultBuiltInAdvisorRole('claude', { model: 'opus', effort: 'high' })],
+        roles: [
+          defaultBuiltInAdvisorRole('claude', { model: 'opus', effort: 'high' }),
+          {
+            id: randomUUID(),
+            slug: 'builder',
+            displayName: 'Builder',
+            specialty: 'Implements file changes',
+            capability: 'write',
+            agentId: 'claude',
+            model: 'opus',
+            effort: 'high',
+            speed: 'native',
+            instructions: '',
+            writeScope: [],
+            isBuiltin: false,
+            position: 1,
+          },
+        ],
       },
     )
     db.sessionRepository.rename(sessionId, sessionTitle)

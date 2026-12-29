@@ -1,13 +1,10 @@
 import { MessageSquareText } from 'lucide-react'
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useState } from 'react'
 
-import { agentDisplayName, type CollaborationDocument, type RuntimeAgentId } from '@pact/contracts'
-
-import type { ProjectFileTarget } from './MessageMarkdown'
+import { agentDisplayName, type RuntimeAgentId } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
 import { ScrollArea } from '../ui/ScrollArea'
-import { CollaborationDocumentView } from './CollaborationDocumentView'
 import {
   sameDecision,
   hasDecisionAnswers,
@@ -16,13 +13,9 @@ import {
 } from './useConversation'
 
 type QuestionCardProps = {
-  sessionId: string
-  runId: string
-  messageId?: string | undefined
   actor?: RuntimeAgentId | undefined
   speakerLabel?: string | undefined
   disabled: boolean
-  onOpenProjectFile: (target: ProjectFileTarget) => void
   decision: DecisionReplyContext
   draft?: DecisionAnswerDraft | undefined
   onDraftChange?: ((draft: DecisionAnswerDraft) => boolean) | undefined
@@ -31,16 +24,8 @@ type QuestionCardProps = {
   canSubmit: boolean
 }
 
-export function CollaborationQuestionCard(props: QuestionCardProps): React.JSX.Element {
-  return props.decision.questions.length ? (
-    <DecisionQuestions {...props} decision={props.decision} />
-  ) : (
-    <LegacyQuestionCard {...props} />
-  )
-}
-
 /** Fields edit the Session's existing draft; only the shared Send owner admits a reply. */
-function DecisionQuestions({
+export function CollaborationQuestionCard({
   decision,
   draft,
   actor,
@@ -50,7 +35,7 @@ function DecisionQuestions({
   onClearDraft,
   onSubmit,
   canSubmit,
-}: QuestionCardProps & { decision: DecisionReplyContext }): React.JSX.Element {
+}: QuestionCardProps): React.JSX.Element {
   const { t } = useI18n()
   const [error, setError] = useState<string>()
   const stale = hasDecisionAnswers(draft) && !sameDecision(draft?.reference, decision.reference)
@@ -192,204 +177,6 @@ function DecisionQuestions({
           className="min-h-8 rounded-control bg-surface-inverse px-3 py-1.5 font-medium text-inverse hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:opacity-45"
         >
           {t('conversation.question.send_answers')}
-        </button>
-      </footer>
-    </section>
-  )
-}
-
-/** The current decision's original reply, with submission owned by the existing Composer. */
-function LegacyQuestionCard({
-  sessionId,
-  runId,
-  messageId,
-  disabled,
-  actor,
-  speakerLabel,
-  onOpenProjectFile,
-  decision,
-  draft,
-  onDraftChange,
-  onClearDraft,
-  onSubmit,
-  canSubmit,
-}: QuestionCardProps): React.JSX.Element {
-  const { t } = useI18n()
-  const tRef = useRef(t)
-  useLayoutEffect(() => {
-    tRef.current = t
-  }, [t])
-  const stale = hasDecisionAnswers(draft) && !sameDecision(draft?.reference, decision.reference)
-  const [editError, setEditError] = useState<string>()
-  const [retry, setRetry] = useState(0)
-  const [expanded, setExpanded] = useState(false)
-  const [state, setState] = useState<{
-    source?: CollaborationDocument
-    taskId?: string
-    actor?: RuntimeAgentId
-    error?: string
-  }>({})
-  useEffect(() => {
-    if (!expanded) return undefined
-    let current = true
-    void window.pact
-      .getConversation({ scope: 'collaboration', sessionId, runId, projection: 'report' })
-      .then((response) => {
-        if (!current) return undefined
-        if (!response.ok || response.value.scope !== 'collaboration')
-          throw new Error(
-            response.ok
-              ? tRef.current('conversation.question.load_failed')
-              : response.error.message,
-          )
-        const view = response.value.view
-        const source = view.documents?.find((entry) => entry.key === 'report')?.source
-        if (!source) throw new Error(tRef.current('conversation.question.original_unavailable'))
-        setState({
-          source,
-          ...(view.task ? { taskId: view.task.id, actor: view.task.actor } : {}),
-        })
-        return undefined
-      })
-      .catch((error: unknown) => {
-        if (current)
-          setState({
-            error:
-              error instanceof Error
-                ? error.message
-                : tRef.current('conversation.question.load_failed'),
-          })
-      })
-    return () => {
-      current = false
-    }
-    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Retry explicitly reissues the failed immutable-source read.
-  }, [sessionId, runId, retry, expanded])
-  const speaker =
-    speakerLabel ?? (actor ? agentDisplayName(actor) : t('conversation.role.agent_generic'))
-  return (
-    <section
-      aria-label={t('conversation.question.aria')}
-      className="rounded-control border border-border bg-surface-muted text-caption"
-    >
-      <header className="flex items-center gap-2.5 px-group py-3">
-        <MessageSquareText
-          aria-hidden="true"
-          className="size-4 shrink-0 text-secondary"
-          strokeWidth={1.75}
-        />
-        <h2 className="font-medium text-primary">
-          {t('conversation.question.needs_input', { speaker })}
-        </h2>
-      </header>
-      {!expanded ? (
-        <p className="px-group pb-3 text-secondary">
-          {t('conversation.question.read_then_answer')}
-        </p>
-      ) : (
-        <ScrollArea
-          as="section"
-          inset="compact"
-          className="max-h-[min(32vh,22rem)] px-group pb-3"
-          aria-label={t('conversation.question.request_aria')}
-          tabIndex={0}
-        >
-          {state.source ? (
-            <CollaborationDocumentView
-              key={state.source.id}
-              sessionId={sessionId}
-              runId={runId}
-              source={state.source}
-              messageId={messageId ?? runId}
-              displayContext={{ taskId: state.taskId }}
-              onOpenProjectFile={onOpenProjectFile}
-            />
-          ) : state.error ? (
-            <div role="alert" className="text-secondary">
-              <p>{state.error}</p>
-              <button
-                type="button"
-                className="mt-2 min-h-8 rounded-control px-2 font-medium text-primary hover:bg-surface-raised focus-visible:outline-2 focus-visible:outline-focus"
-                onClick={() => {
-                  setState({})
-                  setRetry((value) => value + 1)
-                }}
-              >
-                {t('common.retry')}
-              </button>
-            </div>
-          ) : (
-            <output className="block text-secondary">
-              {t('conversation.question.loading_request')}
-            </output>
-          )}
-        </ScrollArea>
-      )}
-      {stale ? (
-        <div role="alert" className="px-group pb-3 text-secondary">
-          <p>{t('conversation.question.stale_notice')}</p>
-          <button
-            type="button"
-            disabled={disabled}
-            className="min-h-8 px-2 underline"
-            onClick={() => onClearDraft?.(true)}
-          >
-            {t('conversation.question.move_to_composer')}
-          </button>
-          <button
-            type="button"
-            disabled={disabled}
-            className="min-h-8 px-2 underline"
-            onClick={() => onClearDraft?.(false)}
-          >
-            {t('conversation.question.discard_answers')}
-          </button>
-        </div>
-      ) : null}
-      <label className="block px-group pb-3 text-secondary">
-        <span>{t('conversation.question.your_answer')}</span>
-        <textarea
-          rows={3}
-          maxLength={4096}
-          disabled={disabled || stale}
-          value={!stale ? (draft?.originalReply ?? '') : ''}
-          onChange={(event) => {
-            if (
-              !onDraftChange?.({
-                ...decision,
-                answers: {},
-                originalReply: event.currentTarget.value,
-              })
-            )
-              setEditError(t('conversation.question.save_edit_failed'))
-            else setEditError(undefined)
-          }}
-          className="mt-1 block min-h-16 w-full resize-y rounded-control border border-border bg-surface px-3 py-2 text-body text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50"
-        />
-      </label>
-      {editError ? (
-        <p role="alert" className="px-group pb-2 text-danger">
-          {editError}
-        </p>
-      ) : null}
-      <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-border px-group py-2">
-        <button
-          type="button"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((value) => !value)}
-          className="min-h-8 rounded-control px-2 font-medium text-secondary hover:bg-surface-raised hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
-        >
-          {expanded
-            ? t('conversation.question.hide_original')
-            : t('conversation.question.read_original')}
-        </button>
-        <button
-          type="button"
-          disabled={disabled || stale || !canSubmit}
-          onClick={onSubmit}
-          className="min-h-8 rounded-control bg-surface-inverse px-3 py-1.5 font-medium text-inverse hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:opacity-45"
-        >
-          {t('conversation.question.send_answer')}
         </button>
       </footer>
     </section>

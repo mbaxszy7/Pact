@@ -1232,9 +1232,7 @@ export class RunExecutor {
         )
         if (preStartIsReadOnly(this.core, run, settings)) this.activeWriteCheckouts.delete(run.id)
       }
-      const resolvedRoleConfig = resolveSessionRoleConfig(settings, run.agentId, run.roleId, {
-        allowLegacyFallback: true,
-      })
+      const resolvedRoleConfig = resolveSessionRoleConfig(settings, run.agentId, run.roleId)
       const effectiveRoleId = run.roleId ?? resolvedRoleConfig.roleId
       const effectiveRoleSlug = run.roleSlug ?? resolvedRoleConfig.roleSlug
       const effectiveRoleCapability = run.roleCapability ?? resolvedRoleConfig.roleCapability
@@ -1435,9 +1433,6 @@ export class RunExecutor {
         promptEnvelope.collaborationAuthorization,
       )
 
-      const remoteRestricted = Boolean(
-        this.core.pactSkills && this.core.conversations.readRunRemoteRestricted(run.id),
-      )
       if (
         this.core.pactSkills &&
         !isTriageRun &&
@@ -1449,7 +1444,6 @@ export class RunExecutor {
             ? settings.lead.pinnedSkills
             : settings.roles.find((role) => role.id === effectiveRoleId)?.pinnedSkills
         const canProposeSkillChange =
-          !remoteRestricted &&
           !isSideChat &&
           effectiveRoleId === LEAD_ROLE_ID &&
           effectiveSubagentDepth === 0 &&
@@ -1476,7 +1470,6 @@ export class RunExecutor {
           cwd,
           pins: pins ?? [],
           signal,
-          remoteRestricted,
           isCurrent: () => stillOwned() && currentControl() && !owner.foregroundExited,
           onLoaded: async (skill) => {
             const { scope, name, id: skillId, contentHash } = skill
@@ -1761,7 +1754,6 @@ export class RunExecutor {
           : undefined,
         taskControl: buildTaskControl(this.core, run, () => stillOwned() && !signal.aborted),
         sessionControl: buildRunSessionControlPort({
-          remoteRestricted,
           skillTurn,
           core: this.core,
           run,

@@ -44,6 +44,8 @@ import {
   validateRemoteRelayUrl,
 } from '@pact/contracts'
 import {
+  decodeUtf8Fatal,
+  maskedWsHeaderBytes,
   probeRelayConnection,
   relayProbeErrorMessageKey,
   startClientPairingWithHost,
@@ -53,7 +55,14 @@ import {
   type RemoteClientPairingSession,
   type RelayControlError,
 } from '@pact/remote-client'
+
+import type { MacSigningKind } from '../../application-identity'
+import type { UtilityProcessClient } from '../../utility-process/client'
+
+import { desktopRelayWebSocket } from '../remote-client/relay-websocket'
 import {
+  encodeBinaryRelayFrame,
+  decodeBinaryRelayFrame,
   buildSasThreeChoices,
   completeSpake2Host,
   computePairDecisionMac,
@@ -76,16 +85,10 @@ import {
   verifySessionClientHello,
   verifySpake2Confirmation,
   verifyTranscriptSignature,
-} from '@pact/remote-relay/crypto'
-
-import type { MacSigningKind } from '../../application-identity'
-import type { UtilityProcessClient } from '../../utility-process/client'
-
-import { desktopRelayWebSocket } from '../remote-client/relay-websocket'
+} from './crypto'
 import { RemoteControlStore, type SecretStorageAdapter } from './remote-control-store'
 import { RemotePatchCoalescer } from './remote-patch-coalescer'
 import {
-  RELAY_WS_MASKED_FRAME_HEADER_BYTES,
   RemoteHostRoomRateLimiter,
   RemotePeerFrameWriter,
   resolvePreviewCancelAction,
@@ -166,6 +169,7 @@ function openRelayWebSocket(url: string, token?: string): WebSocket {
   if (!(ws instanceof globalThis.WebSocket)) {
     throw new Error('WebSocket transport is unavailable.')
   }
+  ws.binaryType = 'arraybuffer'
   return ws
 }
 
@@ -1104,7 +1108,18 @@ export class RemoteHostService {
 
     ws.addEventListener('message', (event) => {
       if (this.hostWs !== ws) return
-      this.handleHostRelayMessage(String(event.data))
+      const data: unknown = event.data
+      if (typeof data === 'string') return this.handleHostRelayMessage(data)
+      const bytes =
+        data instanceof ArrayBuffer
+          ? Buffer.from(data)
+          : ArrayBuffer.isView(data)
+            ? Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+            : undefined
+      if (!bytes) return
+      this.roomRateLimiter.recordInbound(bytes.length + maskedWsHeaderBytes(bytes.length))
+      const decoded = decodeBinaryRelayFrame(bytes)
+      if (decoded) this.handleIncomingClientFrame(decoded.peerId, decoded.payload)
     })
 
     ws.addEventListener('close', (event) => {
@@ -1277,11 +1292,13 @@ export class RemoteHostService {
       return
     }
 
+    // Client hello is carried by relay.client_connect. Peer traffic must use binary frames.
     if (msg.type === 'relay.frame') {
-      this.roomRateLimiter.recordInbound(
-        Buffer.byteLength(text, 'utf8') + RELAY_WS_MASKED_FRAME_HEADER_BYTES,
-      )
-      this.handleIncomingClientFrame(msg.peerId, msg.payload)
+      if (this.peers.has(msg.peerId)) {
+        this.sendHostWs({ type: 'relay.disconnect_peer', peerId: msg.peerId, reason: 'protocol' })
+        this.teardownPeer(msg.peerId)
+        this.emitStatus()
+      }
       return
     }
 
@@ -1589,20 +1606,25 @@ export class RemoteHostService {
     )
 
     // Send plaintext session.host_hello wrapped in relay.frame (Client detects JSON before AEAD starts)
-    this.sendHostWs({
-      type: 'relay.frame',
-      peerId,
-      payload: JSON.stringify({
-        kind: 'session.host_hello',
-        version: REMOTE_PROTOCOL_VERSION,
-        hostId: snap.identity.deviceId,
-        clientId,
-        hostEphemeralPublicKey: hostEph.publicKey,
-        hostNonce,
-        timestampMs: hostTimestampMs,
-        hostSignature,
-      }),
-    })
+    if (
+      !this.sendHostWs({
+        type: 'relay.frame',
+        peerId,
+        payload: JSON.stringify({
+          kind: 'session.host_hello',
+          version: REMOTE_PROTOCOL_VERSION,
+          hostId: snap.identity.deviceId,
+          clientId,
+          hostEphemeralPublicKey: hostEph.publicKey,
+          hostNonce,
+          timestampMs: hostTimestampMs,
+          hostSignature,
+        }),
+      })
+    ) {
+      this.sendHostWs({ type: 'relay.disconnect_peer', peerId, reason: 'protocol' })
+      return
+    }
 
     const keys = deriveSessionKeys(sharedSecret, transcriptHash)
     const connOwnerKey = randomUUID()
@@ -1616,7 +1638,16 @@ export class RemoteHostService {
         channel,
         getBufferedBytes: () => this.hostWs?.bufferedAmount ?? 0,
         isOpen: () => this.hostWs?.readyState === WebSocket.OPEN,
-        sendFrame: (payload) => this.sendHostWs({ type: 'relay.frame', peerId, payload }),
+        peerIdBytes: peerId.length,
+        sendFrame: (frame) => {
+          if (!this.hostWs || this.hostWs.readyState !== WebSocket.OPEN) return false
+          try {
+            this.hostWs.send(encodeBinaryRelayFrame(peerId, frame))
+            return true
+          } catch {
+            return false
+          }
+        },
         roomRateLimiter: this.roomRateLimiter,
         onProtocolFailure: () => {
           this.sendHostWs({ type: 'relay.disconnect_peer', peerId, reason: 'protocol' })
@@ -1652,12 +1683,12 @@ export class RemoteHostService {
     this.peers.set(peerId, peer)
   }
 
-  private handleIncomingClientFrame(peerId: string, base64Frame: string): void {
+  private handleIncomingClientFrame(peerId: string, aeadFrame: Uint8Array): void {
     const peer = this.peers.get(peerId)
     if (!peer) return
     let decrypted: { readonly plaintext: Buffer; readonly flags: number }
     try {
-      decrypted = peer.channel.decryptFrame(Buffer.from(base64Frame, 'base64'))
+      decrypted = peer.channel.decryptFrame(aeadFrame)
     } catch {
       this.sendHostWs({ type: 'relay.disconnect_peer', peerId, reason: 'protocol' })
       this.teardownPeer(peerId)
@@ -1676,7 +1707,7 @@ export class RemoteHostService {
       this.emitStatus()
     }
 
-    let logicalBytes: Buffer | undefined
+    let logicalBytes: Uint8Array | undefined
     try {
       logicalBytes = peer.reassembler.admit(decrypted)
     } catch {
@@ -1689,7 +1720,7 @@ export class RemoteHostService {
 
     let rawMsg: unknown
     try {
-      rawMsg = JSON.parse(logicalBytes.toString('utf8'))
+      rawMsg = JSON.parse(decodeUtf8Fatal(logicalBytes))
     } catch {
       return
     }

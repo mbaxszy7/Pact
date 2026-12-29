@@ -457,6 +457,81 @@ describe('readLocalTelemetrySessionState', () => {
             createdAt: now,
             updatedAt: now,
           },
+          {
+            contextMode: 'clean_brief' as const,
+            id: randomUUID(),
+            sessionId: queueSessionId,
+            rootUserMessageId: randomUUID(),
+            parentRunId: firstRunId,
+            nativeCallId: 'call-p3',
+            turnSequenceOrdinal: 3,
+            targetRoleId: 'role-p3',
+            targetRoleSlug: 'resume-dispatch',
+            targetRoleDisplayName: 'Resume Dispatch',
+            targetRoleRevision: 1,
+            targetAgentId: 'codex',
+            capability: 'read_only',
+            turnWriteAccess: 'read_only',
+            rolePersistence: 'ephemeral_cold',
+            goal: 'g',
+            doneCriteria: 'd',
+            brief: 'b',
+            status: 'completed',
+            resumeFailureReason: 'dispatch_not_started: worker exited early',
+            resumeFailedAt: now,
+            createdAt: now,
+            updatedAt: now,
+          },
+          {
+            contextMode: 'clean_brief' as const,
+            id: randomUUID(),
+            sessionId: queueSessionId,
+            rootUserMessageId: randomUUID(),
+            parentRunId: firstRunId,
+            nativeCallId: 'call-p4',
+            turnSequenceOrdinal: 4,
+            targetRoleId: 'role-p4',
+            targetRoleSlug: 'resume-record',
+            targetRoleDisplayName: 'Resume Record',
+            targetRoleRevision: 1,
+            targetAgentId: 'codex',
+            capability: 'write',
+            turnWriteAccess: 'write',
+            rolePersistence: 'persistent',
+            goal: 'g',
+            doneCriteria: 'd',
+            brief: 'b',
+            status: 'failed',
+            resumeFailureReason: 'Delegated changes could not be recorded safely: dirty tree',
+            resumeFailedAt: now,
+            createdAt: now,
+            updatedAt: now,
+          },
+          {
+            contextMode: 'clean_brief' as const,
+            id: randomUUID(),
+            sessionId: queueSessionId,
+            rootUserMessageId: randomUUID(),
+            parentRunId: firstRunId,
+            nativeCallId: 'call-p5',
+            turnSequenceOrdinal: 5,
+            targetRoleId: 'role-p5',
+            targetRoleSlug: 'resume-unknown',
+            targetRoleDisplayName: 'Resume Unknown',
+            targetRoleRevision: 1,
+            targetAgentId: 'codex',
+            capability: 'read_only',
+            turnWriteAccess: 'read_only',
+            rolePersistence: 'ephemeral_cold',
+            goal: 'g',
+            doneCriteria: 'd',
+            brief: 'b',
+            status: 'failed',
+            resumeFailureReason: 'unrecognized dynamic failure prose',
+            resumeFailedAt: now,
+            createdAt: now,
+            updatedAt: now,
+          },
         ])
         .run()
       const decodedDelegations = readLocalTelemetrySessionState(
@@ -465,9 +540,19 @@ describe('readLocalTelemetrySessionState', () => {
       ).recentDelegations
       expect(
         decodedDelegations
+          .filter((d) => d.declineReason !== null)
           .map((d) => d.declineReason)
           .toSorted((left, right) => (left ?? '').localeCompare(right ?? '')),
       ).toEqual(['handoff_failed', 'prep_timeout'])
+      expect(
+        decodedDelegations.find((d) => d.targetRoleSlug === 'resume-dispatch')?.resumeFailureReason,
+      ).toBe('dispatch_not_started')
+      expect(
+        decodedDelegations.find((d) => d.targetRoleSlug === 'resume-record')?.resumeFailureReason,
+      ).toBe('workspace_record_failed')
+      expect(
+        decodedDelegations.find((d) => d.targetRoleSlug === 'resume-unknown')?.resumeFailureReason,
+      ).toBe('dynamic_error_redacted')
 
       const pendingPlan = db.drizzle.all<{ detail: string }>(sql`
         EXPLAIN QUERY PLAN

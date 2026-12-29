@@ -66,6 +66,7 @@ import type { RunOutputArchiver } from './run-output-archiver'
 
 import { recordDiagnostic } from '../../diagnostics/utility-log'
 import { classifyAgentError } from './agent-execution-error'
+import { patchReply } from './conversation-patch-budget'
 
 export const DELIVERY_RECONCILIATION_TIMEOUT_MS = 10_000
 export { MAX_AGENT_OPERATIONS, MAX_BACKGROUND_READ_ONLY_OPERATIONS }
@@ -553,7 +554,6 @@ export function resolveResendFreshDirectInputOrThrow(
     freezeDrafts: false,
     ...(skills.length ? { skills } : {}),
     ...(source.imageIds.length ? { imageIds: source.imageIds } : {}),
-    ...(source.userInformation ? { userInformation: source.userInformation } : {}),
     resumeFromRunId: undefined,
     resendFreshFromRunId: undefined,
   }
@@ -585,7 +585,7 @@ export function preparingSendMatchesRawResend(
 export function resolvePendingOrCommittedResend(
   preparingSends: ReadonlyMap<string, PreparingSend>,
   conversations: ConversationRepository,
-  publish: (patch: ConversationPatch) => void,
+  publish: (patch: ConversationPatch) => ConversationPatch | undefined,
   rawInput: ConversationSendInput,
 ): Promise<RpcResult<ConversationPatch>> | RpcResult<ConversationPatch> | undefined {
   if (!rawInput.resendFreshFromRunId) return undefined
@@ -602,8 +602,7 @@ export function resolvePendingOrCommittedResend(
   }
   const committed = conversations.submittedRunReceipt(rawInput)
   if (!committed) return undefined
-  publish(committed.patch)
-  return { ok: true, value: committed.patch }
+  return patchReply(publish(committed.patch))
 }
 
 export function preparingSendMatchesInput(
@@ -623,7 +622,6 @@ export function preparingSendMatchesInput(
     prior.inputId === input.inputId &&
     prior.routeIntent === input.routeIntent &&
     prior.composerRevision === input.composerRevision &&
-    JSON.stringify(prior.userInformation) === JSON.stringify(input.userInformation) &&
     JSON.stringify(prior.replyToDecision) === JSON.stringify(input.replyToDecision) &&
     (prior.batchId ?? prior.clientMessageId) === (input.batchId ?? input.clientMessageId) &&
     (prior.freezeDrafts ?? !preparing.options.preserveDraftComments) ===
@@ -642,7 +640,7 @@ export function preparingSendMatchesInput(
 export function resolveConcurrentSendOwner(
   preparingSends: ReadonlyMap<string, PreparingSend>,
   conversations: ConversationRepository,
-  publish: (patch: ConversationPatch) => void,
+  publish: (patch: ConversationPatch) => ConversationPatch | undefined,
   input: ConversationSendInput,
   options: SendOptions,
   ownEntry?: PreparingSend,
@@ -655,11 +653,6 @@ export function resolveConcurrentSendOwner(
       true,
     )
     if (queued) {
-      if (input.userInformation) {
-        throw new RunOperationConflictError(
-          'A queued message cannot acquire a user declaration. Your draft was kept.',
-        )
-      }
       return Promise.resolve({ ok: true, value: queued })
     }
   }
@@ -683,8 +676,7 @@ export function resolveConcurrentSendOwner(
     ...(options.resendFreshFromRunId ? { resendFreshFromRunId: options.resendFreshFromRunId } : {}),
   })
   if (!existing) return undefined
-  publish(existing.patch)
-  return Promise.resolve({ ok: true, value: existing.patch })
+  return Promise.resolve(patchReply(publish(existing.patch)))
 }
 
 export function recordResumeRejection(
@@ -904,7 +896,6 @@ export interface DirectFanoutOwner {
 }
 
 export interface SendSyncOptions {
-  remoteRestricted?: boolean | undefined
   frozenUniversal?: FrozenUniversalSkillInvocation | null | undefined
   originSideChat?: OriginSideChat | undefined
   syncMainOperationId?: string | undefined
@@ -922,7 +913,6 @@ export interface DirectWriter {
   wait: { checkoutId: string; definitionRevision: number }
 }
 export interface SendOptions {
-  remoteRestricted?: boolean | undefined
   frozenUniversal?: FrozenUniversalSkillInvocation | null | undefined
   writerTarget?: DirectWriter | undefined
   allowDelegatedReaders?: boolean | undefined
@@ -1040,7 +1030,7 @@ export interface PendingPermissionEntry {
   valid: () => boolean
   request: NativePermissionRequest
   details?: NativeInteractionDetails
-  settle: (reply: NativePermissionDecision | NativeUserInputResult) => ConversationPatch
+  settle: (reply: NativePermissionDecision | NativeUserInputResult) => ConversationPatch | undefined
   withdraw: (source: 'expired' | 'aborted') => void
 }
 
@@ -1235,7 +1225,6 @@ export function resolveSessionRoleConfig(
   settings: SessionSettings,
   agentId: RuntimeAgentId,
   roleId?: string,
-  options?: { readonly allowLegacyFallback?: boolean | undefined },
 ): ResolvedSessionRoleConfig {
   if (
     (roleId === LEAD_ROLE_ID && settings.lead.agentId === agentId) ||
@@ -1257,17 +1246,10 @@ export function resolveSessionRoleConfig(
   }
   const activeRoles = resolveActiveRoles(settings.roles)
   const matchedRole = roleId
-    ? (activeRoles.find((role) => role.id === roleId && role.agentId === agentId) ??
-      (options?.allowLegacyFallback
-        ? settings.roles.find((role) => role.id === roleId && role.agentId === agentId)
-        : undefined))
+    ? activeRoles.find((role) => role.id === roleId && role.agentId === agentId)
     : (activeRoles.find(
         (role) => role.id === BUILTIN_ADVISOR_ROLE_ID && role.agentId === agentId,
-      ) ??
-      activeRoles.find((role) => role.agentId === agentId) ??
-      (options?.allowLegacyFallback
-        ? settings.roles.find((role) => role.agentId === agentId)
-        : undefined))
+      ) ?? activeRoles.find((role) => role.agentId === agentId))
   if (matchedRole) {
     return {
       roleId: matchedRole.id,
@@ -1280,20 +1262,6 @@ export function resolveSessionRoleConfig(
       permissionMode:
         settings.lead.permissionMode ?? defaultLeadPermissionMode(matchedRole.agentId),
       instructions: matchedRole.instructions,
-    }
-  }
-  if (options?.allowLegacyFallback) {
-    const fallbackRoleId = roleId ?? `legacy:${agentId}`
-    return {
-      roleId: fallbackRoleId,
-      roleSlug: fallbackRoleId,
-      roleDisplayName: agentId,
-      roleCapability: 'read_only',
-      model: null,
-      effort: null,
-      speed: 'native',
-      permissionMode: 'ask',
-      instructions: '',
     }
   }
   throw new RunOperationConflictError(

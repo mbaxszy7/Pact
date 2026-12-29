@@ -42,6 +42,7 @@ import {
   type RemoteHostDirectory,
 } from '@pact/remote-client'
 import { createRemoteRelayServer, type RemoteRelayHandle } from '@pact/remote-relay'
+
 import {
   completeSpake2Host,
   computePairDecisionMac,
@@ -50,12 +51,14 @@ import {
   computeSpake2Confirmation as nodeComputeSpake2Confirmation,
   computeX25519SharedSecret as nodeComputeX25519SharedSecret,
   createEphemeralX25519KeyPair as nodeCreateEphemeralX25519KeyPair,
+  decodeBinaryRelayFrame,
   deriveBoundSasCode as nodeDeriveBoundSasCode,
   deriveDeviceId as nodeDeriveDeviceId,
   derivePairingSlotId as nodeDerivePairingSlotId,
   deriveSessionKeys as nodeDeriveSessionKeys,
   deriveSpake2Keys as nodeDeriveSpake2Keys,
   encodeAndEncryptLogicalMessage as nodeEncodeAndEncryptLogicalMessage,
+  encodeBinaryRelayFrame,
   generateDeviceIdentity as nodeGenerateDeviceIdentity,
   generatePairingCode as nodeGeneratePairingCode,
   randomNonce32 as nodeRandomNonce32,
@@ -67,12 +70,13 @@ import {
   verifySessionClientHello as nodeVerifySessionClientHello,
   verifySpake2Confirmation as nodeVerifySpake2Confirmation,
   verifyTranscriptSignature as nodeVerifyTranscriptSignature,
-} from '@pact/remote-relay/crypto'
+} from '../remote-host/crypto'
 
 function openNodeWebSocket(url: string, headers?: Record<string, string>): WebSocket {
   const args: unknown[] = headers ? [url, { headers }] : [url]
   const ws: unknown = Reflect.construct(globalThis.WebSocket, args)
   if (!(ws instanceof globalThis.WebSocket)) throw new Error('WebSocket unavailable')
+  ws.binaryType = 'arraybuffer'
   return ws
 }
 
@@ -122,7 +126,82 @@ async function startMockNodeHost(options: {
       reject(new Error('Host WS error'))
     })
     ws.addEventListener('message', (event) => {
-      const raw: unknown = JSON.parse(String(event.data))
+      if (typeof event.data !== 'string') {
+        if (!activeChannel || !activePeerId) return
+        const bytes =
+          event.data instanceof ArrayBuffer
+            ? Buffer.from(event.data)
+            : ArrayBuffer.isView(event.data)
+              ? Buffer.from(event.data.buffer, event.data.byteOffset, event.data.byteLength)
+              : undefined
+        if (!bytes) return
+        const decodedFrame = decodeBinaryRelayFrame(bytes)
+        if (!decodedFrame || decodedFrame.peerId !== activePeerId) return
+        const decrypted = activeChannel.decryptFrame(decodedFrame.payload)
+        seenSeqs.push(decrypted.seq)
+        const logical = activeReassembler.admit(decrypted)
+        if (!logical) return
+        const appRaw: unknown = JSON.parse(Buffer.from(logical).toString('utf8'))
+        if (!appRaw || typeof appRaw !== 'object' || Array.isArray(appRaw)) return
+        const app = Object.fromEntries(Object.entries(appRaw))
+        if (app.kind === 'rpc.request') {
+          const reqId = String(app.requestId)
+          const method = String(app.method)
+          const payload =
+            app.payload && typeof app.payload === 'object' && !Array.isArray(app.payload)
+              ? Object.fromEntries(Object.entries(app.payload))
+              : {}
+          const peerAtCall = activePeerId
+          const chanAtCall = activeChannel
+          void Promise.resolve(
+            options.rpcHandler({
+              id: reqId,
+              method,
+              payload,
+              disconnectNow: () => {
+                if (activePeerId) {
+                  ws.send(
+                    JSON.stringify({
+                      type: 'relay.disconnect_peer',
+                      peerId: activePeerId,
+                      reason: 'timeout',
+                    }),
+                  )
+                }
+              },
+            }),
+          ).then((value) => {
+            if (value === '__SKIP_REPLY__') return undefined
+            if (activePeerId !== peerAtCall || activeChannel !== chanAtCall) return undefined
+            const rpcError =
+              value &&
+              typeof value === 'object' &&
+              'mockRpcError' in value &&
+              typeof value.mockRpcError === 'object' &&
+              value.mockRpcError !== null
+                ? value.mockRpcError
+                : undefined
+            const frames = nodeEncodeAndEncryptLogicalMessage(
+              chanAtCall,
+              Buffer.from(
+                JSON.stringify(
+                  rpcError
+                    ? { kind: 'rpc.response', requestId: reqId, ok: false, error: rpcError }
+                    : { kind: 'rpc.response', requestId: reqId, ok: true, value },
+                ),
+                'utf8',
+              ),
+              1,
+            )
+            for (const f of frames) {
+              ws.send(encodeBinaryRelayFrame(peerAtCall, f))
+            }
+            return undefined
+          })
+        }
+        return
+      }
+      const raw: unknown = JSON.parse(event.data)
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return
       const msg = Object.fromEntries(Object.entries(raw))
       if (msg.type === 'relay.challenge') {
@@ -294,77 +373,6 @@ async function startMockNodeHost(options: {
         )
         return
       }
-      if (msg.type === 'relay.frame' && activeChannel && activePeerId === String(msg.peerId)) {
-        const frameBuf = Buffer.from(String(msg.payload), 'base64')
-        const decrypted = activeChannel.decryptFrame(frameBuf)
-        seenSeqs.push(decrypted.seq)
-        const logical = activeReassembler.admit(decrypted)
-        if (!logical) return
-        const appRaw: unknown = JSON.parse(logical.toString('utf8'))
-        if (!appRaw || typeof appRaw !== 'object' || Array.isArray(appRaw)) return
-        const app = Object.fromEntries(Object.entries(appRaw))
-        if (app.kind === 'rpc.request') {
-          const reqId = String(app.requestId)
-          const method = String(app.method)
-          const payload =
-            app.payload && typeof app.payload === 'object' && !Array.isArray(app.payload)
-              ? Object.fromEntries(Object.entries(app.payload))
-              : {}
-          const peerAtCall = activePeerId
-          const chanAtCall = activeChannel
-          void Promise.resolve(
-            options.rpcHandler({
-              id: reqId,
-              method,
-              payload,
-              disconnectNow: () => {
-                if (activePeerId) {
-                  ws.send(
-                    JSON.stringify({
-                      type: 'relay.disconnect_peer',
-                      peerId: activePeerId,
-                      reason: 'timeout',
-                    }),
-                  )
-                }
-              },
-            }),
-          ).then((value) => {
-            if (value === '__SKIP_REPLY__') return undefined
-            if (activePeerId !== peerAtCall || activeChannel !== chanAtCall) return undefined
-            const rpcError =
-              value &&
-              typeof value === 'object' &&
-              'mockRpcError' in value &&
-              typeof value.mockRpcError === 'object' &&
-              value.mockRpcError !== null
-                ? value.mockRpcError
-                : undefined
-            const frames = nodeEncodeAndEncryptLogicalMessage(
-              chanAtCall,
-              Buffer.from(
-                JSON.stringify(
-                  rpcError
-                    ? { kind: 'rpc.response', requestId: reqId, ok: false, error: rpcError }
-                    : { kind: 'rpc.response', requestId: reqId, ok: true, value },
-                ),
-                'utf8',
-              ),
-              1,
-            )
-            for (const f of frames) {
-              ws.send(
-                JSON.stringify({
-                  type: 'relay.frame',
-                  peerId: peerAtCall,
-                  payload: f.toString('base64'),
-                }),
-              )
-            }
-            return undefined
-          })
-        }
-      }
     })
   })
 
@@ -395,13 +403,7 @@ async function startMockNodeHost(options: {
         1,
       )
       for (const f of frames) {
-        ws.send(
-          JSON.stringify({
-            type: 'relay.frame',
-            peerId: activePeerId,
-            payload: f.toString('base64'),
-          }),
-        )
+        ws.send(encodeBinaryRelayFrame(activePeerId, f))
       }
       return true
     },
@@ -578,7 +580,7 @@ describe('@pact/remote-client <-> @pact/remote-relay Node crypto interop (R05)',
     const c2hFrames = await encodeAndEncryptLogicalMessage(webChan, largePayload, 1)
     expect(c2hFrames.length).toBeGreaterThan(1)
     const nodeReassembler = new NodeRemoteMessageReassembler()
-    let rebuiltByNode: Buffer | undefined
+    let rebuiltByNode: Uint8Array | undefined
     for (const frame of c2hFrames) {
       rebuiltByNode = nodeReassembler.admit(nodeChan.decryptFrame(Buffer.from(frame)))
     }

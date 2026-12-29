@@ -1,19 +1,21 @@
 import { concat, hkdf } from './bytes.js'
 // Shared protocol bounds (kept in parity with @pact/contracts/remote-control)
-export const CRYPTO_PROTOCOL_VERSION = 5 as const
+export const CRYPTO_PROTOCOL_VERSION = 6 as const
 export const CRYPTO_MAX_FRAME_BYTES = 512 * 1024
 export const CRYPTO_CHUNK_PAYLOAD_BYTES = 380 * 1024
 export const CRYPTO_MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 export const CRYPTO_MAX_CONCURRENT_STREAMS = 2
 export const CRYPTO_REASSEMBLY_IDLE_TIMEOUT_MS = 10_000
-const DIRECTION_HOST_TO_CLIENT = 1 as const
-const DIRECTION_CLIENT_TO_HOST = 2 as const
+export const DIRECTION_HOST_TO_CLIENT = 1 as const
+export const DIRECTION_CLIENT_TO_HOST = 2 as const
 export type RemoteChannelDirection = 'host_to_client' | 'client_to_host'
 
-const FLAG_SINGLE = 0x00
-const FLAG_CHUNK = 0x01
-const AEAD_HEADER_BYTES = 11 // version(1) + direction(1) + seq64(8) + flags(1)
-const AEAD_TAG_BYTES = 16
+export const FLAG_SINGLE = 0x00
+export const FLAG_CHUNK = 0x01
+export const AEAD_HEADER_BYTES = 11 // version(1) + direction(1) + seq64(8) + flags(1)
+export const AEAD_TAG_BYTES = 16
+export const CHUNK_META_BYTES = 16 // streamId(4) + chunkIndex(4) + totalChunks(4) + totalBytes(4)
+
 export interface DerivedSessionKeys {
   readonly keyHostToClient: Uint8Array
   readonly keyClientToHost: Uint8Array
@@ -48,7 +50,80 @@ function aesKey(bytes: Uint8Array, usage: 'encrypt' | 'decrypt') {
   return globalThis.crypto.subtle.importKey('raw', new Uint8Array(bytes), 'AES-GCM', false, [usage])
 }
 
-export class RemoteAeadChannel {
+interface DecryptedFrame {
+  readonly plaintext: Uint8Array
+  readonly flags: number
+  readonly seq: bigint
+}
+
+export interface RemoteAeadChannelLike {
+  encryptFrame(plaintext: Uint8Array, flags?: number): Uint8Array | Promise<Uint8Array>
+  decryptFrame(frame: Uint8Array): DecryptedFrame | Promise<DecryptedFrame>
+}
+
+export const BINARY_RELAY_FRAME_TYPE = 0x01 as const
+
+export function maskedWsHeaderBytes(payloadLen: number): number {
+  return payloadLen < 126 ? 6 : payloadLen < 65536 ? 8 : 14
+}
+
+export function frameWireBytes(frameLen: number, peerIdBytes: number): number {
+  const payloadLen = 2 + peerIdBytes + frameLen
+  return payloadLen + maskedWsHeaderBytes(payloadLen)
+}
+
+export function encryptedChunkWireBytes(
+  bytes: number,
+  chunked: boolean,
+  peerIdBytes: number,
+): number {
+  return frameWireBytes(
+    bytes + AEAD_HEADER_BYTES + AEAD_TAG_BYTES + (chunked ? CHUNK_META_BYTES : 0),
+    peerIdBytes,
+  )
+}
+
+export function encodeBinaryRelayFrame(
+  peerId: string,
+  aeadFrame: Uint8Array,
+): Uint8Array<ArrayBuffer> {
+  if (
+    !/^[\x20-\x7e]{1,64}$/u.test(peerId) ||
+    !aeadFrame.length ||
+    aeadFrame.length > CRYPTO_MAX_FRAME_BYTES
+  )
+    throw new RangeError('Invalid binary relay frame.')
+  const bytes = new Uint8Array(2 + peerId.length + aeadFrame.length)
+  bytes[0] = BINARY_RELAY_FRAME_TYPE
+  bytes[1] = peerId.length
+  for (let i = 0; i < peerId.length; i++) bytes[2 + i] = peerId.charCodeAt(i)
+  bytes.set(aeadFrame, 2 + peerId.length)
+  return bytes
+}
+
+export function decodeBinaryRelayFrame(
+  bytes: Uint8Array,
+): { readonly peerId: string; readonly payload: Uint8Array } | undefined {
+  const length = bytes[1] ?? 0
+  const start = length + 2
+  if (
+    bytes[0] !== BINARY_RELAY_FRAME_TYPE ||
+    length < 1 ||
+    length > 64 ||
+    start >= bytes.length ||
+    bytes.length - start > CRYPTO_MAX_FRAME_BYTES
+  )
+    return undefined
+  let peerId = ''
+  for (let i = 2; i < start; i++) {
+    const b = bytes[i]!
+    if (b < 32 || b > 126) return undefined
+    peerId += String.fromCharCode(b)
+  }
+  return { peerId, payload: bytes.subarray(start) }
+}
+
+export class RemoteAeadChannel implements RemoteAeadChannelLike {
   private readonly sendKey: Promise<CryptoKey>
   private readonly recvKey: Promise<CryptoKey>
   private readonly sendSalt: Uint8Array
@@ -77,9 +152,8 @@ export class RemoteAeadChannel {
   }
   async encryptFrame(plaintext: Uint8Array, flags = FLAG_SINGLE) {
     const rawFrameBytes = plaintext.length + AEAD_HEADER_BYTES + AEAD_TAG_BYTES
-    const base64WireBytes = Math.ceil(rawFrameBytes / 3) * 4
-    if (base64WireBytes > CRYPTO_MAX_FRAME_BYTES) {
-      throw new Error('Plaintext exceeds single encrypted frame Base64 wire budget.')
+    if (rawFrameBytes > CRYPTO_MAX_FRAME_BYTES) {
+      throw new Error('Plaintext exceeds single encrypted frame wire budget.')
     }
     if (this.nextSendSeq > 0xffff_ffff_ffff_ffffn) {
       throw new Error('AEAD sequence number exhausted; reconnect to rotate session keys.')
@@ -133,8 +207,6 @@ export class RemoteAeadChannel {
   }
 }
 
-const CHUNK_META_BYTES = 16 // streamId(4) + chunkIndex(4) + totalChunks(4) + totalBytes(4)
-
 /** Splits a logical message into bounded encrypted frames (single frame if <= 380 KiB). */
 export function* logicalMessageChunks(messageBytes: Uint8Array, streamId: number) {
   if (messageBytes.length > CRYPTO_MAX_MESSAGE_BYTES) {
@@ -163,7 +235,7 @@ export function* logicalMessageChunks(messageBytes: Uint8Array, streamId: number
 }
 
 export async function encodeAndEncryptLogicalMessage(
-  channel: RemoteAeadChannel,
+  channel: RemoteAeadChannelLike,
   messageBytes: Uint8Array,
   streamId: number,
 ) {
@@ -173,6 +245,11 @@ export async function encodeAndEncryptLogicalMessage(
     frames.push(await channel.encryptFrame(chunk.plaintext, chunk.flags))
   }
   return frames
+}
+
+// Browsers return a numeric handle. Node timers should not keep an idle client alive.
+function unrefPruneTimer(timer: number | { unref?: () => void }): void {
+  if (typeof timer !== 'number') timer.unref?.()
 }
 
 interface PendingReassemblyStream {
@@ -229,6 +306,7 @@ export class RemoteMessageReassembler {
       this.pruneTimer = undefined
       this.pruneExpired()
     }, delayMs)
+    unrefPruneTimer(this.pruneTimer)
   }
 
   admit(

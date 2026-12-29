@@ -8,7 +8,6 @@ export {
   IMAGE_UPLOAD_STEP_TIMEOUT_MS,
   invalidImageWriteReply,
   MAX_REMOTE_IMAGE_SESSIONS,
-  parseImageWriteStateReply,
   validateSealedImageWriteReply,
   type RemoteImageSession,
 } from './transport/remote-image-upload.js'
@@ -24,3 +23,4 @@ export {
   type RelayProbeFailureCode,
   type RelayProbeResult,
 } from './pairing/probe.js'
+export type { RemoteRpcResponseMap } from './transport/responses.js'

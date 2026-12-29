@@ -1,14 +1,14 @@
 import type { RemoteEncryptedAppMessage } from '@pact/contracts'
-import type { RemoteAeadChannel } from '@pact/remote-relay/crypto'
 
 import {
   REMOTE_OUTBOUND_BUFFER_MAX_BYTES,
   REMOTE_REASSEMBLY_IDLE_TIMEOUT_MS,
 } from '@pact/contracts'
-import {
-  CRYPTO_CHUNK_PAYLOAD_BYTES,
-  encodeAndEncryptLogicalMessage,
-} from '@pact/remote-relay/crypto'
+import { encryptedChunkWireBytes, frameWireBytes } from '@pact/remote-client'
+
+import type { RemoteAeadChannel } from './crypto'
+
+import { CRYPTO_CHUNK_PAYLOAD_BYTES, encodeAndEncryptLogicalMessage } from './crypto'
 
 const MAX_QUEUED_MESSAGES = 64
 const MAX_QUEUED_BYTES = 16 * 1024 * 1024
@@ -33,10 +33,6 @@ const HOST_ROOM_MIN_BURST_BYTES = 7 * 1024 * 1024
 
 /** Cap inbound deficit so a simultaneous multi-client upload burst recovers within `ACTIVE_CHUNK_STALL_MS`. */
 const MAX_INBOUND_DEFICIT_BYTES = 4 * 1024 * 1024
-
-/** Conservative upper bound for `{"type":"relay.frame","peerId":"<41B>","payload":""}` + 14 B masked WS header. */
-export const RELAY_FRAME_ENVELOPE_OVERHEAD_BYTES = 128
-export const RELAY_WS_MASKED_FRAME_HEADER_BYTES = 14
 
 type RoomGrantPriority = 'active-continuation' | 'new-message'
 
@@ -271,13 +267,12 @@ export class RemoteHostRoomRateLimiter {
   }
 }
 
-function estimateFirstFrameWireBytes(encodedBytes: number): number {
-  const payloadBytes = Math.min(encodedBytes, CRYPTO_CHUNK_PAYLOAD_BYTES) + 42
-  return Math.ceil(payloadBytes / 3) * 4 + RELAY_FRAME_ENVELOPE_OVERHEAD_BYTES
-}
-
-function frameWireBytes(frameBase64: string): number {
-  return frameBase64.length + RELAY_FRAME_ENVELOPE_OVERHEAD_BYTES
+function estimateFirstFrameWireBytes(encodedBytes: number, peerIdBytes: number): number {
+  return encryptedChunkWireBytes(
+    Math.min(encodedBytes, CRYPTO_CHUNK_PAYLOAD_BYTES),
+    encodedBytes > CRYPTO_CHUNK_PAYLOAD_BYTES,
+    peerIdBytes,
+  )
 }
 
 function buildCancelledRpcResponseBuffer(rpcRequestId: string): Buffer {
@@ -316,7 +311,8 @@ export interface RemotePeerFrameWriterOptions {
   readonly channel: RemoteAeadChannel
   readonly getBufferedBytes: () => number
   readonly isOpen: () => boolean
-  readonly sendFrame: (frameBase64: string) => boolean
+  readonly peerIdBytes: number
+  readonly sendFrame: (frame: Uint8Array) => boolean
   readonly onProtocolFailure: () => void
   readonly roomRateLimiter?: RemoteHostRoomRateLimiter | undefined
   readonly multiFramePacingMs?: number | undefined
@@ -331,13 +327,14 @@ export class RemotePeerFrameWriter {
   private readonly channel: RemoteAeadChannel
   private readonly getBufferedBytes: () => number
   private readonly isOpen: () => boolean
-  private readonly sendFrame: (frameBase64: string) => boolean
+  private readonly peerIdBytes: number
+  private readonly sendFrame: (frame: Uint8Array) => boolean
   private readonly onProtocolFailure: () => void
   private readonly roomRateLimiter: RemoteHostRoomRateLimiter
   private readonly multiFramePacingMs: number
 
   private nextStreamId = 1
-  private activeFrames: Array<string | undefined> = []
+  private activeFrames: Array<Uint8Array | undefined> = []
   private activeFrameIndex = 0
   private activeStartedPartial = false
   private readonly queue: QueuedLogicalMessage[] = []
@@ -352,6 +349,7 @@ export class RemotePeerFrameWriter {
 
   constructor(options: RemotePeerFrameWriterOptions) {
     this.channel = options.channel
+    this.peerIdBytes = options.peerIdBytes
     this.getBufferedBytes = options.getBufferedBytes
     this.isOpen = options.isOpen
     this.sendFrame = options.sendFrame
@@ -486,7 +484,7 @@ export class RemotePeerFrameWriter {
       return false
     }
 
-    const firstFrameEstimate = estimateFirstFrameWireBytes(encoded.length)
+    const firstFrameEstimate = estimateFirstFrameWireBytes(encoded.length, this.peerIdBytes)
     const immediateReady = this.roomRateLimiter.canAcquireImmediately(
       firstFrameEstimate,
       'new-message',
@@ -506,13 +504,16 @@ export class RemotePeerFrameWriter {
       const immediateCap = Math.min(frames.length, IMMEDIATE_MULTI_FRAME_BURST)
       let sentCount = 0
       for (let i = 0; i < immediateCap; i += 1) {
-        const frameB64 = frames[i]!
+        const frame = frames[i]!
         const priority: RoomGrantPriority = sentCount > 0 ? 'active-continuation' : 'new-message'
-        const budget = this.roomRateLimiter.tryConsumeImmediate(frameWireBytes(frameB64), priority)
+        const budget = this.roomRateLimiter.tryConsumeImmediate(
+          frameWireBytes(frame.length, this.peerIdBytes),
+          priority,
+        )
         if (!budget.allowed) {
           break
         }
-        if (!this.sendFrame(frameB64)) {
+        if (!this.sendFrame(frame)) {
           this.failProtocol()
           return false
         }
@@ -586,13 +587,11 @@ export class RemotePeerFrameWriter {
     this.clearStallTracking()
   }
 
-  private encryptMessage(encoded: Buffer): string[] | undefined {
+  private encryptMessage(encoded: Buffer): Uint8Array[] | undefined {
     try {
       const streamId = this.nextStreamId
       this.nextStreamId = (this.nextStreamId + 1) >>> 0 || 1
-      return encodeAndEncryptLogicalMessage(this.channel, encoded, streamId).map((frame) =>
-        frame.toString('base64'),
-      )
+      return encodeAndEncryptLogicalMessage(this.channel, encoded, streamId)
     } catch {
       this.failProtocol()
       return undefined
@@ -656,12 +655,12 @@ export class RemotePeerFrameWriter {
     let wireBytes: number
     let priority: RoomGrantPriority
     if (this.activeFrameIndex < this.activeFrames.length) {
-      const frameB64 = this.activeFrames[this.activeFrameIndex]!
-      wireBytes = frameWireBytes(frameB64)
+      const frame = this.activeFrames[this.activeFrameIndex]!
+      wireBytes = frameWireBytes(frame.length, this.peerIdBytes)
       priority = this.activeStartedPartial ? 'active-continuation' : 'new-message'
     } else if (this.queue.length > 0) {
       const next = this.queue[0]!
-      wireBytes = estimateFirstFrameWireBytes(next.encoded.length)
+      wireBytes = estimateFirstFrameWireBytes(next.encoded.length, this.peerIdBytes)
       priority = 'new-message'
     } else {
       this.clearStallTracking()
@@ -687,16 +686,16 @@ export class RemotePeerFrameWriter {
     }
 
     if (this.activeFrameIndex < this.activeFrames.length) {
-      const frameB64 = this.activeFrames[this.activeFrameIndex]!
+      const frame = this.activeFrames[this.activeFrameIndex]!
       this.clearStallTracking()
       this.activeFrames[this.activeFrameIndex] = undefined
       this.activeFrameIndex += 1
-      if (!this.sendFrame(frameB64)) {
+      if (!this.sendFrame(frame)) {
         this.failProtocol()
         return 0
       }
       this.activeStartedPartial = true
-      const sentWireBytes = frameWireBytes(frameB64)
+      const sentWireBytes = frameWireBytes(frame.length, this.peerIdBytes)
       if (this.activeFrameIndex < this.activeFrames.length) {
         if (this.multiFramePacingMs > 0) {
           this.scheduleDrain(this.multiFramePacingMs)
@@ -722,13 +721,13 @@ export class RemotePeerFrameWriter {
     this.queuedBytes = Math.max(0, this.queuedBytes - next.encoded.length)
     const frames = this.encryptMessage(next.encoded)
     if (!frames) return 0
-    const firstFrameB64 = frames[0]!
+    const firstFrame = frames[0]!
     this.clearStallTracking()
-    if (!this.sendFrame(firstFrameB64)) {
+    if (!this.sendFrame(firstFrame)) {
       this.failProtocol()
       return 0
     }
-    const sentWireBytes = frameWireBytes(firstFrameB64)
+    const sentWireBytes = frameWireBytes(firstFrame.length, this.peerIdBytes)
     if (frames.length > 1) {
       this.activeFrames = frames.slice(1)
       this.activeFrameIndex = 0
@@ -763,11 +762,14 @@ export class RemotePeerFrameWriter {
 
     // Attempt immediate send if no higher/equal-priority room waiter is ahead; otherwise join FIFO queue.
     if (this.activeFrameIndex < this.activeFrames.length) {
-      const frameB64 = this.activeFrames[this.activeFrameIndex]!
+      const frame = this.activeFrames[this.activeFrameIndex]!
       const priority: RoomGrantPriority = this.activeStartedPartial
         ? 'active-continuation'
         : 'new-message'
-      const budget = this.roomRateLimiter.tryConsumeImmediate(frameWireBytes(frameB64), priority)
+      const budget = this.roomRateLimiter.tryConsumeImmediate(
+        frameWireBytes(frame.length, this.peerIdBytes),
+        priority,
+      )
       if (!budget.allowed) {
         this.reserveNextFrame()
         return
@@ -775,7 +777,7 @@ export class RemotePeerFrameWriter {
       this.clearStallTracking()
       this.activeFrames[this.activeFrameIndex] = undefined
       this.activeFrameIndex += 1
-      if (!this.sendFrame(frameB64)) {
+      if (!this.sendFrame(frame)) {
         this.failProtocol()
         return
       }

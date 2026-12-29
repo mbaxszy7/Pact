@@ -347,27 +347,13 @@ describe('Module 1 Frontend: Quick-Create, Remote Compat, Error Preservation & U
 
       // Case 2: Legacy Remote Host rejects with exact protocol VALIDATION -> silent 2-step fallback.
       createSessionMock.mockClear()
+      // Case 2: Remote Host VALIDATION error is preserved without legacy protocol retry fallback.
       prepareCreationMock.mockClear()
       onRemoteGroupReveal.mockClear()
-      const legacyCreated = makeSession(
-        'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
-        projectAId,
-        groupAId,
-      )
-      createSessionMock
-        .mockResolvedValueOnce({
-          ok: false,
-          error: { code: 'VALIDATION', message: 'Invalid create session input.' },
-        })
-        .mockResolvedValueOnce({
-          ok: true,
-          value: {
-            kind: 'change',
-            revision: 6,
-            groupRevision: 2,
-            session: legacyCreated,
-          } satisfies SessionCatalogChange,
-        })
+      createSessionMock.mockResolvedValueOnce({
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Invalid create session input.' },
+      })
       prepareCreationMock.mockResolvedValueOnce({
         ok: true,
         value: {
@@ -383,13 +369,9 @@ describe('Module 1 Frontend: Quick-Create, Remote Compat, Error Preservation & U
         })
       })
       expect(prepareCreationMock).toHaveBeenCalledTimes(1)
-      expect(createSessionMock).toHaveBeenCalledTimes(2)
-      expect(createSessionMock.mock.calls[1]?.[0]).toMatchObject({
-        settings: customSettings,
-        targetHostKey: 'remote:host-1',
-      })
-      expect(result.current.sessionWorkspace.error).toBeUndefined()
-      expect(result.current.sessionSettings.creatingProjectId).toBeUndefined()
+      expect(createSessionMock).toHaveBeenCalledTimes(1)
+      expect(result.current.sessionWorkspace.error).toBe('Invalid create session input.')
+      expect(result.current.sessionSettings.creatingProjectId).toBe(projectAId)
 
       // Case 3: Upgraded Remote Host returns real business VALIDATION -> preserves error in form, does NOT auto-retry createSession.
       createSessionMock.mockClear()

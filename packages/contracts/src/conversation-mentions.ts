@@ -7,6 +7,7 @@ import {
   WORKSPACE_SEARCH_MAX_TITLE_CHARS,
   WORKSPACE_SEARCH_QUERY_MAX_CHARS,
 } from './search.js'
+import { utf8ByteLength, jsonUtf8WithinBytes } from './utf8.js'
 
 export const MAX_CONVERSATION_ATTACHMENTS_PER_MESSAGE = 3
 export const MAX_CONVERSATION_ATTACHMENT_PLAN_BYTES = 2_560
@@ -18,12 +19,6 @@ export const MAX_CONVERSATION_MENTION_GROUP_RESULTS = 12
 export const MAX_CONVERSATION_MENTION_TOTAL_RESULTS = 20
 export const CONVERSATION_MENTION_SEARCH_WIRE_BUDGET_BYTES = 24 * 1024
 export const CONVERSATION_MENTION_SEARCH_TIMEOUT_MS = 500
-
-const textEncoder = new TextEncoder()
-
-function utf8Bytes(value: string): number {
-  return textEncoder.encode(value).byteLength
-}
 
 /** Minimal wire draft sent from Composer -> Utility; Utility reads SQLite authoritatively. */
 export const conversationAttachmentDraftSchema = z.strictObject({
@@ -48,7 +43,7 @@ export const conversationAttachmentPlanExcerptSchema = z
     truncated: z.boolean(),
   })
   .refine(
-    (value) => utf8Bytes(value.excerpt) <= MAX_CONVERSATION_ATTACHMENT_PLAN_BYTES,
+    (value) => utf8ByteLength(value.excerpt) <= MAX_CONVERSATION_ATTACHMENT_PLAN_BYTES,
     'Conversation attachment plan excerpt exceeds its 2,560-byte limit.',
   )
 export type ConversationAttachmentPlanExcerpt = z.infer<
@@ -91,8 +86,11 @@ export const conversationAttachmentSnapshotSchema = z
     'Conversation attachment includedMessageCount must match messages length.',
   )
   .refine((value) => {
-    const planBytes = value.plan ? utf8Bytes(value.plan.excerpt) : 0
-    const messagesBytes = value.messages.reduce((total, item) => total + utf8Bytes(item.content), 0)
+    const planBytes = value.plan ? utf8ByteLength(value.plan.excerpt) : 0
+    const messagesBytes = value.messages.reduce(
+      (total, item) => total + utf8ByteLength(item.content),
+      0,
+    )
     return (
       planBytes <= MAX_CONVERSATION_ATTACHMENT_PLAN_BYTES &&
       messagesBytes <= MAX_CONVERSATION_ATTACHMENT_MESSAGES_BYTES &&
@@ -109,7 +107,7 @@ export const conversationAttachmentSnapshotsSchema = z
     'Attached conversation snapshot session IDs must be unique.',
   )
   .refine(
-    (items) => utf8Bytes(JSON.stringify(items)) <= MAX_CONVERSATION_ATTACHMENTS_JSON_BYTES,
+    (items) => jsonUtf8WithinBytes(items, MAX_CONVERSATION_ATTACHMENTS_JSON_BYTES),
     'Attached conversation snapshots exceed the 24 KiB message byte budget.',
   )
 export type ConversationAttachmentSnapshots = z.infer<typeof conversationAttachmentSnapshotsSchema>
@@ -174,7 +172,7 @@ export const conversationMentionSearchResultSchema = z
     return (
       all.length <= MAX_CONVERSATION_MENTION_TOTAL_RESULTS &&
       new Set(all.map((hit) => hit.sessionId)).size === all.length &&
-      utf8Bytes(JSON.stringify(result)) <= CONVERSATION_MENTION_SEARCH_WIRE_BUDGET_BYTES
+      jsonUtf8WithinBytes(result, CONVERSATION_MENTION_SEARCH_WIRE_BUDGET_BYTES)
     )
   }, 'Conversation mention search response exceeds item uniqueness or 24 KiB byte budget.')
 export type ConversationMentionSearchResult = z.infer<typeof conversationMentionSearchResultSchema>

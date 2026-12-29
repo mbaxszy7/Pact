@@ -1,12 +1,9 @@
+import type { Options as ClaudeQueryOptions, Query } from '@anthropic-ai/claude-agent-sdk'
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 
-import {
-  query,
-  type Options as ClaudeQueryOptions,
-  type Query,
-} from '@anthropic-ai/claude-agent-sdk'
 import { createInterface } from 'node:readline'
 
+import { loadClaudeSdk } from './conversation/claude/sdk'
 import { OwnedProcessGroup } from './owned-process-group'
 import {
   isUnsafeWindowsCmdPath,
@@ -108,6 +105,9 @@ export async function runClaudeInfoProbe<T>(request: ClaudeInfoProbeRequest<T>):
   })
   try {
     try {
+      const { query } = await loadClaudeSdk()
+      request.signal.throwIfAborted()
+      abortController.signal.throwIfAborted()
       session = query({
         prompt: idleClaudeInput(abortController.signal),
         options: {

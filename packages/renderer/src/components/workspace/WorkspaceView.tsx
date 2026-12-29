@@ -1,6 +1,9 @@
 import {
   cloneElement,
   isValidElement,
+  lazy,
+  memo,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -38,7 +41,6 @@ import type {
   SessionSettingsEditorState,
   SessionSpeedSaveInput,
   SessionWorktreeArchiveDisposition,
-  UserInformationDeclaration,
   WorkspaceSearchHit,
 } from '@pact/contracts'
 
@@ -50,6 +52,7 @@ import type {
   WorkspaceChangesNavigationTarget,
   WorkspaceProjectFilePanelState,
 } from '../../app/useWorkspacePanels'
+import type { CheckpointRestoreRequest } from '../conversation/CheckpointRestoreModal'
 import type { ComposerDocument } from '../conversation/composer-document'
 import type { ArchiveRestoreAction } from '../conversation/ComposerIsland'
 import type { ConversationViewProjection } from '../conversation/conversation-window'
@@ -57,6 +60,7 @@ import type { ProjectFileTarget } from '../conversation/MessageMarkdown'
 import type { MessageTextSelection } from '../conversation/MessageSelectionSurface'
 import type { RichPreviewPayload } from '../conversation/rich-media/rich-media-types'
 import type { SessionForkOpening } from '../conversation/SessionFork'
+import type { SkillDocumentPanelState } from '../conversation/SkillDocumentPanel'
 import type { SpecialistInteractionHandlers } from '../conversation/SpecialistDetailPanel'
 import type {
   CommentDraftSaveOutcome,
@@ -64,6 +68,7 @@ import type {
   ConversationHistoryControls,
   ConversationFlow,
 } from '../conversation/useConversation'
+import type { WorkspaceChangesPanelState } from '../project-file/WorkspaceChangesPanel'
 import type { NavigationIntent } from './ProjectNavigation'
 import type {
   QuickCreatingTarget,
@@ -74,21 +79,12 @@ import type {
 import { isWebClientEnvironment } from '../../app/client-environment'
 import { WorkspaceHostKeyProvider } from '../../app/remote-host-scope'
 import { useI18n } from '../../i18n/LocaleProvider'
-import {
-  CheckpointRestoreModal,
-  type CheckpointRestoreRequest,
-} from '../conversation/CheckpointRestoreModal'
 import { resolveActiveConversationRun } from '../conversation/conversation-view-helpers'
 import { nativeRecoveryTargets } from '../conversation/conversation-window'
-import { LinkedWorktreeDetailPanel } from '../conversation/LinkedWorktreeDetailPanel'
 import {
   RichPreviewInspectorPanel,
   richPreviewPayloadKey,
 } from '../conversation/rich-media/RichPreviewInspectorPanel'
-import {
-  SkillDocumentPanel,
-  type SkillDocumentPanelState,
-} from '../conversation/SkillDocumentPanel'
 import {
   formatSpecialistRoleLabel,
   SpecialistInspectorPane,
@@ -97,15 +93,39 @@ import {
 } from '../conversation/SpecialistDetailPanel'
 import { useConversationWorkspaceChanges } from '../conversation/useConversationWorkspaceChanges'
 import { PreviewTabStrip } from '../project-file/PreviewTabStrip'
-import { ProjectFilePanel } from '../project-file/ProjectFilePanel'
-import {
-  WorkspaceChangesPanel,
-  type WorkspaceChangesPanelState,
-} from '../project-file/WorkspaceChangesPanel'
 import { useWorktreeDelivery, WorktreeDeliveryModal } from '../project-file/WorktreeDeliveryModals'
 import { WorkspaceSearchModal } from '../search/WorkspaceSearchModal'
-import { SessionSettingsPanel } from '../settings/session/SessionSettingsPanel'
 import { ProjectScriptsModal, useProjectScripts } from '../terminal/ProjectScriptsControl'
+
+const CheckpointRestoreModal = lazy(async () => {
+  const m = await import('../conversation/CheckpointRestoreModal')
+  return { default: m.CheckpointRestoreModal }
+})
+const LinkedWorktreeDetailPanel = lazy(async () => {
+  const m = await import('../conversation/LinkedWorktreeDetailPanel')
+  return { default: m.LinkedWorktreeDetailPanel }
+})
+const SkillDocumentPanel = lazy(async () => {
+  const m = await import('../conversation/SkillDocumentPanel')
+  return { default: m.SkillDocumentPanel }
+})
+const ProjectFilePanel = lazy(async () => {
+  const m = await import('../project-file/ProjectFilePanel')
+  return { default: m.ProjectFilePanel }
+})
+const WorkspaceChangesPanel = lazy(async () => {
+  const m = await import('../project-file/WorkspaceChangesPanel')
+  return { default: m.WorkspaceChangesPanel }
+})
+const SessionSettingsPanel = lazy(async () => {
+  const m = await import('../settings/session/SessionSettingsPanel')
+  return { default: m.SessionSettingsPanel }
+})
+
+import { LazySurfaceSkeleton } from '../ui/LazySurfaceSkeleton'
+
+const LAZY_INSPECTOR_FALLBACK = <LazySurfaceSkeleton variant="inspector" />
+const LAZY_MODAL_FALLBACK = <LazySurfaceSkeleton variant="modal" />
 import {
   useRemoteTerminalAccess,
   useTerminalComposerActions,
@@ -258,7 +278,6 @@ export interface WorkspaceViewProps {
   conversationComposerMention?: ConversationComposerMention | undefined
   conversationComposerRoute?: ComposerDocument['route']
   conversationComposerReturnedInputOperationId?: string | undefined
-  conversationComposerUserInformation?: UserInformationDeclaration | undefined
   conversationComposerRevision?: number | undefined
   onClearSubmittedConversationDraft?: ((expectedRevision: number) => void) | undefined
   conversationLoading: boolean
@@ -401,7 +420,9 @@ interface InspectorSyncSignals {
   inspectionResetToken: number
 }
 
-export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
+export const WorkspaceView = memo(function WorkspaceView(
+  props: WorkspaceViewProps,
+): React.JSX.Element {
   const { t } = useI18n()
   const remoteActive = Boolean(props.remoteControl?.isRemoteActive)
   const activeRemoteHostId = remoteActive ? props.remoteControl?.activeHost?.hostId : undefined
@@ -1520,71 +1541,73 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
       changesStageKey = `changes:${state.sessionId}:${state.changeSetId}`
     }
     changesPanelNode = (
-      <WorkspaceChangesPanel
-        key={
-          state ? `${state.sessionId}:${state.changeSetId}` : `uncommitted:${selectedSession.id}`
-        }
-        state={state}
-        sessionId={state?.sessionId ?? selectedSession.id}
-        projectId={selectedSession.projectId}
-        worktreeId={selectedSession.worktree?.id}
-        sessionWorkspaceGeneration={selectedSession.workspaceGeneration ?? 0}
-        platform={props.platform}
-        expanded={props.projectFilePanelExpanded}
-        onClose={closeInspector}
-        onBackToSideChat={
-          activeSpecialistChangesBackOrigin ? handleBackToSpecialist : props.onBackToSideChat
-        }
-        backLabel={
-          activeSpecialistChangesBackOrigin
-            ? t('file.back_to_specialist', { role: activeSpecialistChangesBackOrigin.roleLabel })
-            : undefined
-        }
-        isSideChatPreview={isSideChatPreview}
-        onExpandedChange={props.onProjectFilePanelExpandedChange}
-        onSelectFile={
-          state
-            ? (path) =>
-                props.onOpenWorkspaceChanges(
-                  state.changeSetId,
-                  path,
-                  undefined,
-                  state.revision,
-                  state.sessionId,
-                )
-            : undefined
-        }
-        onUndoFile={handleUndoWorkspaceFileWithRefresh}
-        workspaceMutationBlocked={isSessionWorkspaceMutationBlocked(
-          state?.sessionId ?? selectedSession.id,
-        )}
-        navigationEpoch={props.inspectorNavigationEpoch}
-        changesNavigationToken={props.changesNavigationToken}
-        onRegisterNavigationGuard={props.onRegisterChangesNavigationGuard}
-        onConfirmExternalNavigation={props.onConfirmExternalWorkspaceChanges}
-        onFocusChanges={props.onFocusChangesTab}
-        onCreateComment={props.onCreateFileComment}
-        commentingDisabled={isSessionNativeRecoveryLocked(state?.sessionId ?? selectedSession.id)}
-        canShowWholeSession={!isSideChatPreview && Boolean(state)}
-        canShowUncommitted={canShowUncommittedChanges}
-        sessionDiffRefreshToken={wholeSessionRefreshKey}
-        onRequestRevertAll={!isSideChatPreview ? handleRequestRevertAll : undefined}
-        onJumpToMessage={!isSideChatPreview ? props.onJumpToMessage : undefined}
-        onNotice={props.onNotice}
-        worktreeDelivery={
-          !isSideChatPreview && activeWorktreeSession
-            ? {
-                status: worktreeDelivery.status,
-                loading: worktreeDelivery.loading,
-                error: worktreeDelivery.error,
-                actionsVerified: worktreeDelivery.actionsVerified,
-                onRefresh: () => worktreeDelivery.refresh({ force: true }),
-                onOpenModal: worktreeDelivery.openModal,
-                onArchiveAndClean: handleArchiveAndCleanWorktree,
-              }
-            : undefined
-        }
-      />
+      <Suspense fallback={LAZY_INSPECTOR_FALLBACK}>
+        <WorkspaceChangesPanel
+          key={
+            state ? `${state.sessionId}:${state.changeSetId}` : `uncommitted:${selectedSession.id}`
+          }
+          state={state}
+          sessionId={state?.sessionId ?? selectedSession.id}
+          projectId={selectedSession.projectId}
+          worktreeId={selectedSession.worktree?.id}
+          sessionWorkspaceGeneration={selectedSession.workspaceGeneration ?? 0}
+          platform={props.platform}
+          expanded={props.projectFilePanelExpanded}
+          onClose={closeInspector}
+          onBackToSideChat={
+            activeSpecialistChangesBackOrigin ? handleBackToSpecialist : props.onBackToSideChat
+          }
+          backLabel={
+            activeSpecialistChangesBackOrigin
+              ? t('file.back_to_specialist', { role: activeSpecialistChangesBackOrigin.roleLabel })
+              : undefined
+          }
+          isSideChatPreview={isSideChatPreview}
+          onExpandedChange={props.onProjectFilePanelExpandedChange}
+          onSelectFile={
+            state
+              ? (path) =>
+                  props.onOpenWorkspaceChanges(
+                    state.changeSetId,
+                    path,
+                    undefined,
+                    state.revision,
+                    state.sessionId,
+                  )
+              : undefined
+          }
+          onUndoFile={handleUndoWorkspaceFileWithRefresh}
+          workspaceMutationBlocked={isSessionWorkspaceMutationBlocked(
+            state?.sessionId ?? selectedSession.id,
+          )}
+          navigationEpoch={props.inspectorNavigationEpoch}
+          changesNavigationToken={props.changesNavigationToken}
+          onRegisterNavigationGuard={props.onRegisterChangesNavigationGuard}
+          onConfirmExternalNavigation={props.onConfirmExternalWorkspaceChanges}
+          onFocusChanges={props.onFocusChangesTab}
+          onCreateComment={props.onCreateFileComment}
+          commentingDisabled={isSessionNativeRecoveryLocked(state?.sessionId ?? selectedSession.id)}
+          canShowWholeSession={!isSideChatPreview && Boolean(state)}
+          canShowUncommitted={canShowUncommittedChanges}
+          sessionDiffRefreshToken={wholeSessionRefreshKey}
+          onRequestRevertAll={!isSideChatPreview ? handleRequestRevertAll : undefined}
+          onJumpToMessage={!isSideChatPreview ? props.onJumpToMessage : undefined}
+          onNotice={props.onNotice}
+          worktreeDelivery={
+            !isSideChatPreview && activeWorktreeSession
+              ? {
+                  status: worktreeDelivery.status,
+                  loading: worktreeDelivery.loading,
+                  error: worktreeDelivery.error,
+                  actionsVerified: worktreeDelivery.actionsVerified,
+                  onRefresh: () => worktreeDelivery.refresh({ force: true }),
+                  onOpenModal: worktreeDelivery.openModal,
+                  onArchiveAndClean: handleArchiveAndCleanWorktree,
+                }
+              : undefined
+          }
+        />
+      </Suspense>
     )
   }
 
@@ -1599,15 +1622,17 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
         fileStageKey = `skill:${props.skillDocumentPanel.sessionId}:${props.skillDocumentPanel.skill.id}`
       }
       filePanelNode = (
-        <SkillDocumentPanel
-          state={props.skillDocumentPanel}
-          expanded={props.projectFilePanelExpanded}
-          onExpandedChange={props.onProjectFilePanelExpandedChange}
-          onClose={closeInspector}
-          onBackToSideChat={props.onBackToSideChat}
-          onRetry={props.onRetrySkillDocument}
-          onSelectFile={props.onSelectSkillDocumentFile}
-        />
+        <Suspense fallback={LAZY_INSPECTOR_FALLBACK}>
+          <SkillDocumentPanel
+            state={props.skillDocumentPanel}
+            expanded={props.projectFilePanelExpanded}
+            onExpandedChange={props.onProjectFilePanelExpandedChange}
+            onClose={closeInspector}
+            onBackToSideChat={props.onBackToSideChat}
+            onRetry={props.onRetrySkillDocument}
+            onSelectFile={props.onSelectSkillDocumentFile}
+          />
+        </Suspense>
       )
     } else if (props.richPreviewPanel) {
       if (isSideChatPreview) {
@@ -1629,64 +1654,70 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
       }
       const activeTab = props.previewWorkbench?.activeTab
       filePanelNode = (
-        <ProjectFilePanel
-          state={props.projectFilePanel}
-          expanded={props.projectFilePanelExpanded}
-          projectId={selectedSession.projectId}
-          sessionId={props.projectFileSessionId ?? selectedSession.id}
-          worktreeId={selectedSession.worktree?.id}
-          platform={props.platform}
-          tabStrip={previewTabStrip}
-          viewMode={activeTab?.viewMode}
-          onViewModeChange={props.previewWorkbench?.onViewModeChange}
-          htmlViewport={activeTab?.htmlViewport}
-          onHtmlViewportChange={props.previewWorkbench?.onHtmlViewportChange}
-          dirtyOnDisk={activeTab?.dirtyOnDisk}
-          reloadNonce={activeTab?.reloadNonce}
-          onOpenProjectFile={props.onOpenProjectFile}
-          onStartComment={props.previewWorkbench?.onStartComment}
-          onClose={closeInspector}
-          onBackToSideChat={
-            activeSpecialistFileBackOrigin ? handleBackToSpecialist : props.onBackToSideChat
-          }
-          backLabel={
-            activeSpecialistFileBackOrigin
-              ? t('file.back_to_specialist', { role: activeSpecialistFileBackOrigin.roleLabel })
-              : undefined
-          }
-          onExpandedChange={props.onProjectFilePanelExpandedChange}
-          onRetry={props.onRetryProjectFile}
-          onCreateComment={props.onCreateFileComment}
-          onNotice={props.onNotice}
-          commentingDisabled={isSessionNativeRecoveryLocked(
-            props.projectFileSessionId ?? selectedSession.id,
-          )}
-        />
+        <Suspense fallback={LAZY_INSPECTOR_FALLBACK}>
+          <ProjectFilePanel
+            state={props.projectFilePanel}
+            expanded={props.projectFilePanelExpanded}
+            projectId={selectedSession.projectId}
+            sessionId={props.projectFileSessionId ?? selectedSession.id}
+            worktreeId={selectedSession.worktree?.id}
+            platform={props.platform}
+            tabStrip={previewTabStrip}
+            viewMode={activeTab?.viewMode}
+            onViewModeChange={props.previewWorkbench?.onViewModeChange}
+            htmlViewport={activeTab?.htmlViewport}
+            onHtmlViewportChange={props.previewWorkbench?.onHtmlViewportChange}
+            dirtyOnDisk={activeTab?.dirtyOnDisk}
+            reloadNonce={activeTab?.reloadNonce}
+            onOpenProjectFile={props.onOpenProjectFile}
+            onStartComment={props.previewWorkbench?.onStartComment}
+            onClose={closeInspector}
+            onBackToSideChat={
+              activeSpecialistFileBackOrigin ? handleBackToSpecialist : props.onBackToSideChat
+            }
+            backLabel={
+              activeSpecialistFileBackOrigin
+                ? t('file.back_to_specialist', { role: activeSpecialistFileBackOrigin.roleLabel })
+                : undefined
+            }
+            onExpandedChange={props.onProjectFilePanelExpandedChange}
+            onRetry={props.onRetryProjectFile}
+            onCreateComment={props.onCreateFileComment}
+            onNotice={props.onNotice}
+            commentingDisabled={isSessionNativeRecoveryLocked(
+              props.projectFileSessionId ?? selectedSession.id,
+            )}
+          />
+        </Suspense>
       )
     }
   }
 
   const settingsPanelNode =
     selectedSession && !props.settingsPage && props.sessionSettingsOpen ? (
-      <SessionSettingsPanel
-        key={selectedSession.id}
-        editorState={props.sessionSettingsEditorState}
-        runtimePreparation={props.runtimePreparation}
-        conversation={
-          props.conversation && props.collaborationTask !== undefined
-            ? { ...props.conversation, collaborationTask: props.collaborationTask }
-            : props.conversation
-        }
-        loading={props.sessionSettingsLoading}
-        saving={props.savingSessionSettings}
-        error={props.sessionSettingsError}
-        isGitProject={selectedProject?.kind === 'git'}
-        liveLeadPermissionMode={selectedSession.settings.lead.permissionMode}
-        onClose={closeInspector}
-        onRetry={() => props.onRetrySessionSettings(selectedSession.id)}
-        onSave={(settings, stop) => props.onSaveSessionSettings(selectedSession.id, settings, stop)}
-        onRevokeDelegationPolicy={props.onRevokeDelegationPolicy}
-      />
+      <Suspense fallback={LAZY_INSPECTOR_FALLBACK}>
+        <SessionSettingsPanel
+          key={selectedSession.id}
+          editorState={props.sessionSettingsEditorState}
+          runtimePreparation={props.runtimePreparation}
+          conversation={
+            props.conversation && props.collaborationTask !== undefined
+              ? { ...props.conversation, collaborationTask: props.collaborationTask }
+              : props.conversation
+          }
+          loading={props.sessionSettingsLoading}
+          saving={props.savingSessionSettings}
+          error={props.sessionSettingsError}
+          isGitProject={selectedProject?.kind === 'git'}
+          liveLeadPermissionMode={selectedSession.settings.lead.permissionMode}
+          onClose={closeInspector}
+          onRetry={() => props.onRetrySessionSettings(selectedSession.id)}
+          onSave={(settings, stop) =>
+            props.onSaveSessionSettings(selectedSession.id, settings, stop)
+          }
+          onRevokeDelegationPolicy={props.onRevokeDelegationPolicy}
+        />
+      </Suspense>
     ) : undefined
 
   let specialistPanelNode: ReactNode
@@ -2075,23 +2106,25 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
               worktreeResetKey={activeLinkedAction?.id}
               worktreePanel={
                 activeLinkedAction ? (
-                  <LinkedWorktreeDetailPanel
-                    key={activeLinkedAction.id}
-                    action={activeLinkedAction}
-                    recoveryGeneration={props.recoveryGeneration ?? 0}
-                    remoteConnected={remoteConnected}
-                    onRemoteConnectionBlocked={props.onRemoteConnectionBlocked}
-                    onClose={() => setInspectedLinkedAction(undefined)}
-                    onOpenSession={props.onOpenSession}
-                    onArchiveSession={(childId) =>
-                      props.onArchiveSession(childId, { defaultWorktreeDisposition: 'remove' })
-                    }
-                    onDeliveryCompleted={() => {
-                      props.conversationHistory.retryRead()
-                      props.sessionWorkspace.retry()
-                    }}
-                    onNotice={props.onNotice}
-                  />
+                  <Suspense fallback={LAZY_INSPECTOR_FALLBACK}>
+                    <LinkedWorktreeDetailPanel
+                      key={activeLinkedAction.id}
+                      action={activeLinkedAction}
+                      recoveryGeneration={props.recoveryGeneration ?? 0}
+                      remoteConnected={remoteConnected}
+                      onRemoteConnectionBlocked={props.onRemoteConnectionBlocked}
+                      onClose={() => setInspectedLinkedAction(undefined)}
+                      onOpenSession={props.onOpenSession}
+                      onArchiveSession={(childId) =>
+                        props.onArchiveSession(childId, { defaultWorktreeDisposition: 'remove' })
+                      }
+                      onDeliveryCompleted={() => {
+                        props.conversationHistory.retryRead()
+                        props.sessionWorkspace.retry()
+                      }}
+                      onNotice={props.onNotice}
+                    />
+                  </Suspense>
                 ) : undefined
               }
               changesResetKey={
@@ -2163,19 +2196,21 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
         }
       />
       {selectedSession && restoreRequest?.sessionId === selectedSession.id ? (
-        <CheckpointRestoreModal
-          key={`${props.remoteControl?.activeHostKey ?? 'local'}:${restoreRequest.sessionId}:${restoreRequest.checkpointId}`}
-          request={restoreRequest}
-          suspended={props.nativePresentationSuspended}
-          onClose={() => setRestoreRequest(undefined)}
-          onSwitchTarget={setRestoreRequest}
-          onForkStarted={props.onForkSessionStarted}
-          onForkCreated={props.onForkSessionCreated}
-          onRestored={() => {
-            setSessionDiffRefreshToken((value) => value + 1)
-            props.conversationHistory.retryRead()
-          }}
-        />
+        <Suspense fallback={LAZY_MODAL_FALLBACK}>
+          <CheckpointRestoreModal
+            key={`${props.remoteControl?.activeHostKey ?? 'local'}:${restoreRequest.sessionId}:${restoreRequest.checkpointId}`}
+            request={restoreRequest}
+            suspended={props.nativePresentationSuspended}
+            onClose={() => setRestoreRequest(undefined)}
+            onSwitchTarget={setRestoreRequest}
+            onForkStarted={props.onForkSessionStarted}
+            onForkCreated={props.onForkSessionCreated}
+            onRestored={() => {
+              setSessionDiffRefreshToken((value) => value + 1)
+              props.conversationHistory.retryRead()
+            }}
+          />
+        </Suspense>
       ) : null}
       {activeWorktreeSession && worktreeDelivery.modalMode ? (
         <WorktreeDeliveryModal
@@ -2213,15 +2248,17 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
           }
         />
       ) : null}
-      <WorkspaceSearchModal
-        key={props.remoteControl?.activeHostKey ?? 'local'}
-        open={searchOpen && !props.nativePresentationSuspended && !props.settingsPage}
-        projectId={activeProject?.id}
-        activeSessionId={selectedSession?.id}
-        sessions={visibleSessions}
-        onClose={() => setSearchOpen(false)}
-        onSelectHit={handleSelectSearchHit}
-      />
+      {searchOpen && !props.nativePresentationSuspended && !props.settingsPage ? (
+        <WorkspaceSearchModal
+          key={props.remoteControl?.activeHostKey ?? 'local'}
+          open
+          projectId={activeProject?.id}
+          activeSessionId={selectedSession?.id}
+          sessions={visibleSessions}
+          onClose={() => setSearchOpen(false)}
+          onSelectHit={handleSelectSearchHit}
+        />
+      ) : null}
       {manageScriptsOpen && activeProject ? (
         <ProjectScriptsModal
           key={activeProject.id}
@@ -2233,4 +2270,4 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
       ) : null}
     </WorkspaceHostKeyProvider>
   )
-}
+})

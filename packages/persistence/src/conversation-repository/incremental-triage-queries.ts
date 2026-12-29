@@ -77,23 +77,27 @@ function members(db: DB, sessionId: string, batchId: string) {
 function unsettled(row: Row) {
   return isDelegationEntryUnsettled(toDelegationRecord(row))
 }
-function history(db: DB, sessionId: string, batchId: string) {
-  return db
+export function triageHistoryForBatches(db: DB, sessionId: string, batchIds: string[]) {
+  const rows = db
     .select()
     .from(attempts)
-    .where(and(eq(attempts.sessionId, sessionId), eq(attempts.batchId, batchId)))
-    .orderBy(asc(attempts.attempt))
-    .limit(2)
+    .where(and(eq(attempts.sessionId, sessionId), inArray(attempts.batchId, batchIds)))
+    .orderBy(asc(attempts.batchId), asc(attempts.attempt))
+    .limit(2 * batchIds.length)
     .all()
+  return Map.groupBy(rows, (row) => row.batchId)
+}
+
+function history(db: DB, sessionId: string, batchId: string) {
+  return triageHistoryForBatches(db, sessionId, [batchId]).get(batchId) ?? []
 }
 export function triageProjection(
   db: DB,
   sessionId: string,
   batchId: string,
   states: readonly { status: string }[],
+  row: Attempt | undefined,
 ): IncrementalTriage | undefined {
-  const analyses = history(db, sessionId, batchId)
-  const row = analyses.at(-1)
   if (!row || row.phase === 'failed' || row.phase === 'invalidated' || states.length < 2)
     return undefined
   const terminal = states.filter((r) =>

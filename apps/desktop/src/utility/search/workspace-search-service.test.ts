@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -35,7 +35,7 @@ afterEach(async () => {
 
 describe('WorkspaceSearchService & SearchBackfillCoordinator', () => {
   it('resolves active session worktree effectiveCwd for file search and merges SQLite + file hits within wire budget', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'pact-search-service-'))
+    const dir = await realpath(await mkdtemp(join(tmpdir(), 'pact-search-service-')))
     cleanupDirs.push(dir)
     const mainDir = join(dir, 'main-checkout')
     const worktreeDir = join(dir, 'wt-feature')

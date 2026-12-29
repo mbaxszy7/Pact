@@ -43,6 +43,7 @@ import type { ActiveNativeTitleSync, NativeInteractionOwner } from '../conversat
 import type { CodeReviewCoordinator } from './code-review-coordinator'
 
 import { AgentExecutionError } from '../agent-execution-error'
+import { patchReply } from '../conversation-patch-budget'
 import { adapterKeyForSlot, persistentRoleSuffix } from '../conversation-types'
 
 const MAX_NATIVE_TITLE_SYNCS = 5
@@ -312,7 +313,7 @@ export class InteractionAndTitleCoordinator {
         error: { code: 'CONFLICT', message: 'This permission request is no longer active.' },
       }
     try {
-      return { ok: true, value: pending.settle(input.decision) }
+      return patchReply(pending.settle(input.decision))
     } catch {
       return {
         ok: false,
@@ -390,13 +391,12 @@ export class InteractionAndTitleCoordinator {
         },
       }
     try {
-      return {
-        ok: true,
-        value: pending.settle({
+      return patchReply(
+        pending.settle({
           action: input.action,
           ...(input.values ? { values: input.values } : {}),
         }),
-      }
+      )
     } catch (error) {
       return {
         ok: false,
@@ -425,7 +425,7 @@ export class InteractionAndTitleCoordinator {
         },
       }
     try {
-      return { ok: true, value: pending.settle({ action: 'accept' }) }
+      return patchReply(pending.settle({ action: 'accept' }))
     } catch {
       return {
         ok: false,
@@ -651,7 +651,9 @@ export class InteractionAndTitleCoordinator {
     }
     const abort = (): void => withdraw('aborted')
     const timeout = setTimeout(() => withdraw('expired'), NATIVE_PERMISSION_TIMEOUT_MS)
-    const settle = (reply: NativePermissionDecision | NativeUserInputResult): ConversationPatch => {
+    const settle = (
+      reply: NativePermissionDecision | NativeUserInputResult,
+    ): ConversationPatch | undefined => {
       if (settled) throw new RunOperationConflictError('The permission request already settled.')
       const decision = validate(reply)
       const action =
@@ -684,10 +686,10 @@ export class InteractionAndTitleCoordinator {
       this.core.permissions.delete(request.id)
       clearTimeout(timeout)
       signal.removeEventListener('abort', abort)
-      this.core.publish(patch)
+      const published = this.core.publish(patch)
       this.core.sessionControlTools.notifyParentSessionsOfChildUpdate(owner.sessionId)
       result.resolve(decision)
-      return patch
+      return published
     }
     this.core.permissions.set(request.id, {
       operationId: owner.id,
@@ -771,8 +773,7 @@ export class InteractionAndTitleCoordinator {
       if (checkDraftRecovery()) return this.core.nativeRecoveryRequired()
       if (this.core.disposed) return this.core.shuttingDown()
       const patch = this.core.conversations.saveCommentDraft(effectiveInput)
-      this.core.publish(patch)
-      return { ok: true, value: patch }
+      return patchReply(this.core.publish(patch))
     } catch (error) {
       return {
         ok: false,
@@ -801,8 +802,7 @@ export class InteractionAndTitleCoordinator {
       )
         return this.core.nativeRecoveryRequired()
       const patch = this.core.conversations.removeCommentDraft(input)
-      this.core.publish(patch)
-      return { ok: true, value: patch }
+      return patchReply(this.core.publish(patch))
     } catch (error) {
       return {
         ok: false,
@@ -825,16 +825,11 @@ export class InteractionAndTitleCoordinator {
       return { ok: false, error: { code: 'VALIDATION', message: 'Comment is unavailable.' } }
     }
     const anchor = comment.anchor
-    if (anchor.type === 'unavailable')
-      return {
-        ok: true,
-        value: { status: 'unavailable', commentId, quote: anchor.quote, reason: anchor.reason },
-      }
     if (anchor.type === 'file')
       return this.core.projectFiles.resolveCommentSource(sessionId, comment, options)
     if (anchor.type === 'cutoff_message') {
       const textBasis = anchor.textBasis ?? MESSAGE_ANCHOR_TEXT_BASIS
-      if (textBasis !== MESSAGE_ANCHOR_TEXT_BASIS && textBasis !== 'markdown-visible-v1') {
+      if (textBasis !== MESSAGE_ANCHOR_TEXT_BASIS) {
         return {
           ok: true,
           value: {

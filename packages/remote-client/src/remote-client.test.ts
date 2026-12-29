@@ -1,14 +1,23 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import { validateRemoteWorkspaceRelativePath } from '@pact/contracts'
+import { REMOTE_PROTOCOL_VERSION, validateRemoteWorkspaceRelativePath } from '@pact/contracts'
 
+import { fromBase64, toBase64 } from './crypto/bytes.js'
 import {
   ActiveHostRouter,
+  completeSpake2Client,
+  completeSpake2HostWithScalar,
   computeX25519SharedSecret,
   createEphemeralX25519KeyPair,
+  createSpake2ClientShare,
+  decodeBinaryRelayFrame,
   deriveDeviceId,
   deriveSessionKeys,
+  deriveSpake2PasswordScalar,
   encodeAndEncryptLogicalMessage,
+  encodeBinaryRelayFrame,
+  encryptedChunkWireBytes,
+  frameWireBytes,
   generatePortableWebClientIdentity,
   randomNonce32,
   REMOTE_MEDIA_TIMEOUT_METHODS,
@@ -29,6 +38,30 @@ import {
   oldestIdleStandby,
 } from './routing/host-transport-pool.js'
 import { RemoteInterestPropagator } from './routing/remote-interest-propagator.js'
+import { responseValidatorFor } from './transport/responses.js'
+
+function getPendingIds(transport: RemoteClientTransport): string[] {
+  const map: unknown = Reflect.get(transport, 'pendingRpcs')
+  if (!(map instanceof Map)) throw new Error('Expected pendingRpcs Map')
+  return [...map.keys()].filter((k): k is string => typeof k === 'string')
+}
+
+function invokePrivate(transport: RemoteClientTransport, name: string, ...args: unknown[]): void {
+  const fn: unknown = Reflect.get(transport, name)
+  if (typeof fn !== 'function') throw new Error(`Expected method ${name}`)
+  Reflect.apply(fn, transport, args)
+}
+
+function getQueueObject(transport: RemoteClientTransport): object {
+  const q: unknown = Reflect.get(transport, 'queue')
+  if (!q || typeof q !== 'object') throw new Error('Expected transport queue')
+  return q
+}
+
+async function awaitSendChain(transport: RemoteClientTransport): Promise<void> {
+  const chain: unknown = Reflect.get(getQueueObject(transport), 'sendChain')
+  if (chain instanceof Promise) await chain
+}
 
 function makePoolEntry(
   hostId: string,
@@ -175,8 +208,9 @@ describe('@pact/remote-client pure WebCrypto primitives', () => {
 
   it('F3 regression: extends resync deadline when coalesced conversation interest update arrives near timeout', async () => {
     const sent: string[][] = []
-    const mockTransport: Pick<RemoteClientTransport, 'call'> = {
-      call: async (_method, payload) => {
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Narrow test stub for RemoteInterestPropagator.
+    const mockTransport = {
+      call: async (_method: string, payload?: Record<string, unknown>) => {
         const input = payload?.input
         if (
           input &&
@@ -189,7 +223,7 @@ describe('@pact/remote-client pure WebCrypto primitives', () => {
         await new Promise((r) => setTimeout(r, sent.length === 1 ? 60 : 10))
         return { ok: true as const, value: { ready: true as const } }
       },
-    }
+    } as unknown as Pick<RemoteClientTransport, 'call'>
     const abort = new AbortController()
     const propagator = new RemoteInterestPropagator(() => ({
       epoch: 'epoch-1',
@@ -231,8 +265,9 @@ describe('@pact/remote-client pure WebCrypto primitives', () => {
     let releaseBarrier!: () => void
     const barrierCalls: string[] = []
     const sent: string[][] = []
-    const mockTransport: Pick<RemoteClientTransport, 'call'> = {
-      call: async (_method, payload) => {
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Narrow test stub for RemoteInterestPropagator.
+    const mockTransport = {
+      call: async (_method: string, payload?: Record<string, unknown>) => {
         dispatchedSync = true
         const input = payload?.input
         if (
@@ -245,7 +280,7 @@ describe('@pact/remote-client pure WebCrypto primitives', () => {
         }
         return { ok: true as const, value: { ready: true as const } }
       },
-    }
+    } as unknown as Pick<RemoteClientTransport, 'call'>
     const abort = new AbortController()
     let useBarrier = false
     const propagator = new RemoteInterestPropagator(() => ({
@@ -591,7 +626,7 @@ describe('@pact/remote-client pure WebCrypto primitives', () => {
           image: {
             id: 'img-1',
             name: 'shot.png',
-            mimeType: 'image/png',
+            mediaType: 'image/png',
             bytes: 64,
             width: 2,
             height: 2,
@@ -753,6 +788,496 @@ describe('@pact/remote-client pure WebCrypto primitives', () => {
     } finally {
       transport.dispose()
       vi.useRealTimers()
+    }
+  })
+
+  it('W4.2 crypto & codec: Buffer toBase64/fromBase64 handles subarray slabs & strict errors, Noble P-256 SPAKE2 matches golden scalar & rejects bad points, binary relay codec validates bounds', async () => {
+    // 1. Subarray with non-zero byteOffset must never leak adjacent slab bytes
+    const slab = new Uint8Array([0xde, 0xad, 0x01, 0x02, 0x03, 0x04, 0xbe, 0xef])
+    const view = slab.subarray(2, 6)
+    const encoded = toBase64(view)
+    expect(encoded).toBe('AQIDBA==')
+    const decoded = fromBase64(encoded)
+    expect(Array.from(decoded)).toEqual([1, 2, 3, 4])
+    expect(decoded.buffer.byteLength).toBe(4)
+
+    // Unpadded Base64URL (43-char 32-byte key) decodes identically
+    const keyBytes = new Uint8Array(32)
+    for (let i = 0; i < 32; i++) keyBytes[i] = i * 7 + 3
+    const b64url = toBase64(keyBytes).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/u, '')
+    expect(b64url.length).toBe(43)
+    expect(fromBase64(b64url)).toEqual(keyBytes)
+
+    // Malformed Base64/Base64URL & non-ASCII MUST throw (never silently drop or modulo-256 chars)
+    for (const bad of [
+      'A',
+      '!!!',
+      'AA=A',
+      'AA=',
+      '====',
+      'A===',
+      'AA!A',
+      'AA\nA',
+      'A\0==',
+      '\u0141AAA',
+      'AA中A',
+      'AA😀',
+    ]) {
+      expect(() => fromBase64(bad)).toThrow(TypeError)
+    }
+
+    // 2. Noble P-256 SPAKE2 golden vector parity + end-to-end exchange + invalid point rejection
+    const w = await deriveSpake2PasswordScalar(
+      '482913',
+      'wss://relay.example.com/v1',
+      'abcdefghijklmnopqrstuv',
+    )
+    expect(w.toString(16).padStart(64, '0')).toBe(
+      '410cd5bac5f333c58998e3a7625ad6a8e1fc46d53ef49a759b72fd4830b18502',
+    )
+    const clientShare = await createSpake2ClientShare(
+      '482913',
+      'wss://relay.example.com/v1',
+      'abcdefghijklmnopqrstuv',
+    )
+    const hostResult = completeSpake2HostWithScalar(w, clientShare.shareBase64Url)
+    const clientResult = completeSpake2Client(clientShare, hostResult.shareBase64Url)
+    expect(clientResult.sharedPointBytes).toEqual(hostResult.sharedPointBytes)
+    expect(clientResult.passwordScalarBytes).toEqual(hostResult.passwordScalarBytes)
+
+    // Wrong PIN scalar produces different shared point
+    const wrongW = await deriveSpake2PasswordScalar(
+      '000000',
+      'wss://relay.example.com/v1',
+      'abcdefghijklmnopqrstuv',
+    )
+    const wrongHost = completeSpake2HostWithScalar(wrongW, clientShare.shareBase64Url)
+    expect(wrongHost.sharedPointBytes).not.toEqual(clientResult.sharedPointBytes)
+
+    // Invalid prefix & malformed length shares MUST throw
+    const badPrefix = toBase64(new Uint8Array(33).fill(0x05))
+      .replaceAll('+', '-')
+      .replaceAll('/', '_')
+      .replace(/=+$/u, '')
+    expect(() => completeSpake2HostWithScalar(w, badPrefix)).toThrow(/prefix|share|point/iu)
+    expect(() => completeSpake2HostWithScalar(w, 'short')).toThrow(/share/iu)
+
+    // 3. Binary relay frame codec & wire-byte accounting
+    const peerId = `${'a'.repeat(32)}:12345678`
+    const aeadBytes = new Uint8Array([5, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 9, 8, 7])
+    const wire = encodeBinaryRelayFrame(peerId, aeadBytes)
+    const decodedFrame = decodeBinaryRelayFrame(wire)
+    expect(decodedFrame?.peerId).toBe(peerId)
+    expect(decodedFrame?.payload).toEqual(aeadBytes)
+    expect(decodeBinaryRelayFrame(new Uint8Array([0x02, 0x01, 0x61, 0x00]))).toBeUndefined()
+    expect(decodeBinaryRelayFrame(new Uint8Array([0x01, 0x01, 0x80, 0x00]))).toBeUndefined()
+    expect(decodeBinaryRelayFrame(new Uint8Array([0x01, 0x01, 0x61]))).toBeUndefined()
+    expect(frameWireBytes(100, 41)).toBe(143 + 8) // 2 + 41 + 100 = 143 (>= 126 -> 8B masked header)
+    expect(encryptedChunkWireBytes(100, false, 41)).toBe(frameWireBytes(100 + 27, 41))
+    expect(encryptedChunkWireBytes(100, true, 41)).toBe(frameWireBytes(100 + 27 + 16, 41))
+  })
+
+  it('W4.2 ActiveHostRouter Proxy caches stable method wrappers and routes dynamically across local/remote switches', async () => {
+    const localCalls: string[] = []
+    const localWorkspace = {
+      subscribeConversation: () => () => undefined,
+      subscribeSessionCatalogPush: () => () => undefined,
+      subscribeRuntimePreparationInvalidated: () => () => undefined,
+      getSessionSettings: async (input: { sessionId: string }) => {
+        localCalls.push(`local:${input.sessionId}`)
+        return { ok: true as const, value: { sessionId: input.sessionId } }
+      },
+      getProjectCatalog: async () => {
+        localCalls.push('catalog')
+        return { ok: true as const, value: { projects: [] } }
+      },
+    }
+    const router = new ActiveHostRouter({
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal local WorkspaceRpcClient test double.
+      localWorkspace: localWorkspace as unknown as ConstructorParameters<
+        typeof ActiveHostRouter
+      >[0]['localWorkspace'],
+      hostService: {
+        store: {
+          ensureSecretsUnlocked: () => true,
+          getSnapshot: () => ({
+            identity: {
+              deviceId: 'c'.repeat(32),
+              ed25519PublicKey: 'A'.repeat(43),
+              x25519PublicKey: 'B'.repeat(43),
+              sign: () => Promise.resolve(new Uint8Array(64)),
+            },
+            addedHosts: [],
+          }),
+        },
+        attachClientController: () => undefined,
+        getConfigRevision: () => 1,
+        setActiveWorkspaceHostId: () => undefined,
+        setTransportStatus: () => undefined,
+      },
+    })
+    try {
+      const client = router.createRoutedWorkspaceClient()
+      // Repeated property reads return the exact cached wrapper reference (zero per-call closure alloc)
+      const fn1 = Reflect.get(client, 'getSessionSettings')
+      const fn2 = Reflect.get(client, 'getSessionSettings')
+      expect(fn1).toBe(fn2)
+      expect(Reflect.get(client, 'getProjectCatalog')).toBe(
+        Reflect.get(client, 'getProjectCatalog'),
+      )
+      if (typeof fn1 !== 'function') throw new Error('Expected cached method wrapper')
+
+      const localRes = await Reflect.apply(fn1, undefined, [
+        { sessionId: '11111111-1111-4111-8111-111111111111' },
+      ])
+      expect(localRes).toMatchObject({ ok: true })
+      expect(localCalls).toEqual(['local:11111111-1111-4111-8111-111111111111'])
+
+      // Even using the previously captured `fn1`, switching activeHostId to a remote host routes
+      // dynamically to remote (and fails closed as connection_unavailable when disconnected)
+      Reflect.set(router, 'activeHostId', 'a'.repeat(32))
+      const remoteRes = await Reflect.apply(fn1, undefined, [
+        { sessionId: '22222222-2222-4222-8222-222222222222' },
+      ])
+      expect(remoteRes).toMatchObject({ ok: false })
+      expect(localCalls).toEqual(['local:11111111-1111-4111-8111-111111111111'])
+    } finally {
+      router.dispose()
+    }
+  })
+
+  it('enforces v6 protocol, proposal mutation UNCERTAIN registration, active-host targetHostKey CONFLICT, and Global skill responses (R02, R04, R08)', async () => {
+    expect(REMOTE_PROTOCOL_VERSION).toBe(6)
+    expect(REMOTE_MUTATION_METHODS.has('universal-skill-proposal.resolve.request')).toBe(true)
+    expect(REMOTE_SEND_TIMEOUT_METHODS.has('universal-skill-proposal.resolve.request')).toBe(true)
+    expect(REMOTE_MUTATION_METHODS.has('universal-skill-proposal.read.request')).toBe(false)
+
+    // Response validators allow Host global + unapproved project skills cleanly on v6
+    const hash = 'a'.repeat(64)
+    const listParsed = responseValidatorFor('universal-skills.list.request').safeParse({
+      skills: [
+        {
+          origin: 'universal',
+          id: hash,
+          scope: 'global',
+          name: 'host-global',
+          description: 'Global skill',
+          enabled: true,
+          approved: true,
+          contentHash: hash,
+          hasScripts: false,
+          files: ['SKILL.md'],
+        },
+        {
+          origin: 'universal',
+          id: hash,
+          scope: 'project',
+          name: 'pending-proj',
+          description: 'Unapproved project skill',
+          enabled: true,
+          approved: false,
+          contentHash: hash,
+          hasScripts: false,
+          files: ['SKILL.md'],
+        },
+      ],
+      nextOffset: null,
+      totalCount: 2,
+      generation: 'gen-v6',
+    })
+    expect(listParsed.success).toBe(true)
+
+    const previewParsed = responseValidatorFor('universal-skill-preview.read.request').safeParse({
+      status: 'available',
+      origin: 'universal',
+      scope: 'global',
+      name: 'host-global',
+      skillId: hash,
+      content: '# Host Global\n',
+      contentHash: hash,
+      updatedAt: new Date().toISOString(),
+      hasScripts: false,
+      approved: true,
+      files: ['SKILL.md'],
+      activeFile: 'SKILL.md',
+      findings: [],
+    })
+    expect(previewParsed.success).toBe(true)
+
+    // ActiveHostRouter rejects targetHostKey mismatch with CONFLICT on both proposal RPCs (R02)
+    const hostA = 'a'.repeat(32)
+    const hostB = 'b'.repeat(32)
+    const localProposalCalls: string[] = []
+    const router = new ActiveHostRouter({
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal local WorkspaceRpcClient test double.
+      localWorkspace: {
+        subscribeConversation: () => () => undefined,
+        subscribeSessionCatalogPush: () => () => undefined,
+        subscribeRuntimePreparationInvalidated: () => () => undefined,
+        readSkillChangeProposal: async () => {
+          localProposalCalls.push('read')
+          return { ok: true, value: {} }
+        },
+        resolveSkillChangeProposal: async () => {
+          localProposalCalls.push('resolve')
+          return { ok: true, value: {} }
+        },
+      } as unknown as ConstructorParameters<typeof ActiveHostRouter>[0]['localWorkspace'],
+      hostService: {
+        store: {
+          ensureSecretsUnlocked: () => true,
+          getSnapshot: () => ({
+            identity: {
+              deviceId: 'c'.repeat(32),
+              ed25519PublicKey: 'A'.repeat(43),
+              x25519PublicKey: 'B'.repeat(43),
+              sign: () => Promise.resolve(new Uint8Array(64)),
+            },
+            addedHosts: [],
+          }),
+        },
+        attachClientController: () => undefined,
+        getConfigRevision: () => 1,
+        setActiveWorkspaceHostId: () => undefined,
+        setTransportStatus: () => undefined,
+      },
+    })
+    try {
+      const client = router.createRoutedWorkspaceClient()
+      Reflect.set(router, 'activeHostId', hostA)
+      const sessionId = '11111111-1111-4111-8111-111111111111'
+      const proposalId = '22222222-2222-4222-8222-222222222222'
+      const mismatchRead = await client.readSkillChangeProposal({
+        sessionId,
+        proposalId,
+        targetHostKey: `remote:${hostB}`,
+      })
+      const mismatchResolve = await client.resolveSkillChangeProposal({
+        sessionId,
+        proposalId,
+        decision: 'confirm',
+        targetHostKey: `remote:${hostB}`,
+      })
+      const localTargetWhileRemote = await client.resolveSkillChangeProposal({
+        sessionId,
+        proposalId,
+        decision: 'confirm',
+        targetHostKey: 'local',
+      })
+      expect(mismatchRead).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
+      expect(mismatchResolve).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
+      expect(localTargetWhileRemote).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
+      expect(localProposalCalls).toEqual([])
+    } finally {
+      router.dispose()
+    }
+  })
+
+  it('validates proposal response identity/outcome and distinguishes queued-before-send vs post-send disconnects (Astra R1)', async () => {
+    const a = await createEphemeralX25519KeyPair()
+    const b = await createEphemeralX25519KeyPair()
+    const keys = await deriveSessionKeys(
+      await computeX25519SharedSecret(a.privateKey, b.publicKey),
+      new Uint8Array(32).fill(0x41),
+    )
+    const hostId = 'a'.repeat(32)
+    const sessionId = '11111111-1111-4111-8111-111111111111'
+    const otherSessionId = '99999999-9999-4999-8999-999999999999'
+    const proposalId = '22222222-2222-4222-8222-222222222222'
+    const otherProposalId = '88888888-8888-4888-8888-888888888888'
+    const baseSummary = {
+      id: proposalId,
+      sessionId,
+      runId: '33333333-3333-4333-8333-333333333333',
+      operation: 'create' as const,
+      scope: 'global' as const,
+      projectId: null,
+      name: 'demo-skill',
+      expectedHash: null,
+      proposedHash: 'a'.repeat(64),
+      status: 'applied' as const,
+      failureReason: null,
+      createdAt: '2026-12-28T00:00:00.000Z',
+      expiresAt: '2026-12-29T00:00:00.000Z',
+      resolvedAt: '2026-12-28T00:01:00.000Z',
+    }
+
+    const createConnectedTransport = () => {
+      const sentFrames: unknown[] = []
+      const fakeWs: {
+        readyState: number
+        bufferedAmount: number
+        send: ReturnType<typeof vi.fn<(frame: unknown) => void>>
+        close: ReturnType<typeof vi.fn<() => void>>
+      } = {
+        readyState: WebSocket.OPEN,
+        bufferedAmount: 0,
+        send: vi.fn<(frame: unknown) => void>((frame) => {
+          sentFrames.push(frame)
+        }),
+        close: vi.fn<() => void>(() => {
+          fakeWs.readyState = WebSocket.CLOSED
+        }),
+      }
+      const transport = new RemoteClientTransport({
+        host: {
+          hostId,
+          name: hostId,
+          platform: 'darwin',
+          ed25519PublicKey: 'a',
+          x25519PublicKey: 'b',
+          pairedAt: '2026-12-26T00:00:00.000Z',
+        },
+        relayUrl: 'ws://127.0.0.1:1/v1',
+        clientIdentity: {
+          deviceId: 'c'.repeat(32),
+          ed25519PublicKey: 'd',
+          x25519PublicKey: 'e',
+          sign: () => Promise.resolve(new Uint8Array(64)),
+        },
+        webSocketFactory: () => {
+          throw new Error('offline stub')
+        },
+        onStateChange: () => undefined,
+        onConversationPatch: () => undefined,
+        onSessionCatalogPush: () => undefined,
+      })
+      Reflect.set(transport, 'state', 'connected')
+      Reflect.set(transport, 'ws', fakeWs)
+      Reflect.set(transport, 'channel', new RemoteAeadChannel('client', keys))
+      Reflect.set(transport, 'socketEpoch', 1)
+      return { transport, fakeWs, sentFrames }
+    }
+
+    // 1. Mismatched proposal ID / sessionId / contradicting outcome settle as invalid_response
+    const t1 = createConnectedTransport()
+    try {
+      const handleMsg = (msg: unknown) =>
+        invokePrivate(t1.transport, 'handleEncryptedAppMessage', msg)
+
+      // 1a. Resolve returns different proposalId -> UNCERTAIN + invalid_response
+      const wrongIdCall = t1.transport.call('universal-skill-proposal.resolve.request', {
+        input: { sessionId, proposalId, decision: 'confirm' },
+      })
+      await vi.waitFor(() => expect(getPendingIds(t1.transport)).toHaveLength(1))
+      const req1 = getPendingIds(t1.transport)[0]!
+      handleMsg({
+        kind: 'rpc.response',
+        requestId: req1,
+        ok: true,
+        value: { proposal: { ...baseSummary, id: otherProposalId } },
+      })
+      expect(await wrongIdCall).toMatchObject({
+        ok: false,
+        error: { code: 'UNCERTAIN', remoteFailure: 'invalid_response' },
+      })
+
+      // 1b. Resolve confirm returns contradicting status 'declined' -> UNCERTAIN + invalid_response
+      const wrongStatusCall = t1.transport.call('universal-skill-proposal.resolve.request', {
+        input: { sessionId, proposalId, decision: 'confirm' },
+      })
+      await vi.waitFor(() => expect(getPendingIds(t1.transport)).toHaveLength(1))
+      const req2 = getPendingIds(t1.transport)[0]!
+      handleMsg({
+        kind: 'rpc.response',
+        requestId: req2,
+        ok: true,
+        value: { proposal: { ...baseSummary, status: 'declined' } },
+      })
+      expect(await wrongStatusCall).toMatchObject({
+        ok: false,
+        error: { code: 'UNCERTAIN', remoteFailure: 'invalid_response' },
+      })
+
+      // 1c. Read returns wrong sessionId -> RUNTIME_UNAVAILABLE + invalid_response
+      const wrongSessionRead = t1.transport.call('universal-skill-proposal.read.request', {
+        input: { sessionId, proposalId },
+      })
+      await vi.waitFor(() => expect(getPendingIds(t1.transport)).toHaveLength(1))
+      const req3 = getPendingIds(t1.transport)[0]!
+      handleMsg({
+        kind: 'rpc.response',
+        requestId: req3,
+        ok: true,
+        value: {
+          proposal: {
+            ...baseSummary,
+            sessionId: otherSessionId,
+            status: 'pending',
+            resolvedAt: null,
+          },
+          currentContent: null,
+          proposedContent: '# Skill\n',
+          findings: [],
+          hasSupportingFiles: false,
+        },
+      })
+      expect(await wrongSessionRead).toMatchObject({
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', remoteFailure: 'invalid_response' },
+      })
+
+      // 1d. Valid matching confirm response succeeds
+      const okCall = t1.transport.call('universal-skill-proposal.resolve.request', {
+        input: { sessionId, proposalId, decision: 'confirm' },
+      })
+      await vi.waitFor(() => expect(getPendingIds(t1.transport)).toHaveLength(1))
+      const req4 = getPendingIds(t1.transport)[0]!
+      handleMsg({
+        kind: 'rpc.response',
+        requestId: req4,
+        ok: true,
+        value: { proposal: baseSummary },
+      })
+      expect(await okCall).toMatchObject({
+        ok: true,
+        value: { proposal: { id: proposalId, status: 'applied' } },
+      })
+    } finally {
+      t1.transport.dispose()
+    }
+
+    // 2. Disconnect while queued in sendChain BEFORE first frame encrypt/send -> RUNTIME_UNAVAILABLE & 0 frames
+    const t2 = createConnectedTransport()
+    try {
+      const unblockQueue = Promise.withResolvers<void>()
+      Reflect.set(getQueueObject(t2.transport), 'sendChain', unblockQueue.promise)
+      const queuedResolve = t2.transport.call('universal-skill-proposal.resolve.request', {
+        input: { sessionId, proposalId, decision: 'confirm' },
+      })
+      await vi.waitFor(() => expect(getPendingIds(t2.transport)).toHaveLength(1))
+      // Disconnect before queue releases
+      t2.fakeWs.readyState = WebSocket.CLOSED
+      Reflect.set(t2.transport, 'socketEpoch', 2)
+      Reflect.set(t2.transport, 'ws', undefined)
+      Reflect.set(t2.transport, 'channel', undefined)
+      invokePrivate(t2.transport, 'rejectAllPending')
+      expect(await queuedResolve).toMatchObject({
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', remoteFailure: 'connection_lost' },
+      })
+      expect(t2.sentFrames).toHaveLength(0)
+      unblockQueue.resolve()
+      await awaitSendChain(t2.transport)
+      expect(t2.sentFrames).toHaveLength(0)
+    } finally {
+      t2.transport.dispose()
+    }
+
+    // 3. Disconnect AFTER first frame is submitted over wire -> UNCERTAIN
+    const t3 = createConnectedTransport()
+    try {
+      const sentResolve = t3.transport.call('universal-skill-proposal.resolve.request', {
+        input: { sessionId, proposalId, decision: 'confirm' },
+      })
+      await vi.waitFor(() => expect(t3.sentFrames.length).toBeGreaterThanOrEqual(1))
+      invokePrivate(t3.transport, 'rejectAllPending')
+      expect(await sentResolve).toMatchObject({
+        ok: false,
+        error: { code: 'UNCERTAIN', remoteFailure: 'connection_lost' },
+      })
+    } finally {
+      t3.transport.dispose()
     }
   })
 })

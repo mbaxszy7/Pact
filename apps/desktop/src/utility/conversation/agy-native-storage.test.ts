@@ -6341,7 +6341,7 @@ describe('agy-native-storage Wave-1 native handle, schema pre-scan, WAL, plan co
     const editedPlanText = '# Plan\n- Existing step\n- Added via edit_file\n'
     writeFileSync(planFilePath, editedPlanText, { mode: 0o600 })
 
-    const pactServerName = 'pact_peer_0123456789abcdef'
+    const pactServerName = 'pact_lead_0123456789'
     const pactPublishTool = `mcp_${pactServerName}_publish_plan`
 
     const insertToolStepHelper = (
@@ -6502,24 +6502,13 @@ describe('agy-native-storage Wave-1 native handle, schema pre-scan, WAL, plan co
     expect(standaloneInspected.terminalState?.plan).toBeUndefined()
     expect(standaloneInspected.terminalState?.planUnavailable).toBe(true)
     expect(standaloneInspected.terminalState?.hasCompletedPactPublishPlan).toBe(true)
-    expect(standaloneInspected.terminalState?.completedPactPublishPlanTokens).toContain(
-      'call-pub-final',
-    )
-    expect(standaloneInspected.terminalState?.completedPactPublishPlanTokens).toContain(
-      'tok-final-1',
-    )
-    expect(standaloneInspected.terminalState?.completedPactPublishPlanTokens).not.toContain(
-      'tok-draft',
-    )
-    expect(standaloneInspected.terminalState?.completedPactPublishPlanTokens).not.toContain(
-      'tok-foreign',
-    )
-    expect(standaloneInspected.terminalState?.completedPactPublishPlanTokens).not.toContain(
-      'tok-legacy',
-    )
-    expect(standaloneInspected.terminalState?.completedPactPublishPlanTokens).not.toContain(
-      'tok-chunk-0',
-    )
+    expect(standaloneInspected.terminalState?.completedPactPublishPlanCalls).toEqual([
+      expect.objectContaining({
+        serverName: pactServerName,
+        callId: 'call:call-pub-final',
+        progressToken: 'tok-final-1',
+      }),
+    ])
 
     // 2. Complete replayable chain (write_file + edit_file) recovers exact verified plan and rejects disk tamper!
     const sidReplay = randomUUID()
@@ -7656,8 +7645,8 @@ describe('agy-native-storage Wave-6 audit remediation regressions', () => {
     const { trajectoryId, dbPath } = createZeroTurnShell(storageRoot, sid, undefined, {
       useWal: false,
     })
-    const serverA = 'pact_peer_1122334455667788'
-    const serverB = 'pact_peer_aabbccddeeff00112233445566778899'
+    const serverA = 'pact_lead_1122334455'
+    const serverB = 'pact_lead_aabbccddee'
     const longCallId = `tc-long-${'a'.repeat(400)}`
     const longProgressToken = `traj-long-${'b'.repeat(320)}:42`
     const longStepId = `step-long-${'c'.repeat(300)}`
@@ -7982,12 +7971,7 @@ describe('agy-native-storage Wave-6 audit remediation regressions', () => {
     expect(inspected.terminalState?.hasCompletedPactPublishPlan).toBe(true)
     expect(
       inspected.terminalState?.completedPactPublishPlanCalls?.map((c) => c.serverName),
-    ).toEqual([
-      'pact_lead',
-      'pact_lead_0123456789',
-      'pact_peer_0123456789abcdef',
-      'pact_lead_abcdef12',
-    ])
+    ).toEqual(['pact_lead', 'pact_lead_0123456789', 'pact_lead_abcdef12'])
   })
 
   it('fails executeAgyFork and writeAgyRebuildSeed before summary CAS on post-publish inode drift or uncertain publish', async () => {

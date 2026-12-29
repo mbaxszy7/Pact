@@ -1,19 +1,36 @@
 import { z } from 'zod'
 
+import {
+  MAX_TERMINAL_OUTPUT_CHUNK_BYTES,
+  TERMINAL_ACK_MAX_BYTES,
+  MAX_TERMINAL_OUTPUT_EVENT_BYTES,
+  MAX_TOTAL_TERMINALS,
+  MAX_TERMINAL_TITLE_LENGTH,
+  MIN_TERMINAL_COLS,
+  MAX_TERMINAL_COLS,
+  MIN_TERMINAL_ROWS,
+  MAX_TERMINAL_ROWS,
+} from './channels.js'
 import { errorMessageKeySchema, errorMessageParamsSchema } from './locale.js'
+import { utf8ByteLength, jsonUtf8WithinBytes } from './utf8.js'
+
+export {
+  MAX_TERMINAL_SUBSCRIPTIONS_PER_TERMINAL,
+  MAX_TERMINAL_OUTPUT_CHUNK_BYTES,
+  TERMINAL_FLOW_HIGH_WATERMARK_BYTES,
+  TERMINAL_ACK_MAX_BYTES,
+  MAX_TERMINAL_OUTPUT_EVENT_BYTES,
+  MAX_TOTAL_TERMINALS,
+  MAX_TERMINAL_TITLE_LENGTH,
+  MIN_TERMINAL_COLS,
+  MAX_TERMINAL_COLS,
+  MIN_TERMINAL_ROWS,
+  MAX_TERMINAL_ROWS,
+} from './channels.js'
 
 export const MAX_TERMINALS_PER_PROJECT = 8
-export const MAX_TOTAL_TERMINALS = 8
-export const MAX_TERMINAL_SUBSCRIPTIONS_PER_TERMINAL = 8
 export const MAX_TOTAL_TERMINAL_SUBSCRIPTIONS = 64
-export const MAX_TERMINAL_TITLE_LENGTH = 64
-export const MIN_TERMINAL_COLS = 2
-export const MAX_TERMINAL_COLS = 400
-export const MIN_TERMINAL_ROWS = 1
-export const MAX_TERMINAL_ROWS = 160
 export const MAX_TERMINAL_INPUT_BYTES = 32 * 1024
-export const MAX_TERMINAL_OUTPUT_CHUNK_BYTES = 32 * 1024
-export const TERMINAL_FLOW_HIGH_WATERMARK_BYTES = 256 * 1024
 export const TERMINAL_FLOW_LOW_WATERMARK_BYTES = 64 * 1024
 export const MAX_TERMINAL_DELTA_RING_BYTES = 256 * 1024
 export const MAX_TERMINAL_SNAPSHOT_CHUNK_BYTES = 40 * 1024
@@ -25,10 +42,6 @@ export const MAX_TERMINAL_ATTACHMENTS_TOTAL_EXCERPT_BYTES =
   MAX_TERMINAL_ATTACHMENTS_PER_MESSAGE * MAX_TERMINAL_ATTACHMENT_TAIL_BYTES
 export const MAX_TERMINAL_ATTACHMENTS_JSON_BYTES = 36 * 1024
 export const MAX_MCP_TERMINAL_TAIL_BYTES = 24 * 1024
-
-function utf8Bytes(value: string): number {
-  return new TextEncoder().encode(value).byteLength
-}
 
 export const terminalStateSchema = z.enum([
   'starting',
@@ -125,18 +138,11 @@ export const terminalAckOutputInputSchema = z.strictObject({
   subscriptionId: z.string().uuid(),
   terminalId: z.string().uuid(),
   ackedSeq: z.number().int().nonnegative(),
-  ackedBytes: z
-    .number()
-    .int()
-    .positive()
-    .max(TERMINAL_FLOW_HIGH_WATERMARK_BYTES * 2),
+  ackedBytes: z.number().int().positive().max(TERMINAL_ACK_MAX_BYTES),
 })
 export type TerminalAckOutputInput = z.infer<typeof terminalAckOutputInputSchema>
 
-export const terminalAckOutputResultSchema = z.strictObject({
-  acknowledged: z.literal(true),
-})
-export type TerminalAckOutputResult = z.infer<typeof terminalAckOutputResultSchema>
+export type TerminalAckOutputResult = { acknowledged: true }
 
 export const terminalReleaseProjectViewsInputSchema = z.strictObject({
   projectId: z.string().uuid(),
@@ -154,9 +160,7 @@ export type TerminalReleaseProjectViewsResult = z.infer<
 
 export const terminalVisibilityInputSchema = z.strictObject({
   terminalId: z.string().uuid(),
-  visible: z.boolean(),
-  rendererRetained: z.boolean().optional(),
-  backpressurePaused: z.boolean().optional(),
+  rendererRetained: z.boolean(),
 })
 export type TerminalVisibilityInput = z.infer<typeof terminalVisibilityInputSchema>
 
@@ -174,7 +178,7 @@ export const terminalWriteInputSchema = z
     data: z.string().min(1).max(MAX_TERMINAL_INPUT_BYTES),
   })
   .refine(
-    (value) => utf8Bytes(value.data) <= MAX_TERMINAL_INPUT_BYTES,
+    (value) => utf8ByteLength(value.data) <= MAX_TERMINAL_INPUT_BYTES,
     'Terminal input exceeds its 32 KiB byte limit.',
   )
 export type TerminalWriteInput = z.infer<typeof terminalWriteInputSchema>
@@ -237,7 +241,7 @@ export const terminalSnapshotResultSchema = z.discriminatedUnion('kind', [
       chunks: z.array(terminalDeltaChunkSchema).max(256),
     })
     .refine(
-      (value) => utf8Bytes(JSON.stringify(value)) <= 48 * 1024,
+      (value) => jsonUtf8WithinBytes(value, 48 * 1024),
       'Terminal delta catch-up exceeds IPC budget.',
     ),
   z
@@ -254,7 +258,7 @@ export const terminalSnapshotResultSchema = z.discriminatedUnion('kind', [
       inputModes: terminalInputModesSchema,
     })
     .refine(
-      (value) => utf8Bytes(JSON.stringify(value)) <= 48 * 1024,
+      (value) => jsonUtf8WithinBytes(value, 48 * 1024),
       'Terminal snapshot page exceeds IPC budget.',
     ),
 ])
@@ -326,7 +330,7 @@ export const terminalRemoteViewResultSchema = z.discriminatedUnion('kind', [
       chunks: z.array(terminalDeltaChunkSchema).max(256),
     })
     .refine(
-      (value) => utf8Bytes(JSON.stringify(value)) <= 48 * 1024,
+      (value) => jsonUtf8WithinBytes(value, 48 * 1024),
       'Remote terminal delta catch-up exceeds IPC budget.',
     ),
   z
@@ -344,7 +348,7 @@ export const terminalRemoteViewResultSchema = z.discriminatedUnion('kind', [
       inputModes: terminalInputModesSchema,
     })
     .refine(
-      (value) => utf8Bytes(JSON.stringify(value)) <= 48 * 1024,
+      (value) => jsonUtf8WithinBytes(value, 48 * 1024),
       'Remote terminal snapshot page exceeds IPC budget.',
     ),
 ])
@@ -361,9 +365,8 @@ export const terminalOutputEventSchema = z
   })
   .refine(
     (value) =>
-      utf8Bytes(value.data) === value.utf8Bytes &&
-      utf8Bytes(value.data) <= MAX_TERMINAL_OUTPUT_CHUNK_BYTES &&
-      utf8Bytes(JSON.stringify(value)) <= 48 * 1024,
+      utf8ByteLength(value.data) === value.utf8Bytes &&
+      jsonUtf8WithinBytes(value, MAX_TERMINAL_OUTPUT_EVENT_BYTES),
     'Terminal output event exceeds chunk or IPC budget.',
   )
 export type TerminalOutputEvent = z.infer<typeof terminalOutputEventSchema>
@@ -408,7 +411,7 @@ export const terminalLastExitNoticeSchema = z
     reason: z.enum(['utility_exited_unconfirmed', 'shutdown_timeout', 'worker_cleanup_failed']),
   })
   .refine(
-    (value) => utf8Bytes(`${JSON.stringify(value)}\n`) <= MAX_TERMINAL_LAST_EXIT_NOTICE_BYTES,
+    (value) => utf8ByteLength(`${JSON.stringify(value)}\n`) <= MAX_TERMINAL_LAST_EXIT_NOTICE_BYTES,
     'Terminal last exit notice exceeds 1 KiB budget.',
   )
 export type TerminalLastExitNotice = z.infer<typeof terminalLastExitNoticeSchema>
@@ -480,7 +483,7 @@ export const terminalAttachmentDraftSchema = z
   .refine(
     (value) =>
       value.capturedText === undefined ||
-      utf8Bytes(value.capturedText) <= MAX_TERMINAL_ATTACHMENT_TAIL_BYTES,
+      utf8ByteLength(value.capturedText) <= MAX_TERMINAL_ATTACHMENT_TAIL_BYTES,
     'Captured terminal output exceeds its 8 KiB byte limit.',
   )
 export type TerminalAttachmentDraft = z.infer<typeof terminalAttachmentDraftSchema>
@@ -495,7 +498,7 @@ export const terminalAttachmentDraftsSchema = z
   .refine(
     (items) =>
       items.reduce(
-        (total, item) => total + (item.capturedText ? utf8Bytes(item.capturedText) : 0),
+        (total, item) => total + (item.capturedText ? utf8ByteLength(item.capturedText) : 0),
         0,
       ) <= MAX_TERMINAL_ATTACHMENTS_TOTAL_EXCERPT_BYTES,
     'Attached terminal outputs exceed the 24 KiB message limit.',
@@ -516,7 +519,7 @@ export const terminalAttachmentSnapshotSchema = z
     excerpt: z.string(),
   })
   .refine(
-    (value) => utf8Bytes(value.excerpt) <= MAX_TERMINAL_ATTACHMENT_TAIL_BYTES,
+    (value) => utf8ByteLength(value.excerpt) <= MAX_TERMINAL_ATTACHMENT_TAIL_BYTES,
     'Terminal attachment excerpt exceeds its 8 KiB byte limit.',
   )
 export type TerminalAttachmentSnapshot = z.infer<typeof terminalAttachmentSnapshotSchema>
@@ -530,8 +533,8 @@ export const terminalAttachmentSnapshotsSchema = z
   )
   .refine(
     (items) =>
-      items.reduce((total, item) => total + utf8Bytes(item.excerpt), 0) <=
+      items.reduce((total, item) => total + utf8ByteLength(item.excerpt), 0) <=
         MAX_TERMINAL_ATTACHMENTS_TOTAL_EXCERPT_BYTES &&
-      utf8Bytes(JSON.stringify(items)) <= MAX_TERMINAL_ATTACHMENTS_JSON_BYTES,
+      jsonUtf8WithinBytes(items, MAX_TERMINAL_ATTACHMENTS_JSON_BYTES),
     'Attached terminal snapshots exceed the message byte budget.',
   )

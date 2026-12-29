@@ -139,9 +139,11 @@ describe('workspace IPC session permanent deletion handlers (Module D)', () => {
       'Untrusted frame',
     )
 
-    // Dispose removes both handlers cleanly
+    // Dispose removes every registered handler cleanly (zero leaked ipcMain.handle channels)
+    expect(handlers.size).toBeGreaterThan(12)
     dispose()
     expect(removeHandler).toHaveBeenCalledWith(IPC_CHANNELS.sessionDeletePrepare)
     expect(removeHandler).toHaveBeenCalledWith(IPC_CHANNELS.sessionDeleteConfirm)
+    expect(handlers.size).toBe(0)
   })
 })

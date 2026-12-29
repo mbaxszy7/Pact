@@ -169,10 +169,14 @@ export function useCodeReviewEntry(input: {
       : undefined,
     onNotice: input.notifications.showWarning,
   })
+  const exitTrail = codeTrail.exitTrail
+  const openTrail = codeTrail.openTrail
+  const openWorkbench = workbench.openWorkbench
+  const closeWorkbench = workbench.closeWorkbench
   const closeWorkbenchAndTrail = useCallback(() => {
-    codeTrail.exitTrail()
-    workbench.closeWorkbench()
-  }, [codeTrail, workbench])
+    exitTrail()
+    closeWorkbench()
+  }, [exitTrail, closeWorkbench])
   const workbenchWithTrailClose = useMemo<CodeReviewWorkbenchState>(
     () => ({
       ...workbench,
@@ -182,17 +186,17 @@ export function useCodeReviewEntry(input: {
   )
   const openNormalReview = useCallback(
     (options?: OpenCodeReviewOptions) => {
-      codeTrail.exitTrail()
-      workbench.openWorkbench(options)
+      exitTrail()
+      openWorkbench(options)
     },
-    [codeTrail, workbench],
+    [exitTrail, openWorkbench],
   )
   const openCodeTrail = useCallback(
     (options: OpenCodeTrailOptions) => {
-      workbench.openWorkbench()
-      void codeTrail.openTrail(options)
+      openWorkbench()
+      void openTrail(options)
     },
-    [codeTrail, workbench],
+    [openTrail, openWorkbench],
   )
   const sessionId = input.session?.id
   const navigateMainMessageTarget = input.panels.navigateMainMessageTarget

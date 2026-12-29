@@ -20,6 +20,7 @@ import type { NativePermissionWait } from '../native-permission-wait'
 import type { NativeWorkingMemory, NativeMemoryReservation } from '../native-working-memory'
 import type { TurnResourceScope } from '../turn-resource-scope'
 import type { ClaudePlanCaptureCoordinator } from './plan-capture-coordinator'
+import type { createClaudeTurnMcpServer } from './turn-mcp-server'
 
 import { AgentExecutionError, NativeInputWithheldError } from '../agent-execution-error'
 import { nativeSkillCatalog } from '../native-skill-catalog'
@@ -51,7 +52,6 @@ import {
   withDeadline,
   type ClaudeTurnPolicy,
 } from './permissions-and-settings'
-import { createClaudeTurnMcpServer } from './turn-mcp-server'
 import {
   FAST_MODE_CHECK_TIMEOUT_MS,
   MAX_STEERING_INPUTS,
@@ -550,8 +550,8 @@ export class ClaudeTurnRequest {
     }
   }
 
-  createPeerServer(live?: ClaudeLiveSession) {
-    return createClaudeTurnMcpServer({
+  createPeerServer(createServer: typeof createClaudeTurnMcpServer, live?: ClaudeLiveSession) {
+    return createServer({
       serverName: this.owner.policy.mcpServerName,
       input: this.owner.input,
       ...this.owner.policy,

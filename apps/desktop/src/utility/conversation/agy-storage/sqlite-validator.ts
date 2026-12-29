@@ -2,7 +2,7 @@ import type Database from 'better-sqlite3'
 
 import { isAbsolute, resolve } from 'node:path'
 
-import { AGY_STORAGE_MAX_RECORDS } from '@pact/contracts'
+import { AGY_STORAGE_MAX_RECORDS } from '@pact/contracts/agy-storage'
 
 import { AgentExecutionError } from '../agent-execution-error'
 import { AgyNativeLoaderError } from '../agy-sqlite-file'

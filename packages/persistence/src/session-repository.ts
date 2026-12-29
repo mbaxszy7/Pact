@@ -88,8 +88,6 @@ import {
   writeApprovalGrantSchema,
 } from '@pact/contracts'
 
-import type { PactDrizzleDatabase } from './drizzle-database.js'
-
 import {
   buildConversationAttachmentSnapshot,
   searchConversationMentions,
@@ -101,6 +99,7 @@ import {
   saveProjectOverrideTx,
   SessionPermissionConfirmationError,
 } from './default-session-settings-repository.js'
+import { lazyStatement, type PactDrizzleDatabase } from './drizzle-database.js'
 import { liveRootSessions, liveSideChatsOf, sidebarVisibleSessions } from './live-predicates.js'
 import { updateSessionNativeMetadata } from './native-presence-metadata.js'
 import { readPinnedSkills, pinnedSkillsJson } from './pinned-skills.js'
@@ -287,8 +286,99 @@ const sessionForkErrorExpr = sql<number>`EXISTS (
     )
 )`
 
+// The partial index is sparse but unordered. Probe it first so inactive sessions
+// never walk their history. The created index also supplies the rowid tie-break.
+function latestEligibleRunId(sessionId: ReturnType<typeof sql>) {
+  const eligible = sql`session_id = ${sessionId} AND control_disposition <> 'abandoned' AND run_purpose <> 'incremental_triage' AND fork_source_run_id IS NULL
+          AND (role_persistence = 'ephemeral_cold' OR NOT EXISTS (SELECT 1 FROM native_agent_contexts n WHERE n.session_id=agent_runs.session_id AND n.role_id=agent_runs.role_id AND n.binding_generation<>agent_runs.binding_generation))`
+  const active = sql`status IN ('starting', 'running', 'recovering')`
+  return sql<string>`coalesce(
+    (SELECT id FROM agent_runs INDEXED BY agent_runs_session_created_idx
+      WHERE ${eligible} AND ${active}
+        AND created_at = (SELECT max(created_at) FROM agent_runs INDEXED BY agent_runs_active_per_session_idx
+          WHERE ${eligible} AND ${active})
+      ORDER BY created_at DESC, rowid DESC LIMIT 1),
+    (SELECT id FROM agent_runs INDEXED BY agent_runs_session_created_idx
+      WHERE ${eligible} ORDER BY created_at DESC, rowid DESC LIMIT 1))`
+}
+
 export class SessionRepository {
-  constructor(private readonly database: PactDrizzleDatabase) {}
+  private readonly catalogRevision
+  private readonly firstPage
+  private readonly nextPage
+  private readonly latestRun
+
+  constructor(private readonly database: PactDrizzleDatabase) {
+    this.catalogRevision = lazyStatement(() =>
+      database
+        .select({ revision: sessionCatalogRevisions.revision })
+        .from(sessionCatalogRevisions)
+        .where(eq(sessionCatalogRevisions.id, 1)),
+    )
+    this.firstPage = lazyStatement(() => this.pageQuery(false))
+    this.nextPage = lazyStatement(() => this.pageQuery(true))
+    this.latestRun = lazyStatement(() =>
+      this.database
+        .select({
+          agentId: agentRuns.agentId,
+          status: agentRuns.status,
+          attemptCount: agentRuns.attemptCount,
+        })
+        .from(agentRuns)
+        .where(eq(agentRuns.id, latestEligibleRunId(sql`${sql.placeholder('sessionId')}`))),
+    )
+  }
+
+  private pageQuery(cursor: boolean) {
+    const latestRunId = latestEligibleRunId(sql`${sessions.id}`)
+    const latestCompletedSequence = sql<number | null>`(
+        SELECT sequence FROM conversation_messages
+        WHERE session_id = ${sessions.id} AND role = 'assistant' AND state = 'complete' AND is_visible = 1
+        ORDER BY sequence DESC
+        LIMIT 1
+      )`.as('latest_completed_message_sequence')
+    const after = cursor
+      ? or(
+          lt(sessions.createdAt, sql.placeholder('createdAt')),
+          and(
+            eq(sessions.createdAt, sql.placeholder('createdAt')),
+            lt(sessions.id, sql.placeholder('id')),
+          ),
+        )
+      : undefined
+    return this.database
+      .select({
+        session: sessions,
+        latestUserPromptRaw,
+        forkError: sessionForkErrorExpr,
+        settings: sessionSettingsRevisions,
+        worktree: sessionWorktrees,
+        latestRun: {
+          agentId: agentRuns.agentId,
+          status: agentRuns.status,
+          attemptCount: agentRuns.attemptCount,
+        },
+        latestCompletedMessageSequence: latestCompletedSequence,
+        groupId: sql<
+          string | null
+        >`(SELECT group_id FROM session_group_members m WHERE m.session_id = ${sessions.id})`.as(
+          'session_group_id',
+        ),
+      })
+      .from(sessions)
+      .innerJoin(
+        sessionSettingsRevisions,
+        and(
+          eq(sessionSettingsRevisions.sessionId, sessions.id),
+          eq(sessionSettingsRevisions.revision, sessions.settingsRevision),
+        ),
+      )
+      .leftJoin(sessionWorktrees, eq(sessionWorktrees.id, sessions.worktreeId))
+      .leftJoin(agentRuns, eq(agentRuns.id, latestRunId))
+      .where(and(eq(sessions.projectId, sql.placeholder('projectId')), liveRootSessions(), after))
+      .orderBy(desc(sessions.createdAt), desc(sessions.id))
+      .limit(SESSION_CATALOG_PAGE_ITEMS + 1)
+  }
 
   private settingsHost(): SessionSettingsHost {
     return {
@@ -361,68 +451,15 @@ export class SessionRepository {
 
   readPage(projectId: string, cursor?: SessionCatalogCursor): SessionCatalogPage {
     return this.database.transaction((transaction) => {
-      const revision = transaction
-        .select({ revision: sessionCatalogRevisions.revision })
-        .from(sessionCatalogRevisions)
-        .where(eq(sessionCatalogRevisions.id, 1))
-        .get()?.revision
+      const revision = this.catalogRevision().get()?.revision
       if (revision === undefined) throw new Error('Session Catalog revision is unavailable.')
       if (cursor && (cursor.revision !== revision || cursor.projectId !== projectId)) {
         throw new StaleCatalogCursorError()
       }
 
-      const latestRunId = sql<string>`(
-        SELECT id FROM agent_runs
-        WHERE session_id = ${sessions.id} AND control_disposition <> 'abandoned' AND run_purpose <> 'incremental_triage' AND fork_source_run_id IS NULL
-          AND (role_persistence = 'ephemeral_cold' OR NOT EXISTS (SELECT 1 FROM native_agent_contexts n WHERE n.session_id=agent_runs.session_id AND n.role_id=agent_runs.role_id AND n.binding_generation<>agent_runs.binding_generation))
-        ORDER BY CASE WHEN status IN ('starting', 'running', 'recovering') THEN 0 ELSE 1 END, created_at DESC, rowid DESC
-        LIMIT 1
-      )`
-      const latestCompletedSequence = sql<number | null>`(
-        SELECT sequence FROM conversation_messages
-        WHERE session_id = ${sessions.id} AND role = 'assistant' AND state = 'complete' AND is_visible = 1
-        ORDER BY sequence DESC
-        LIMIT 1
-      )`.as('latest_completed_message_sequence')
-      const after = cursor
-        ? or(
-            lt(sessions.createdAt, cursor.createdAt),
-            and(eq(sessions.createdAt, cursor.createdAt), lt(sessions.id, cursor.id)),
-          )
-        : undefined
-      const rows = transaction
-        .select({
-          session: sessions,
-          latestUserPromptRaw,
-          forkError: sessionForkErrorExpr,
-          settings: sessionSettingsRevisions,
-          worktree: sessionWorktrees,
-          latestRun: {
-            agentId: agentRuns.agentId,
-            status: agentRuns.status,
-            attemptCount: agentRuns.attemptCount,
-          },
-          latestCompletedMessageSequence: latestCompletedSequence,
-          groupId: sql<
-            string | null
-          >`(SELECT group_id FROM session_group_members m WHERE m.session_id = ${sessions.id})`.as(
-            'session_group_id',
-          ),
-        })
-        .from(sessions)
-        .innerJoin(
-          sessionSettingsRevisions,
-          and(
-            eq(sessionSettingsRevisions.sessionId, sessions.id),
-            eq(sessionSettingsRevisions.revision, sessions.settingsRevision),
-          ),
-        )
-        .leftJoin(sessionWorktrees, eq(sessionWorktrees.id, sessions.worktreeId))
-        .leftJoin(agentRuns, eq(agentRuns.id, latestRunId))
-        .where(and(eq(sessions.projectId, projectId), liveRootSessions(), after))
-        .orderBy(desc(sessions.createdAt), desc(sessions.id))
-        .limit(SESSION_CATALOG_PAGE_ITEMS + 1)
-        .all()
+      const rows = cursor
+        ? this.nextPage().all({ projectId, createdAt: cursor.createdAt, id: cursor.id })
+        : this.firstPage().all({ projectId })
 
       const rolesBySession = readActiveSessionRolesMapTx(
         transaction,
@@ -865,13 +902,7 @@ export class SessionRepository {
             .all()
         : undefined
     if (candidates && !candidates.length) return []
-    const latestRunId = sql<string>`(
-      SELECT id FROM agent_runs
-      WHERE session_id = ${sessions.id} AND control_disposition <> 'abandoned' AND run_purpose <> 'incremental_triage' AND fork_source_run_id IS NULL
-        AND (role_persistence = 'ephemeral_cold' OR NOT EXISTS (SELECT 1 FROM native_agent_contexts n WHERE n.session_id=agent_runs.session_id AND n.role_id=agent_runs.role_id AND n.binding_generation<>agent_runs.binding_generation))
-      ORDER BY CASE WHEN status IN ('starting', 'running', 'recovering') THEN 0 ELSE 1 END, created_at DESC, rowid DESC
-      LIMIT 1
-    )`
+    const latestRunId = latestEligibleRunId(sql`${sessions.id}`)
     const projection = transaction
       .select({
         session: sessions,
@@ -1040,28 +1071,7 @@ export class SessionRepository {
       .where(eq(sessions.id, sessionId))
       .get()
 
-    const latestRun = this.database
-      .select({
-        agentId: agentRuns.agentId,
-        status: agentRuns.status,
-        attemptCount: agentRuns.attemptCount,
-      })
-      .from(agentRuns)
-      .where(
-        and(
-          eq(agentRuns.sessionId, sessionId),
-          ne(agentRuns.controlDisposition, 'abandoned'),
-          ne(agentRuns.runPurpose, 'incremental_triage'),
-          sql`${agentRuns.forkSourceRunId} IS NULL`,
-          sql`(${agentRuns.rolePersistence} = 'ephemeral_cold' OR NOT EXISTS (SELECT 1 FROM native_agent_contexts n WHERE n.session_id=${agentRuns.sessionId} AND n.role_id=${agentRuns.roleId} AND n.binding_generation<>${agentRuns.bindingGeneration}))`,
-        ),
-      )
-      .orderBy(
-        sql`CASE WHEN ${agentRuns.status} IN ('starting', 'running', 'recovering') THEN 0 ELSE 1 END`,
-        desc(agentRuns.createdAt),
-        sql`agent_runs.rowid DESC`,
-      )
-      .get()
+    const latestRun = this.latestRun().get({ sessionId })
     const latestCompletedMessage = this.database
       .select({ sequence: conversationMessages.sequence })
       .from(conversationMessages)
@@ -1849,11 +1859,7 @@ export class SessionRepository {
   ): SessionCatalogChange {
     const session = this.find(sessionId)
     if (!session) throw new Error('Session does not exist.')
-    const revision = this.database
-      .select({ revision: sessionCatalogRevisions.revision })
-      .from(sessionCatalogRevisions)
-      .where(eq(sessionCatalogRevisions.id, 1))
-      .get()?.revision
+    const revision = this.catalogRevision().get()?.revision
     if (revision === undefined) throw new Error('Session Catalog revision is unavailable.')
     let worktreeRemoved = false
     if (session.status === 'archived') {

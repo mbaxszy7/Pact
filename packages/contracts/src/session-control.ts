@@ -1,6 +1,7 @@
 import { z } from 'zod'
 
 import { diagnosticEventSchema, diagnosticRecordSchema } from './diagnostics.js'
+import { SESSION_CONTROL_MAX_HOP_DEPTH } from './execution-limits.js'
 import { sessionPermissionModeSchema, type SessionPermissionMode } from './execution-settings.js'
 import {
   errorMessageKeySchema,
@@ -46,6 +47,7 @@ import {
   terminalQuitSummaryRowSchema,
   terminalStateSchema,
 } from './terminal.js'
+import { utf8ByteLength, jsonUtf8WithinBytes } from './utf8.js'
 import { WORKSPACE_ARCHIVE_TASK_LIMIT, workspaceArchiveTaskSchema } from './workspace-archive.js'
 
 export const SESSION_CONTROL_LIST_MAX_ITEMS = 20
@@ -60,7 +62,7 @@ export const SESSION_CONTROL_FAILURE_SUMMARY_MAX_CHARS = 240
 export const SESSION_CONTROL_CREATE_MAX_PER_TURN = 1
 export const SESSION_CONTROL_SEND_MAX_PER_TURN = 3
 export const SESSION_CONTROL_ORGANIZE_MAX_PER_TURN = 3
-export const SESSION_CONTROL_MAX_HOP_DEPTH = 2
+export { SESSION_CONTROL_MAX_HOP_DEPTH } from './execution-limits.js'
 export const SESSION_CONTROL_INBOX_MAX_ITEMS = 4
 export const SESSION_CONTROL_REPLY_SUMMARY_MAX_CHARS = 1_200
 export const SESSION_CONTROL_PAIR_WINDOW_MS = 5 * 60_000
@@ -359,10 +361,7 @@ export const listPactSkillsToolResultSchema = z
     total: z.number().int().nonnegative().max(SKILL_CATALOG_ITEMS),
     nextOffset: z.number().int().nonnegative().nullable(),
   })
-  .refine(
-    (value) =>
-      new TextEncoder().encode(JSON.stringify(value)).byteLength <= SESSION_CONTROL_LIST_MAX_BYTES,
-  )
+  .refine((value) => jsonUtf8WithinBytes(value, SESSION_CONTROL_LIST_MAX_BYTES))
 export type ListPactSkillsToolResult = z.infer<typeof listPactSkillsToolResultSchema>
 export const readPactSkillToolInputShape = {
   name: universalSkillNameSchema,
@@ -380,9 +379,7 @@ export const readPactSkillToolResultSchema = z.strictObject({
   content: z
     .string()
     .max(UNIVERSAL_SKILL_MCP_READ_MAX_BYTES)
-    .refine(
-      (text) => new TextEncoder().encode(text).byteLength <= UNIVERSAL_SKILL_MCP_READ_MAX_BYTES,
-    ),
+    .refine((text) => utf8ByteLength(text) <= UNIVERSAL_SKILL_MCP_READ_MAX_BYTES),
 })
 export type ReadPactSkillToolResult = z.infer<typeof readPactSkillToolResultSchema>
 export const checkPactSkillToolInputShape = {
@@ -391,9 +388,7 @@ export const checkPactSkillToolInputShape = {
   content: z
     .string()
     .max(UNIVERSAL_SKILL_PROPOSAL_MAX_BYTES)
-    .refine(
-      (text) => new TextEncoder().encode(text).byteLength <= UNIVERSAL_SKILL_PROPOSAL_MAX_BYTES,
-    )
+    .refine((text) => utf8ByteLength(text) <= UNIVERSAL_SKILL_PROPOSAL_MAX_BYTES)
     .optional(),
 }
 export const checkPactSkillToolInputSchema = z
@@ -632,8 +627,7 @@ export const readTerminalToolResultSchema = z
   })
   .refine(
     (value) =>
-      new TextEncoder().encode(value.text).byteLength === value.bytes &&
-      value.bytes <= MAX_MCP_TERMINAL_TAIL_BYTES,
+      utf8ByteLength(value.text) === value.bytes && value.bytes <= MAX_MCP_TERMINAL_TAIL_BYTES,
     'Terminal tail text exceeds its 24 KiB byte budget.',
   )
 export type ReadTerminalToolResult = z.infer<typeof readTerminalToolResultSchema>
@@ -917,8 +911,6 @@ export const sessionControlActionSummarySchema = z.strictObject({
 })
 export type SessionControlActionSummary = z.infer<typeof sessionControlActionSummarySchema>
 
-const leadHandoffTextEncoder = new TextEncoder()
-
 export const leadHandoffStateSchema = z.enum(['pending', 'handed_off', 'dismissed', 'superseded'])
 export type LeadHandoffState = z.infer<typeof leadHandoffStateSchema>
 
@@ -937,9 +929,7 @@ export const leadHandoffProposalSchema = z
     createdAt: z.iso.datetime(),
   })
   .refine(
-    (value) =>
-      leadHandoffTextEncoder.encode(JSON.stringify(value)).byteLength <=
-      LEAD_HANDOFF_PROPOSAL_MAX_BYTES,
+    (value) => jsonUtf8WithinBytes(value, LEAD_HANDOFF_PROPOSAL_MAX_BYTES),
     `Lead handoff proposal must not exceed ${LEAD_HANDOFF_PROPOSAL_MAX_BYTES} UTF-8 bytes.`,
   )
 export type LeadHandoffProposal = z.infer<typeof leadHandoffProposalSchema>
@@ -956,9 +946,7 @@ export const proposeLeadSessionActionToolInputShape = {
 export const proposeLeadSessionActionToolInputSchema = z
   .strictObject(proposeLeadSessionActionToolInputShape)
   .refine(
-    (value) =>
-      leadHandoffTextEncoder.encode(JSON.stringify(value)).byteLength <=
-      LEAD_HANDOFF_PROPOSAL_MAX_BYTES,
+    (value) => jsonUtf8WithinBytes(value, LEAD_HANDOFF_PROPOSAL_MAX_BYTES),
     `propose_lead_session_action payload must not exceed ${LEAD_HANDOFF_PROPOSAL_MAX_BYTES} UTF-8 bytes.`,
   )
 export type ProposeLeadSessionActionToolInput = z.infer<

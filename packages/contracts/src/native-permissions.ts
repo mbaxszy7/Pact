@@ -1,5 +1,7 @@
 import { z } from 'zod'
 
+import { jsonUtf8WithinBytes } from './utf8.js'
+
 export const NATIVE_PERMISSION_TIMEOUT_MS = 10 * 60 * 1000
 export const NATIVE_PERMISSION_REQUESTS = 8
 /** Opaque identity of one action offered by this native request, never a global permission mode. */
@@ -24,8 +26,6 @@ export const nativePermissionRequestSchema = z
     detail: z.string().max(4096),
     actions: z.array(nativePermissionActionSchema).min(1).max(8).optional(),
     defaultToNo: z.boolean().optional(),
-    // Legacy display only; it never creates an action or authorizes a response.
-    sessionScope: z.string().min(1).max(1024).optional(),
     createdAt: z.string().datetime(),
   })
   .refine(
@@ -35,7 +35,7 @@ export const nativePermissionRequestSchema = z
     'Native actions must have unique identities.',
   )
   .refine(
-    (request) => new TextEncoder().encode(JSON.stringify(request)).byteLength <= 4096,
+    (request) => jsonUtf8WithinBytes(request, 4096),
     'Native approval display exceeds its serialized budget.',
   )
 export type NativePermissionRequest = z.infer<typeof nativePermissionRequestSchema>

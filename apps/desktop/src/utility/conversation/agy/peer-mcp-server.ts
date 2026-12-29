@@ -35,7 +35,6 @@ import {
   buildBoundedNativePlanId,
   buildDelegateRoleToolDescription,
   formatStagedDelegationRejection,
-  codexCollaborationSourceWireReadSchema,
   collaborationInputOutcomeAllowed,
   collaborationInputResultSchema,
   collaborationOpenPlanPublishAllowed,
@@ -47,6 +46,7 @@ import {
   collaborationSourceAnyReadSchema,
   collaborationSourceNativeReadSchema,
   collaborationSourceWireReadSchema,
+  codexCollaborationSourceWireReadSchema,
   delegateRoleInputSchema,
   encodeBoundedOpenPlanCallKey,
   encodeBoundedOpenPlanProgressToken,
@@ -78,6 +78,7 @@ import {
   sourceFailureFacts,
   readFrozenSourceTool,
 } from '../frozen-source-reader'
+import { endEmptyResponse, McpLoopbackHttp } from '../mcp-loopback-http'
 import { safeNativePermissionText } from '../native-permission-wait'
 import {
   isDelegatedSkillTurn,
@@ -179,8 +180,13 @@ export class AgyRunMcpServer {
   private readonly activeSockets = new Set<NetSocket>()
   private readonly activeHttpRequests = new Map<string, AbortController>()
   private httpClosed = false
-  private activeRequests = 0
-  private controls = 0
+  private readonly requests = new McpLoopbackHttp({
+    requestBytes: AGY_MCP_REQUEST_BYTES,
+    maxRequests: AGY_MCP_MAX_CONCURRENT_REQUESTS,
+    timeoutMs: AGY_MCP_REQUEST_TIMEOUT_MS,
+    decode: (body) => new TextDecoder('utf-8', { fatal: true }).decode(body),
+    reply: (response, body) => this.replyJson(response, body),
+  })
   private readonly drains = new SourceResponseDrains()
   private readonly sourceReadQueue = new BoundedSourceReadQueue()
   private readonly correlator: McpCallCorrelator
@@ -517,15 +523,16 @@ export class AgyRunMcpServer {
     const contracts: string[] = []
     const prefix = `mcp_${this.serverName}_`
     if (this.allowedToolNames.has('read_collaboration_source')) {
-      const legacyForm =
-        '{ runId: uuid, grant: uuid, source: "document"|"batch"|"inputs"|"handoff_sources"|"cutoff"|"search"|"session_history", offset: integer, document?: object, batchId?: uuid, cutoffId?: uuid, originMessageId?: uuid, imageId?: uuid, revision?: integer, ordinal?: integer, part?: "catalog"|"message"|"comments"|"terminal"|"conversation"|"images"|"image"|"comment", messageId?: uuid, commentId?: uuid, query?: string, limit?: integer }'
       const sourceRefForm = '{ sourceReference: string, offset: integer }'
       const nativeRootForm =
-        '{ context: "native-root-v1", source: "document"|"batch"|"root_batch"|"root_document"|"inputs"|"handoff_sources"|"cutoff"|"search"|"session_history", offset: integer, part?: "body"|"user_information"|"clarification_answer"|"comment"|"catalog"|"message"|"comments"|"terminal"|"conversation"|"images"|"image", ordinal?: integer, document?: object, batchId?: uuid, cutoffId?: uuid, originMessageId?: uuid, imageId?: uuid, revision?: integer, messageId?: uuid, commentId?: uuid, query?: string, limit?: integer }'
+        '{ context: "native-root-v1", source: "document"|"batch"|"root_batch"|"root_document"|"inputs"|"handoff_sources"|"cutoff"|"search"|"session_history", offset: integer, part?: "body"|"clarification_answer"|"comment"|"catalog"|"message"|"comments"|"terminal"|"conversation"|"images"|"image", ordinal?: integer, document?: object, batchId?: uuid, cutoffId?: uuid, originMessageId?: uuid, imageId?: uuid, revision?: integer, messageId?: uuid, commentId?: uuid, query?: string, limit?: integer }'
       const supportedForms: string[] = []
       if (this.sourceCapability.sourceReference) supportedForms.push(sourceRefForm)
       if (this.sourceCapability.nativeRoot) supportedForms.push(nativeRootForm)
-      if (this.sourceCapability.legacy) supportedForms.push(legacyForm)
+      if (this.sourceCapability.explicitGrant)
+        supportedForms.push(
+          '{ runId: uuid, grant: uuid, source: "document"|"batch"|"inputs"|"handoff_sources"|"cutoff"|"search"|"session_history", offset: integer, document?: object, batchId?: uuid, cutoffId?: uuid, originMessageId?: uuid, imageId?: uuid, revision?: integer, ordinal?: integer, part?: "catalog"|"message"|"comments"|"terminal"|"conversation"|"images"|"image"|"comment", messageId?: uuid, commentId?: uuid, query?: string, limit?: integer }',
+        )
       contracts.push(`${prefix}read_collaboration_source(${supportedForms.join(' | ')})`)
     }
     if (this.allowedToolNames.has(codeTrailTool.name))
@@ -742,95 +749,9 @@ export class AgyRunMcpServer {
       response.writeHead(404).end()
       return
     }
-    if (request.method !== 'POST') {
-      response.writeHead(405, { Allow: 'POST' }).end()
-      return
-    }
-    const declaredBytes = Number(request.headers['content-length'] ?? 0)
-    if (!Number.isFinite(declaredBytes) || declaredBytes > AGY_MCP_REQUEST_BYTES) {
-      response.writeHead(413).end()
-      return
-    }
-    const controlOnly = this.activeRequests >= AGY_MCP_MAX_CONCURRENT_REQUESTS
-    if (controlOnly && (this.controls >= 2 || declaredBytes > 4096)) {
-      response.writeHead(429).end()
-      return
-    }
-    if (controlOnly) this.controls++
-    else this.activeRequests += 1
-    const chunks: Buffer[] = []
-    let bytes = 0
-    let settled = false
-    const settle = (): void => {
-      if (settled) return
-      settled = true
-      clearTimeout(timeout)
-      if (controlOnly) this.controls--
-      else this.activeRequests--
-    }
-    const timeout = setTimeout(() => request.destroy(), AGY_MCP_REQUEST_TIMEOUT_MS)
-    let processing = false
-    request.once('close', () => {
-      if (!processing && !request.complete) settle()
-    })
-    request.on('data', (chunk: Buffer) => {
-      bytes += chunk.length
-      if (bytes > (controlOnly ? 4096 : AGY_MCP_REQUEST_BYTES)) {
-        if (controlOnly) response.writeHead(429).end()
-        settle()
-        request.destroy()
-      } else chunks.push(chunk)
-    })
-    request.on('end', () => {
-      processing = true
-      void (async () => {
-        let rpc: McpJsonRpcRequest
+    this.requests.handle(request, response, (rpc, settle) => {
+      if (rpc.id === undefined) {
         try {
-          const decodedBody = new TextDecoder('utf-8', { fatal: true }).decode(
-            Buffer.concat(chunks),
-          )
-          const parsed: unknown = JSON.parse(decodedBody)
-          if (
-            !isPlainObject(parsed) ||
-            parsed.jsonrpc !== '2.0' ||
-            typeof parsed.method !== 'string'
-          ) {
-            throw new Error('Invalid MCP request.')
-          }
-          const rawId = parsed.id
-          let validId: string | number | undefined
-          if ('id' in parsed) {
-            if (typeof rawId !== 'string' && typeof rawId !== 'number') {
-              throw new Error('Invalid MCP request ID.')
-            }
-            validId = rawId
-          }
-          rpc = {
-            jsonrpc: '2.0',
-            method: parsed.method,
-            ...(validId !== undefined ? { id: validId } : {}),
-            ...('params' in parsed ? { params: parsed.params } : {}),
-          }
-        } catch {
-          if (controlOnly) {
-            response.writeHead(429).end()
-            settle()
-            return
-          }
-          this.replyJson(response, {
-            jsonrpc: '2.0',
-            id: null,
-            error: { code: -32_700, message: 'Invalid MCP request.' },
-          })
-          settle()
-          return
-        }
-        if (controlOnly && (rpc.id !== undefined || rpc.method !== 'notifications/cancelled')) {
-          response.writeHead(429).end()
-          settle()
-          return
-        }
-        if (rpc.id === undefined) {
           if (rpc.method === 'notifications/cancelled' && isPlainObject(rpc.params)) {
             const rawCancelId = Reflect.get(rpc.params, 'requestId')
             if (typeof rawCancelId === 'string' || typeof rawCancelId === 'number') {
@@ -838,12 +759,13 @@ export class AgyRunMcpServer {
               this.activeHttpRequests.get(key)?.abort()
             }
           }
-          if (!response.destroyed && !response.writableEnded) {
-            response.writeHead(202).end()
-          }
+          endEmptyResponse(response, 202)
+        } finally {
           settle()
-          return
         }
+        return
+      }
+      void (async () => {
         const requestAbort = new AbortController()
         const requestKey = `${typeof rpc.id}:${String(rpc.id)}`
         this.activeHttpRequests.set(requestKey, requestAbort)
@@ -919,12 +841,11 @@ export class AgyRunMcpServer {
 
   private buildSourceToolInputSchema(): object {
     const cap = this.sourceCapability
-    if (cap.nativeRoot && cap.sourceReference && cap.legacy) {
-      return codexCollaborationSourceWireReadSchema.toJSONSchema()
-    }
-    if (!cap.nativeRoot && cap.sourceReference && cap.legacy) {
-      return collaborationSourceWireReadSchema.toJSONSchema()
-    }
+    if (cap.explicitGrant && cap.sourceReference)
+      return (
+        cap.nativeRoot ? codexCollaborationSourceWireReadSchema : collaborationSourceWireReadSchema
+      ).toJSONSchema()
+    if (cap.explicitGrant && !cap.nativeRoot) return collaborationSourceAnyReadSchema.toJSONSchema()
     const sourceRefOnlySchema: Record<string, unknown> = {
       type: 'object',
       properties: {
@@ -934,14 +855,11 @@ export class AgyRunMcpServer {
       required: ['sourceReference', 'offset'],
       additionalProperties: false,
     }
-    if (cap.sourceReference && !cap.nativeRoot && !cap.legacy) {
+    if (cap.sourceReference && !cap.nativeRoot) {
       return sourceRefOnlySchema
     }
-    if (cap.nativeRoot && !cap.sourceReference && !cap.legacy) {
+    if (cap.nativeRoot && !cap.sourceReference && !cap.explicitGrant) {
       return collaborationSourceNativeReadSchema.toJSONSchema()
-    }
-    if (cap.legacy && !cap.sourceReference && !cap.nativeRoot) {
-      return collaborationSourceAnyReadSchema.toJSONSchema()
     }
     const variants: object[] = []
     if (cap.sourceReference) variants.push(sourceRefOnlySchema)
@@ -950,10 +868,9 @@ export class AgyRunMcpServer {
         collaborationSourceNativeReadSchema.toJSONSchema() as Record<string, unknown>
       variants.push(nativeVariant)
     }
-    if (cap.legacy) {
-      const { $schema: _ignoredLegacySchema, ...legacyVariant } =
-        collaborationSourceAnyReadSchema.toJSONSchema() as Record<string, unknown>
-      variants.push(legacyVariant)
+    if (cap.explicitGrant) {
+      const { $schema: _schema, ...grantVariant } = collaborationSourceAnyReadSchema.toJSONSchema()
+      variants.push(grantVariant)
     }
     return { anyOf: variants }
   }
@@ -1401,8 +1318,10 @@ export class AgyRunMcpServer {
             'Source-reference reads are not supported by this source reader.',
           )
         }
-        if (!nativeReq.success && !hasSourceRefArg && !this.sourceCapability.legacy) {
-          return rejectClaimedTool('Legacy source reads are not supported by this source reader.')
+        if (!nativeReq.success && !hasSourceRefArg && !this.sourceCapability.explicitGrant) {
+          return rejectClaimedTool(
+            'Explicit-grant source reads are not supported by this source reader.',
+          )
         }
         if (!this.config.sourceReader)
           return rejectClaimedTool('No source reader is bound to this root.')

@@ -24,7 +24,11 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 
 import type { DefaultSessionSettings } from '@pact/contracts'
 
-import { WORKSPACE_OPERATION_TIMEOUT_MS, defaultBuiltInAdvisorRole } from '@pact/contracts'
+import {
+  BUILTIN_ADVISOR_ROLE_ID,
+  WORKSPACE_OPERATION_TIMEOUT_MS,
+  defaultBuiltInAdvisorRole,
+} from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 import { agentEventJournal, sessions } from '@pact/persistence/schema'
 
@@ -39,7 +43,24 @@ import { executeRoundUndo } from './workspace-restore-engine'
 const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle')
 const settings: DefaultSessionSettings = {
   lead: { agentId: 'codex', model: null, effort: null },
-  roles: [defaultBuiltInAdvisorRole('claude')],
+  roles: [
+    defaultBuiltInAdvisorRole('claude'),
+    {
+      id: '00000000-0000-4000-8000-0000000000c1',
+      slug: 'claude-writer',
+      isBuiltin: false,
+      displayName: 'Claude Writer',
+      specialty: 'Implementation',
+      capability: 'write',
+      writeScope: null,
+      agentId: 'claude',
+      model: null,
+      effort: null,
+      speed: 'native',
+      instructions: '',
+      position: 1,
+    },
+  ],
 }
 
 const cleanups: Array<() => Promise<void>> = []
@@ -1411,6 +1432,7 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
       expectedCommentsRevision: 0,
       commentIds: [],
       agentId: 'claude',
+      roleId: BUILTIN_ADVISOR_ROLE_ID,
       roleCapability: 'read_only',
       turnWriteAccess: 'read_only',
       settingsRevision: 1,

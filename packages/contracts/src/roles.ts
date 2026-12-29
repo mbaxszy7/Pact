@@ -18,12 +18,10 @@ import {
   type TurnWriteAccess,
 } from './role-execution-policy.js'
 import { normalizePinnedSkills, pinnedSkillsSchema } from './skill-refs.js'
+import { utf8ByteLength, jsonUtf8WithinBytes } from './utf8.js'
 
 export { normalizePinnedSkills, pinnedSkillsSchema, pinnedSkillsSetEqual } from './skill-refs.js'
 export * from './role-execution-policy.js'
-
-const utf8Encoder = new TextEncoder()
-const utf8ByteLength = (value: string): number => utf8Encoder.encode(value).byteLength
 
 const roleAgentSchema = z.enum(AGENTS)
 type RoleAgentId = z.infer<typeof roleAgentSchema>
@@ -276,7 +274,6 @@ export const RESERVED_ROLE_SLUGS = [
   'pact',
   'plan',
   'review',
-  'build',
   'btw',
 ] as const
 
@@ -342,7 +339,6 @@ export const roleIdSchema = z
     (value) =>
       value === LEAD_ROLE_ID ||
       value === BUILTIN_ADVISOR_ROLE_ID ||
-      /^legacy:(claude|codex|agy)$/u.test(value) ||
       z.string().uuid().safeParse(value).success,
     'Role ID must be lead, builtin:advisor, or a valid UUID.',
   )
@@ -946,8 +942,8 @@ function parseTrailingOutcomeTagSlice(text: string): {
 }
 
 /**
- * Safely parses an optional trailing `<pact_outcome status="done|verified|partial|blocked" reason="..."/>`
- * tag emitted at the very end of a delegated specialist reply. Legacy `verified` tags normalize to `'done'`.
+ * Safely parses an optional trailing `<pact_outcome status="done|partial|blocked" reason="..."/>`
+ * tag emitted at the very end of a delegated specialist reply.
  * Mid-body examples are ignored.
  */
 export function parseSpecialistOutcomeTag(text: string): SpecialistOutcomeTag | undefined {
@@ -1166,10 +1162,10 @@ export function isConfirmedUnstartedRunFields(
 
 /**
  * Specialist delivery outcome classification strictly derived from the explicit trailing
- * `<pact_outcome status="blocked|partial|done|verified" .../>` protocol tag:
+ * `<pact_outcome status="blocked|partial|done" .../>` protocol tag:
  * - Explicit trailing `blocked` -> `'blocked'`
  * - Explicit trailing `partial` -> `'partial'`
- * - Explicit trailing `done` / legacy `verified`, or normal completion without a tag -> `'done'`
+ * - Explicit trailing `done`, or normal completion without a tag -> `'done'`
  */
 export function classifySpecialistOutcome(input: { readonly tailText?: string | undefined }): {
   readonly outcomeKind: DelegationOutcomeKind
@@ -1267,26 +1263,17 @@ export function parseLeadClarificationTag(text: string): LeadClarificationTagRes
 export const delegationOutcomeKindSchema = z.enum(['done', 'partial', 'blocked'])
 export type DelegationOutcomeKind = z.infer<typeof delegationOutcomeKindSchema>
 
-/**
- * Normalizes stored or legacy wire outcome strings (`'verified'` -> `'done'`).
- * Historical `'partial'` and `'blocked'` values are preserved verbatim.
- */
 export function normalizeDelegationOutcomeKind(
   raw: string | null | undefined,
 ): DelegationOutcomeKind | undefined {
-  if (raw === 'done' || raw === 'verified') return 'done'
+  if (raw === 'done') return 'done'
   if (raw === 'partial' || raw === 'blocked') return raw
   return undefined
 }
 
-const wireDelegationOutcomeKindSchema = z
-  .enum(['done', 'verified', 'partial', 'blocked'])
-  .transform((value): DelegationOutcomeKind => (value === 'verified' ? 'done' : value))
-
 export const delegationResumeFailureCodeSchema = z.enum([
   'loop_breaker_paused',
   'restart_interrupted',
-  'upgrade_backfill',
   'workspace_record_failed',
   'dispatch_not_started',
   'native_recovery_required',
@@ -1294,19 +1281,6 @@ export const delegationResumeFailureCodeSchema = z.enum([
   'background_work_unconfirmed',
 ])
 export type DelegationResumeFailureCode = z.infer<typeof delegationResumeFailureCodeSchema>
-
-const LEGACY_RESUME_FAILURE_TEXT_TO_CODE: Readonly<Record<string, DelegationResumeFailureCode>> = {
-  'Loop breaker paused automatic Lead resumption.': 'loop_breaker_paused',
-  'Application restarted before Lead could resume.': 'restart_interrupted',
-  'Previous Lead resumption failed before upgrade.': 'upgrade_backfill',
-  'Delegated changes could not be recorded safely.': 'workspace_record_failed',
-  'Lead resumption did not dispatch before failing.': 'dispatch_not_started',
-  'Resolve the pending native recovery before resuming Lead.': 'native_recovery_required',
-  'Active background work prevented automatic Lead resumption.': 'background_work_active',
-  'Active background work in another turn prevented automatic Lead resumption.':
-    'background_work_active',
-  'Background work could not be confirmed before resuming Lead.': 'background_work_unconfirmed',
-}
 
 const WORKSPACE_RECORD_FAILURE_PREFIX = 'Delegated changes could not be recorded safely:'
 
@@ -1322,9 +1296,6 @@ export function decodeDelegationResumeFailure(raw: string | null | undefined): {
   if (!trimmed) return {}
   const directCode = delegationResumeFailureCodeSchema.safeParse(trimmed)
   if (directCode.success) return { code: directCode.data }
-  if (Object.hasOwn(LEGACY_RESUME_FAILURE_TEXT_TO_CODE, trimmed)) {
-    return { code: LEGACY_RESUME_FAILURE_TEXT_TO_CODE[trimmed] }
-  }
   if (trimmed.startsWith('dispatch_not_started:')) {
     const detail = trimmed.slice('dispatch_not_started:'.length).trim()
     return { code: 'dispatch_not_started', ...(detail ? { detail } : {}) }
@@ -1379,7 +1350,7 @@ export const roleDelegationSummarySchema = z
     contextMode: contextModeSchema.optional(),
     resumeFromDelegationId: z.string().uuid().nullable().optional(),
     status: roleDelegationStatusSchema,
-    outcomeKind: wireDelegationOutcomeKindSchema.nullable().optional(),
+    outcomeKind: delegationOutcomeKindSchema.nullable().optional(),
     outcomeCode: delegationOutcomeCodeSchema.optional(),
     outcomeReason: outcomeTextSchema.optional(),
     approvalPrompt: roleDelegationApprovalPromptSchema.optional(),
@@ -1425,7 +1396,7 @@ export const roleDelegationSummarySchema = z
         (value.outcomeKind === 'partial' || value.outcomeKind === 'blocked')),
   )
   .refine(
-    (value) => utf8ByteLength(JSON.stringify(value)) <= MAX_DELEGATION_SUMMARY_BYTES,
+    (value) => jsonUtf8WithinBytes(value, MAX_DELEGATION_SUMMARY_BYTES),
     `Role delegation summary must not exceed ${MAX_DELEGATION_SUMMARY_BYTES} UTF-8 bytes.`,
   )
 export type RoleDelegationSummary = z.infer<typeof roleDelegationSummarySchema>
@@ -1449,7 +1420,7 @@ export const fanoutMemberProjectionSchema = z
     goal: z.string().min(1).max(MAX_FANOUT_MEMBER_GOAL_CHARS).optional(),
     specialistRunId: z.string().uuid().optional(),
     clarificationStatus: z.enum(['pending_lead', 'pending_user', 'answered']).optional(),
-    outcomeKind: wireDelegationOutcomeKindSchema.optional(),
+    outcomeKind: delegationOutcomeKindSchema.optional(),
     outcomeReason: outcomeTextSchema.optional(),
     conclusionPreview: outcomeTextSchema.optional(),
     // Null explicitly clears a resident failure after Retry, even without a summary patch.
@@ -1881,7 +1852,7 @@ function sliceUtf16(value: string, maxChars: number): string {
 }
 
 function truncateStringToJsonBytes(value: string, maxJsonBytes: number, fallback: string): string {
-  if (utf8ByteLength(JSON.stringify(value)) <= maxJsonBytes) return value
+  if (jsonUtf8WithinBytes(value, maxJsonBytes)) return value
   if (maxJsonBytes <= 4) {
     return utf8ByteLength(JSON.stringify(fallback)) <= maxJsonBytes ? fallback : '…'
   }
@@ -1891,7 +1862,7 @@ function truncateStringToJsonBytes(value: string, maxJsonBytes: number, fallback
   while (low < high) {
     const mid = Math.ceil((low + high) / 2)
     const candidate = `${chars.slice(0, mid).join('')}…`
-    if (utf8ByteLength(JSON.stringify(candidate)) <= maxJsonBytes) {
+    if (jsonUtf8WithinBytes(candidate, maxJsonBytes)) {
       low = mid
     } else {
       high = mid - 1
@@ -1933,7 +1904,7 @@ export function buildBoundedDelegationSummary(
     readonly hasBrief?: boolean | null | undefined
     readonly contextMode?: ContextMode | null | undefined
     readonly resumeFromDelegationId?: string | null | undefined
-    readonly outcomeKind?: DelegationOutcomeKind | 'verified' | null | undefined
+    readonly outcomeKind?: DelegationOutcomeKind | null | undefined
     readonly outcomeReason?: string | null | undefined
     readonly approvalPrompt?: RoleDelegationApprovalPrompt | undefined
     readonly specialistRunId?: string | null | undefined
@@ -2265,7 +2236,7 @@ export const delegateRoleInputShape = {
     .max(MAX_DELEGATION_GOAL_CHARS)
     .regex(/^[^\p{Cc}]+$/u, 'Delegation goal cannot contain control characters.')
     .refine(
-      (value) => utf8ByteLength(JSON.stringify(value)) <= MAX_DELEGATION_GOAL_JSON_BYTES,
+      (value) => jsonUtf8WithinBytes(value, MAX_DELEGATION_GOAL_JSON_BYTES),
       `Delegation goal exceeds the ${MAX_DELEGATION_GOAL_JSON_BYTES}-byte JSON UTF-8 budget.`,
     ),
   doneCriteria: z
@@ -2275,7 +2246,7 @@ export const delegateRoleInputShape = {
     .max(MAX_DELEGATION_DONE_CRITERIA_CHARS)
     .regex(/^[^\p{Cc}]+$/u, 'Delegation doneCriteria cannot contain control characters.')
     .refine(
-      (value) => utf8ByteLength(JSON.stringify(value)) <= MAX_DELEGATION_DONE_CRITERIA_JSON_BYTES,
+      (value) => jsonUtf8WithinBytes(value, MAX_DELEGATION_DONE_CRITERIA_JSON_BYTES),
       `Delegation doneCriteria exceeds the ${MAX_DELEGATION_DONE_CRITERIA_JSON_BYTES}-byte JSON UTF-8 budget.`,
     ),
   brief: z
@@ -2291,7 +2262,7 @@ export const delegateRoleInputShape = {
       `Delegation brief must not exceed ${MAX_DELEGATION_BRIEF_BYTES} UTF-8 bytes.`,
     )
     .refine(
-      (value) => utf8ByteLength(JSON.stringify(value)) <= MAX_DELEGATION_BRIEF_JSON_BYTES,
+      (value) => jsonUtf8WithinBytes(value, MAX_DELEGATION_BRIEF_JSON_BYTES),
       `Delegation brief exceeds the ${MAX_DELEGATION_BRIEF_JSON_BYTES}-byte JSON UTF-8 budget.`,
     )
     .optional(),

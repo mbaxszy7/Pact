@@ -11,7 +11,6 @@ import {
   collaborationActionReceipts,
   collaborationInputs,
   collaborationTasks,
-  collaborationTurns,
   conversationCutoffRevisions,
   conversationCutoffs,
   conversationImageAssets,
@@ -498,14 +497,6 @@ export function deleteSessionPermanently(
         or(
           inArray(workflowTurns.runId, runIdSubquery),
           inArray(workflowTurns.taskId, taskIdSubquery),
-        ),
-      )
-      .run()
-    tx.delete(collaborationTurns)
-      .where(
-        or(
-          inArray(collaborationTurns.runId, runIdSubquery),
-          inArray(collaborationTurns.taskId, taskIdSubquery),
         ),
       )
       .run()

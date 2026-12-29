@@ -30,6 +30,7 @@ export interface MinimalWebSocketOptions {
 }
 
 export interface MinimalWebSocketHandlers {
+  onBinary?: ((payload: Buffer, rawBytes: number) => void) | undefined
   onText?: ((text: string, rawBytes: number) => void) | undefined
   onPong?: (() => void) | undefined
   onClose?: ((code: number, reason: string) => void) | undefined
@@ -132,6 +133,7 @@ export class MinimalWebSocket {
   }
 
   setHandlers(handlers: MinimalWebSocketHandlers): void {
+    this.handlers.onBinary = handlers.onBinary
     this.handlers.onText = handlers.onText
     this.handlers.onPong = handlers.onPong
     this.handlers.onClose = handlers.onClose
@@ -145,23 +147,29 @@ export class MinimalWebSocket {
     this.drainFrames()
   }
 
+  sendBinaryParts(parts: readonly Buffer[]): { readonly ok: boolean; readonly wireBytes: number } {
+    const length = parts.reduce((total, part) => total + part.length, 0)
+    if (length > this.maxMessageBytes) return { ok: false, wireBytes: 0 }
+    return this.enqueueServerFrameParts(OP_BINARY, parts, length, true)
+  }
+
   sendText(text: string): { readonly ok: boolean; readonly wireBytes: number } {
     const payload = Buffer.from(text, 'utf8')
     if (payload.length > this.maxMessageBytes) {
       return { ok: false, wireBytes: 0 }
     }
-    return this.enqueueServerFrame(OP_TEXT, payload, true)
+    return this.enqueueServerFrameParts(OP_TEXT, [payload], payload.length, true)
   }
 
   /** One-shot unbilled notification for terminal authentication or breaker errors. */
   sendUnbilledControlText(text: string): boolean {
     const payload = Buffer.from(text, 'utf8')
     if (payload.length > 1024) return false
-    return this.enqueueServerFrame(OP_TEXT, payload, false).ok
+    return this.enqueueServerFrameParts(OP_TEXT, [payload], payload.length, false).ok
   }
 
   ping(): { readonly ok: boolean; readonly wireBytes: number } {
-    return this.enqueueServerFrame(OP_PING, Buffer.alloc(0), true)
+    return this.enqueueServerFrameParts(OP_PING, [], 0, true)
   }
 
   close(code = 1000, reason = ''): void {
@@ -174,7 +182,8 @@ export class MinimalWebSocket {
       payload.writeUInt16BE(safeCode, 0)
       reasonBuf.copy(payload, 2)
       try {
-        this.socket.end(encodeServerFrame(OP_CLOSE, payload))
+        this.socket.write(encodeServerHeader(OP_CLOSE, payload.length))
+        this.socket.end(payload)
         this.armCloseGraceTimer()
       } catch {
         this.socket.destroy()
@@ -189,23 +198,32 @@ export class MinimalWebSocket {
     this.finishClose(1006, 'Terminated')
   }
 
-  private enqueueServerFrame(
+  private enqueueServerFrameParts(
     opcode: number,
-    payload: Buffer,
+    parts: readonly Buffer[],
+    totalPayloadLen: number,
     billBytes: boolean,
   ): { readonly ok: boolean; readonly wireBytes: number } {
     if (!this.isOpen) return { ok: false, wireBytes: 0 }
-    const frame = encodeServerFrame(opcode, payload)
-    if (this.socket.writableLength + frame.length > this.maxBackpressureBytes) {
+    const header = encodeServerHeader(opcode, totalPayloadLen)
+    const wireBytes = header.length + totalPayloadLen
+    if (
+      this.socket.writableLength + wireBytes > this.maxBackpressureBytes ||
+      (billBytes && this.onEnqueueBytes && !this.onEnqueueBytes(wireBytes))
+    )
       return { ok: false, wireBytes: 0 }
-    }
-    if (billBytes && this.onEnqueueBytes && !this.onEnqueueBytes(frame.length)) {
-      return { ok: false, wireBytes: 0 }
-    }
     try {
-      this.socket.write(frame)
-      return { ok: true, wireBytes: frame.length }
+      this.socket.cork()
+      try {
+        this.socket.write(header)
+        for (const part of parts) if (part.length) this.socket.write(part)
+      } finally {
+        this.socket.uncork()
+      }
+      return { ok: true, wireBytes }
     } catch {
+      // A partial frame cannot be retried on this stream.
+      this.terminate()
       return { ok: false, wireBytes: 0 }
     }
   }
@@ -283,6 +301,16 @@ export class MinimalWebSocket {
       this.close(1007, 'Invalid UTF-8 payload')
       return undefined
     }
+  }
+
+  private deliver(opcode: number, payload: Buffer, wireBytes: number): void {
+    if (opcode === OP_BINARY) {
+      if (!this.handlers.onBinary) this.close(1003, 'Binary data is not supported')
+      else this.handlers.onBinary(payload, wireBytes)
+      return
+    }
+    const text = this.decodeUtf8Fatal(payload)
+    if (text !== undefined) this.handlers.onText?.(text, wireBytes)
   }
 
   private drainFrames(): void {
@@ -364,9 +392,11 @@ export class MinimalWebSocket {
       const maskKey = this.buffer.subarray(offset, offset + 4)
       const maskedData = this.buffer.subarray(offset + 4, frameTotal)
       const payload = Buffer.allocUnsafe(payloadLen)
-      for (let i = 0; i < payloadLen; i += 1) {
-        payload[i] = maskedData[i]! ^ maskKey[i & 3]!
-      }
+      const mask = maskKey.readUInt32LE(0)
+      let i = 0
+      for (; i + 4 <= payloadLen; i += 4)
+        payload.writeUInt32LE((maskedData.readUInt32LE(i) ^ mask) >>> 0, i)
+      for (; i < payloadLen; i++) payload[i] = maskedData[i]! ^ maskKey[i & 3]!
       this.advanceBuffer(frameTotal)
 
       if (opcode === OP_CLOSE) {
@@ -393,7 +423,7 @@ export class MinimalWebSocket {
           this.close(1008, 'Ping not allowed before authentication')
           return
         }
-        this.enqueueServerFrame(OP_PONG, payload, true)
+        this.enqueueServerFrameParts(OP_PONG, [payload], payload.length, true)
         continue
       }
       if (opcode === OP_PONG) {
@@ -406,14 +436,12 @@ export class MinimalWebSocket {
           this.close(1002, 'Unexpected new data frame mid-fragment')
           return
         }
-        if (opcode === OP_BINARY) {
-          this.close(1003, 'Relay expects UTF-8 JSON envelope frames')
+        if (opcode === OP_BINARY && !this.handlers.onBinary) {
+          this.close(1003, 'Binary data is not supported')
           return
         }
         if (fin) {
-          const text = this.decodeUtf8Fatal(payload)
-          if (text === undefined) return
-          this.handlers.onText?.(text, frameTotal)
+          this.deliver(opcode, payload, frameTotal)
         } else {
           this.fragOpcode = opcode
           this.fragChunks = [payload]
@@ -435,10 +463,9 @@ export class MinimalWebSocket {
         if (fin) {
           const assembled = Buffer.concat(this.fragChunks, this.fragBytes)
           const totalWireBytes = this.fragWireBytes
+          const op = this.fragOpcode
           this.clearFragState()
-          const text = this.decodeUtf8Fatal(assembled)
-          if (text === undefined) return
-          this.handlers.onText?.(text, totalWireBytes)
+          this.deliver(op, assembled, totalWireBytes)
         }
         continue
       }
@@ -449,8 +476,7 @@ export class MinimalWebSocket {
   }
 }
 
-function encodeServerFrame(opcode: number, payload: Buffer): Buffer {
-  const len = payload.length
+function encodeServerHeader(opcode: number, len: number): Buffer {
   let header: Buffer
   if (len < 126) {
     header = Buffer.allocUnsafe(2)
@@ -467,7 +493,7 @@ function encodeServerFrame(opcode: number, payload: Buffer): Buffer {
     header[1] = 127
     header.writeBigUInt64BE(BigInt(len), 2)
   }
-  return Buffer.concat([header, payload])
+  return header
 }
 
 export function rejectHttpUpgrade(socket: Duplex, statusCode: number, statusText: string): void {

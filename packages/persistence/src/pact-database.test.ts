@@ -1,6 +1,5 @@
 import Database from 'better-sqlite3'
 import { eq, sql } from 'drizzle-orm'
-import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -15,8 +14,8 @@ import {
   defaultBuiltInAdvisorRole,
 } from '@pact/contracts'
 
+import { seedHistoricalAnswerAttempt } from './answer-attempt.test-support.js'
 import { DEFAULT_APPEARANCE_SETTINGS, PactDatabase } from './index.js'
-import { seedHistoricalAnswerAttempt } from './legacy-database.test-support.js'
 import { conversationMessages, pactSchemaMeta } from './schema/index.js'
 
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
@@ -34,90 +33,8 @@ afterEach(async () => {
   )
 })
 
-describe('Pact database migrations', () => {
-  it('adds scheduling receipts to the previous complete schema without rewriting workflow or journal facts', async () => {
-    const directory = await createTemporaryDirectory(),
-      filePath = join(directory, 'previous.sqlite')
-    const legacy = new Database(filePath),
-      migrations = readMigrationFiles({ migrationsFolder })
-    legacy.exec(
-      'CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY NOT NULL, hash TEXT NOT NULL, created_at NUMERIC)',
-    )
-    legacy.transaction(() => {
-      // 0075 adds receipts; 0076 adds only global settings/activity indexes.
-      for (const [index, migration] of migrations
-        .slice(
-          0,
-          migrations.findIndex((candidate) =>
-            candidate.sql.join('\n').includes('CREATE TABLE `scheduling_handoffs`'),
-          ),
-        )
-        .entries()) {
-        for (const statement of migration.sql) legacy.exec(statement)
-        legacy
-          .prepare('INSERT INTO __drizzle_migrations (id, hash, created_at) VALUES (?, ?, ?)')
-          .run(index + 1, migration.hash, migration.folderMillis)
-      }
-    })()
-    const sessionId = randomUUID(),
-      projectId = randomUUID(),
-      taskId = randomUUID(),
-      runId = randomUUID(),
-      now = new Date().toISOString()
-    const state = JSON.stringify({
-      protocol: 'native-workflow-v1',
-      originalSource: 'preserve-complete-saved-source',
-      unknownDelivery: true,
-    })
-    legacy
-      .prepare(
-        'INSERT INTO projects (id, name, directory_path, kind, created_at) VALUES (?, ?, ?, ?, ?)',
-      )
-      .run(projectId, 'Migration fixture', '/migration-fixture', 'directory', now)
-    legacy
-      .prepare(
-        'INSERT INTO sessions (id, project_id, title, status, settings_revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      )
-      .run(sessionId, projectId, 'Saved workflow', 'paused', 1, now, now)
-    legacy
-      .prepare(
-        'INSERT INTO collaboration_tasks (id, session_id, state_json, updated_at) VALUES (?, ?, ?, ?)',
-      )
-      .run(taskId, sessionId, state, now)
-    legacy
-      .prepare(
-        'INSERT INTO agent_event_journal (session_id, sequence, run_id, event_type, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-      )
-      .run(sessionId, 0, runId, 'native.dispatch_observed', '{"phase":"possibly_sent"}', now)
-    legacy.close()
-    const db = await PactDatabase.open({ filePath, migrationsFolder })
-    try {
-      expect(
-        db.drizzle.get(
-          sql`SELECT state_json AS state FROM collaboration_tasks WHERE id = ${taskId}`,
-        ),
-      ).toEqual({ state })
-      expect(
-        db.drizzle.get(
-          sql`SELECT payload FROM agent_event_journal WHERE session_id = ${sessionId} AND sequence = 0`,
-        ),
-      ).toEqual({ payload: '{"phase":"possibly_sent"}' })
-      expect(
-        db.drizzle.get(
-          sql`SELECT count(*) AS count FROM sqlite_master WHERE type = 'table' AND name = 'scheduling_handoffs'`,
-        ),
-      ).toEqual({
-        count: 0,
-      })
-      expect(db.drizzle.get(sql`SELECT count(*) AS count FROM __drizzle_migrations`)).toEqual({
-        count: migrations.length,
-      })
-    } finally {
-      db.close()
-    }
-  })
-
-  it('applies all migrations to a fresh database', async () => {
+describe('Pact database baseline initialization', () => {
+  it('initializes the single baseline schema on a fresh in-memory database', async () => {
     const database = await PactDatabase.open({
       filePath: ':memory:',
       migrationsFolder,
@@ -132,57 +49,33 @@ describe('Pact database migrations', () => {
     database.close()
   })
 
-  it('backs up and upgrades an existing version-zero database without losing data', async () => {
+  it('persists data and defaults cleanly across reopen on the baseline schema', async () => {
     const directory = await createTemporaryDirectory()
     const databaseFile = join(directory, 'pact.sqlite')
-    const backupFile = join(directory, 'pact.before-migrate.sqlite')
-    const legacy = new Database(databaseFile)
-    const initial = readMigrationFiles({ migrationsFolder })[0]!
-    legacy.exec(
-      'CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY NOT NULL, hash TEXT NOT NULL, created_at NUMERIC)',
-    )
-    for (const statement of initial.sql) legacy.exec(statement)
-    legacy
-      .prepare('INSERT INTO pact_schema_meta (key, value) VALUES (?, ?)')
-      .run('status', 'preserve-me')
-    legacy
-      .prepare('INSERT INTO __drizzle_migrations (id, hash, created_at) VALUES (?, ?, ?)')
-      .run(1, initial.hash, initial.folderMillis)
-    legacy.close()
+    const first = await PactDatabase.open({ filePath: databaseFile, migrationsFolder })
+    first.drizzle.insert(pactSchemaMeta).values({ key: 'status', value: 'preserve-me' }).run()
+    first.close()
 
-    const database = await PactDatabase.open({
-      filePath: databaseFile,
-      migrationsFolder,
-      backupFilePath: backupFile,
-    })
+    const reopened = await PactDatabase.open({ filePath: databaseFile, migrationsFolder })
+    reopened.close()
 
-    const upgraded = new Database(databaseFile, { readonly: true })
-    const preserved = upgraded
-      .prepare('SELECT value FROM pact_schema_meta WHERE key = ?')
-      .get('status')
-    const appearance = upgraded
-      .prepare(
-        'SELECT theme, window_material AS windowMaterial, material_opacity AS materialOpacity, text_size AS textSize, conversation_width AS conversationWidth, revision FROM appearance_settings WHERE id = 1',
-      )
-      .get()
-    upgraded.close()
-
-    const backup = new Database(backupFile, { readonly: true })
-    const backupPreserved = backup
-      .prepare('SELECT value FROM pact_schema_meta WHERE key = ?')
-      .get('status')
-    const backupHasAppearanceSettings = backup
-      .prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'appearance_settings'",
-      )
-      .get()
-    backup.close()
-
-    expect(preserved).toEqual({ value: 'preserve-me' })
-    expect(appearance).toEqual({ ...DEFAULT_APPEARANCE_SETTINGS, revision: 0 })
-    expect(backupPreserved).toEqual({ value: 'preserve-me' })
-    expect(backupHasAppearanceSettings).toBeUndefined()
-    database.close()
+    const inspect = new Database(databaseFile, { readonly: true })
+    try {
+      expect(
+        inspect.prepare('SELECT value FROM pact_schema_meta WHERE key = ?').get('status'),
+      ).toEqual({
+        value: 'preserve-me',
+      })
+      expect(
+        inspect
+          .prepare(
+            'SELECT theme, window_material AS windowMaterial, material_opacity AS materialOpacity, text_size AS textSize, conversation_width AS conversationWidth, revision FROM appearance_settings WHERE id = 1',
+          )
+          .get(),
+      ).toEqual({ ...DEFAULT_APPEARANCE_SETTINGS, revision: 0 })
+    } finally {
+      inspect.close()
+    }
   })
 
   it('updates and resets the singleton with an atomic revision compare', async () => {

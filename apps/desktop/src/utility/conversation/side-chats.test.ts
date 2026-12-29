@@ -546,7 +546,7 @@ describe('FrozenSourceReader authorizedCutoffIds enforcement and bounds', () => 
 
     try {
       // Unauthorized cutoff B is rejected across all forms.
-      for (const form of ['legacy', 'sourceReference', 'nativeRoot'] as const) {
+      for (const form of ['explicitGrant', 'sourceReference', 'nativeRoot'] as const) {
         expect(() =>
           reader.navigation({ source: 'cutoff', cutoffId: cutoffB, part: 'catalog' }, form),
         ).toThrow(/outside this Run authorization|repository_scope/u)
@@ -650,12 +650,18 @@ describe('FrozenSourceReader authorizedCutoffIds enforcement and bounds', () => 
       expect(reader.authorizeCutoffs([cutoffB])).toEqual([cutoffB])
       expect(reader.authorizeCutoffs([cutoffB])).toEqual([])
       const bCatalog = reader.read(
-        reader.navigation({ source: 'cutoff', cutoffId: cutoffB, part: 'catalog' }, 'legacy'),
+        reader.navigation(
+          { source: 'cutoff', cutoffId: cutoffB, part: 'catalog' },
+          'explicitGrant',
+        ),
       )
       expect(bCatalog.page.source).toBe('cutoff')
       reader.revokeCutoffs([cutoffB])
       expect(() =>
-        reader.navigation({ source: 'cutoff', cutoffId: cutoffB, part: 'catalog' }, 'legacy'),
+        reader.navigation(
+          { source: 'cutoff', cutoffId: cutoffB, part: 'catalog' },
+          'explicitGrant',
+        ),
       ).toThrow(/outside this Run authorization/u)
 
       // Enforce single active read (1 active / 0 queue) against re-entrant concurrent read.

@@ -1,4 +1,4 @@
-import { and, desc, eq, gt, inArray, isNull, ne, sql } from 'drizzle-orm'
+import { and, desc, eq, inArray, isNull, ne, sql } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
 import { win32 } from 'node:path'
 
@@ -521,32 +521,6 @@ export class SessionWorktreeRepository {
           ? { activeSessionTitlePlaceholderKind: projected.titlePlaceholderKind }
           : {}),
       })
-    })
-  }
-
-  // Keyset pages include missing/removed rows: their former roots still protect external previews.
-  listUnlocatedWorktrees(afterId: string) {
-    return this.database
-      .select({
-        id: sessionWorktrees.id,
-        projectId: sessionWorktrees.projectId,
-        canonicalPath: sessionWorktrees.canonicalPath,
-      })
-      .from(sessionWorktrees)
-      .where(and(isNull(sessionWorktrees.layoutVersion), gt(sessionWorktrees.id, afterId)))
-      .orderBy(sessionWorktrees.id)
-      .limit(128)
-      .all()
-  }
-
-  saveHistoricalLocations(rows: { id: string; location: SessionWorktreeLocation }[]): void {
-    this.database.transaction((tx) => {
-      for (const { id, location } of rows) {
-        tx.update(sessionWorktrees)
-          .set({ ...location, checkoutTopLevel: pathKey(location.checkoutTopLevel) })
-          .where(and(eq(sessionWorktrees.id, id), isNull(sessionWorktrees.layoutVersion)))
-          .run()
-      }
     })
   }
 

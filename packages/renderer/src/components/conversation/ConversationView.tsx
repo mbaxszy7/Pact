@@ -13,7 +13,6 @@ import type {
   SideChatSyncMainReceipt,
   ComposerSkillSelection,
   TerminalSummary,
-  UserInformationDeclaration,
 } from '@pact/contracts'
 import type { ConversationImage } from '@pact/contracts/images'
 
@@ -87,6 +86,7 @@ import {
   useLoopBreakerControl,
 } from './LoopBreakerBar'
 import { ActiveReviewDock } from './ReviewFindingsCard'
+import { isKatexLoaded, preloadKatex } from './rich-media/KatexMath'
 import { RichPreviewProvider, type RichPreviewPayload } from './rich-media/WorkspaceImageEmbed'
 import { type SessionForkOpening } from './SessionFork'
 import { useSessionUsage } from './SessionUsageControl'
@@ -194,7 +194,6 @@ export interface ConversationViewProps {
   composerMention?: ConversationComposerMention | undefined
   composerRoute?: ComposerDocument['route']
   composerReturnedInputOperationId?: string | undefined
-  composerUserInformation?: UserInformationDeclaration | undefined
   composerRevision?: number | undefined
   onClearSubmittedDraft?: ((expectedRevision: number) => void) | undefined
   handoffArriveKey?: string | number | undefined
@@ -340,7 +339,6 @@ export function ConversationView({
   composerMention,
   composerRoute,
   composerReturnedInputOperationId,
-  composerUserInformation,
   composerRevision = 0,
   onClearSubmittedDraft,
   handoffArriveKey,
@@ -412,6 +410,40 @@ export function ConversationView({
   )
   const [prevSessionId, setPrevSessionId] = useState(session.id)
   const archived = Boolean(archiveRestore) || session.status === 'archived'
+  const visibleMessages = snapshot?.messages
+  const katexScanRef = useRef<{ sessionId: string; checkedCount: number; lastRev: number }>({
+    sessionId: '',
+    checkedCount: 0,
+    lastRev: -1,
+  })
+  useEffect(() => {
+    if (isKatexLoaded() || !visibleMessages?.length) return
+    const prev = katexScanRef.current
+    const last = visibleMessages.at(-1)
+    if (prev.sessionId !== session.id) {
+      katexScanRef.current = {
+        sessionId: session.id,
+        checkedCount: visibleMessages.length,
+        lastRev: last?.contentRevision ?? -1,
+      }
+      if (visibleMessages.some((message) => message.content.includes('$'))) {
+        void preloadKatex()
+      }
+      return
+    }
+    const startIdx = Math.max(0, Math.min(prev.checkedCount, visibleMessages.length) - 1)
+    katexScanRef.current = {
+      sessionId: session.id,
+      checkedCount: visibleMessages.length,
+      lastRev: last?.contentRevision ?? -1,
+    }
+    for (let i = startIdx; i < visibleMessages.length; i += 1) {
+      if (visibleMessages[i]?.content.includes('$')) {
+        void preloadKatex()
+        return
+      }
+    }
+  }, [session.id, visibleMessages])
   const [forkPoint, setForkPoint] = useState<{
     sourceSessionId: string
     messageId: string
@@ -670,9 +702,6 @@ export function ConversationView({
     decisionKey !== answeredDecisionKey &&
     (inputGateState === 'needs_reply' || inputGateState === 'incomplete'),
   )
-  const decisionMessageId =
-    decisionSource?.messageId ??
-    (decisionSource ? runsById.get(decisionSource.runId)?.responseMessageId : undefined)
   const decisionReply: DecisionReplyContext | undefined =
     showDecisionNotice && decisionSource && unfinishedTask
       ? {
@@ -1372,9 +1401,7 @@ export function ConversationView({
     hasImages:
       composerImages.length > 0 || composerTerminals.length > 0 || composerConversations.length > 0,
     hasReturnedOrSavedInput: Boolean(
-      composerReturnedInputOperationId ||
-      returnedInput?.state === 'installed' ||
-      composerUserInformation,
+      composerReturnedInputOperationId || returnedInput?.state === 'installed',
     ),
     hasUnsavedCommentEditor: Boolean(commentEditor?.body.trim()),
     getComposerDocument: () =>
@@ -1447,7 +1474,6 @@ export function ConversationView({
     composerMention,
     composerRoute,
     composerReturnedInputOperationId,
-    composerUserInformation,
     composerRevision,
     composerImages,
     composerTerminals,
@@ -1742,12 +1768,17 @@ export function ConversationView({
     return loopBreaker.respond(input)
   }
 
+  const handleOpenRichProjectFile = useCallback(
+    (path: string): void => openProjectFile({ path }),
+    [openProjectFile],
+  )
+
   return (
     <RichPreviewProvider
       session={session}
       cacheVersion={snapshot?.runs.length}
       onExpandPreview={onExpandPreview}
-      onOpenProjectFile={(path) => onOpenProjectFile({ path })}
+      onOpenProjectFile={handleOpenRichProjectFile}
       suspended={nativePresentationSuspended}
     >
       <main className="@container/conversation relative flex h-full min-h-0 flex-col">
@@ -1956,7 +1987,6 @@ export function ConversationView({
           decisionTakeover={decisionTakeover}
           decisionSource={decisionSource}
           decisionKey={decisionKey}
-          decisionMessageId={decisionMessageId}
           decisionReply={decisionReply}
           decisionAnswersReady={decisionAnswersReady}
           inputGateState={inputGateState}

@@ -871,7 +871,7 @@ export class AgyTurnSession {
 
       // Register this Run in the connection's server-request owner registry for its full lifetime so
       // concurrent sessions sharing one connection properly reject ambiguous unscoped requests (-32601),
-      // while session-scoped requests are routed in strict stdout order via `openSessionStream({ ordered: true })`.
+      // while session-scoped requests are routed in strict stdout order via `openSessionStream(sessionId)`.
       serverRequestOwner = connection.registerServerRequestOwner({
         ownerId: `run:${input.runId}`,
         knownSessionId: resolvedSessionId,
@@ -921,7 +921,7 @@ export class AgyTurnSession {
           else this.runtime.replayingSessions.set(replaySid, remainingReplays)
         }
         try {
-          sessionStream = connection.openSessionStream(input.nativeSessionId, { ordered: true })
+          sessionStream = connection.openSessionStream(input.nativeSessionId)
           let replayConfigOptions: AcpConfigOptionEntry[] | undefined
           const loadOp = connection.requestOwned(
             'session/load',
@@ -1016,7 +1016,7 @@ export class AgyTurnSession {
         resolvedSessionId = descriptor.sessionId
         createdFreshSession = true
         serverRequestOwner.updateSessionId(resolvedSessionId)
-        sessionStream = connection.openSessionStream(resolvedSessionId, { ordered: true })
+        sessionStream = connection.openSessionStream(resolvedSessionId)
         // Drain any initial metadata updates or early server requests (`available_commands_update` / `config_option_update`).
         while (true) {
           const initialItem = sessionStream.shift()

@@ -1,18 +1,28 @@
 import { z } from 'zod'
 
-export const SUPPORTED_UI_LOCALES = ['en', 'zh-Hans'] as const
-export type SupportedUiLocale = (typeof SUPPORTED_UI_LOCALES)[number]
+import {
+  BCP47_LOCALE_TAG_PATTERN,
+  LOCALE_TAG_MAX_LENGTH,
+  LOCALE_TAG_MIN_LENGTH,
+  SUPPORTED_UI_LOCALES,
+  UI_LANGUAGE_NATIVE_LABELS,
+  type LocaleDirection,
+  type LocalePreference,
+  type SupportedUiLocale,
+} from './locale-constants.js'
 
-export const supportedUiLocaleSchema = z.enum(SUPPORTED_UI_LOCALES)
-
-export const UI_LANGUAGE_NATIVE_LABELS: Readonly<Record<SupportedUiLocale, string>> = {
-  en: 'English',
-  'zh-Hans': '简体中文',
+export {
+  BCP47_LOCALE_TAG_PATTERN,
+  LOCALE_TAG_MAX_LENGTH,
+  LOCALE_TAG_MIN_LENGTH,
+  SUPPORTED_UI_LOCALES,
+  UI_LANGUAGE_NATIVE_LABELS,
+  type LocaleDirection,
+  type LocalePreference,
+  type SupportedUiLocale,
 }
 
-export const LOCALE_TAG_MIN_LENGTH = 2
-export const LOCALE_TAG_MAX_LENGTH = 35
-export const BCP47_LOCALE_TAG_PATTERN = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,4}$/u
+export const supportedUiLocaleSchema = z.enum(SUPPORTED_UI_LOCALES)
 
 export const localeTagSchema = z
   .string()
@@ -21,7 +31,6 @@ export const localeTagSchema = z
   .regex(BCP47_LOCALE_TAG_PATTERN, 'Use a valid BCP 47 language tag.')
 
 export const localePreferenceSchema = z.union([z.literal('system'), localeTagSchema])
-export type LocalePreference = z.infer<typeof localePreferenceSchema>
 
 export const supportedLocalePreferenceSchema = z.union([
   z.literal('system'),
@@ -30,7 +39,6 @@ export const supportedLocalePreferenceSchema = z.union([
 export type SupportedLocalePreference = z.infer<typeof supportedLocalePreferenceSchema>
 
 export const localeDirectionSchema = z.enum(['ltr', 'rtl'])
-export type LocaleDirection = z.infer<typeof localeDirectionSchema>
 
 export const localeSettingsSchema = z.strictObject({
   preference: localePreferenceSchema,

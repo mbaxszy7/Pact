@@ -68,17 +68,13 @@ async function sessionFixture(measurePerformance = false) {
   return { db, sessionId, repo: db.conversationRepository }
 }
 
-async function fixture(
-  originalBatch = false,
-  userInformation?: import('@pact/contracts').UserInformationDeclaration,
-) {
+async function fixture(originalBatch = false) {
   const { db, sessionId, repo } = await sessionFixture()
   const content = 'Complete immutable user text αβ🤝\n'.repeat(900)
   const started = repo.beginRun({
     sessionId,
     clientMessageId: randomUUID(),
     content,
-    ...(userInformation ? { userInformation } : {}),
     expectedCommentsRevision: 0,
     commentIds: [],
     agentId: 'codex',
@@ -213,11 +209,11 @@ describe('FrozenSourceReader', () => {
       () => batch.id,
     )
     readers.push(reader)
-    const captured: Record<'sourceReference' | 'legacy', CollaborationSourceReadResult[]> = {
+    const captured: Record<'sourceReference' | 'explicitGrant', CollaborationSourceReadResult[]> = {
       sourceReference: [],
-      legacy: [],
+      explicitGrant: [],
     }
-    for (const form of ['sourceReference', 'legacy'] as const) {
+    for (const form of ['sourceReference', 'explicitGrant'] as const) {
       let request = reader.navigation({ source: 'batch', batchId: batch.id }, form),
         pages = 0
       const seen: string[] = []
@@ -292,7 +288,7 @@ describe('FrozenSourceReader', () => {
       /source_corrupt/u,
     )
     const alternating = captured.sourceReference.map(
-      (_page, index) => captured[index % 2 ? 'legacy' : 'sourceReference'][index]!,
+      (_page, index) => captured[index % 2 ? 'explicitGrant' : 'sourceReference'][index]!,
     )
     expect(
       assembleFrozenBatch(
@@ -344,7 +340,7 @@ describe('FrozenSourceReader', () => {
     const parsed: { bodyRead: CollaborationSourceWireRead } = JSON.parse(index.page.text)
     expect(index.submitted).toBe('sourceReference')
     expect(Object.keys(parsed.bodyRead).toSorted()).toEqual(['offset', 'sourceReference'])
-    for (const form of ['legacy', 'sourceReference'] as const) {
+    for (const form of ['explicitGrant', 'sourceReference'] as const) {
       let request = f.reader.navigation({ source: 'document', document: f.body }, form),
         text = '',
         pages = 0
@@ -363,14 +359,14 @@ describe('FrozenSourceReader', () => {
       expect(text).toBe(f.content)
       expect(createHash('sha256').update(text).digest('hex')).toBe(f.body.sha256)
     }
-    const legacy = f.reader.read({ ...f.reader.identity, source: 'batch', offset: 0 })
-    expect(legacy.submitted).toBe('legacy')
+    const explicit = f.reader.read({ ...f.reader.identity, source: 'batch', offset: 0 })
+    expect(explicit.submitted).toBe('explicitGrant')
     expect(
       collaborationSourceReadResultSchema.parse({
-        source: legacy.page.source,
-        offset: legacy.page.offset,
-        text: legacy.page.text,
-        nextOffset: legacy.page.nextOffset,
+        source: explicit.page.source,
+        offset: explicit.page.offset,
+        text: explicit.page.text,
+        nextOffset: explicit.page.nextOffset,
       }).source,
     ).toBe('batch')
   })
@@ -413,7 +409,7 @@ describe('FrozenSourceReader', () => {
     other.retireOwner()
     expect(() =>
       other.reader.read(
-        other.reader.navigation({ source: 'document', document: other.body }, 'legacy'),
+        other.reader.navigation({ source: 'document', document: other.body }, 'explicitGrant'),
       ),
     ).toThrow(/retired/u)
   })
@@ -686,7 +682,7 @@ it('native authentication preserves Repository document authorization and refuse
     expect(testObject(await denied.json())).toHaveProperty('error')
     expect(bodyRead).not.toHaveBeenCalled()
     const read = vi.spyOn(f.reader, 'readNativeRoot'),
-      legacy = f.reader.navigation({ source: 'batch', batchId: f.batch.id }, 'legacy')
+      explicitGrant = f.reader.navigation({ source: 'batch', batchId: f.batch.id }, 'explicitGrant')
     const refused = await fetch(url, {
       method: 'POST',
       body: JSON.stringify({
@@ -695,7 +691,7 @@ it('native authentication preserves Repository document authorization and refuse
         method: 'tools/call',
         params: {
           name: 'read_collaboration_source',
-          arguments: { ...legacy, grant: randomUUID() },
+          arguments: { ...explicitGrant, grant: randomUUID() },
           _meta: meta,
         },
       }),
@@ -1242,41 +1238,6 @@ it('current document selectors retain complete Unicode pages, canonical authoriz
   }
 })
 
-it('current declaration selector derives its immutable metadata from the original Repository Batch', async () => {
-  const declaration = {
-      version: 'user-information-v1' as const,
-      id: randomUUID(),
-      kind: 'user_supplied_value' as const,
-      question: 'What launch date should be used? αβ🤝',
-      input: 'text' as const,
-      options: [],
-      state: { status: 'unanswered' as const },
-    },
-    f = await fixture(true, declaration),
-    root = { threadId: randomUUID(), turnId: randomUUID() },
-    index = f.reader.readNativeRoot(
-      { context: 'native-root-v1', source: 'root_batch', offset: 0 },
-      root,
-    ).page,
-    request = index.userInformationRead
-  expect(request).toEqual({
-    context: 'native-root-v1',
-    source: 'root_document',
-    part: 'user_information',
-    offset: 0,
-  })
-  const page = f.reader.readNativeRoot(request, root).page
-  expect(page.document).toEqual(
-    f.repo.readFrozenInputBatch(f.started.run.id, f.batch.id).userInformation,
-  )
-  expect(createHash('sha256').update(page.text).digest('hex')).toBe(page.document!.sha256)
-  expect(page.text).toContain(declaration.question)
-  expect(page.nextOffset).toBeNull()
-  const authorized = vi.spyOn(f.repo, 'sourceDocumentAuthorized').mockReturnValue(false)
-  expect(() => f.reader.readNativeRoot(request, root)).toThrow(/repository_scope/u)
-  expect(authorized).toHaveBeenCalledWith(f.started.run.id, page.document)
-})
-
 it('navigates and reads all 4 cutoff parts (catalog, message, comments, comment) only when authorized for the root', async () => {
   const f = await fixture(true)
   const cutoffId = randomUUID()
@@ -1587,7 +1548,7 @@ describe('session_history', () => {
     )
     readers.push(reader)
     const root = { threadId: randomUUID(), turnId: randomUUID() }
-    for (const form of ['legacy', 'sourceReference', 'nativeRoot'] as const) {
+    for (const form of ['explicitGrant', 'sourceReference', 'nativeRoot'] as const) {
       const read = (args: unknown) =>
         form === 'nativeRoot' ? reader.readNativeRoot(args, root).page : reader.read(args).page
       const result = read(reader.navigation({ source: 'search', query: 'immutable' }, form))

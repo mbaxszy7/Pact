@@ -1055,7 +1055,7 @@ it('serves the Codex native proof for the actual image and lets text through dur
       'sourceReference',
     )
     const explicit = await httpSource(url, f.args, meta)
-    expect(decoded(explicit).page.binding.submitted).toBe('legacy')
+    expect(decoded(explicit).page.binding.submitted).toBe('explicitGrant')
     const answers = Promise.all(
       f.ids.map((imageId) =>
         httpSource(url, f.reader.navigation({ ...f.target, imageId }, 'nativeRoot'), meta),
@@ -1224,7 +1224,7 @@ it('delivers Claude SDK ImageContent and drops a result after grant replacement'
     prep.abort()
     const reservation = reserve.mock.results.at(-1)?.value
     expect(reservation.bytes).toBeGreaterThan(0)
-    expect(decoded(result).page.binding.submitted).toBe('legacy')
+    expect(decoded(result).page.binding.submitted).toBe('explicitGrant')
     vi.spyOn(f.reader, 'read').mockImplementationOnce(() => {
       throw Error('private path /secret/mock')
     })

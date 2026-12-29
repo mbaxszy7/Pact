@@ -104,6 +104,11 @@ describe('M4b SkillProposalCard & centered details/diff modal', () => {
     // Open centered details modal
     fireEvent.click(screen.getByRole('button', { name: '查看详情' }))
     await waitFor(() => expect(readSkillChangeProposal).toHaveBeenCalledTimes(1))
+    expect(readSkillChangeProposal).toHaveBeenCalledWith({
+      sessionId: SESSION_ID,
+      proposalId: 'proposal-1',
+      targetHostKey: 'local',
+    })
     expect(screen.getByRole('dialog')).toBeTruthy()
     expect(screen.getByText(/references\/ 与 scripts\//u)).toBeTruthy()
 
@@ -115,11 +120,14 @@ describe('M4b SkillProposalCard & centered details/diff modal', () => {
       sessionId: SESSION_ID,
       proposalId: 'proposal-1',
       decision: 'confirm',
+      targetHostKey: 'local',
     })
     await waitFor(() => expect(screen.getByText('已保存')).toBeTruthy())
   })
 
-  it('disables project confirm when an active run holds the workspace, and hides actions on remote hosts', () => {
+  it('disables project confirm when an active run holds the workspace, and enables remote actions with host-key isolation (R02)', async () => {
+    const hostA = 'remote:0123456789abcdef0123456789abcdef'
+    const hostB = 'remote:fedcba9876543210fedcba9876543210'
     const projProposal = makeProposal({
       id: 'proposal-proj',
       operation: 'create',
@@ -127,6 +135,28 @@ describe('M4b SkillProposalCard & centered details/diff modal', () => {
       projectId: '33333333-3333-4333-8333-333333333333',
       expectedHash: null,
     })
+
+    const readSkillChangeProposal = vi.fn<DesktopBridge['readSkillChangeProposal']>(
+      async (input) => ({
+        ok: true as const,
+        value: {
+          proposal: projProposal,
+          currentContent: null,
+          proposedContent: `---\nname: ui-audit\ndescription: From ${input.targetHostKey ?? 'unknown'}\n---\nBody\n`,
+          findings: [],
+          hasSupportingFiles: false,
+        },
+      }),
+    )
+    const resolveSkillChangeProposal = vi.fn<DesktopBridge['resolveSkillChangeProposal']>(
+      async () => ({
+        ok: true as const,
+        value: {
+          proposal: { ...projProposal, status: 'applied', resolvedAt: '2026-12-27T00:05:00.000Z' },
+        },
+      }),
+    )
+    vi.stubGlobal('pact', { readSkillChangeProposal, resolveSkillChangeProposal })
 
     const { rerender } = render(
       <LocaleProvider>
@@ -138,16 +168,53 @@ describe('M4b SkillProposalCard & centered details/diff modal', () => {
     expect(confirmBtn.hasAttribute('disabled')).toBe(true)
     expect(screen.getByText(/Wait for the active run to finish/u)).toBeTruthy()
 
+    // Remote host renders full View details / Confirm / Decline and forwards targetHostKey
     rerender(
-      <WorkspaceHostKeyProvider hostKey="remote:0123456789abcdef0123456789abcdef">
+      <WorkspaceHostKeyProvider hostKey={hostA}>
         <LocaleProvider>
           <SkillProposalCard proposal={projProposal} />
         </LocaleProvider>
       </WorkspaceHostKeyProvider>,
     )
 
-    expect(screen.queryByRole('button', { name: 'Confirm & save' })).toBeNull()
-    expect(screen.getByText(/only be confirmed on the local host/u)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'View details' }))
+    await waitFor(() => expect(readSkillChangeProposal).toHaveBeenCalledTimes(1))
+    expect(readSkillChangeProposal).toHaveBeenLastCalledWith({
+      sessionId: SESSION_ID,
+      proposalId: 'proposal-proj',
+      targetHostKey: hostA,
+    })
+    await waitFor(() => expect(screen.getByText(new RegExp(hostA, 'u'))).toBeTruthy())
+
+    const remoteConfirmButtons = screen.getAllByRole('button', { name: 'Confirm & save' })
+    fireEvent.click(remoteConfirmButtons.at(-1)!)
+    await waitFor(() => expect(resolveSkillChangeProposal).toHaveBeenCalledTimes(1))
+    expect(resolveSkillChangeProposal).toHaveBeenCalledWith({
+      sessionId: SESSION_ID,
+      proposalId: 'proposal-proj',
+      decision: 'confirm',
+      targetHostKey: hostA,
+    })
+    await waitFor(() => expect(screen.getByText('Saved')).toBeTruthy())
+
+    // Switching hosts with the same sessionId/proposalId must NOT leak hostA's resolvedOverride or detail cache
+    rerender(
+      <WorkspaceHostKeyProvider hostKey={hostB}>
+        <LocaleProvider>
+          <SkillProposalCard proposal={projProposal} />
+        </LocaleProvider>
+      </WorkspaceHostKeyProvider>,
+    )
+    expect(screen.queryByText('Saved')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Confirm & save' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'View details' }))
+    await waitFor(() => expect(readSkillChangeProposal).toHaveBeenCalledTimes(2))
+    expect(readSkillChangeProposal).toHaveBeenLastCalledWith({
+      sessionId: SESSION_ID,
+      proposalId: 'proposal-proj',
+      targetHostKey: hostB,
+    })
+    await waitFor(() => expect(screen.getByText(new RegExp(hostB, 'u'))).toBeTruthy())
   })
 
   it('fetches proposal details strictly once across rerenders/confirm clicks and reflects live terminal patch updates inside open modal (M4b Review Trigger #1)', async () => {
@@ -260,5 +327,74 @@ describe('M4b SkillProposalCard & centered details/diff modal', () => {
     await waitFor(() => expect(screen.getByText(/# Strict Body/u)).toBeTruthy())
     expect(readSkillChangeProposal).toHaveBeenCalledTimes(2)
     expect(confirmButtons.at(-1)!.disabled).toBe(false)
+  })
+
+  it('rejects mismatched proposal identity on read and contradicting outcome on resolve without poisoning card state', async () => {
+    const proposal = makeProposal({
+      id: '11111111-1111-4111-8111-111111111111',
+      sessionId: '22222222-2222-4222-8222-222222222222',
+    })
+    const wrongProposal = makeProposal({
+      id: '99999999-9999-4999-8999-999999999999',
+      sessionId: proposal.sessionId,
+      status: 'applied',
+      resolvedAt: '2026-12-28T00:01:00.000Z',
+    })
+    const contradictingOutcome = makeProposal({
+      id: proposal.id,
+      sessionId: proposal.sessionId,
+      status: 'declined',
+      resolvedAt: '2026-12-28T00:01:00.000Z',
+    })
+
+    const readSkillChangeProposal = vi
+      .fn<DesktopBridge['readSkillChangeProposal']>()
+      .mockResolvedValue({
+        ok: true,
+        value: {
+          proposal: wrongProposal,
+          currentContent: null,
+          proposedContent: '# Wrong Proposal Body\n',
+          findings: [],
+          hasSupportingFiles: false,
+        },
+      })
+    const resolveSkillChangeProposal = vi
+      .fn<DesktopBridge['resolveSkillChangeProposal']>()
+      .mockResolvedValueOnce({ ok: true, value: { proposal: wrongProposal } })
+      .mockResolvedValueOnce({ ok: true, value: { proposal: contradictingOutcome } })
+    vi.stubGlobal('pact', { readSkillChangeProposal, resolveSkillChangeProposal })
+
+    const { container } = render(
+      <LocaleProvider>
+        <SkillProposalCard proposal={proposal} />
+      </LocaleProvider>,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'View details' }))
+    await waitFor(() => expect(readSkillChangeProposal).toHaveBeenCalledTimes(1))
+    expect(screen.queryByText(/# Wrong Proposal Body/u)).toBeNull()
+    const modalConfirm = screen.getAllByRole<HTMLButtonElement>('button', {
+      name: 'Confirm & save',
+    })
+    expect(modalConfirm.at(-1)!.disabled).toBe(true)
+
+    // Close modal, then click Confirm twice: once receives wrong ID, once receives contradicting 'declined'
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm & save' }))
+    await waitFor(() => expect(resolveSkillChangeProposal).toHaveBeenCalledTimes(1))
+    expect(
+      container
+        .querySelector('[data-pact-skill-proposal-status]')
+        ?.getAttribute('data-pact-skill-proposal-status'),
+    ).toBe('pending')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm & save' }))
+    await waitFor(() => expect(resolveSkillChangeProposal).toHaveBeenCalledTimes(2))
+    expect(
+      container
+        .querySelector('[data-pact-skill-proposal-status]')
+        ?.getAttribute('data-pact-skill-proposal-status'),
+    ).toBe('pending')
   })
 })

@@ -45,6 +45,15 @@ export class WebMediaResourcePool {
     return this.entries.size
   }
 
+  /** Promotes an active lease to most-recently-used so eviction follows true LRU rather than FIFO. */
+  touch(resourceId: string): boolean {
+    const entry = this.entries.get(resourceId)
+    if (!entry) return false
+    this.entries.delete(resourceId)
+    this.entries.set(resourceId, entry)
+    return true
+  }
+
   onLeaseRevoked(listener: (resourceId: string) => void): () => void {
     this.revokeListeners.add(listener)
     return () => {

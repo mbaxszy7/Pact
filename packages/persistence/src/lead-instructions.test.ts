@@ -1,8 +1,7 @@
 import Database from 'better-sqlite3'
 import { and, eq } from 'drizzle-orm'
-import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { randomUUID } from 'node:crypto'
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -39,37 +38,6 @@ async function openDb(filePath = ':memory:'): Promise<PactDatabase> {
   return db
 }
 
-async function createPre0146MigrationsDir(targetDir: string): Promise<void> {
-  const metaDir = join(targetDir, 'meta')
-  await mkdir(metaDir, { recursive: true })
-  const rawJournal: unknown = JSON.parse(
-    await readFile(join(migrationsFolder, 'meta/_journal.json'), 'utf8'),
-  )
-  if (typeof rawJournal !== 'object' || rawJournal === null) {
-    throw new Error('Invalid Drizzle journal JSON')
-  }
-  const rawEntries: unknown = Reflect.get(rawJournal, 'entries')
-  if (!Array.isArray(rawEntries)) throw new Error('Invalid Drizzle journal entries')
-  const sliced = rawEntries.filter(
-    (entry): entry is { idx: number; tag: string } =>
-      typeof entry === 'object' &&
-      entry !== null &&
-      typeof Reflect.get(entry, 'idx') === 'number' &&
-      typeof Reflect.get(entry, 'tag') === 'string' &&
-      Number(Reflect.get(entry, 'idx')) < 146,
-  )
-  expect(sliced.length).toBeGreaterThan(100)
-  await writeFile(
-    join(metaDir, '_journal.json'),
-    JSON.stringify({ ...rawJournal, entries: sliced }, null, 2),
-  )
-  await Promise.all(
-    sliced.map((entry) =>
-      copyFile(join(migrationsFolder, `${entry.tag}.sql`), join(targetDir, `${entry.tag}.sql`)),
-    ),
-  )
-}
-
 function seedProject(db: PactDatabase, projectId = randomUUID()): string {
   db.projectCatalogRepository.add({
     id: projectId,
@@ -81,73 +49,44 @@ function seedProject(db: PactDatabase, projectId = randomUUID()): string {
   return projectId
 }
 
-describe('Lead Agent instructions persistence & migration 0146 (R05, R11, R13, R15, R16, R19, R20)', () => {
-  it('upgrades a closed 0145 database through 0146 with intact FKs, default empty strings, nullable cursor, and 16 KiB CHECK constraints (R19)', async () => {
-    const dir = await createTempDir('pact-0146-upgrade-')
-    const pre0146Dir = join(dir, 'pre-0146-drizzle')
+describe('Lead Agent instructions persistence & baseline schema constraints (R05, R11, R13, R15, R16, R19, R20)', () => {
+  it('enforces default empty strings, nullable delivered cursor, intact FKs, and 16 KiB CHECK constraints on baseline schema (R19)', async () => {
+    const dir = await createTempDir('pact-lead-instr-baseline-')
     const dbFile = join(dir, 'pact.sqlite')
-    await createPre0146MigrationsDir(pre0146Dir)
-
-    const legacy = await PactDatabase.open({ filePath: dbFile, migrationsFolder: pre0146Dir })
-    legacy.close()
-
-    const rawSeed = new Database(dbFile)
-    const projectId = randomUUID()
+    const db = await openDb(dbFile)
+    const projectId = seedProject(db)
+    db.defaultSessionSettingsRepository.save({
+      lead: { agentId: 'codex', model: null, effort: null },
+      roles: [defaultBuiltInAdvisorRole('claude')],
+      permissionMode: 'ask',
+    })
+    db.defaultSessionSettingsRepository.saveProjectOverride(projectId, {
+      lead: { agentId: 'claude', model: null, effort: null },
+      roles: [defaultBuiltInAdvisorRole('codex')],
+      permissionMode: 'ask',
+    })
     const sessionId = randomUUID()
-    try {
-      rawSeed
-        .prepare(
-          `INSERT INTO default_session_settings (id, lead_agent_id, lead_model, lead_effort, lead_speed, running_message_policy, updated_at, lead_capability, permission_mode)
-           VALUES (1, 'codex', NULL, NULL, 'native', 'next_round', ?, 'write', 'ask')`,
-        )
-        .run(now)
-      rawSeed
-        .prepare(
-          `INSERT INTO projects (id, name, directory_path, kind, created_at)
-           VALUES (?, 'Legacy Project', '/tmp/legacy-0145', 'git', ?)`,
-        )
-        .run(projectId, now)
-      rawSeed
-        .prepare(
-          `INSERT INTO project_session_defaults (project_id, lead_agent_id, lead_model, lead_effort, lead_speed, lead_capability, permission_mode, updated_at)
-           VALUES (?, 'claude', NULL, NULL, 'native', 'write', 'ask', ?)`,
-        )
-        .run(projectId, now)
-      rawSeed
-        .prepare(
-          `INSERT INTO sessions (id, project_id, title, title_source, status, settings_revision, created_at, updated_at)
-           VALUES (?, ?, 'Legacy Session', 'user', 'idle', 1, ?, ?)`,
-        )
-        .run(sessionId, projectId, now, now)
-      rawSeed
-        .prepare(
-          `INSERT INTO session_settings_revisions (session_id, revision, lead_agent_id, lead_model, lead_effort, lead_speed, lead_permission_mode, running_message_policy, created_at, lead_capability)
-           VALUES (?, 1, 'codex', NULL, NULL, 'native', 'ask', 'next_round', ?, 'write')`,
-        )
-        .run(sessionId, now)
-      rawSeed
-        .prepare(
-          `INSERT INTO native_agent_contexts (session_id, role_id, agent_id, native_session_id, state, binding_generation, updated_at)
-           VALUES (?, 'lead', 'codex', 'legacy-thread-1', 'ready', 1, ?)`,
-        )
-        .run(sessionId, now)
-    } finally {
-      rawSeed.close()
-    }
+    db.sessionRepository.create(
+      { id: sessionId, projectId, title: 'Baseline Session', createdAt: now },
+      {
+        lead: { agentId: 'codex', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('claude')],
+        permissionMode: 'ask',
+      },
+    )
 
-    const upgraded = await openDb(dbFile)
-    expect(readMigrationFiles({ migrationsFolder }).length).toBeGreaterThanOrEqual(147)
-
-    const defaults = upgraded.defaultSessionSettingsRepository.read()
-    expect(defaults?.settings.lead.instructions).toBe('')
-    const projectOverride = upgraded.defaultSessionSettingsRepository.readProjectOverride(projectId)
-    expect(projectOverride?.settings.lead.instructions).toBe('')
-    const session = upgraded.sessionRepository.find(sessionId)
-    expect(session?.settings.lead.instructions).toBe('')
+    expect(db.defaultSessionSettingsRepository.read()?.settings.lead.instructions).toBe('')
     expect(
-      upgraded.conversationRepository.getDeliveredInstructionsSha256(sessionId, LEAD_ROLE_ID),
+      db.defaultSessionSettingsRepository.readProjectOverride(projectId)?.settings.lead
+        .instructions,
+    ).toBe('')
+    expect(db.sessionRepository.find(sessionId)?.settings.lead.instructions).toBe('')
+    expect(
+      db.conversationRepository.getDeliveredInstructionsSha256(sessionId, LEAD_ROLE_ID),
     ).toBeNull()
 
+    db.close()
+    databases.pop()
     const rawCheck = new Database(dbFile)
     try {
       expect(rawCheck.pragma('foreign_key_check')).toEqual([])

@@ -55,7 +55,24 @@ export async function createInputReturnFixture(
     })
     const settings = {
       lead: { agentId: 'codex' as const, model: null, effort: null },
-      roles: [defaultBuiltInAdvisorRole('claude' as const)],
+      roles: [
+        defaultBuiltInAdvisorRole('claude' as const),
+        {
+          id: '00000000-0000-4000-8000-0000000000c1',
+          slug: 'claude-writer',
+          isBuiltin: false as const,
+          displayName: 'Claude Writer',
+          specialty: 'Implementation',
+          capability: 'write' as const,
+          writeScope: null,
+          agentId: 'claude' as const,
+          model: null,
+          effort: null,
+          speed: 'native' as const,
+          instructions: '',
+          position: 1,
+        },
+      ],
     }
     db.sessionRepository.create(
       { id: sessionId, projectId, title: 'Recovery', createdAt: now },

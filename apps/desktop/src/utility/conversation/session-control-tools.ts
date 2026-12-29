@@ -70,7 +70,6 @@ const PAUSED_WORKFLOW_REASON =
   'This session has an active planning or review workflow. Finish or cancel it before resuming this cross-session message.'
 
 export interface SessionControlCallerContext {
-  readonly remoteRestricted?: boolean | undefined
   readonly skillTurn?: PactSkillTurn | undefined
   readonly sessionId: string
   readonly runId: string
@@ -356,15 +355,11 @@ export class SessionControlToolBroker {
     readonly queueRevision: number
     readonly targetPatch: ConversationPatch
   } {
-    const remoteRestricted =
-      params.originCrossSession.sourceRunId === null ||
-      this.deps.conversations.readRunRemoteRestricted(params.originCrossSession.sourceRunId)
     const shouldPause = params.pauseForPrivilege || Boolean(params.pauseReason)
     if (params.allowCoalesce !== false) {
       const coalesced = this.deps.conversations.coalesceCrossSessionQueuedInput({
         targetSessionId: params.targetSessionId,
         content: params.content,
-        remoteRestricted,
         originCrossSession: params.originCrossSession,
         initialQueueState: shouldPause ? 'paused' : 'queued',
         ...(shouldPause
@@ -416,7 +411,6 @@ export class SessionControlToolBroker {
       anchorRunId,
       targetBusy || shouldPause,
       {
-        remoteRestricted,
         originCrossSession: params.originCrossSession,
         initialQueueState: shouldPause ? 'paused' : 'queued',
         ...(shouldPause
@@ -522,8 +516,7 @@ export class SessionControlToolBroker {
     }
     const skillPort =
       context.skillTurn?.runId === context.runId &&
-      context.skillTurn.sessionId === context.sessionId &&
-      context.skillTurn.remoteRestricted === Boolean(context.remoteRestricted)
+      context.skillTurn.sessionId === context.sessionId
         ? context.skillTurn.port
         : undefined
     if (
@@ -893,11 +886,7 @@ export class SessionControlToolBroker {
       canProposeLeadHandoff,
 
       ...skillPort,
-      ...(skillPort &&
-      isMainLead &&
-      canCreateOrMessage &&
-      !context.remoteRestricted &&
-      !context.sourceReadOnly
+      ...(skillPort && isMainLead && canCreateOrMessage && !context.sourceReadOnly
         ? context.skillTurn?.proposals
         : {}),
       ...createSessionControlReadHandlers(
@@ -1424,14 +1413,8 @@ export class SessionControlToolBroker {
                     }),
                   })
                 : pauseForPrivilege
-              const requiresRestrictedRun = Boolean(
-                activeTargetRun &&
-                this.deps.conversations.readRunRemoteRestricted(context.runId) &&
-                !this.deps.conversations.readRunRemoteRestricted(activeTargetRun.id),
-              )
-              const deliveryMode = requiresRestrictedRun ? 'queue' : (input.delivery ?? 'auto')
+              const deliveryMode = input.delivery ?? 'auto'
               const runAcceptsLiveSteer = Boolean(
-                !requiresRestrictedRun &&
                 activeTargetRun &&
                 activeTargetRun.status === 'running' &&
                 activeTargetRun.dispatchPhase === 'accepted' &&

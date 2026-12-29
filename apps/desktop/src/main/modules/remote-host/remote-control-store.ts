@@ -25,7 +25,6 @@ import type {
   RemoteSafeStorageWarning,
   RemoteTerminalAccessMode,
 } from '@pact/contracts'
-import type { RemoteDeviceIdentityMaterial } from '@pact/remote-relay/crypto'
 
 import {
   REMOTE_MAX_PAIRED_DEVICES,
@@ -35,9 +34,11 @@ import {
   remoteTerminalAccessModeSchema,
   validateRemoteRelayUrl,
 } from '@pact/contracts'
-import { deriveDeviceId, generateDeviceIdentity } from '@pact/remote-relay/crypto'
 
 import type { MacSigningKind } from '../../application-identity'
+import type { RemoteDeviceIdentityMaterial } from './crypto'
+
+import { deriveDeviceId, generateDeviceIdentity } from './crypto'
 
 export interface SecretStorageEncryptOptions {
   readonly allowCreateKey?: boolean | undefined

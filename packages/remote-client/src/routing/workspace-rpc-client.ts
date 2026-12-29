@@ -196,6 +196,8 @@ export interface WorkspaceRpcClient extends Pick<
   | 'inspectWorktreeForExit'
   | 'listUniversalSkills'
   | 'readUniversalSkillPreview'
+  | 'readSkillChangeProposal'
+  | 'resolveSkillChangeProposal'
 > {
   readWorkspaceChanges(input: WorkspaceChangesReadInput): Promise<RpcResult<WorkspaceChangesPage>>
   readWorkspaceChangeFile(
