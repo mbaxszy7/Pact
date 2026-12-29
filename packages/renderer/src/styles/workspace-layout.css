@@ -440,6 +440,117 @@
   animation: pact-code-trail-callout-arrive 180ms var(--ease-silk-out) both;
 }
 
+@keyframes pact-code-trail-dot-pulse {
+  0%,
+  80%,
+  100% {
+    opacity: 0.28;
+    transform: scale(0.82);
+  }
+  40% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes pact-code-trail-live-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.pact-code-trail-dot {
+  animation: pact-code-trail-dot-pulse 1.35s var(--ease-silk-out) infinite;
+}
+
+.pact-code-trail-live-dot {
+  animation: pact-code-trail-live-pulse 1.5s ease-in-out infinite;
+}
+
+.pact-trail-markdown {
+  --text-body: 12.5px;
+  --text-code: 11.5px;
+  --text-heading: 13.5px;
+  --text-subtitle: 14px;
+  font-size: 12.5px;
+  line-height: 1.58;
+  color: var(--pact-ink);
+  word-break: break-word;
+}
+
+.pact-trail-markdown p,
+.pact-trail-markdown li {
+  font-size: 12.5px;
+  line-height: 1.56;
+}
+
+.pact-trail-markdown h1 {
+  margin: 8px 0 4px;
+  font-size: 14px;
+  line-height: 1.38;
+}
+
+.pact-trail-markdown h2 {
+  margin: 8px 0 4px;
+  font-size: 13.5px;
+  line-height: 1.4;
+}
+
+.pact-trail-markdown h3 {
+  margin: 6px 0 3px;
+  font-size: 13px;
+  line-height: 1.42;
+}
+
+.pact-trail-markdown p {
+  margin: 5px 0;
+  line-height: 1.58;
+}
+
+.pact-trail-markdown p:first-child,
+.pact-trail-markdown h1:first-child,
+.pact-trail-markdown h2:first-child,
+.pact-trail-markdown h3:first-child {
+  margin-top: 0;
+}
+
+.pact-trail-markdown p:last-child,
+.pact-trail-markdown ul:last-child,
+.pact-trail-markdown ol:last-child,
+.pact-trail-markdown blockquote:last-child,
+.pact-trail-markdown pre:last-child {
+  margin-bottom: 0;
+}
+
+.pact-trail-markdown ul,
+.pact-trail-markdown ol {
+  margin: 4px 0 6px;
+}
+
+.pact-trail-markdown li {
+  line-height: 1.54;
+}
+
+.pact-trail-markdown blockquote {
+  margin: 6px 0;
+}
+
+.pact-trail-markdown .group\/codeblock {
+  margin-top: 6px;
+  margin-bottom: 6px;
+}
+
+.pact-trail-markdown pre {
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
 .pact-code-trail-spotlight-line,
 .pact-code-trail-spotlight-gutter {
   background-color: var(--pact-trail-spotlight-wash);
@@ -459,6 +570,12 @@
   .pact-code-trail-callout-enter {
     transform: none !important;
     animation: pact-code-trail-callout-fade 100ms ease-out both;
+  }
+
+  .pact-code-trail-dot,
+  .pact-code-trail-live-dot {
+    animation: none;
+    opacity: 0.7;
   }
 
   .pact-code-trail-spotlight-line,

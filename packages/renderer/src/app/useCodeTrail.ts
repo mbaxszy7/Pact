@@ -8,12 +8,244 @@ import { useI18n } from '../i18n/LocaleProvider'
 
 const MAX_REMEMBERED_TRAILS = 32
 
+export type CodeTrailReplyLiveStatus =
+  | 'thinking'
+  | 'streaming'
+  | 'complete'
+  | 'stopped'
+  | 'incomplete'
+  | 'empty'
+
+export interface CodeTrailDisplayThread extends CodeTrailThreadItem {
+  readonly replyStatus?: CodeTrailReplyLiveStatus | undefined
+  readonly replyContent?: string | undefined
+}
+
+export interface CodeTrailLiveMessageLike {
+  readonly id: string
+  readonly runId?: string | undefined
+  readonly replyToMessageId?: string | undefined
+  readonly pendingAgentId?: string | undefined
+  readonly delegationId?: string | undefined
+  readonly historicalBackgroundReport?: true | undefined
+  readonly sequence?: number | undefined
+  readonly role: 'user' | 'assistant' | 'system'
+  readonly content: string
+  readonly state: 'complete' | 'streaming' | 'incomplete'
+}
+
+export interface CodeTrailLiveRunLike {
+  readonly id?: string | undefined
+  readonly userMessageId?: string | undefined
+  readonly status?: string | undefined
+  readonly responseMessageId?: string | null | undefined
+  readonly failureKind?: string | undefined
+  readonly controlDisposition?: 'retained' | 'abandoned' | undefined
+  readonly delegationId?: string | undefined
+  readonly createdAt?: string | undefined
+  readonly steerSummary?:
+    | {
+        readonly lastInputMessageId: string
+      }
+    | undefined
+}
+
+function isPreferredLiveRun(
+  candidate: CodeTrailLiveRunLike,
+  existing: CodeTrailLiveRunLike | undefined,
+): boolean {
+  if (!existing) return true
+  const candidateDelegated = Boolean(candidate.delegationId)
+  const existingDelegated = Boolean(existing.delegationId)
+  if (candidateDelegated !== existingDelegated) return !candidateDelegated
+  if (candidate.createdAt && existing.createdAt && candidate.createdAt !== existing.createdAt) {
+    return candidate.createdAt > existing.createdAt
+  }
+  return true
+}
+
+function isPreferredAssistantMessage(
+  candidate: CodeTrailLiveMessageLike,
+  existing: CodeTrailLiveMessageLike | undefined,
+): boolean {
+  if (!existing) return true
+  const candidateDelegated = Boolean(candidate.delegationId)
+  const existingDelegated = Boolean(existing.delegationId)
+  if (candidateDelegated !== existingDelegated) return !candidateDelegated
+  if (
+    candidate.sequence !== undefined &&
+    existing.sequence !== undefined &&
+    candidate.sequence !== existing.sequence
+  ) {
+    return candidate.sequence > existing.sequence
+  }
+  return true
+}
+
+export function resolveCodeTrailDisplayThreads(
+  threads: readonly CodeTrailThreadItem[],
+  live: {
+    readonly messages?: readonly CodeTrailLiveMessageLike[] | undefined
+    readonly runs?: readonly CodeTrailLiveRunLike[] | undefined
+  },
+): readonly CodeTrailDisplayThread[] {
+  if (threads.length === 0) return threads
+  const messages = live.messages ?? []
+  const runs = live.runs ?? []
+  if (messages.length === 0 && runs.length === 0) {
+    return threads.map((item) => ({
+      ...item,
+      replyStatus: item.assistantReplyExcerpt?.trim() ? 'complete' : 'empty',
+      replyContent: item.assistantReplyExcerpt,
+    }))
+  }
+
+  const runsById = new Map<string, CodeTrailLiveRunLike>()
+  const retainedRunsByUserMessageId = new Map<string, CodeTrailLiveRunLike>()
+  for (const run of runs) {
+    if (run.id) runsById.set(run.id, run)
+    if (run.controlDisposition === 'abandoned') continue
+    if (
+      run.userMessageId &&
+      isPreferredLiveRun(run, retainedRunsByUserMessageId.get(run.userMessageId))
+    ) {
+      retainedRunsByUserMessageId.set(run.userMessageId, run)
+    }
+  }
+
+  const messagesById = new Map<string, CodeTrailLiveMessageLike>()
+  const assistantByReplyTo = new Map<string, CodeTrailLiveMessageLike>()
+  const latestUserSeqByRunId = new Map<string, { readonly id: string; readonly seq: number }>()
+  messages.forEach((msg, index) => {
+    messagesById.set(msg.id, msg)
+    if (msg.role === 'user' && msg.runId) {
+      const seq = msg.sequence ?? index
+      const prev = latestUserSeqByRunId.get(msg.runId)
+      if (!prev || seq >= prev.seq) latestUserSeqByRunId.set(msg.runId, { id: msg.id, seq })
+    }
+    if (msg.role === 'assistant' && msg.replyToMessageId && !msg.historicalBackgroundReport) {
+      const msgRun = msg.runId ? runsById.get(msg.runId) : undefined
+      if (msgRun?.controlDisposition === 'abandoned') return
+      if (isPreferredAssistantMessage(msg, assistantByReplyTo.get(msg.replyToMessageId))) {
+        assistantByReplyTo.set(msg.replyToMessageId, msg)
+      }
+    }
+  })
+
+  return threads.map((item) => {
+    const userMsg = messagesById.get(item.sentWithMessageId)
+    const retryRun = retainedRunsByUserMessageId.get(item.sentWithMessageId)
+
+    let assistantMsg = assistantByReplyTo.get(item.sentWithMessageId)
+    if (!assistantMsg && item.assistantMessageId) {
+      const candidate = messagesById.get(item.assistantMessageId)
+      const candRun = candidate?.runId ? runsById.get(candidate.runId) : undefined
+      if (
+        candidate?.role === 'assistant' &&
+        !candidate.historicalBackgroundReport &&
+        candRun?.controlDisposition !== 'abandoned'
+      ) {
+        assistantMsg = candidate
+      }
+    }
+
+    const assistantRun = assistantMsg?.runId ? runsById.get(assistantMsg.runId) : undefined
+    const userRun = userMsg?.runId ? runsById.get(userMsg.runId) : undefined
+    const run =
+      (retryRun && (!assistantRun || assistantRun.controlDisposition === 'abandoned')
+        ? retryRun
+        : undefined) ??
+      (assistantRun && assistantRun.controlDisposition !== 'abandoned'
+        ? assistantRun
+        : undefined) ??
+      (userRun && userRun.controlDisposition !== 'abandoned' ? userRun : undefined) ??
+      retryRun
+
+    // When a retained retry run superseded an older abandoned run, ignore stale incomplete output from the abandoned run.
+    if (
+      assistantMsg &&
+      run?.id &&
+      assistantMsg.runId &&
+      assistantMsg.runId !== run.id &&
+      runsById.get(assistantMsg.runId)?.controlDisposition === 'abandoned'
+    ) {
+      assistantMsg = undefined
+    }
+
+    const isFrozenEarlierSteerSegment = Boolean(
+      run?.id &&
+      ((run.steerSummary?.lastInputMessageId &&
+        run.steerSummary.lastInputMessageId !== item.sentWithMessageId) ||
+        (latestUserSeqByRunId.get(run.id) &&
+          latestUserSeqByRunId.get(run.id)!.id !== item.sentWithMessageId)),
+    )
+
+    if (!assistantMsg && !isFrozenEarlierSteerSegment && run?.responseMessageId) {
+      const candidate = messagesById.get(run.responseMessageId)
+      if (
+        candidate?.role === 'assistant' &&
+        !candidate.delegationId &&
+        !candidate.historicalBackgroundReport &&
+        (!candidate.replyToMessageId || candidate.replyToMessageId === item.sentWithMessageId)
+      ) {
+        assistantMsg = candidate
+      }
+    }
+
+    const isRunActive =
+      !isFrozenEarlierSteerSegment &&
+      (run?.status === 'starting' || run?.status === 'running' || run?.status === 'recovering')
+    const isQueuedPending = Boolean(userMsg?.pendingAgentId) && !assistantMsg && !run
+    const isRunFailedOrInterrupted =
+      !isFrozenEarlierSteerSegment && (run?.status === 'failed' || run?.status === 'interrupted')
+    const isUserStopped = run?.failureKind === 'user_stopped'
+
+    // If a live retry run is actively running with no new reply yet, do not show a stale excerpt from an abandoned run.
+    const fallbackExcerpt = isRunActive && !assistantMsg ? undefined : item.assistantReplyExcerpt
+    const liveText = assistantMsg?.content.trim()
+      ? assistantMsg.content
+      : fallbackExcerpt?.trim()
+        ? fallbackExcerpt
+        : undefined
+    const resolvedAssistantId =
+      assistantMsg?.id ?? (isRunActive ? undefined : item.assistantMessageId)
+
+    let replyStatus: CodeTrailReplyLiveStatus
+    if (assistantMsg?.state === 'streaming') {
+      replyStatus = liveText ? 'streaming' : 'thinking'
+    } else if (assistantMsg?.state === 'complete' && liveText) {
+      replyStatus = 'complete'
+    } else if (assistantMsg?.state === 'incomplete') {
+      replyStatus = isUserStopped ? 'stopped' : 'incomplete'
+    } else if (isRunActive || isQueuedPending) {
+      replyStatus = liveText ? 'streaming' : 'thinking'
+    } else if (liveText) {
+      replyStatus = isRunFailedOrInterrupted
+        ? isUserStopped
+          ? 'stopped'
+          : 'incomplete'
+        : 'complete'
+    } else if (isRunFailedOrInterrupted) {
+      replyStatus = isUserStopped ? 'stopped' : 'incomplete'
+    } else {
+      replyStatus = 'empty'
+    }
+
+    return {
+      ...item,
+      ...(resolvedAssistantId ? { assistantMessageId: resolvedAssistantId } : {}),
+      replyStatus,
+      ...(liveText !== undefined ? { replyContent: liveText } : {}),
+    }
+  })
+}
+
 export interface CodeTrailState {
   readonly activeTrail: CodeTrail | undefined
   readonly activeRunId: string | undefined
   readonly activeStepIndex: number
   readonly activeStep: CodeTrailStep | undefined
-  readonly threads: readonly CodeTrailThreadItem[]
+  readonly threads: readonly CodeTrailDisplayThread[]
   readonly hasOlderThreads: boolean
   readonly loading: boolean
   readonly error: string | undefined

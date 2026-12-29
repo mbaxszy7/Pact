@@ -6,10 +6,12 @@ import type {
   AnchoredComment,
   CodeTrail,
   CodeTrailStep,
-  CodeTrailThreadItem,
   WorkspaceFileChange,
   WorkspaceReviewDecision,
 } from '@pact/contracts'
+
+import type { CodeTrailDisplayThread } from '../../app/useCodeTrail'
+import type { ProjectFileTarget } from '../conversation/MessageMarkdown'
 
 import { useI18n } from '../../i18n/LocaleProvider'
 import {
@@ -17,7 +19,11 @@ import {
   CodeReviewInlineCommentComposer,
   type InlineCommentTrailStepMeta,
 } from './CodeReviewInlineComments'
-import { CodeTrailCalloutCard, CodeTrailQaCollapsible } from './CodeTrailOverlayCards'
+import {
+  CodeTrailCalloutCard,
+  CodeTrailQaCollapsible,
+  type CodeTrailQaMemoryEntry,
+} from './CodeTrailOverlayCards'
 import {
   estimateInlineCommentZoneHeight,
   isMonacoModelAlignedWithPath,
@@ -133,8 +139,8 @@ export interface ActiveCodeTrailOverlayData {
   readonly stepIndex: number
   readonly returnToStepNonce?: number | undefined
   readonly isStepStale: boolean
-  readonly stepThreads: readonly CodeTrailThreadItem[]
-  readonly standaloneThreadsByLine: ReadonlyMap<number, readonly CodeTrailThreadItem[]>
+  readonly stepThreads: readonly CodeTrailDisplayThread[]
+  readonly standaloneThreadsByLine: ReadonlyMap<number, readonly CodeTrailDisplayThread[]>
   readonly hasOlderThreads: boolean
   readonly onSelectStep: (index: number) => void
   readonly onPrevStep: () => void
@@ -142,6 +148,7 @@ export interface ActiveCodeTrailOverlayData {
   readonly onExitTrail: () => void
   readonly onAskStep: () => void
   readonly onLocateInChat?: ((messageId: string) => void) | undefined
+  readonly onOpenProjectFile?: ((target: ProjectFileTarget) => void) | undefined
   readonly onTrailZoneVisibleChange?: ((visible: boolean) => void) | undefined
 }
 
@@ -239,6 +246,25 @@ export function CodeReviewEditorOverlay({
   const commentAvailableTextWidth = Math.min(
     614,
     Math.max(160, overlayEffectiveWidth - cardInsetLeft - cardInsetRight - 26),
+  )
+
+  const activeTrailId = codeTrailOverlay?.trail.trailId ?? ''
+  const [qaMemoryState, setQaMemoryState] = useState<{
+    readonly trailId: string
+    readonly entries: ReadonlyMap<string, CodeTrailQaMemoryEntry>
+  }>(() => ({ trailId: activeTrailId, entries: new Map() }))
+  const qaMemoryEntries =
+    qaMemoryState.trailId === activeTrailId ? qaMemoryState.entries : undefined
+  const updateQaMemory = useCallback(
+    (memoryKey: string, nextEntry: CodeTrailQaMemoryEntry) => {
+      setQaMemoryState((prev) => {
+        const base = prev.trailId === activeTrailId ? prev.entries : new Map()
+        const next = new Map(base)
+        next.set(memoryKey, nextEntry)
+        return { trailId: activeTrailId, entries: next }
+      })
+    },
+    [activeTrailId],
   )
 
   const compactHunkMode = hunks.length > MAX_INLINE_HUNK_ZONES
@@ -906,19 +932,24 @@ export function CodeReviewEditorOverlay({
           className="pointer-events-none absolute inset-x-0 z-20"
         >
           <CodeTrailCalloutCard
-            key={codeTrailOverlay.step.stepId}
+            key={`${codeTrailOverlay.trail.trailId}:${codeTrailOverlay.step.stepId}`}
             trail={codeTrailOverlay.trail}
             step={codeTrailOverlay.step}
             stepIndex={codeTrailOverlay.stepIndex}
             isStale={codeTrailOverlay.isStepStale}
             stepThreads={codeTrailOverlay.stepThreads}
             hasOlderThreads={codeTrailOverlay.hasOlderThreads}
+            qaMemory={qaMemoryEntries?.get(`step:${codeTrailOverlay.step.stepId}`)}
+            onQaMemoryChange={(next) =>
+              updateQaMemory(`step:${codeTrailOverlay.step.stepId}`, next)
+            }
             onSelectStep={codeTrailOverlay.onSelectStep}
             onPrevStep={codeTrailOverlay.onPrevStep}
             onNextStep={codeTrailOverlay.onNextStep}
             onExitTrail={codeTrailOverlay.onExitTrail}
             onAskHere={codeTrailOverlay.onAskStep}
             onLocateInChat={codeTrailOverlay.onLocateInChat}
+            onOpenProjectFile={codeTrailOverlay.onOpenProjectFile}
             onHeightChange={handleActiveStepHeight}
           />
         </div>
@@ -930,9 +961,10 @@ export function CodeReviewEditorOverlay({
               const zoneId = `trail-qa:${lineNumber}`
               const layout = zoneLayouts[zoneId]
               if (!layout?.visible || lineThreads.length === 0) return null
+              const standaloneKey = `${codeTrailOverlay.trail.trailId}:${activePath ?? ''}:${lineNumber}`
               return (
                 <div
-                  key={zoneId}
+                  key={standaloneKey}
                   style={{
                     top: layout.top,
                     paddingLeft: cardInsetLeft,
@@ -944,7 +976,12 @@ export function CodeReviewEditorOverlay({
                     threads={lineThreads}
                     hasOlder={codeTrailOverlay.hasOlderThreads}
                     standalone
+                    memory={qaMemoryEntries?.get(`standalone:${activePath ?? ''}:${lineNumber}`)}
+                    onMemoryChange={(next) =>
+                      updateQaMemory(`standalone:${activePath ?? ''}:${lineNumber}`, next)
+                    }
                     onLocateInChat={codeTrailOverlay.onLocateInChat}
+                    onOpenProjectFile={codeTrailOverlay.onOpenProjectFile}
                     onHeightChange={(height) => reportZoneHeight(zoneId, height)}
                   />
                 </div>

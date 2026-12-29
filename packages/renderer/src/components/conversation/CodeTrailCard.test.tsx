@@ -134,4 +134,60 @@ describe('CodeTrailCard', () => {
     )
     expect(stepBtn?.disabled).toBe(true)
   })
+
+  it('keeps step title independent from long nested paths and preserves filename:line in two-tier rows (R01)', () => {
+    const longStepId = '22222222-2222-4222-8222-222222222229'
+    const rootStepId = '22222222-2222-4222-8222-222222222228'
+    const longPath =
+      'src/app/activity-feed/components/activity-timeline-details/main-activity-timeline.component.ts'
+    const longTrail: CodeTrailSummary = {
+      ...sampleTrail,
+      steps: [
+        {
+          stepId: longStepId,
+          title: '4. Wire standalone timeline dependencies',
+          filePath: longPath,
+          viewMode: 'file',
+          startLine: 42,
+          endLine: 55,
+        },
+        {
+          stepId: rootStepId,
+          title: 'Root manifest overview',
+          filePath: 'README.md',
+          viewMode: 'file',
+          startLine: 1,
+          endLine: 4,
+        },
+      ],
+    }
+    const entryValue: CodeReviewEntryContextValue = {
+      canOpenCodeReview: true,
+      openCodeReview: vi.fn<CodeReviewEntryContextValue['openCodeReview']>(),
+      openCodeTrail: vi.fn<NonNullable<CodeReviewEntryContextValue['openCodeTrail']>>(),
+      lastTrailStepById: new Map(),
+    }
+    const { container } = renderTrailCard(entryValue, 'run-1', longTrail)
+
+    const longTitle = container.querySelector(`[data-pact-code-trail-step-title="${longStepId}"]`)
+    const longPathEl = container.querySelector(`[data-pact-code-trail-step-path="${longStepId}"]`)
+    expect(longTitle?.textContent).toBe('4. Wire standalone timeline dependencies')
+    expect(longTitle?.getAttribute('title')).toBe('4. Wire standalone timeline dependencies')
+    expect(longPathEl?.getAttribute('title')).toBe(`${longPath}:42`)
+    expect(longPathEl?.textContent).toBe(`${longPath}:42`)
+    const outerChildren = longPathEl?.querySelectorAll(':scope > span')
+    expect(outerChildren).toHaveLength(2)
+    expect(outerChildren?.[1]?.textContent).toBe(':42')
+    const innerChildren = outerChildren?.[0]?.querySelectorAll(':scope > span')
+    expect(innerChildren).toHaveLength(2)
+    expect(innerChildren?.[0]?.textContent).toBe(
+      'src/app/activity-feed/components/activity-timeline-details',
+    )
+    expect(innerChildren?.[1]?.textContent).toBe('/main-activity-timeline.component.ts')
+
+    const rootPathEl = container.querySelector(`[data-pact-code-trail-step-path="${rootStepId}"]`)
+    expect(rootPathEl?.textContent).toBe('README.md:1')
+    expect(rootPathEl?.querySelectorAll(':scope > span')).toHaveLength(2)
+    expect(rootPathEl?.querySelectorAll(':scope > span > span')).toHaveLength(1)
+  })
 })

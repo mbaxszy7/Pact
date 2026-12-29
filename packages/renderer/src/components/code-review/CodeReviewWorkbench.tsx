@@ -33,7 +33,6 @@ import {
   buildFileLineRangeCommentAnchor,
   WORKSPACE_FILE_MENTION_MAX_RESULTS,
   type AnchoredComment,
-  type CodeTrailThreadItem,
   type FileCommentAnchor,
   type Project,
   type WorkspaceSymbolDefinitionCandidate,
@@ -41,7 +40,8 @@ import {
 
 import type { PreviewTab } from '../../app/preview-tabs'
 import type { CodeReviewWorkbenchState } from '../../app/useCodeReviewWorkbench'
-import type { CodeTrailState } from '../../app/useCodeTrail'
+import type { CodeTrailDisplayThread, CodeTrailState } from '../../app/useCodeTrail'
+import type { ProjectFileTarget } from '../conversation/MessageMarkdown'
 import type { DiffHunkState, ProjectDiffViewerHandle } from '../project-file/ProjectCodeViewer'
 import type { FileCommentSaveOutcome } from '../project-file/ProjectFilePanel'
 
@@ -200,6 +200,25 @@ export interface CodeReviewWorkbenchProps {
   readonly onRemoveCommentDraft: (commentId: string) => Promise<boolean> | void
   readonly onNotice: (message: string) => void
   readonly onToast: (message: string) => void
+}
+
+export function normalizeTrailProjectFilePath(rawPath: string): string | undefined {
+  const normalized = rawPath
+    .trim()
+    .replaceAll('\\', '/')
+    .replace(/^(?:\.\/)+/u, '')
+  if (
+    !normalized ||
+    normalized.startsWith('/') ||
+    /^(?:[a-z][a-z\d+.-]*:|~)/iu.test(normalized) ||
+    /[\0\r\n]/u.test(normalized) ||
+    normalized
+      .split('/')
+      .some((part) => !part || part === '.' || part === '..' || part.toLowerCase() === '.git')
+  ) {
+    return undefined
+  }
+  return normalized
 }
 
 const EMPTY_LINE_CHANGES: readonly monaco.editor.ILineChange[] = []
@@ -1447,14 +1466,27 @@ export function CodeReviewWorkbench({
     return map
   }, [activeTrail])
 
+  const handleOpenTrailProjectFile = useCallback(
+    (target: ProjectFileTarget) => {
+      const normalized = normalizeTrailProjectFilePath(target.path)
+      if (!normalized) return
+      workbench.openFile(normalized, {
+        ...(target.lineStart ? { line: target.lineStart } : {}),
+        ...(target.startColumn ? { column: target.startColumn } : {}),
+        pushHistory: true,
+      })
+    },
+    [workbench],
+  )
+
   const { stepThreads: activeTrailStepThreads, standaloneThreadsByLine } = useMemo(() => {
     const empty = {
-      stepThreads: [] as CodeTrailThreadItem[],
-      standaloneThreadsByLine: new Map<number, CodeTrailThreadItem[]>(),
+      stepThreads: [] as CodeTrailDisplayThread[],
+      standaloneThreadsByLine: new Map<number, CodeTrailDisplayThread[]>(),
     }
     if (!codeTrail || !activeTrail || !activeTrailStep) return empty
     const stepThreads = codeTrail.threads.filter((item) => item.stepId === activeTrailStep.stepId)
-    const standalone = new Map<number, CodeTrailThreadItem[]>()
+    const standalone = new Map<number, CodeTrailDisplayThread[]>()
     for (const item of codeTrail.threads) {
       if (item.stepId || item.filePath !== activePath) continue
       // Only pin standalone Q&A to a specific line when the file content hash still matches;
@@ -1513,6 +1545,7 @@ export function CodeReviewWorkbench({
         })
       },
       onLocateInChat: onLocateChatMessage,
+      onOpenProjectFile: handleOpenTrailProjectFile,
       onTrailZoneVisibleChange: (visible) => {
         setTrailZoneVisibilityState((prev) =>
           prev.token === trailVisibilityToken && prev.visible === visible
@@ -1532,6 +1565,7 @@ export function CodeReviewWorkbench({
     codeTrail,
     fileLoading,
     handleOpenLineComposer,
+    handleOpenTrailProjectFile,
     offlineFileMissing,
     onLocateChatMessage,
     returnToStepNonce,
@@ -1829,6 +1863,7 @@ export function CodeReviewWorkbench({
               onExitTrail={codeTrail.exitTrail}
               onAskHere={() => undefined}
               onLocateInChat={onLocateChatMessage}
+              onOpenProjectFile={handleOpenTrailProjectFile}
             />
           ) : (
             <div className="grid h-full place-items-center p-8 text-center text-caption text-status-danger-foreground">
@@ -1901,6 +1936,7 @@ export function CodeReviewWorkbench({
               onExitTrail={codeTrail.exitTrail}
               onAskHere={() => undefined}
               onLocateInChat={onLocateChatMessage}
+              onOpenProjectFile={handleOpenTrailProjectFile}
             />
           ) : (
             <div className="grid h-full place-items-center p-8 text-center text-caption text-secondary">

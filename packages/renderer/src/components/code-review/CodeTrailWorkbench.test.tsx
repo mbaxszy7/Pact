@@ -14,6 +14,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { CodeTrail, CodeTrailThreadItem, DesktopBridge } from '@pact/contracts'
 
+import type { ProjectFileTarget } from '../conversation/MessageMarkdown'
+
 import { WorkspaceHostKeyProvider } from '../../app/remote-host-scope'
 import {
   EMPTY_PREVIEW_CACHE,
@@ -25,7 +27,12 @@ import {
   useCodeReviewWorkbench,
   type CodeReviewWorkbenchState,
 } from '../../app/useCodeReviewWorkbench'
-import { useCodeTrail, type CodeTrailState } from '../../app/useCodeTrail'
+import {
+  resolveCodeTrailDisplayThreads,
+  useCodeTrail,
+  type CodeTrailDisplayThread,
+  type CodeTrailState,
+} from '../../app/useCodeTrail'
 import { LocaleProvider } from '../../i18n/LocaleProvider'
 import { commentSourceLabel } from '../conversation/conversation-view-helpers'
 import { SentComments } from '../conversation/SentComments'
@@ -38,7 +45,11 @@ import {
   CodeReviewInlineCommentCard,
   CodeReviewInlineCommentComposer,
 } from './CodeReviewInlineComments'
-import { CodeReviewWorkbench, type CodeReviewWorkbenchProps } from './CodeReviewWorkbench'
+import {
+  CodeReviewWorkbench,
+  normalizeTrailProjectFilePath,
+  type CodeReviewWorkbenchProps,
+} from './CodeReviewWorkbench'
 import {
   CodeTrailCalloutCard,
   CodeTrailFloatingReturnPill,
@@ -1274,5 +1285,589 @@ describe('useCodeTrail & Code Lens Trail UI (R08–R10)', () => {
     expect(wbContainer.querySelector('[data-pact-code-trail-return-pill]')).toBeNull()
     fireEvent.click(wbContainer.querySelector('[data-pact-code-trail-next]')!)
     expect(wbNextStep).toHaveBeenCalledTimes(1)
+  })
+
+  it('projects live thinking, streaming, steer isolation, stopped, failed, and historical fallback states cleanly (R02-R03)', () => {
+    const tThinking = makeThread({
+      commentId: '10000000-0000-4000-8000-000000000001',
+      sentWithMessageId: '20000000-0000-4000-8000-000000000001',
+      assistantMessageId: undefined,
+      assistantReplyExcerpt: undefined,
+    })
+    const tQueued = makeThread({
+      commentId: '10000000-0000-4000-8000-000000000002',
+      sentWithMessageId: '20000000-0000-4000-8000-000000000002',
+      assistantMessageId: undefined,
+      assistantReplyExcerpt: undefined,
+    })
+    const tSteerDone = makeThread({
+      commentId: '10000000-0000-4000-8000-000000000003',
+      sentWithMessageId: '20000000-0000-4000-8000-000000000003',
+      assistantMessageId: undefined,
+      assistantReplyExcerpt: undefined,
+    })
+    const tSteerStreaming = makeThread({
+      commentId: '10000000-0000-4000-8000-000000000004',
+      sentWithMessageId: '20000000-0000-4000-8000-000000000004',
+      assistantMessageId: undefined,
+      assistantReplyExcerpt: undefined,
+    })
+    const tStopped = makeThread({
+      commentId: '10000000-0000-4000-8000-000000000005',
+      sentWithMessageId: '20000000-0000-4000-8000-000000000005',
+      assistantMessageId: undefined,
+      assistantReplyExcerpt: undefined,
+    })
+    const tFailed = makeThread({
+      commentId: '10000000-0000-4000-8000-000000000006',
+      sentWithMessageId: '20000000-0000-4000-8000-000000000006',
+      assistantMessageId: undefined,
+      assistantReplyExcerpt: undefined,
+    })
+    const tHistorical = makeThread({
+      commentId: '10000000-0000-4000-8000-000000000007',
+      sentWithMessageId: '20000000-0000-4000-8000-000000000007',
+      assistantReplyExcerpt: '**Historical** `excerpt`',
+    })
+
+    const resolved = resolveCodeTrailDisplayThreads(
+      [tThinking, tQueued, tSteerDone, tSteerStreaming, tStopped, tFailed, tHistorical],
+      {
+        runs: [
+          {
+            id: 'run-thinking',
+            userMessageId: tThinking.sentWithMessageId,
+            status: 'running',
+          },
+          {
+            id: 'run-steer',
+            userMessageId: tSteerDone.sentWithMessageId,
+            status: 'running',
+            responseMessageId: 'msg-steer-done',
+          },
+          {
+            id: 'run-stopped',
+            userMessageId: tStopped.sentWithMessageId,
+            status: 'interrupted',
+            failureKind: 'user_stopped',
+          },
+          {
+            id: 'run-failed',
+            userMessageId: tFailed.sentWithMessageId,
+            status: 'failed',
+            failureKind: 'process_error',
+          },
+        ],
+        messages: [
+          {
+            id: tQueued.sentWithMessageId,
+            role: 'user',
+            pendingAgentId: 'codex',
+            content: 'Queued follow-up',
+            state: 'complete',
+          },
+          {
+            id: tSteerDone.sentWithMessageId,
+            runId: 'run-steer',
+            role: 'user',
+            content: 'First steered question',
+            state: 'complete',
+          },
+          {
+            id: 'msg-steer-done',
+            runId: 'run-steer',
+            replyToMessageId: tSteerDone.sentWithMessageId,
+            role: 'assistant',
+            content: '**First answer** completed',
+            state: 'complete',
+          },
+          {
+            id: tSteerStreaming.sentWithMessageId,
+            runId: 'run-steer',
+            role: 'user',
+            content: 'Second steered question',
+            state: 'complete',
+          },
+          {
+            id: 'msg-steer-streaming',
+            runId: 'run-steer',
+            replyToMessageId: tSteerStreaming.sentWithMessageId,
+            role: 'assistant',
+            content: 'Streaming **second** answer…',
+            state: 'streaming',
+          },
+        ],
+      },
+    )
+
+    expect(resolved[0]?.replyStatus).toBe('thinking')
+    expect(resolved[1]?.replyStatus).toBe('thinking')
+    expect(resolved[2]?.replyStatus).toBe('complete')
+    expect(resolved[2]?.replyContent).toBe('**First answer** completed')
+    expect(resolved[2]?.assistantMessageId).toBe('msg-steer-done')
+    expect(resolved[3]?.replyStatus).toBe('streaming')
+    expect(resolved[3]?.replyContent).toBe('Streaming **second** answer…')
+    expect(resolved[4]?.replyStatus).toBe('stopped')
+    expect(resolved[5]?.replyStatus).toBe('incomplete')
+    expect(resolved[6]?.replyStatus).toBe('complete')
+    expect(resolved[6]?.replyContent).toBe('**Historical** `excerpt`')
+  })
+
+  it('auto-expands live thinking Q&A, respects manual collapse while streaming Markdown, and wires file links & chat retry (R02-R05)', () => {
+    const trail = makeTrail({
+      steps: [
+        {
+          ...makeTrail().steps[0]!,
+          body: 'Verify **token expiry** before `refresh()`.',
+        },
+        makeTrail().steps[1]!,
+      ],
+    })
+    const step = trail.steps[0]!
+    const onLocateInChat = vi.fn<(messageId: string) => void>()
+    const onOpenProjectFile = vi.fn<(target: ProjectFileTarget) => void>()
+
+    const thinkingThread: CodeTrailDisplayThread = {
+      ...makeThread({
+        assistantMessageId: undefined,
+        assistantReplyExcerpt: undefined,
+      }),
+      replyStatus: 'thinking',
+    }
+
+    const renderCard = (threads: readonly CodeTrailDisplayThread[]) => (
+      <LocaleWrapper>
+        <CodeTrailCalloutCard
+          trail={trail}
+          step={step}
+          stepIndex={0}
+          isStale={false}
+          stepThreads={threads}
+          hasOlderThreads={false}
+          onSelectStep={vi.fn<(index: number) => void>()}
+          onPrevStep={vi.fn<() => void>()}
+          onNextStep={vi.fn<() => void>()}
+          onExitTrail={vi.fn<() => void>()}
+          onAskHere={vi.fn<() => void>()}
+          onLocateInChat={onLocateInChat}
+          onOpenProjectFile={onOpenProjectFile}
+        />
+      </LocaleWrapper>
+    )
+
+    // 1. Live thinking thread auto-expands, renders 3-dot loading indicator (never "No standalone reply"), and renders step body Markdown.
+    const { container, rerender } = render(renderCard([thinkingThread]))
+    expect(container.querySelector('strong')?.textContent).toBe('token expiry')
+    expect(
+      container.querySelector('[data-pact-code-trail-qa-toggle]')?.getAttribute('aria-expanded'),
+    ).toBe('true')
+    expect(
+      container.querySelector(`[data-pact-code-trail-qa-loading="${thinkingThread.commentId}"]`),
+    ).not.toBeNull()
+    expect(container.querySelector('[data-pact-code-trail-qa-live-dot]')).not.toBeNull()
+    expect(container.textContent).not.toContain('No standalone reply')
+
+    // 2. Streaming Markdown renders structured elements live.
+    const streamingThread: CodeTrailDisplayThread = {
+      ...thinkingThread,
+      replyStatus: 'streaming',
+      replyContent:
+        '**Clock skew** handled safely:\n\n- Compare `expiresAt`\n- See [guard.ts](src/guard.ts#L2)\n\n```ts\nconst ok = true\n```',
+    }
+    rerender(renderCard([streamingThread]))
+    expect(
+      container.querySelector(`[data-pact-code-trail-qa-streaming="${thinkingThread.commentId}"]`),
+    ).not.toBeNull()
+    expect(container.querySelectorAll('strong').length).toBeGreaterThanOrEqual(2)
+    expect(container.querySelector('ul li')?.textContent).toContain('Compare')
+    expect(container.querySelector('pre')).not.toBeNull()
+
+    // Clicking a Markdown file link invokes onOpenProjectFile with parsed line target.
+    const fileLink = Array.from(container.querySelectorAll('button, a')).find(
+      (link) => link.textContent === 'guard.ts',
+    )
+    expect(fileLink).toBeDefined()
+    fireEvent.click(fileLink!)
+    expect(onOpenProjectFile).toHaveBeenCalledWith(
+      expect.objectContaining({ path: 'src/guard.ts', lineStart: 2 }),
+    )
+
+    // 3. Manual collapse is preserved across further streaming updates while header keeps quiet live dot.
+    fireEvent.click(container.querySelector('[data-pact-code-trail-qa-toggle]')!)
+    expect(
+      container.querySelector('[data-pact-code-trail-qa-toggle]')?.getAttribute('aria-expanded'),
+    ).toBe('false')
+    rerender(
+      renderCard([
+        {
+          ...streamingThread,
+          replyContent: `${streamingThread.replyContent}\n\nMore live tokens.`,
+        },
+      ]),
+    )
+    expect(
+      container.querySelector('[data-pact-code-trail-qa-toggle]')?.getAttribute('aria-expanded'),
+    ).toBe('false')
+    expect(container.querySelector('[data-pact-code-trail-qa-live-dot]')).not.toBeNull()
+
+    // 4. Failed thread without content renders concise error + Retry in chat button.
+    const failedThread: CodeTrailDisplayThread = {
+      ...makeThread({
+        commentId: '99999999-9999-4999-8999-999999999999',
+        sentWithMessageId: '88888888-8888-4888-8888-888888888888',
+        assistantMessageId: undefined,
+        assistantReplyExcerpt: undefined,
+      }),
+      replyStatus: 'incomplete',
+    }
+    rerender(renderCard([failedThread]))
+    fireEvent.click(container.querySelector('[data-pact-code-trail-qa-toggle]')!)
+    expect(
+      container.querySelector(`[data-pact-code-trail-qa-error="${failedThread.commentId}"]`),
+    ).not.toBeNull()
+    const retryBtn = container.querySelector<HTMLButtonElement>(
+      `[data-pact-code-trail-retry-in-chat="${failedThread.sentWithMessageId}"]`,
+    )
+    expect(retryBtn).not.toBeNull()
+    fireEvent.click(retryBtn!)
+    expect(onLocateInChat).toHaveBeenCalledWith(failedThread.sentWithMessageId)
+
+    // 5. Card enforces 524px outer cap matching 540px Monaco ViewZone ceiling (Review Finding 3).
+    expect(
+      container.querySelector(`[data-pact-code-trail-callout="${step.stepId}"]`)?.className,
+    ).toContain('max-h-[524px]')
+  })
+
+  it('Review Findings 1, 2 & 4: hardens trail file links, handles steer/retry/delegation precedence, and preserves collapse across overscan & standalone switches', async () => {
+    // Finding 1: reject schemes, absolute paths, traversal, and case-insensitive .git while normalizing relative workspace paths.
+    for (const unsafe of [
+      'file:///etc/passwd',
+      'file:///repo/sub/%2e%2e/etc/passwd',
+      'sandbox:/etc/passwd',
+      '.GIT/config',
+      'src/.Git/HEAD',
+      '~/secrets.env',
+      '../outside.ts',
+      'C:\\Windows\\win.ini',
+      'src//double.ts',
+      '/etc/passwd',
+      'src/a\nb.ts',
+    ]) {
+      expect(normalizeTrailProjectFilePath(unsafe)).toBeUndefined()
+    }
+    expect(normalizeTrailProjectFilePath('src/helper.ts')).toBe('src/helper.ts')
+    expect(normalizeTrailProjectFilePath('  ././src/helper.ts  ')).toBe('src/helper.ts')
+
+    // Finding 2: (a) steer U2 before U1 text -> U1 stays empty, U2 is streaming, later failure does not leak back to U1;
+    // (b) active retry R2 overrides abandoned failed R1 with partial incomplete M1;
+    // (c) Lead run/message wins over delegation / background reports.
+    const u1 = makeThread({
+      commentId: '30000000-0000-4000-8000-000000000001',
+      sentWithMessageId: '40000000-0000-4000-8000-000000000001',
+      assistantMessageId: undefined,
+      assistantReplyExcerpt: undefined,
+    })
+    const u2 = makeThread({
+      commentId: '30000000-0000-4000-8000-000000000002',
+      sentWithMessageId: '40000000-0000-4000-8000-000000000002',
+      assistantMessageId: undefined,
+      assistantReplyExcerpt: undefined,
+    })
+    const uRetry = makeThread({
+      commentId: '30000000-0000-4000-8000-000000000003',
+      sentWithMessageId: '40000000-0000-4000-8000-000000000003',
+      assistantMessageId: 'msg-abandoned',
+      assistantReplyExcerpt: 'Old partial excerpt',
+    })
+    const uLead = makeThread({
+      commentId: '30000000-0000-4000-8000-000000000004',
+      sentWithMessageId: '40000000-0000-4000-8000-000000000004',
+      assistantMessageId: undefined,
+      assistantReplyExcerpt: undefined,
+    })
+
+    const resolved = resolveCodeTrailDisplayThreads([u1, u2, uRetry, uLead], {
+      runs: [
+        {
+          id: 'run-steered',
+          userMessageId: u1.sentWithMessageId,
+          status: 'running',
+          steerSummary: { lastInputMessageId: u2.sentWithMessageId },
+        },
+        {
+          id: 'run-abandoned',
+          userMessageId: uRetry.sentWithMessageId,
+          status: 'failed',
+          controlDisposition: 'abandoned',
+          createdAt: '2026-12-29T10:00:00.000Z',
+        },
+        {
+          id: 'run-retry-live',
+          userMessageId: uRetry.sentWithMessageId,
+          status: 'running',
+          controlDisposition: 'retained',
+          createdAt: '2026-12-29T10:01:00.000Z',
+        },
+        {
+          id: 'run-lead',
+          userMessageId: uLead.sentWithMessageId,
+          status: 'completed',
+          createdAt: '2026-12-29T10:00:00.000Z',
+        },
+        {
+          id: 'run-delegation',
+          userMessageId: uLead.sentWithMessageId,
+          delegationId: 'del-1',
+          status: 'running',
+          createdAt: '2026-12-29T10:02:00.000Z',
+        },
+      ],
+      messages: [
+        {
+          id: u1.sentWithMessageId,
+          runId: 'run-steered',
+          role: 'user',
+          sequence: 1,
+          content: 'Q1',
+          state: 'complete',
+        },
+        {
+          id: u2.sentWithMessageId,
+          runId: 'run-steered',
+          role: 'user',
+          sequence: 2,
+          content: 'Q2 steer',
+          state: 'complete',
+        },
+        {
+          id: 'msg-u2-stream',
+          runId: 'run-steered',
+          replyToMessageId: u2.sentWithMessageId,
+          role: 'assistant',
+          sequence: 3,
+          content: 'Answering Q2',
+          state: 'streaming',
+        },
+        {
+          id: uRetry.sentWithMessageId,
+          runId: 'run-abandoned',
+          role: 'user',
+          sequence: 4,
+          content: 'Retry me',
+          state: 'complete',
+        },
+        {
+          id: 'msg-abandoned',
+          runId: 'run-abandoned',
+          replyToMessageId: uRetry.sentWithMessageId,
+          role: 'assistant',
+          sequence: 5,
+          content: 'Stale broken partial',
+          state: 'incomplete',
+        },
+        {
+          id: 'msg-lead',
+          runId: 'run-lead',
+          replyToMessageId: uLead.sentWithMessageId,
+          role: 'assistant',
+          sequence: 6,
+          content: 'Lead reply',
+          state: 'complete',
+        },
+        {
+          id: 'msg-delegation',
+          runId: 'run-delegation',
+          delegationId: 'del-1',
+          replyToMessageId: uLead.sentWithMessageId,
+          role: 'assistant',
+          sequence: 7,
+          content: 'Delegation reply',
+          state: 'streaming',
+        },
+        {
+          id: 'msg-bg',
+          runId: 'run-lead',
+          replyToMessageId: uLead.sentWithMessageId,
+          historicalBackgroundReport: true,
+          role: 'assistant',
+          sequence: 8,
+          content: 'Background noise',
+          state: 'complete',
+        },
+      ],
+    })
+
+    expect(resolved[0]?.replyStatus).toBe('empty')
+    expect(resolved[1]?.replyStatus).toBe('streaming')
+    expect(resolved[1]?.replyContent).toBe('Answering Q2')
+    expect(resolved[2]?.replyStatus).toBe('thinking')
+    expect(resolved[2]?.replyContent).toBeUndefined()
+    expect(resolved[3]?.replyStatus).toBe('complete')
+    expect(resolved[3]?.replyContent).toBe('Lead reply')
+
+    // Finding 4: (a) overscan unmount/remount preserves manual collapse of live Q&A;
+    // (b) standalone Q&A at same line on a different file does not inherit expanded state.
+    const trail = makeTrail()
+    const step1 = trail.steps[0]!
+    let emitStepZoneTop: ((top: number) => void) | undefined
+    const dynamicEditor: CodeReviewOverlayEditorLike = {
+      getDomNode: () => null,
+      getModel: () => null,
+      getLayoutInfo: () => ({
+        height: 800,
+        contentLeft: 64,
+        verticalScrollbarWidth: 12,
+        minimap: { minimapWidth: 0 },
+      }),
+      getTopForLineNumber: (line) => (line - 1) * 20,
+      getBottomForLineNumber: (line) => line * 20,
+      getScrollTop: () => 0,
+      setScrollTop: () => undefined,
+      getTargetAtClientPoint: () => null,
+      onDidScrollChange: () => ({ dispose() {} }),
+      onDidChangeModel: () => ({ dispose() {} }),
+      onDidLayoutChange: () => ({ dispose() {} }),
+      onMouseMove: () => ({ dispose() {} }),
+      onMouseLeave: () => ({ dispose() {} }),
+      onMouseDown: () => ({ dispose() {} }),
+      changeViewZones: (cb) => {
+        cb({
+          addZone: (z) => {
+            if (z.afterLineNumber === step1.endLine) emitStepZoneTop = z.onDomNodeTop
+            z.onDomNodeTop?.(120)
+            z.onComputedHeight?.(z.heightInPx)
+            return `z-${z.afterLineNumber}`
+          },
+          removeZone: () => {},
+        })
+      },
+    }
+    const liveStepThread: CodeTrailDisplayThread = {
+      ...makeThread({ stepId: step1.stepId }),
+      replyStatus: 'streaming',
+      replyContent: 'Streaming tokens...',
+    }
+    const standaloneA: CodeTrailDisplayThread = {
+      ...makeThread({
+        commentId: '50000000-0000-4000-8000-000000000001',
+        stepId: undefined,
+        filePath: 'src/auth.ts',
+        startLine: 10,
+        endLine: 10,
+      }),
+      replyStatus: 'complete',
+      replyContent: 'Standalone A answer',
+    }
+    const standaloneB: CodeTrailDisplayThread = {
+      ...makeThread({
+        commentId: '50000000-0000-4000-8000-000000000002',
+        stepId: undefined,
+        filePath: 'src/guard.ts',
+        startLine: 10,
+        endLine: 10,
+      }),
+      replyStatus: 'complete',
+      replyContent: 'Standalone B answer',
+    }
+
+    const renderOverlay = (
+      activePath: string,
+      standalone: ReadonlyMap<number, readonly CodeTrailDisplayThread[]>,
+    ) => (
+      <LocaleWrapper>
+        <CodeReviewEditorOverlay
+          editor={dynamicEditor}
+          activePath={activePath}
+          effectiveMode="file"
+          changeKind={undefined}
+          isChangedFile={false}
+          isRetainedLoading={false}
+          canComment
+          rejecting={false}
+          rejectDisabledForFile
+          hunks={[]}
+          activeFileDecisions={undefined}
+          isWholeFileAccepted={false}
+          activeFileDraftComments={[]}
+          inlineComposer={undefined}
+          codeTrailOverlay={{
+            trail,
+            step: step1,
+            stepIndex: 0,
+            isStepStale: false,
+            stepThreads: activePath === step1.filePath ? [liveStepThread] : [],
+            standaloneThreadsByLine: standalone,
+            hasOlderThreads: false,
+            onSelectStep: vi.fn<(index: number) => void>(),
+            onPrevStep: vi.fn<() => void>(),
+            onNextStep: vi.fn<() => void>(),
+            onExitTrail: vi.fn<() => void>(),
+            onAskStep: vi.fn<() => void>(),
+          }}
+          onOpenLineComposer={vi.fn<(line: number, endLine?: number) => void>()}
+          onComposerDraftChange={vi.fn<(value: string) => void>()}
+          onSaveInlineComment={vi.fn<(body: string) => Promise<void>>(async () => undefined)}
+          onCancelInlineComposer={vi.fn<() => void>()}
+          onRemoveCommentDraft={vi.fn<(id: string) => void>()}
+          onAcceptHunk={vi.fn<() => void>()}
+          onRejectHunk={vi.fn<() => void>()}
+          onSymbolJump={vi.fn<() => void>()}
+        />
+      </LocaleWrapper>
+    )
+
+    const { container: ovContainer, rerender: rerenderOverlay } = render(
+      renderOverlay('src/auth.ts', new Map([[10, [standaloneA]]])),
+    )
+    await waitFor(() => {
+      expect(
+        ovContainer.querySelector(
+          `[data-pact-code-trail-callout="${step1.stepId}"] [data-pact-code-trail-qa-toggle]`,
+        ),
+      ).not.toBeNull()
+    })
+    const calloutToggle = ovContainer.querySelector(
+      `[data-pact-code-trail-callout="${step1.stepId}"] [data-pact-code-trail-qa-toggle]`,
+    )!
+    expect(calloutToggle.getAttribute('aria-expanded')).toBe('true')
+    fireEvent.click(calloutToggle)
+    expect(calloutToggle.getAttribute('aria-expanded')).toBe('false')
+
+    // Overscan hide -> remount while still streaming must remain collapsed.
+    act(() => {
+      emitStepZoneTop?.(-5000)
+    })
+    await waitFor(() => {
+      expect(
+        ovContainer.querySelector(`[data-pact-code-trail-callout="${step1.stepId}"]`),
+      ).toBeNull()
+    })
+    act(() => {
+      emitStepZoneTop?.(120)
+    })
+    await waitFor(() => {
+      expect(
+        ovContainer
+          .querySelector(
+            `[data-pact-code-trail-callout="${step1.stepId}"] [data-pact-code-trail-qa-toggle]`,
+          )
+          ?.getAttribute('aria-expanded'),
+      ).toBe('false')
+    })
+
+    // Expand standalone Q&A on File A line 10, then switch to File B line 10 -> File B starts collapsed.
+    const standaloneToggleA = ovContainer.querySelectorAll('[data-pact-code-trail-qa-toggle]')[1]!
+    expect(standaloneToggleA.getAttribute('aria-expanded')).toBe('false')
+    fireEvent.click(standaloneToggleA)
+    expect(standaloneToggleA.getAttribute('aria-expanded')).toBe('true')
+
+    rerenderOverlay(renderOverlay('src/guard.ts', new Map([[10, [standaloneB]]])))
+    await waitFor(() => {
+      expect(
+        ovContainer
+          .querySelector('[data-pact-code-trail-qa-toggle]')
+          ?.getAttribute('aria-expanded'),
+      ).toBe('false')
+    })
   })
 })

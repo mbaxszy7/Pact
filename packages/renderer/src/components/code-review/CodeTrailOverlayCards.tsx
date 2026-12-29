@@ -14,53 +14,135 @@ import {
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 
-import type { CodeTrail, CodeTrailStep, CodeTrailThreadItem } from '@pact/contracts'
+import type { CodeTrail, CodeTrailStep } from '@pact/contracts'
+
+import type { CodeTrailDisplayThread, CodeTrailReplyLiveStatus } from '../../app/useCodeTrail'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { MessageMarkdown, type ProjectFileTarget } from '../conversation/MessageMarkdown'
 
-/** Safe inline-backtick formatter (never renders raw HTML). */
-function renderInlineCodeText(text: string): React.ReactNode[] {
-  const parts = text.split(/(`[^`\n]+`)/gu)
-  let offset = 0
-  return parts.map((part) => {
-    const startOffset = offset
-    offset += part.length
-    if (part.length >= 2 && part.startsWith('`') && part.endsWith('`')) {
-      return (
-        <code
-          key={`code-${startOffset}`}
-          className="rounded border border-border bg-surface-muted px-1 py-0.5 font-mono text-[12px] text-primary"
-        >
-          {part.slice(1, -1)}
-        </code>
-      )
-    }
-    return <span key={`text-${startOffset}`}>{part}</span>
-  })
+const NOOP_OPEN_PROJECT_FILE = (_target: ProjectFileTarget): void => undefined
+
+function effectiveReplyStatus(item: CodeTrailDisplayThread): CodeTrailReplyLiveStatus {
+  if (item.replyStatus) return item.replyStatus
+  return item.assistantReplyExcerpt?.trim() ? 'complete' : 'empty'
+}
+
+function effectiveReplyContent(item: CodeTrailDisplayThread): string | undefined {
+  if (item.replyContent !== undefined) return item.replyContent
+  return item.assistantReplyExcerpt
+}
+
+function isLiveReplyStatus(status: CodeTrailReplyLiveStatus): boolean {
+  return status === 'thinking' || status === 'streaming'
+}
+
+function TrailCompactMarkdown({
+  content,
+  streaming = false,
+  onOpenProjectFile,
+}: {
+  readonly content: string
+  readonly streaming?: boolean | undefined
+  readonly onOpenProjectFile?: ((target: ProjectFileTarget) => void) | undefined
+}): React.JSX.Element {
+  return (
+    <div className="pact-trail-markdown">
+      <MessageMarkdown
+        content={content}
+        streaming={streaming}
+        onOpenProjectFile={onOpenProjectFile ?? NOOP_OPEN_PROJECT_FILE}
+      />
+    </div>
+  )
+}
+
+export interface CodeTrailQaMemoryEntry {
+  readonly expanded: boolean
+  readonly seenLiveIds: ReadonlySet<string>
 }
 
 export function CodeTrailQaCollapsible({
   threads,
   hasOlder = false,
   standalone = false,
+  memory,
+  onMemoryChange,
   onLocateInChat,
+  onOpenProjectFile,
   onHeightChange,
 }: {
-  readonly threads: readonly CodeTrailThreadItem[]
+  readonly threads: readonly CodeTrailDisplayThread[]
   readonly hasOlder?: boolean | undefined
   readonly standalone?: boolean | undefined
+  readonly memory?: CodeTrailQaMemoryEntry | undefined
+  readonly onMemoryChange?: ((next: CodeTrailQaMemoryEntry) => void) | undefined
   readonly onLocateInChat?: ((messageId: string) => void) | undefined
+  readonly onOpenProjectFile?: ((target: ProjectFileTarget) => void) | undefined
   readonly onHeightChange?: ((height: number) => void) | undefined
 }): React.JSX.Element | null {
   const { t } = useI18n()
-  const [expanded, setExpanded] = useState(false)
+  const [localMemory, setLocalMemory] = useState<CodeTrailQaMemoryEntry>(() => {
+    const initialLiveIds = threads
+      .filter((item) => isLiveReplyStatus(effectiveReplyStatus(item)))
+      .map((item) => item.commentId)
+    return {
+      expanded: initialLiveIds.length > 0,
+      seenLiveIds: new Set(initialLiveIds),
+    }
+  })
+  const currentMemory = memory ?? localMemory
+  const expanded = currentMemory.expanded
+  const seenLiveIds = currentMemory.seenLiveIds
+  const commitMemory = (next: CodeTrailQaMemoryEntry): void => {
+    if (onMemoryChange) onMemoryChange(next)
+    else setLocalMemory(next)
+  }
+
   const rootRef = useRef<HTMLDivElement>(null)
+  const bodyRef = useRef<HTMLDivElement>(null)
+  const stickToBottomRef = useRef(true)
   const onHeightChangeRef = useRef(onHeightChange)
+  const onMemoryChangeRef = useRef(onMemoryChange)
   useEffect(() => {
     onHeightChangeRef.current = onHeightChange
-  }, [onHeightChange])
+    onMemoryChangeRef.current = onMemoryChange
+  }, [onHeightChange, onMemoryChange])
+
+  // Auto-expand once when a newly sent follow-up enters thinking/streaming, while preserving manual collapse.
+  const unseenLiveIds = threads
+    .filter(
+      (item) => isLiveReplyStatus(effectiveReplyStatus(item)) && !seenLiveIds.has(item.commentId),
+    )
+    .map((item) => item.commentId)
+  const unseenLiveIdsKey = unseenLiveIds.join(',')
+  if (!onMemoryChange && unseenLiveIds.length > 0) {
+    const nextSeen = new Set(seenLiveIds)
+    for (const id of unseenLiveIds) nextSeen.add(id)
+    setLocalMemory({ expanded: true, seenLiveIds: nextSeen })
+  }
+  useEffect(() => {
+    if (!onMemoryChangeRef.current || !unseenLiveIdsKey) return
+    const nextSeen = new Set(seenLiveIds)
+    for (const id of unseenLiveIdsKey.split(',')) {
+      if (id) nextSeen.add(id)
+    }
+    onMemoryChangeRef.current({ expanded: true, seenLiveIds: nextSeen })
+  }, [seenLiveIds, unseenLiveIdsKey])
+
+  const hasThreads = threads.length > 0
+  const hasLiveThread = threads.some((item) => isLiveReplyStatus(effectiveReplyStatus(item)))
+  const liveContentSignature = hasLiveThread
+    ? threads
+        .map(
+          (item) =>
+            `${item.commentId}:${effectiveReplyStatus(item)}:${effectiveReplyContent(item)?.length ?? 0}`,
+        )
+        .join('|')
+    : ''
 
   useEffect(() => {
+    if (!hasThreads) return undefined
     const el = rootRef.current
     if (!el) return undefined
     const report = () =>
@@ -70,9 +152,17 @@ export function CodeTrailQaCollapsible({
     const observer = new ResizeObserver(report)
     observer.observe(el)
     return () => observer.disconnect()
-  }, [])
+  }, [hasThreads])
 
-  if (threads.length === 0) return null
+  // Keep the latest streaming output visible while the user remains at the bottom of the Q&A scroll container.
+  useEffect(() => {
+    if (!expanded || !hasLiveThread || !liveContentSignature || !stickToBottomRef.current) return
+    const body = bodyRef.current
+    if (!body) return
+    body.scrollTop = body.scrollHeight
+  }, [expanded, hasLiveThread, liveContentSignature])
+
+  if (!hasThreads) return null
   const firstPreview = threads[0]!.questionBody
 
   return (
@@ -81,16 +171,20 @@ export function CodeTrailQaCollapsible({
       data-pact-code-trail-qa-block
       className={
         standalone
-          ? 'pointer-events-auto my-1.5 max-w-[660px] rounded-lg border border-border-strong bg-surface-raised shadow-xs'
-          : 'mb-2.5 rounded-lg border border-border bg-surface-muted/70'
+          ? 'pointer-events-auto my-1.5 flex max-h-[480px] max-w-[660px] flex-col rounded-lg border border-border-strong bg-surface-raised shadow-xs'
+          : 'mb-2.5 flex min-h-0 flex-col rounded-lg border border-border bg-surface-muted/70'
       }
     >
       <button
         type="button"
         data-pact-code-trail-qa-toggle
         aria-expanded={expanded}
-        onClick={() => setExpanded((prev) => !prev)}
-        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-caption transition-colors hover:bg-row-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
+        onClick={() => {
+          const nextExpanded = !expanded
+          if (nextExpanded) stickToBottomRef.current = true
+          commitMemory({ expanded: nextExpanded, seenLiveIds })
+        }}
+        className="flex w-full shrink-0 cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-caption transition-colors hover:bg-row-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
       >
         <MessageSquare
           aria-hidden="true"
@@ -100,6 +194,13 @@ export function CodeTrailQaCollapsible({
         <span className="shrink-0 font-medium text-focus">
           {t('code_trail.qa.count', { count: threads.length })}
         </span>
+        {hasLiveThread ? (
+          <output
+            data-pact-code-trail-qa-live-dot
+            aria-label={t('code_trail.qa.live_aria')}
+            className="pact-code-trail-live-dot size-1.5 shrink-0 rounded-pill bg-focus"
+          />
+        ) : null}
         {!expanded ? (
           <span className="min-w-0 flex-1 truncate text-secondary">“{firstPreview}”</span>
         ) : (
@@ -117,53 +218,149 @@ export function CodeTrailQaCollapsible({
 
       {expanded ? (
         <div
+          ref={bodyRef}
           data-pact-code-trail-qa-body
-          className="max-h-[260px] space-y-2.5 overflow-y-auto border-t border-border px-3 py-2.5 text-caption"
+          onScroll={(event) => {
+            const el = event.currentTarget
+            stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 24
+          }}
+          className={`${standalone ? 'max-h-[420px]' : 'min-h-0 max-h-[220px] flex-1'} space-y-2.5 overflow-y-auto border-t border-border px-3 py-2.5 text-caption`}
         >
           {hasOlder ? (
             <p className="text-[11px] text-tertiary">{t('code_trail.qa.older_omitted')}</p>
           ) : null}
-          {threads.map((item) => (
-            <div key={item.commentId} className="space-y-1.5">
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0 flex-1">
-                  <span className="mr-1.5 rounded bg-accent-soft px-1.5 py-0.5 text-[10.5px] font-medium text-focus">
-                    {t('code_trail.qa.question_label')}
-                  </span>
-                  <span className="break-words text-[12.5px] font-medium text-primary">
-                    {item.questionBody}
-                  </span>
+          {threads.map((item) => {
+            const status = effectiveReplyStatus(item)
+            const replyText = effectiveReplyContent(item)
+            const borderTone =
+              status === 'thinking' || status === 'streaming'
+                ? 'border-focus/55'
+                : status === 'incomplete'
+                  ? 'border-status-warning-foreground/60'
+                  : 'border-border-strong'
+
+            return (
+              <div key={item.commentId} className="space-y-1.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <span className="mr-1.5 rounded bg-accent-soft px-1.5 py-0.5 text-[10.5px] font-medium text-focus">
+                      {t('code_trail.qa.question_label')}
+                    </span>
+                    <span className="break-words text-[12.5px] font-medium text-primary">
+                      {item.questionBody}
+                    </span>
+                  </div>
+                  {onLocateInChat ? (
+                    <button
+                      type="button"
+                      data-pact-code-trail-locate-chat={item.sentWithMessageId}
+                      onClick={() =>
+                        onLocateInChat(item.assistantMessageId ?? item.sentWithMessageId)
+                      }
+                      className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-medium text-focus hover:bg-row-hover focus-visible:outline-2 focus-visible:outline-focus"
+                    >
+                      <span>{t('code_trail.qa.locate_in_chat')}</span>
+                      <ArrowUpRight aria-hidden="true" className="size-3" strokeWidth={1.85} />
+                    </button>
+                  ) : null}
                 </div>
-                {onLocateInChat ? (
-                  <button
-                    type="button"
-                    data-pact-code-trail-locate-chat={item.sentWithMessageId}
-                    onClick={() =>
-                      onLocateInChat(item.assistantMessageId ?? item.sentWithMessageId)
-                    }
-                    className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-medium text-focus hover:bg-row-hover focus-visible:outline-2 focus-visible:outline-focus"
-                  >
-                    <span>{t('code_trail.qa.locate_in_chat')}</span>
-                    <ArrowUpRight aria-hidden="true" className="size-3" strokeWidth={1.85} />
-                  </button>
-                ) : null}
+
+                <div
+                  aria-label={t('code_trail.qa.answer_label')}
+                  data-pact-code-trail-qa-status={status}
+                  className={`border-l pl-2.5 transition-colors ${borderTone}`}
+                >
+                  {status === 'thinking' ? (
+                    <output
+                      data-pact-code-trail-qa-loading={item.commentId}
+                      aria-live="polite"
+                      aria-label={t('code_trail.qa.live_aria')}
+                      className="inline-flex items-center gap-1 py-1.5"
+                    >
+                      {[0, 1, 2].map((dot) => (
+                        <span
+                          key={dot}
+                          aria-hidden="true"
+                          className="pact-code-trail-dot size-1.5 rounded-pill bg-focus"
+                          style={{ animationDelay: `${dot * 160}ms` }}
+                        />
+                      ))}
+                    </output>
+                  ) : status === 'streaming' && replyText ? (
+                    <div data-pact-code-trail-qa-streaming={item.commentId}>
+                      <TrailCompactMarkdown
+                        content={replyText}
+                        streaming
+                        onOpenProjectFile={onOpenProjectFile}
+                      />
+                      <output
+                        aria-label={t('code_trail.qa.live_aria')}
+                        className="pact-code-trail-live-dot mt-1 inline-block size-1.5 rounded-pill bg-focus"
+                      />
+                    </div>
+                  ) : status === 'complete' && replyText ? (
+                    <TrailCompactMarkdown
+                      content={replyText}
+                      onOpenProjectFile={onOpenProjectFile}
+                    />
+                  ) : status === 'stopped' ? (
+                    <div className="space-y-1">
+                      {replyText ? (
+                        <TrailCompactMarkdown
+                          content={replyText}
+                          onOpenProjectFile={onOpenProjectFile}
+                        />
+                      ) : null}
+                      <p className="text-[12px] text-tertiary">{t('code_trail.qa.stopped')}</p>
+                    </div>
+                  ) : status === 'incomplete' ? (
+                    replyText ? (
+                      <div className="space-y-1">
+                        <TrailCompactMarkdown
+                          content={replyText}
+                          onOpenProjectFile={onOpenProjectFile}
+                        />
+                        <p className="text-[11.5px] text-status-warning-foreground">
+                          {t('code_trail.qa.incomplete')}
+                        </p>
+                      </div>
+                    ) : (
+                      <div
+                        data-pact-code-trail-qa-error={item.commentId}
+                        className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[12px]"
+                      >
+                        <span className="text-status-warning-foreground">
+                          {t('code_trail.qa.failed')}
+                        </span>
+                        {onLocateInChat ? (
+                          <>
+                            <span aria-hidden="true" className="text-tertiary">
+                              ·
+                            </span>
+                            <button
+                              type="button"
+                              data-pact-code-trail-retry-in-chat={item.sentWithMessageId}
+                              onClick={() => onLocateInChat(item.sentWithMessageId)}
+                              className="inline-flex cursor-pointer items-center gap-0.5 font-medium text-focus hover:underline focus-visible:outline-2 focus-visible:outline-focus"
+                            >
+                              <span>{t('code_trail.qa.retry_in_chat')}</span>
+                              <ArrowUpRight
+                                aria-hidden="true"
+                                className="size-3"
+                                strokeWidth={1.85}
+                              />
+                            </button>
+                          </>
+                        ) : null}
+                      </div>
+                    )
+                  ) : (
+                    <span className="italic text-tertiary">{t('code_trail.qa.no_reply')}</span>
+                  )}
+                </div>
               </div>
-              <div className="border-l-2 border-border-strong pl-2.5 text-[12.5px] leading-relaxed text-secondary">
-                {item.assistantReplyExcerpt ? (
-                  <>
-                    <span className="mr-1 font-medium text-tertiary">
-                      {t('code_trail.qa.answer_label')}:
-                    </span>
-                    <span className="break-words whitespace-pre-wrap">
-                      {renderInlineCodeText(item.assistantReplyExcerpt)}
-                    </span>
-                  </>
-                ) : (
-                  <span className="italic text-tertiary">{t('code_trail.qa.no_reply')}</span>
-                )}
-              </div>
-            </div>
-          ))}
+            )
+          })}
         </div>
       ) : null}
     </div>
@@ -180,12 +377,15 @@ export function CodeTrailCalloutCard({
   askDisabledReason,
   stepThreads,
   hasOlderThreads,
+  qaMemory,
+  onQaMemoryChange,
   onSelectStep,
   onPrevStep,
   onNextStep,
   onExitTrail,
   onAskHere,
   onLocateInChat,
+  onOpenProjectFile,
   onHeightChange,
 }: {
   readonly trail: CodeTrail
@@ -195,14 +395,17 @@ export function CodeTrailCalloutCard({
   readonly fileUnavailable?: boolean | undefined
   readonly askDisabled?: boolean | undefined
   readonly askDisabledReason?: string | undefined
-  readonly stepThreads: readonly CodeTrailThreadItem[]
+  readonly stepThreads: readonly CodeTrailDisplayThread[]
   readonly hasOlderThreads: boolean
+  readonly qaMemory?: CodeTrailQaMemoryEntry | undefined
+  readonly onQaMemoryChange?: ((next: CodeTrailQaMemoryEntry) => void) | undefined
   readonly onSelectStep: (index: number) => void
   readonly onPrevStep: () => void
   readonly onNextStep: () => void
   readonly onExitTrail: () => void
   readonly onAskHere: () => void
   readonly onLocateInChat?: ((messageId: string) => void) | undefined
+  readonly onOpenProjectFile?: ((target: ProjectFileTarget) => void) | undefined
   readonly onHeightChange?: ((height: number) => void) | undefined
 }): React.JSX.Element {
   const { t } = useI18n()
@@ -252,9 +455,9 @@ export function CodeTrailCalloutCard({
     <div
       ref={cardRef}
       data-pact-code-trail-callout={step.stepId}
-      className="pact-code-trail-callout-enter pointer-events-auto my-2 max-w-[680px] rounded-xl border border-border-strong bg-surface-raised p-3 text-caption shadow-sheet"
+      className="pact-code-trail-callout-enter pointer-events-auto my-2 flex max-h-[524px] max-w-[680px] flex-col rounded-xl border border-border-strong bg-surface-raised p-3 text-caption shadow-sheet"
     >
-      <div className="relative mb-2 flex items-center justify-between gap-2 max-[699px]:items-start">
+      <div className="relative mb-2 flex shrink-0 items-center justify-between gap-2 max-[699px]:items-start">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <button
             type="button"
@@ -338,17 +541,20 @@ export function CodeTrailCalloutCard({
         ) : null}
       </div>
 
-      <p className="mb-2.5 max-h-[180px] overflow-y-auto whitespace-pre-wrap break-words text-[13px] leading-relaxed text-primary">
-        {renderInlineCodeText(step.body)}
-      </p>
+      <div className="mb-2.5 max-h-[140px] shrink-0 overflow-y-auto">
+        <TrailCompactMarkdown content={step.body} onOpenProjectFile={onOpenProjectFile} />
+      </div>
 
       <CodeTrailQaCollapsible
         threads={stepThreads}
         hasOlder={hasOlderThreads}
+        memory={qaMemory}
+        onMemoryChange={onQaMemoryChange}
         onLocateInChat={onLocateInChat}
+        onOpenProjectFile={onOpenProjectFile}
       />
 
-      <div className="flex items-center justify-between gap-2 border-t border-border pt-2">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border pt-2">
         <button
           type="button"
           data-pact-code-trail-ask
@@ -476,11 +682,12 @@ export function CodeTrailMissingFileStage({
   onExitTrail,
   onAskHere,
   onLocateInChat,
+  onOpenProjectFile,
 }: {
   readonly trail: CodeTrail
   readonly step: CodeTrailStep
   readonly stepIndex: number
-  readonly stepThreads: readonly CodeTrailThreadItem[]
+  readonly stepThreads: readonly CodeTrailDisplayThread[]
   readonly hasOlderThreads: boolean
   readonly message: string
   readonly isError?: boolean | undefined
@@ -492,6 +699,7 @@ export function CodeTrailMissingFileStage({
   readonly onExitTrail: () => void
   readonly onAskHere: () => void
   readonly onLocateInChat?: ((messageId: string) => void) | undefined
+  readonly onOpenProjectFile?: ((target: ProjectFileTarget) => void) | undefined
 }): React.JSX.Element {
   const { t } = useI18n()
   return (
@@ -517,6 +725,7 @@ export function CodeTrailMissingFileStage({
           onExitTrail={onExitTrail}
           onAskHere={onAskHere}
           onLocateInChat={onLocateInChat}
+          onOpenProjectFile={onOpenProjectFile}
         />
       </div>
 

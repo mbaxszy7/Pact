@@ -16,7 +16,13 @@ import {
   useCodeReviewWorkbench,
   type CodeReviewWorkbenchState,
 } from '../../app/useCodeReviewWorkbench'
-import { useCodeTrail, type CodeTrailState } from '../../app/useCodeTrail'
+import {
+  resolveCodeTrailDisplayThreads,
+  useCodeTrail,
+  type CodeTrailLiveMessageLike,
+  type CodeTrailLiveRunLike,
+  type CodeTrailState,
+} from '../../app/useCodeTrail'
 import { useI18n } from '../../i18n/LocaleProvider'
 import {
   CodeReviewEntryContext,
@@ -39,11 +45,9 @@ export interface CodeReviewConversationSnapshotLike {
     | readonly { readonly continuationState?: string | undefined }[]
     | undefined
   readonly rebuildInputRecovery?: unknown
+  readonly messages?: readonly CodeTrailLiveMessageLike[] | undefined
   readonly runs?:
-    | readonly {
-        readonly id?: string | undefined
-        readonly status?: string | undefined
-        readonly responseMessageId?: string | null | undefined
+    | readonly (CodeTrailLiveRunLike & {
         readonly workspaceChanges?:
           | {
               readonly id: string
@@ -53,7 +57,7 @@ export interface CodeReviewConversationSnapshotLike {
             }
           | null
           | undefined
-      }[]
+      })[]
     | undefined
 }
 
@@ -135,7 +139,10 @@ export function useCodeReviewEntry(input: {
       })
       .join('|')
     const allRunsSig = matchedRuns
-      .map((run) => `${run.id ?? ''}:${run.status ?? ''}:${run.responseMessageId ?? ''}`)
+      .map(
+        (run) =>
+          `${run.id ?? ''}:${run.status ?? ''}:${run.responseMessageId ?? ''}:${run.failureKind ?? ''}:${run.controlDisposition ?? ''}:${run.steerSummary?.lastInputMessageId ?? ''}`,
+      )
       .join('|')
     return {
       workspaceChangeToken: `${input.session?.workspaceGeneration ?? 0}:${runsSig}`,
@@ -169,6 +176,23 @@ export function useCodeReviewEntry(input: {
       : undefined,
     onNotice: input.notifications.showWarning,
   })
+  const liveTrailThreads = useMemo(() => {
+    const snapshot = input.conversation.snapshot
+    const matchesSession =
+      Boolean(input.session) && (!snapshot?.sessionId || snapshot.sessionId === input.session?.id)
+    if (!matchesSession) return codeTrail.threads
+    return resolveCodeTrailDisplayThreads(codeTrail.threads, {
+      messages: snapshot?.messages,
+      runs: snapshot?.runs,
+    })
+  }, [codeTrail.threads, input.conversation.snapshot, input.session])
+  const codeTrailWithLiveThreads = useMemo<CodeTrailState>(
+    () => ({
+      ...codeTrail,
+      threads: liveTrailThreads,
+    }),
+    [codeTrail, liveTrailThreads],
+  )
   const exitTrail = codeTrail.exitTrail
   const openTrail = codeTrail.openTrail
   const openWorkbench = workbench.openWorkbench
@@ -232,7 +256,7 @@ export function useCodeReviewEntry(input: {
       activeHostKey,
       entryValue,
       workbench: workbenchWithTrailClose,
-      codeTrail,
+      codeTrail: codeTrailWithLiveThreads,
       onLocateChatMessage: locateChatMessage,
       session: input.session,
       project,

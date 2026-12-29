@@ -104,6 +104,12 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
   const remoteTrailId = randomUUID()
   const remoteStep1Id = randomUUID()
   const remoteStep2Id = randomUUID()
+  const remoteStep3Id = randomUUID()
+  const longTrailFilePath =
+    'src/app/activity-feed/components/activity-timeline-details/main-activity-timeline.component.ts'
+  const longTrailFileContent =
+    Array.from({ length: 45 }, (_, idx) => `// line ${idx + 1}`).join('\n') + '\n'
+  const longTrailFileHash = createHash('sha256').update(longTrailFileContent).digest('hex')
   const remoteProposalId = randomUUID()
   const remoteProposalContent =
     '---\nname: remote-e2e-proposal\ndescription: Authored in remote E2EE session.\n---\n# Remote Skill Proposal\nConfirmed over E2EE.\n'
@@ -211,6 +217,16 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
           viewMode: 'file',
           contentHash: helperHash,
         },
+        {
+          stepId: remoteStep3Id,
+          title: 'Wire standalone timeline dependencies',
+          body: 'Confirm standalone **directive imports** stay intact.',
+          filePath: longTrailFilePath,
+          startLine: 12345,
+          endLine: 12345,
+          viewMode: 'file',
+          contentHash: longTrailFileHash,
+        },
       ],
     },
   })
@@ -256,6 +272,7 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
   let remoteTerminalOutput = 'REMOTE_TERMINAL_E2EE_OUTPUT_OK\r\n'
   let remoteTerminalSeq = 2
   let peerPatchListener: ((patch: ConversationPatch, progress: boolean) => void) | undefined
+  const sentFollowUpRuns: Array<{ runId: string; userMessageId: string }> = []
 
   const buildRemoteTerminalSummary = (ownerKey?: string) => ({
     id: remoteTerminalId,
@@ -404,13 +421,17 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
             ? appAfterContent
             : input.path === 'src/helper.ts'
               ? helperContent
-              : '# Remote Pact File Preview\n'
+              : input.path === longTrailFilePath
+                ? longTrailFileContent
+                : '# Remote Pact File Preview\n'
         const contentHash =
           input.path === 'src/app.ts'
             ? appAfterHash
             : input.path === 'src/helper.ts'
               ? helperHash
-              : createHash('sha256').update(content).digest('hex')
+              : input.path === longTrailFilePath
+                ? longTrailFileHash
+                : createHash('sha256').update(content).digest('hex')
         return {
           ok: true as const,
           value: {
@@ -424,6 +445,55 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
           },
         }
       },
+      saveCommentDraft: async (
+        input: Parameters<typeof peerDb.conversationRepository.saveCommentDraft>[0],
+      ) =>
+        callPeer(() => {
+          let effectiveInput = input
+          if (input.mode === 'create' && input.anchor.type === 'file' && input.anchor.trail) {
+            const resolvedTrail = peerDb.conversationRepository.resolveSessionCodeTrailAnchor({
+              sessionId: input.sessionId,
+              filePath: input.anchor.path,
+              trailId: input.anchor.trail.trailId,
+              stepId: input.anchor.trail.stepId,
+            })
+            if (resolvedTrail) {
+              effectiveInput = { ...input, anchor: { ...input.anchor, trail: resolvedTrail } }
+            }
+          }
+          const patch = peerDb.conversationRepository.saveCommentDraft(effectiveInput)
+          peerPatchListener?.(patch, false)
+          return patch
+        }),
+      sendConversationMessage: async (input: {
+        sessionId: string
+        clientMessageId: string
+        content: string
+        commentIds?: string[]
+        expectedCommentsRevision?: number
+        freezeDrafts?: boolean
+      }) =>
+        callPeer(() => {
+          const session = peerDb.sessionRepository.find(input.sessionId)
+          const started = peerDb.conversationRepository.beginRun({
+            sessionId: input.sessionId,
+            clientMessageId: input.clientMessageId,
+            content: input.content,
+            commentIds: input.commentIds ?? [],
+            expectedCommentsRevision: input.expectedCommentsRevision ?? 0,
+            ...(input.freezeDrafts ? { freezeDrafts: true } : {}),
+            agentId: 'codex',
+            settingsRevision: session?.settingsRevision ?? 1,
+            model: null,
+            effort: null,
+          })
+          sentFollowUpRuns.push({
+            runId: started.run.id,
+            userMessageId: input.clientMessageId,
+          })
+          peerPatchListener?.(started.patch, false)
+          return started.patch
+        }),
       readProjectImage: async (input: ProjectImageReadInput) => ({
         ok: true as const,
         value: {
@@ -603,15 +673,18 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
         }
         return { ok: true as const, value: result }
       },
-      listCodeReviewDecisions: async (input: { sessionId: string; scopeKey: string }) => ({
-        ok: true as const,
-        value: {
-          sessionId: input.sessionId,
-          scopeKey: input.scopeKey,
-          decisions: remoteDecisions.filter((d) => d.scopeKey === input.scopeKey),
-          unqueuedDraftCounts: { total: 0, file: 0, chat: 0 },
-        },
-      }),
+      listCodeReviewDecisions: async (input: { sessionId: string; scopeKey: string }) => {
+        const dbDecisions = peerDb.conversationRepository.listCodeReviewDecisions(input)
+        return {
+          ok: true as const,
+          value: {
+            sessionId: input.sessionId,
+            scopeKey: input.scopeKey,
+            decisions: remoteDecisions.filter((d) => d.scopeKey === input.scopeKey),
+            unqueuedDraftCounts: dbDecisions.unqueuedDraftCounts,
+          },
+        }
+      },
       setCodeReviewDecision: async (input: {
         sessionId: string
         scopeKey: string
@@ -1055,6 +1128,18 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
       text: 'LIVE_E2EE_STREAM_PUSH_OK',
     })
     peerPatchListener?.(livePatch, false)
+    const liveDonePatch = peerDb.conversationRepository.applyEvent(
+      remoteSessionId,
+      liveRun.run.id,
+      {
+        type: 'turn.completed',
+        agentId: 'codex',
+        turnId: 'web-e2e-turn-2',
+        outcome: 'completed',
+      },
+    )
+    peerPatchListener?.(liveDonePatch, false)
+    peerDb.conversationRepository.recordNativeEffects(liveRun.run.id, 'settled')
     await expect(page.getByText('LIVE_E2EE_STREAM_PUSH_OK')).toBeVisible({ timeout: 15_000 })
 
     // Verify > 256 KiB remote image streams over project-image.chunk.request into a leased blob: URL + terminal output
@@ -1199,9 +1284,36 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
     await page.getByRole('button', { name: 'Close Session settings', exact: true }).click()
     await expect(leadPinnedField).toHaveCount(0)
 
-    // Click real Code Trail Card rendered in conversation -> launches Code Lens Workbench + Code Trail walkthrough
+    // Verify CodeTrailCard layout at 660px and 375px narrow widths: long nested path + 5-digit line never crushes title or clips :line
+    const assertTrailCardLayoutAtWidth = async (width: number) => {
+      await page.setViewportSize({ width, height: 900 })
+      const trailCard = page.locator(`[data-pact-code-trail-card="${remoteTrailId}"]`)
+      const trailStartBtnCheck = page.locator(`[data-pact-code-trail-start="${remoteTrailId}"]`)
+      await expect(trailStartBtnCheck).toBeVisible({ timeout: 15_000 })
+      const longStepTitle = page.locator(`[data-pact-code-trail-step-title="${remoteStep3Id}"]`)
+      const longStepPath = page.locator(`[data-pact-code-trail-step-path="${remoteStep3Id}"]`)
+      const [trailCardBox, trailTitleBox, trailPathBox] = await Promise.all([
+        trailCard.boundingBox(),
+        longStepTitle.boundingBox(),
+        longStepPath.boundingBox(),
+      ])
+      expect(trailCardBox).not.toBeNull()
+      expect(trailTitleBox).not.toBeNull()
+      expect(trailPathBox).not.toBeNull()
+      expect(trailTitleBox!.width).toBeGreaterThan(140)
+      expect(trailPathBox!.x + trailPathBox!.width).toBeLessThanOrEqual(
+        trailCardBox!.x + trailCardBox!.width + 0.5,
+      )
+      const pathOverflow = await longStepPath.evaluate((el) => el.scrollWidth - el.clientWidth)
+      expect(pathOverflow).toBeLessThanOrEqual(1)
+      expect(await longStepPath.textContent()).toContain('main-activity-timeline.component.ts:12345')
+    }
+    await assertTrailCardLayoutAtWidth(660)
+    await assertTrailCardLayoutAtWidth(375)
     const trailStartBtn = page.locator(`[data-pact-code-trail-start="${remoteTrailId}"]`)
-    await expect(trailStartBtn).toBeVisible({ timeout: 15_000 })
+    await page.setViewportSize({ width: 1440, height: 900 })
+
+    // Click real Code Trail Card rendered in conversation -> launches Code Lens Workbench + Code Trail walkthrough
     await trailStartBtn.click()
     await expect(page.locator('[data-pact-code-review-workbench]')).toBeVisible({ timeout: 15_000 })
     await expect(page.locator(`[data-pact-code-trail-callout="${remoteStep1Id}"]`)).toBeVisible({
@@ -1210,6 +1322,118 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
 
     // Verify no stray floating "Add comment" pill appears on programmatic Code Trail open
     await expect(page.locator('button', { hasText: 'Add comment' })).toHaveCount(0)
+
+    // Code Trail inline Ask -> Save draft -> Send feedback -> live Thinking dots -> streaming Markdown -> manual collapse respected -> complete + file link
+    await page.locator('[data-pact-code-trail-ask]').click()
+    const askTextarea = page.locator('[data-pact-inline-comment-textarea]')
+    await expect(askTextarea).toBeVisible({ timeout: 15_000 })
+    await askTextarea.fill('Does greet handle empty names?')
+    await page.locator('[data-pact-inline-comment-save]').click()
+    await expect(askTextarea).toHaveCount(0)
+
+    await page.locator('[data-pact-cr-send-feedback-btn]').click()
+    await page.locator('[data-pact-cr-feedback-submit]').click()
+    await expect.poll(() => sentFollowUpRuns.length, { timeout: 15_000 }).toBe(1)
+
+    const qaToggle = page.locator('[data-pact-code-trail-qa-toggle]').first()
+    await expect(qaToggle).toHaveAttribute('aria-expanded', 'true', { timeout: 15_000 })
+    await expect(page.locator('[data-pact-code-trail-qa-loading]').first()).toBeVisible({
+      timeout: 15_000,
+    })
+    await expect(page.locator('[data-pact-code-trail-qa-status="thinking"]')).toBeVisible()
+
+    // Stream live Markdown delta over E2EE WebSocket and verify real-time rendering
+    const followUp1 = sentFollowUpRuns[0]!
+    const followUpTurnId = 'web-e2e-trail-ask-1'
+    const followUpOutputId = 'web-e2e-trail-ask-out-1'
+    peerPatchListener?.(
+      peerDb.conversationRepository.applyEvent(remoteSessionId, followUp1.runId, {
+        type: 'turn.started',
+        agentId: 'codex',
+        turnId: followUpTurnId,
+      }),
+      false,
+    )
+    const part1 =
+      '**Yes**, `greet()` handles empty names.\n\n- Template literal stays safe\n- See [helper.ts](src/helper.ts#L1)'
+    peerPatchListener?.(
+      peerDb.conversationRepository.applyEvent(remoteSessionId, followUp1.runId, {
+        type: 'text.delta',
+        agentId: 'codex',
+        turnId: followUpTurnId,
+        outputId: followUpOutputId,
+        text: part1,
+      }),
+      false,
+    )
+    const qaBody = page.locator('[data-pact-code-trail-qa-body]').first()
+    await expect(page.locator('[data-pact-code-trail-qa-status="streaming"]')).toBeVisible({
+      timeout: 15_000,
+    })
+    await expect(qaBody.locator('strong')).toHaveText('Yes')
+    await expect(qaBody.locator('code')).toHaveText('greet()')
+    await expect(qaBody.locator('li')).toHaveCount(2)
+
+    // Manual collapse must stay collapsed across subsequent streaming chunks while header shows quiet live dot
+    await qaToggle.click()
+    await expect(qaToggle).toHaveAttribute('aria-expanded', 'false')
+    const part2 = '\n\n```ts\nexport const ok = true\n```'
+    peerPatchListener?.(
+      peerDb.conversationRepository.applyEvent(remoteSessionId, followUp1.runId, {
+        type: 'text.delta',
+        agentId: 'codex',
+        turnId: followUpTurnId,
+        outputId: followUpOutputId,
+        text: part2,
+      }),
+      false,
+    )
+    await expect(qaToggle).toHaveAttribute('aria-expanded', 'false')
+    await expect(page.locator('[data-pact-code-trail-qa-live-dot]').first()).toBeVisible()
+
+    // Re-expand and complete the stream -> live dot clears and Markdown code block + file link work
+    await qaToggle.click()
+    await expect(qaToggle).toHaveAttribute('aria-expanded', 'true')
+    peerPatchListener?.(
+      peerDb.conversationRepository.applyEvent(remoteSessionId, followUp1.runId, {
+        type: 'text.completed',
+        agentId: 'codex',
+        turnId: followUpTurnId,
+        outputId: followUpOutputId,
+        text: part1 + part2,
+      }),
+      false,
+    )
+    peerPatchListener?.(
+      peerDb.conversationRepository.applyEvent(remoteSessionId, followUp1.runId, {
+        type: 'turn.completed',
+        agentId: 'codex',
+        turnId: followUpTurnId,
+        outcome: 'completed',
+      }),
+      false,
+    )
+    await expect(page.locator('[data-pact-code-trail-qa-status="complete"]')).toBeVisible({
+      timeout: 15_000,
+    })
+    await expect(page.locator('[data-pact-code-trail-qa-live-dot]')).toHaveCount(0)
+    await expect(qaBody.locator('pre')).toContainText('export const ok = true')
+    // Verify rendered callout height stays within the 540px Monaco ViewZone ceiling (Review Finding 3)
+    const calloutBox = await page
+      .locator(`[data-pact-code-trail-callout="${remoteStep1Id}"]`)
+      .boundingBox()
+    expect(calloutBox).not.toBeNull()
+    expect(calloutBox!.height + 16).toBeLessThanOrEqual(540.5)
+    // Click Markdown file link inside Q&A reply -> navigates directly to src/helper.ts in Code Lens, then return to step 1 and close the extra tab
+    await qaBody.getByRole('button', { name: 'helper.ts' }).click()
+    await expect(page.locator('[data-pact-cr-active-path]')).toContainText('src/helper.ts', {
+      timeout: 15_000,
+    })
+    await page.locator('[data-pact-code-trail-return-btn]').click()
+    await expect(page.locator(`[data-pact-code-trail-callout="${remoteStep1Id}"]`)).toBeVisible({
+      timeout: 15_000,
+    })
+    await page.getByRole('button', { name: 'Close helper.ts' }).click()
 
     // Verify mobile (< 700px) responsive layout in Real Chrome: no clipping, single-tab collapsed, drawer scope switcher, and direct Back to Chat
     await page.setViewportSize({ width: 390, height: 844 })
