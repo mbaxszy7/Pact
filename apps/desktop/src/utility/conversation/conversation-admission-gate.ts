@@ -2085,6 +2085,7 @@ export class ConversationAdmissionGate {
       this.core.nativeTitleSyncs.size ||
       this.core.universalDiscovery ||
       this.core.skillDocumentOwner?.sessionId ||
+      this.core.skillProposalRead?.sessionId ||
       this.core.skillDiscoveries.size ||
       this.hasActiveWorkspaceWrites() ||
       this.core.workspaceChanges?.pendingSessionIds().length

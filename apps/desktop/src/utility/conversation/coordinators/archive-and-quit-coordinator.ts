@@ -359,6 +359,8 @@ export class ArchiveAndQuitCoordinator {
         identities.add(this.core.universalDiscovery.sessionId)
       if (this.core.skillDocumentOwner?.sessionId)
         identities.add(this.core.skillDocumentOwner.sessionId)
+      if (this.core.skillProposalRead?.sessionId)
+        identities.add(this.core.skillProposalRead.sessionId)
       for (const owner of this.core.skillDiscoveries.values()) identities.add(owner.sessionId)
       for (const owner of this.core.conversations.pendingRoutedContinuations())
         identities.add(owner.sessionId)
@@ -1416,6 +1418,16 @@ export class ArchiveAndQuitCoordinator {
         )
           scopeSessionIds.add(entry.sessionId)
       }
+      const proposalReadSessionId = this.core.skillProposalRead?.sessionId
+      if (
+        proposalReadSessionId &&
+        (scope.kind === 'session'
+          ? proposalReadSessionId === scope.sessionId ||
+            this.core.sessions.find(proposalReadSessionId)?.parentSessionId === scope.sessionId
+          : this.core.conversations.archives.sessionMetadata(proposalReadSessionId)?.projectId ===
+            receipt.preview.projectId)
+      )
+        scopeSessionIds.add(proposalReadSessionId)
       for (const sessionId of scopeSessionIds) this.core.skills.cancelUniversalReads(sessionId)
       for (const [obsRunId, owner] of this.core.nativeObservations.entries()) {
         if (scopeSessionIds.has(owner.sessionId)) strictRunIds.add(obsRunId)
@@ -1804,6 +1816,7 @@ export class ArchiveAndQuitCoordinator {
     this.core.nativeListeners.clear()
     this.core.universalDiscovery?.controller.abort()
     this.core.skillDocumentOwner?.controller.abort()
+    this.core.skillProposalRead?.controller.abort()
     for (const owner of this.core.skillDiscoveries.values()) owner.controller.abort()
     this.core.skillCatalogs.clear()
     if (this.core.disposal) return this.core.disposal
@@ -2007,6 +2020,7 @@ export class ArchiveAndQuitCoordinator {
     await Promise.allSettled([...this.core.skillDiscoveries.values()].map((owner) => owner.task))
     if (this.core.universalDiscovery) await this.core.universalDiscovery.task
     if (this.core.skillDocumentOwner) await this.core.skillDocumentOwner.task
+    if (this.core.skillProposalRead) await this.core.skillProposalRead.task
     if (!(await this.core.triage.settleShutdown(flushDeadlineAt))) flushed = false
     await this.core.adapterSlotTail
     const adapters = [...this.core.adapters.values()].filter(

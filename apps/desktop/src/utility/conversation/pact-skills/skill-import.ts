@@ -140,12 +140,22 @@ export class SkillImports {
   private operation?: { controller: AbortController; done: Promise<void> } | undefined
   private disposed = false
 
-  async exclusive<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  isBusy(): boolean {
+    return this.operation !== undefined
+  }
+
+  async exclusive<T>(
+    work: (signal: AbortSignal) => Promise<T>,
+    externalSignal?: AbortSignal,
+  ): Promise<T> {
     if (this.disposed) throw new SkillFailure('RUNTIME_UNAVAILABLE', 'Skill storage is closing.')
     if (this.operation)
       throw new SkillFailure('WORKSPACE_BUSY', 'A Skill operation is still in progress.')
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), 30_000)
+    const onExternalAbort = () => controller.abort()
+    if (externalSignal?.aborted) controller.abort()
+    else externalSignal?.addEventListener('abort', onExternalAbort, { once: true })
     const done = Promise.withResolvers<void>()
     this.operation = { controller, done: done.promise }
     try {
@@ -156,6 +166,7 @@ export class SkillImports {
       throw error
     } finally {
       clearTimeout(timer)
+      externalSignal?.removeEventListener('abort', onExternalAbort)
       this.operation = undefined
       done.resolve()
     }

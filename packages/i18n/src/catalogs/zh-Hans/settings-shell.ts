@@ -803,6 +803,8 @@ export const zhHansSettingsShellCatalog: LocaleCatalog<SettingsShellCatalog> = {
   'skills.has_scripts_badge': '含脚本',
   'skills.toggle_aria': '启用技能 {name}',
   'skills.modal.close_aria': '关闭技能弹窗',
+  'skills.modal.description_more': '展开完整说明',
+  'skills.modal.description_less': '收起',
   'skills.modal.scope_global': 'Pact 全局',
   'skills.modal.scope_project': '项目（.agents/skills）',
   'skills.modal.scripts_notice':

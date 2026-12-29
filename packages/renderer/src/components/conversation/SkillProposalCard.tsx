@@ -1,8 +1,20 @@
-import { AlertTriangle, BookOpen, Check, LoaderCircle, Trash2, X } from 'lucide-react'
-import { useCallback, useEffect, useEffectEvent, useId, useMemo, useState } from 'react'
+import {
+  AlertTriangle,
+  BookOpen,
+  Check,
+  Copy,
+  FileText,
+  Info,
+  LoaderCircle,
+  RotateCcw,
+  Trash2,
+  X,
+} from 'lucide-react'
+import { useCallback, useEffect, useEffectEvent, useId, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 
 import type {
+  RpcResult,
   SkillChangeProposalDetail,
   SkillChangeProposalSummary,
   UniversalSkillStaticFinding,
@@ -11,6 +23,40 @@ import type {
 import { useIsRemoteHost } from '../../app/remote-host-scope'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { ScrollArea } from '../ui/ScrollArea'
+
+// Coalesce identical in-flight proposal reads per bridge instance (e.g. React <StrictMode> double-mount).
+const inFlightProposalDetailsByBridge = new WeakMap<
+  object,
+  Map<string, Promise<RpcResult<SkillChangeProposalDetail> | undefined>>
+>()
+
+function readSkillChangeProposalCoalesced(
+  sessionId: string,
+  proposalId: string,
+): Promise<RpcResult<SkillChangeProposalDetail> | undefined> {
+  const bridge = window.pact
+  if (!bridge) return Promise.resolve(undefined)
+  let inFlight = inFlightProposalDetailsByBridge.get(bridge)
+  if (!inFlight) {
+    inFlight = new Map()
+    inFlightProposalDetailsByBridge.set(bridge, inFlight)
+  }
+  const key = `${sessionId}:${proposalId}`
+  const existing = inFlight.get(key)
+  if (existing) return existing
+  const map = inFlight
+  let raw: Promise<RpcResult<SkillChangeProposalDetail>> | undefined
+  try {
+    raw = bridge.readSkillChangeProposal?.({ sessionId, proposalId })
+  } catch (error) {
+    return Promise.reject(error instanceof Error ? error : new Error(String(error)))
+  }
+  const promise = Promise.resolve(raw).finally(() => {
+    if (map.get(key) === promise) map.delete(key)
+  })
+  map.set(key, promise)
+  return promise
+}
 
 interface DiffRow {
   readonly key: string
@@ -69,15 +115,15 @@ function ProposalFindings({
   const { t } = useI18n()
   if (findings.length === 0) return null
   return (
-    <div className="rounded-control border border-border bg-surface-muted p-3">
+    <div className="rounded-control border border-border bg-surface-muted/70 px-3.5 py-3">
       <div className="text-caption font-medium text-primary">
         {t('skills.modal.findings_heading')}
       </div>
-      <ul className="mt-1.5 space-y-1">
+      <ul className="mt-2 space-y-1.5">
         {findings.map((finding, index) => (
           <li
             key={`${finding.code}-${finding.line ?? index}`}
-            className="flex items-start gap-2 text-caption text-secondary"
+            className="flex items-start gap-2 text-caption leading-snug text-secondary"
           >
             <span
               className={`mt-0.5 shrink-0 rounded-pill px-1.5 py-0.5 text-[10.5px] font-medium ${
@@ -125,12 +171,22 @@ function SkillProposalDetailModal({
   const [viewMode, setViewMode] = useState<'diff' | 'full'>(
     proposal.operation === 'update' ? 'diff' : 'full',
   )
+  const [copied, setCopied] = useState(false)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const loadSeqRef = useRef(0)
 
   const fallbackError = useEffectEvent(() => t('conversation.skill_proposal.action_failed'))
 
   useEffect(() => {
+    return () => {
+      loadSeqRef.current += 1
+      if (copyTimerRef.current !== undefined) clearTimeout(copyTimerRef.current)
+    }
+  }, [])
+
+  useEffect(() => {
     const handleKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !busy) {
         event.preventDefault()
         onClose()
       }
@@ -139,15 +195,16 @@ function SkillProposalDetailModal({
     return () => {
       window.removeEventListener('keydown', handleKey)
     }
-  }, [onClose])
+  }, [busy, onClose])
 
-  useEffect(() => {
-    let active = true
-    void window.pact
-      ?.readSkillChangeProposal?.({ sessionId: proposal.sessionId, proposalId: proposal.id })
+  const loadProposalDetail = useEffectEvent((sessionId: string, proposalId: string) => {
+    const seq = ++loadSeqRef.current
+    void readSkillChangeProposalCoalesced(sessionId, proposalId)
       .then((result) => {
-        if (!active) return undefined
-        if (result.ok) {
+        if (loadSeqRef.current !== seq) return undefined
+        if (!result) {
+          setLoadError(fallbackError())
+        } else if (result.ok) {
           setDetail(result.value)
           setLoadError(undefined)
         } else {
@@ -157,29 +214,48 @@ function SkillProposalDetailModal({
         return undefined
       })
       .catch(() => {
-        if (!active) return
+        if (loadSeqRef.current !== seq) return
         setLoadError(fallbackError())
         setLoading(false)
       })
+  })
+
+  useEffect(() => {
+    loadProposalDetail(proposal.sessionId, proposal.id)
     return () => {
-      active = false
+      loadSeqRef.current += 1
     }
   }, [proposal.id, proposal.sessionId])
 
+  const handleRetry = (): void => {
+    setDetail(undefined)
+    setLoadError(undefined)
+    setLoading(true)
+    loadProposalDetail(proposal.sessionId, proposal.id)
+  }
+
+  const activeDetail = detail?.proposal.id === proposal.id ? detail : undefined
+
   const diffRows = useMemo(
     () =>
-      proposal.operation === 'update' && detail
-        ? buildLineDiff(detail.currentContent, detail.proposedContent)
+      proposal.operation === 'update' && activeDetail
+        ? buildLineDiff(activeDetail.currentContent, activeDetail.proposedContent)
         : [],
-    [detail, proposal.operation],
+    [activeDetail, proposal.operation],
   )
 
   const currentProposal =
     proposal.status !== 'pending' || proposal.resolvedAt !== null
       ? proposal
-      : (detail?.proposal ?? proposal)
+      : (activeDetail?.proposal ?? proposal)
   const isPending = currentProposal.status === 'pending'
-  const confirmDisabled = busy || (currentProposal.scope === 'project' && projectRunActive)
+  const isDelete = currentProposal.operation === 'delete'
+  const confirmDisabled =
+    busy ||
+    loading ||
+    Boolean(loadError) ||
+    !activeDetail ||
+    (currentProposal.scope === 'project' && projectRunActive)
   const opLabel =
     currentProposal.operation === 'create'
       ? t('conversation.skill_proposal.op.create')
@@ -191,154 +267,348 @@ function SkillProposalDetailModal({
       ? t('conversation.skill_proposal.scope.project')
       : t('conversation.skill_proposal.scope.global')
 
+  const copyableText =
+    currentProposal.operation === 'delete'
+      ? (activeDetail?.currentContent ?? null)
+      : (activeDetail?.proposedContent ?? null)
+
+  const handleCopy = (): void => {
+    if (!copyableText || typeof navigator === 'undefined' || !navigator.clipboard) return
+    void navigator.clipboard.writeText(copyableText).then(
+      () => {
+        setCopied(true)
+        if (copyTimerRef.current !== undefined) clearTimeout(copyTimerRef.current)
+        copyTimerRef.current = setTimeout(() => setCopied(false), 1800)
+        return undefined
+      },
+      () => undefined,
+    )
+  }
+
   const modal = (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
       <button
         type="button"
-        aria-label={t('conversation.skill_proposal.close')}
         tabIndex={-1}
+        aria-hidden="true"
+        disabled={busy}
         onClick={onClose}
-        className="fixed inset-0 bg-scrim/45 backdrop-blur-[1px]"
+        className="fixed inset-0 cursor-default bg-black/45 backdrop-blur-[2px]"
       />
       <dialog
         open
         aria-modal="true"
         aria-labelledby={titleId}
-        className="relative z-10 m-0 flex max-h-[82vh] w-full max-w-[560px] flex-col overflow-hidden rounded-[14px] border border-border bg-surface-raised p-0 text-primary shadow-modal"
+        className="relative z-10 m-0 flex max-h-[85vh] w-[min(42rem,calc(100vw-2rem))] flex-col overflow-hidden rounded-panel border border-border-strong bg-surface-raised p-0 text-left text-primary shadow-dialog"
       >
-        <header className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 id={titleId} className="text-[15px] font-semibold tracking-tight text-primary">
-                {opLabel}
-              </h2>
-              <code className="rounded-control bg-surface-muted px-1.5 py-0.5 font-mono text-[12px] text-primary">
-                /{currentProposal.name}
-              </code>
-              <span className="rounded-pill border border-border bg-surface-muted px-2 py-0.5 text-[11px] font-medium text-secondary">
-                {scopeLabel}
-              </span>
+        <header className="flex items-center justify-between gap-3 border-b border-border px-6 py-4">
+          <div className="flex min-w-0 flex-1 items-center gap-3">
+            <span
+              className={`grid size-8 shrink-0 place-items-center rounded-[10px] border border-border bg-surface-muted ${
+                isDelete ? 'text-danger' : 'text-secondary'
+              }`}
+            >
+              {isDelete ? (
+                <Trash2 aria-hidden="true" className="size-4" strokeWidth={1.8} />
+              ) : (
+                <BookOpen aria-hidden="true" className="size-4" strokeWidth={1.8} />
+              )}
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2
+                  id={titleId}
+                  className="text-[15px] font-semibold tracking-[-0.01em] text-primary"
+                >
+                  {opLabel}
+                </h2>
+                <code className="rounded-control border border-border bg-surface-muted px-2 py-0.5 font-mono text-[12px] text-primary">
+                  /{currentProposal.name}
+                </code>
+                <span className="rounded-pill border border-border bg-surface-muted px-2 py-0.5 text-[11px] font-medium text-secondary">
+                  {scopeLabel}
+                </span>
+                {typeof currentProposal.addedLines === 'number' ||
+                typeof currentProposal.removedLines === 'number' ? (
+                  <span className="font-mono text-[11.5px] tabular-nums text-tertiary">
+                    {currentProposal.addedLines ? (
+                      <span className="text-status-ready-foreground">
+                        +{currentProposal.addedLines}
+                      </span>
+                    ) : null}
+                    {currentProposal.addedLines && currentProposal.removedLines ? ' / ' : null}
+                    {currentProposal.removedLines ? (
+                      <span className="text-status-danger-foreground">
+                        -{currentProposal.removedLines}
+                      </span>
+                    ) : null}
+                  </span>
+                ) : null}
+              </div>
             </div>
           </div>
           <button
             type="button"
+            disabled={busy}
             onClick={onClose}
             aria-label={t('conversation.skill_proposal.close')}
-            className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-control text-tertiary transition-colors hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
+            className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-control text-tertiary transition-colors hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-45"
           >
-            <X className="size-4" strokeWidth={1.8} />
+            <X aria-hidden="true" className="size-4" strokeWidth={1.85} />
           </button>
         </header>
 
-        <ScrollArea className="min-h-0 flex-1 px-5 py-4">
-          <div className="space-y-3">
+        <ScrollArea axis="y" inset="compact" className="min-h-0 flex-1">
+          <div className="space-y-4 px-6 py-5">
             {loading ? (
-              <div className="flex items-center gap-2 py-6 text-caption text-secondary">
-                <LoaderCircle className="session-activity-spin size-4 text-focus" />
+              <div className="flex min-h-[160px] flex-col items-center justify-center gap-2.5 rounded-card border border-code-border bg-code-block-surface px-4 py-8 text-caption text-secondary">
+                <LoaderCircle
+                  aria-hidden="true"
+                  className="session-activity-spin size-4 text-focus"
+                />
                 <span>{t('conversation.skill_proposal.loading_detail')}</span>
               </div>
             ) : loadError ? (
               <div
                 role="alert"
-                className="rounded-control border border-danger/30 bg-status-danger-muted/50 px-3 py-2 text-caption text-status-danger-foreground"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-card border border-danger/30 bg-status-danger-muted/60 px-4 py-3.5 text-caption text-status-danger-foreground"
               >
-                {loadError}
+                <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                  <AlertTriangle
+                    aria-hidden="true"
+                    className="mt-0.5 size-4 shrink-0"
+                    strokeWidth={1.85}
+                  />
+                  <span className="min-w-0 leading-relaxed">{loadError}</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={handleRetry}
+                  className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-control border border-danger/35 bg-surface-raised px-3 text-caption font-medium text-primary transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  <RotateCcw aria-hidden="true" className="size-3.5" strokeWidth={1.8} />
+                  <span>{t('common.retry')}</span>
+                </button>
               </div>
-            ) : detail ? (
+            ) : activeDetail ? (
               <>
-                {detail.findings.length > 0 ? (
-                  <ProposalFindings findings={detail.findings} />
+                {activeDetail.findings.length > 0 ? (
+                  <ProposalFindings findings={activeDetail.findings} />
                 ) : null}
-                {currentProposal.operation === 'update' && detail.hasSupportingFiles ? (
-                  <p className="text-caption text-secondary">
-                    {t('conversation.skill_proposal.supporting_files_preserved')}
-                  </p>
+                {currentProposal.operation === 'update' && activeDetail.hasSupportingFiles ? (
+                  <div className="flex items-start gap-2.5 rounded-control border border-border bg-surface-muted/70 px-3.5 py-2.5 text-caption leading-relaxed text-secondary">
+                    <Info
+                      aria-hidden="true"
+                      className="mt-0.5 size-3.5 shrink-0 text-tertiary"
+                      strokeWidth={1.8}
+                    />
+                    <span>{t('conversation.skill_proposal.supporting_files_preserved')}</span>
+                  </div>
                 ) : null}
                 {currentProposal.operation === 'delete' ? (
-                  <p className="text-caption text-secondary">
-                    {t('conversation.skill_proposal.delete_notice')}
-                  </p>
+                  <div className="flex items-start gap-2.5 rounded-control border border-danger/25 bg-danger-muted/60 px-3.5 py-2.5 text-caption leading-relaxed text-status-danger-foreground">
+                    <AlertTriangle
+                      aria-hidden="true"
+                      className="mt-0.5 size-3.5 shrink-0"
+                      strokeWidth={1.85}
+                    />
+                    <span>{t('conversation.skill_proposal.delete_notice')}</span>
+                  </div>
                 ) : null}
 
-                {currentProposal.operation === 'update' && detail.proposedContent !== null ? (
-                  <>
-                    <div className="inline-flex rounded-control border border-border bg-surface-muted p-0.5">
-                      <button
-                        type="button"
-                        onClick={() => setViewMode('diff')}
-                        className={`cursor-pointer rounded-[6px] px-2.5 py-1 text-caption font-medium transition-colors ${
-                          viewMode === 'diff'
-                            ? 'bg-surface-raised text-primary shadow-xs'
-                            : 'text-secondary hover:text-primary'
-                        }`}
-                      >
-                        {t('conversation.skill_proposal.tab_diff')}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setViewMode('full')}
-                        className={`cursor-pointer rounded-[6px] px-2.5 py-1 text-caption font-medium transition-colors ${
-                          viewMode === 'full'
-                            ? 'bg-surface-raised text-primary shadow-xs'
-                            : 'text-secondary hover:text-primary'
-                        }`}
-                      >
-                        {t('conversation.skill_proposal.tab_full')}
-                      </button>
-                    </div>
-                    {viewMode === 'diff' ? (
-                      <pre className="max-h-[340px] overflow-auto whitespace-pre-wrap break-words rounded-control border border-border bg-surface p-3 font-mono text-[11.5px] leading-relaxed">
-                        {diffRows.map((row) => (
-                          <div
-                            key={row.key}
-                            className={
-                              row.kind === 'add'
-                                ? 'rounded-[3px] bg-diff-added px-1.5 text-diff-added-foreground'
-                                : row.kind === 'remove'
-                                  ? 'rounded-[3px] bg-diff-removed px-1.5 text-diff-removed-foreground'
-                                  : 'px-1.5 text-secondary'
-                            }
+                {currentProposal.operation === 'update' && activeDetail.proposedContent !== null ? (
+                  <div className="overflow-hidden rounded-card border border-code-border bg-code-block-surface">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-code-border bg-surface-muted/70 px-3.5 py-2">
+                      <span className="inline-flex items-center gap-1.5 font-mono text-[12px] font-medium text-primary">
+                        <FileText
+                          aria-hidden="true"
+                          className="size-3.5 text-secondary"
+                          strokeWidth={1.8}
+                        />
+                        <span>SKILL.md</span>
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <div
+                          className="inline-flex rounded-[7px] border border-border bg-surface p-0.5"
+                          role="tablist"
+                        >
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={viewMode === 'diff'}
+                            onClick={() => setViewMode('diff')}
+                            className={`cursor-pointer rounded-[5px] px-2.5 py-0.5 text-[11.5px] font-medium transition-colors ${
+                              viewMode === 'diff'
+                                ? 'bg-surface-raised text-primary shadow-xs'
+                                : 'text-secondary hover:text-primary'
+                            }`}
                           >
-                            {row.kind === 'add' ? '+ ' : row.kind === 'remove' ? '- ' : '  '}
-                            {row.text}
-                          </div>
-                        ))}
-                      </pre>
-                    ) : (
-                      <pre className="max-h-[340px] overflow-auto whitespace-pre-wrap break-words rounded-control border border-border bg-surface p-3 font-mono text-[11.5px] leading-relaxed text-primary">
-                        {detail.proposedContent}
-                      </pre>
-                    )}
-                  </>
-                ) : currentProposal.operation === 'create' && detail.proposedContent !== null ? (
-                  <pre className="max-h-[340px] overflow-auto whitespace-pre-wrap break-words rounded-control border border-border bg-surface p-3 font-mono text-[11.5px] leading-relaxed text-primary">
-                    {detail.proposedContent}
-                  </pre>
-                ) : currentProposal.operation === 'delete' && detail.currentContent !== null ? (
-                  <div className="space-y-1.5">
-                    <div className="text-caption font-medium text-secondary">
-                      {t('conversation.skill_proposal.current_content')}
+                            {t('conversation.skill_proposal.tab_diff')}
+                          </button>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={viewMode === 'full'}
+                            onClick={() => setViewMode('full')}
+                            className={`cursor-pointer rounded-[5px] px-2.5 py-0.5 text-[11.5px] font-medium transition-colors ${
+                              viewMode === 'full'
+                                ? 'bg-surface-raised text-primary shadow-xs'
+                                : 'text-secondary hover:text-primary'
+                            }`}
+                          >
+                            {t('conversation.skill_proposal.tab_full')}
+                          </button>
+                        </div>
+                        {copyableText ? (
+                          <button
+                            type="button"
+                            onClick={handleCopy}
+                            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[7px] border border-border bg-surface-raised px-2 text-[11.5px] font-medium text-secondary transition-colors hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
+                          >
+                            {copied ? (
+                              <Check
+                                aria-hidden="true"
+                                className="size-3 text-status-ready-foreground"
+                                strokeWidth={2}
+                              />
+                            ) : (
+                              <Copy aria-hidden="true" className="size-3" strokeWidth={1.8} />
+                            )}
+                            <span>
+                              {copied
+                                ? t('message.preview.copied_code')
+                                : t('message.preview.copy_code')}
+                            </span>
+                          </button>
+                        ) : null}
+                      </div>
                     </div>
-                    <pre className="max-h-[320px] overflow-auto whitespace-pre-wrap break-words rounded-control border border-border bg-surface p-3 font-mono text-[11.5px] leading-relaxed text-secondary">
-                      {detail.currentContent}
-                    </pre>
+                    <ScrollArea inset="compact" className="max-h-[400px]">
+                      {viewMode === 'diff' ? (
+                        <pre className="m-0 py-2.5 font-mono text-[12.5px] leading-[1.6] whitespace-pre-wrap break-words">
+                          {diffRows.map((row) => (
+                            <div
+                              key={row.key}
+                              className={
+                                row.kind === 'add'
+                                  ? 'bg-diff-added px-4 py-0.5 text-diff-added-foreground'
+                                  : row.kind === 'remove'
+                                    ? 'bg-diff-removed px-4 py-0.5 text-diff-removed-foreground'
+                                    : 'px-4 py-0.5 text-code-foreground/85'
+                              }
+                            >
+                              <span
+                                aria-hidden="true"
+                                className="mr-2 inline-block select-none opacity-75"
+                              >
+                                {row.kind === 'add' ? '+' : row.kind === 'remove' ? '-' : ' '}
+                              </span>
+                              {row.text}
+                            </div>
+                          ))}
+                        </pre>
+                      ) : (
+                        <pre className="m-0 px-4 py-3.5 font-mono text-[12.5px] leading-[1.6] whitespace-pre-wrap break-words text-code-foreground">
+                          {activeDetail.proposedContent}
+                        </pre>
+                      )}
+                    </ScrollArea>
+                  </div>
+                ) : currentProposal.operation === 'create' &&
+                  activeDetail.proposedContent !== null ? (
+                  <div className="overflow-hidden rounded-card border border-code-border bg-code-block-surface">
+                    <div className="flex items-center justify-between gap-2 border-b border-code-border bg-surface-muted/70 px-3.5 py-2">
+                      <span className="inline-flex items-center gap-1.5 font-mono text-[12px] font-medium text-primary">
+                        <FileText
+                          aria-hidden="true"
+                          className="size-3.5 text-secondary"
+                          strokeWidth={1.8}
+                        />
+                        <span>SKILL.md</span>
+                      </span>
+                      {copyableText ? (
+                        <button
+                          type="button"
+                          onClick={handleCopy}
+                          className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[7px] border border-border bg-surface-raised px-2 text-[11.5px] font-medium text-secondary transition-colors hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
+                        >
+                          {copied ? (
+                            <Check
+                              aria-hidden="true"
+                              className="size-3 text-status-ready-foreground"
+                              strokeWidth={2}
+                            />
+                          ) : (
+                            <Copy aria-hidden="true" className="size-3" strokeWidth={1.8} />
+                          )}
+                          <span>
+                            {copied
+                              ? t('message.preview.copied_code')
+                              : t('message.preview.copy_code')}
+                          </span>
+                        </button>
+                      ) : null}
+                    </div>
+                    <ScrollArea inset="compact" className="max-h-[420px]">
+                      <pre className="m-0 px-4 py-3.5 font-mono text-[12.5px] leading-[1.6] whitespace-pre-wrap break-words text-code-foreground">
+                        {activeDetail.proposedContent}
+                      </pre>
+                    </ScrollArea>
+                  </div>
+                ) : currentProposal.operation === 'delete' &&
+                  activeDetail.currentContent !== null ? (
+                  <div className="overflow-hidden rounded-card border border-code-border bg-code-block-surface">
+                    <div className="flex items-center justify-between gap-2 border-b border-code-border bg-surface-muted/70 px-3.5 py-2">
+                      <span className="inline-flex items-center gap-1.5 text-caption font-medium text-secondary">
+                        <FileText aria-hidden="true" className="size-3.5" strokeWidth={1.8} />
+                        <span>{t('conversation.skill_proposal.current_content')}</span>
+                      </span>
+                      {copyableText ? (
+                        <button
+                          type="button"
+                          onClick={handleCopy}
+                          className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[7px] border border-border bg-surface-raised px-2 text-[11.5px] font-medium text-secondary transition-colors hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
+                        >
+                          {copied ? (
+                            <Check
+                              aria-hidden="true"
+                              className="size-3 text-status-ready-foreground"
+                              strokeWidth={2}
+                            />
+                          ) : (
+                            <Copy aria-hidden="true" className="size-3" strokeWidth={1.8} />
+                          )}
+                          <span>
+                            {copied
+                              ? t('message.preview.copied_code')
+                              : t('message.preview.copy_code')}
+                          </span>
+                        </button>
+                      ) : null}
+                    </div>
+                    <ScrollArea inset="compact" className="max-h-[380px]">
+                      <pre className="m-0 px-4 py-3.5 font-mono text-[12.5px] leading-[1.6] whitespace-pre-wrap break-words text-code-foreground/85">
+                        {activeDetail.currentContent}
+                      </pre>
+                    </ScrollArea>
                   </div>
                 ) : (
-                  <p className="text-caption text-tertiary">
+                  <div className="rounded-card border border-border bg-surface/65 px-4 py-6 text-center text-caption text-tertiary">
                     {t('conversation.skill_proposal.detail_unavailable')}
-                  </p>
+                  </div>
                 )}
               </>
             ) : null}
             {currentProposal.scope === 'project' && projectRunActive && isPending ? (
-              <p className="text-caption text-status-warning-foreground">
+              <p className="rounded-control border border-status-warning/25 bg-status-warning-muted px-3.5 py-2.5 text-caption text-status-warning-foreground">
                 {t('conversation.skill_proposal.project_busy')}
               </p>
             ) : null}
             {error ? (
               <div
                 role="alert"
-                className="rounded-control border border-danger/30 bg-status-danger-muted/50 px-3 py-2 text-caption text-status-danger-foreground"
+                className="rounded-control border border-danger/30 bg-status-danger-muted/60 px-3.5 py-2.5 text-caption text-status-danger-foreground"
               >
                 {error}
               </div>
@@ -346,14 +616,14 @@ function SkillProposalDetailModal({
           </div>
         </ScrollArea>
 
-        <footer className="flex items-center justify-end gap-2 border-t border-border bg-surface-raised px-5 py-3">
+        <footer className="flex items-center justify-end gap-2 border-t border-border bg-surface/60 px-6 py-3.5">
           {isPending ? (
             <>
               <button
                 type="button"
                 disabled={busy}
                 onClick={() => void onResolve('decline')}
-                className="inline-flex h-8 cursor-pointer items-center rounded-control border border-border bg-surface px-3 text-caption font-medium text-secondary transition-colors hover:bg-surface-muted hover:text-primary disabled:cursor-not-allowed disabled:opacity-50"
+                className="pact-pressable inline-flex h-8 cursor-pointer items-center rounded-control border border-border bg-surface-raised px-3 text-caption font-medium text-secondary transition-colors hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {t('conversation.skill_proposal.decline')}
               </button>
@@ -361,15 +631,17 @@ function SkillProposalDetailModal({
                 type="button"
                 disabled={confirmDisabled}
                 onClick={() => void onResolve('confirm')}
-                className={`inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-control px-3 text-caption font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-                  currentProposal.operation === 'delete'
-                    ? 'bg-danger text-white hover:bg-danger/90'
-                    : 'bg-focus text-white hover:bg-focus/90'
+                className={`pact-pressable inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-control px-3.5 text-caption font-medium transition-opacity focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-45 ${
+                  isDelete
+                    ? 'bg-danger text-inverse hover:opacity-90'
+                    : 'bg-surface-inverse text-inverse hover:opacity-90'
                 }`}
               >
-                {busy ? <LoaderCircle className="session-activity-spin size-3.5" /> : null}
+                {busy ? (
+                  <LoaderCircle aria-hidden="true" className="session-activity-spin size-3.5" />
+                ) : null}
                 <span>
-                  {currentProposal.operation === 'delete'
+                  {isDelete
                     ? t('conversation.skill_proposal.confirm_delete')
                     : t('conversation.skill_proposal.confirm_save')}
                 </span>
@@ -379,7 +651,7 @@ function SkillProposalDetailModal({
             <button
               type="button"
               onClick={onClose}
-              className="inline-flex h-8 cursor-pointer items-center rounded-control border border-border bg-surface px-3 text-caption font-medium text-primary hover:bg-surface-muted"
+              className="pact-pressable inline-flex h-8 cursor-pointer items-center rounded-control border border-border bg-surface-raised px-3.5 text-caption font-medium text-primary hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus"
             >
               {t('conversation.skill_proposal.close')}
             </button>
@@ -506,7 +778,7 @@ export function SkillProposalCard({
       data-pact-skill-proposal-id={current.id}
       data-pact-skill-proposal-status={current.status}
       aria-label={t('conversation.skill_proposal.aria')}
-      className="rounded-card border border-border bg-surface-raised px-3.5 py-3"
+      className="rounded-card border border-border bg-surface-raised px-4 py-3"
     >
       <div className="flex flex-wrap items-center gap-2">
         {isDelete ? (
@@ -514,7 +786,7 @@ export function SkillProposalCard({
         ) : current.status === 'applied' ? (
           <Check
             aria-hidden="true"
-            className="size-3.5 shrink-0 text-status-success-foreground"
+            className="size-3.5 shrink-0 text-status-ready-foreground"
             strokeWidth={2}
           />
         ) : current.status === 'conflict' || current.status === 'recovery_required' ? (
@@ -540,7 +812,7 @@ export function SkillProposalCard({
         {typeof current.addedLines === 'number' || typeof current.removedLines === 'number' ? (
           <span className="font-mono text-[11px] tabular-nums text-tertiary">
             {current.addedLines ? (
-              <span className="text-status-success-foreground">+{current.addedLines}</span>
+              <span className="text-status-ready-foreground">+{current.addedLines}</span>
             ) : null}
             {current.addedLines && current.removedLines ? ' / ' : null}
             {current.removedLines ? (
@@ -578,11 +850,11 @@ export function SkillProposalCard({
       ) : null}
 
       {isPending && !isRemoteHost ? (
-        <div className="mt-2.5 flex flex-wrap items-center gap-2">
+        <div className="mt-3 flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => setDetailsOpen(true)}
-            className="inline-flex h-7 cursor-pointer items-center rounded-control border border-border bg-surface px-2.5 text-caption font-medium text-secondary transition-colors hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
+            className="pact-pressable inline-flex h-7 cursor-pointer items-center rounded-control border border-border bg-surface px-2.5 text-caption font-medium text-secondary transition-colors hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
           >
             {t('conversation.skill_proposal.view_details')}
           </button>
@@ -591,7 +863,7 @@ export function SkillProposalCard({
               type="button"
               disabled={busy}
               onClick={() => void handleResolve('decline')}
-              className="inline-flex h-7 cursor-pointer items-center rounded-control border border-border bg-surface px-2.5 text-caption font-medium text-secondary transition-colors hover:bg-surface-muted hover:text-primary disabled:cursor-not-allowed disabled:opacity-50"
+              className="pact-pressable inline-flex h-7 cursor-pointer items-center rounded-control border border-border bg-surface px-2.5 text-caption font-medium text-secondary transition-colors hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-50"
             >
               {t('conversation.skill_proposal.decline')}
             </button>
@@ -599,13 +871,15 @@ export function SkillProposalCard({
               type="button"
               disabled={confirmDisabled}
               onClick={() => void handleResolve('confirm')}
-              className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-control px-2.5 text-caption font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+              className={`pact-pressable inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-control px-3 text-caption font-medium transition-opacity focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-45 ${
                 isDelete
-                  ? 'bg-danger text-white hover:bg-danger/90'
-                  : 'bg-focus text-white hover:bg-focus/90'
+                  ? 'bg-danger text-inverse hover:opacity-90'
+                  : 'bg-surface-inverse text-inverse hover:opacity-90'
               }`}
             >
-              {busy ? <LoaderCircle className="session-activity-spin size-3" /> : null}
+              {busy ? (
+                <LoaderCircle aria-hidden="true" className="session-activity-spin size-3" />
+              ) : null}
               <span>
                 {isDelete
                   ? t('conversation.skill_proposal.confirm_delete')
@@ -618,6 +892,7 @@ export function SkillProposalCard({
 
       {detailsOpen ? (
         <SkillProposalDetailModal
+          key={`${current.sessionId}:${current.id}`}
           proposal={current}
           projectRunActive={projectRunActive}
           busy={busy}

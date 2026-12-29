@@ -29,7 +29,11 @@ import type {
   UniversalSkill,
   UniversalSkillDocument,
 } from '@pact/contracts'
-import type { ReadSkillChangeProposalInput, ResolveSkillChangeProposalInput } from '@pact/contracts'
+import type {
+  ReadSkillChangeProposalInput,
+  ResolveSkillChangeProposalInput,
+  SkillChangeProposalDetail,
+} from '@pact/contracts'
 
 import {
   agentDisplayName,
@@ -99,6 +103,13 @@ export type UniversalDiscovery = SkillReadOwner & { sessionId: string | undefine
     | { reserved: false; key: string; promise: Promise<UniversalSkillCatalog>; readers: number }
   )
 
+export type SkillProposalRead = SkillReadOwner & {
+  sessionId: string
+  key: string
+  promise: Promise<SkillChangeProposalDetail>
+  readers: number
+}
+
 // A logical abort cannot release a slot until its physical I/O finishes.
 async function awaitSettlement(
   task: Promise<unknown>,
@@ -137,17 +148,22 @@ export class SkillsCoordinator {
   private readonly imports = new SkillImports()
   private readonly turns = new Set<PactSkillTurn>()
   private turnDiscovery: (SkillReadOwner & { sessionId: string }) | undefined
+  private proposalReadWaiter: { sessionId: string; controller: AbortController } | undefined
   async dispose() {
     const discovery = this.turnDiscovery
     const document = this.core.skillDocumentOwner
+    const proposalRead = this.core.skillProposalRead
     discovery?.controller.abort()
     document?.controller.abort()
+    this.proposalReadWaiter?.controller.abort()
+    proposalRead?.controller.abort()
     this.replacement?.controller.abort()
     const turns = [...this.turns]
     for (const turn of turns) turn.revoke()
     await Promise.all([
       discovery?.task,
       document?.task,
+      proposalRead?.task,
       this.imports.dispose(),
       ...turns.map((turn) => turn.settled),
     ])
@@ -469,7 +485,19 @@ export class SkillsCoordinator {
         ok: false,
         error: { code: 'PERMISSION_DENIED', message: 'Skill management requires the local host.' },
       })
-    return this.result(() => this.imports.exclusive(work))
+    return this.result(async () => {
+      const activeRead = this.core.skillProposalRead
+      if (activeRead) {
+        this.proposalReadWaiter?.controller.abort()
+        activeRead.controller.abort()
+        const settled = await awaitSettlement(activeRead.task, 3000)
+        if (this.core.disposed || this.core.gate.nativeQuitSealed())
+          throw new SkillFailure('RUNTIME_UNAVAILABLE', 'Skill storage is closing.')
+        if (!settled || this.core.skillProposalRead)
+          throw new SkillFailure('WORKSPACE_BUSY', 'A Skill operation is still in progress.')
+      }
+      return this.imports.exclusive(work)
+    })
   }
 
   private publishProposals(
@@ -486,10 +514,72 @@ export class SkillsCoordinator {
   }
 
   readSkillChangeProposal(input: ReadSkillChangeProposalInput, options?: SkillAccess) {
-    return this.local(options, async (signal) => {
-      const workspace = this.skillWorkspace('all', input)
-      const row = requireProposal(workspace.repository, input)
-      return proposalDetail(workspace, row, signal)
+    if (options?.remoteRestricted)
+      return Promise.resolve({
+        ok: false as const,
+        error: {
+          code: 'PERMISSION_DENIED' as const,
+          message: 'Skill management requires the local host.',
+        },
+      })
+    return this.result(async () => {
+      const key = JSON.stringify([input.sessionId, input.proposalId])
+      let active = this.core.skillProposalRead
+      if (active && !active.controller.signal.aborted && active.key === key) {
+        if (active.readers >= 4)
+          throw new SkillFailure('WORKSPACE_BUSY', 'Skill proposal details are being loaded.')
+        active.readers++
+        return active.promise
+      }
+      if (active) {
+        this.proposalReadWaiter?.controller.abort()
+        const waiter = new AbortController()
+        this.proposalReadWaiter = { sessionId: input.sessionId, controller: waiter }
+        try {
+          const settled = await awaitSettlement(active.task, 3000, waiter.signal)
+          if (!settled || waiter.signal.aborted)
+            throw new SkillFailure('TIMEOUT', 'Skill read cancelled or timed out.')
+          if (this.core.disposed || this.core.gate.nativeQuitSealed())
+            throw new SkillFailure('RUNTIME_UNAVAILABLE', 'Skill storage is closing.')
+        } finally {
+          if (this.proposalReadWaiter?.controller === waiter) this.proposalReadWaiter = undefined
+        }
+        active = this.core.skillProposalRead
+        if (active) {
+          if (active.controller.signal.aborted || active.key !== key || active.readers >= 4)
+            throw new SkillFailure('WORKSPACE_BUSY', 'Skill proposal details are being loaded.')
+          active.readers++
+          return active.promise
+        }
+      }
+      if (this.imports.isBusy())
+        throw new SkillFailure('WORKSPACE_BUSY', 'A Skill operation is still in progress.')
+      const controller = new AbortController()
+      const timeout = setTimeout(() => controller.abort(), 10_000)
+      const promise = this.imports
+        .exclusive(async (signal) => {
+          const workspace = this.skillWorkspace('all', input)
+          const row = requireProposal(workspace.repository, input)
+          return proposalDetail(workspace, row, signal)
+        }, controller.signal)
+        .finally(() => {
+          clearTimeout(timeout)
+          if (this.core.skillProposalRead?.controller === controller)
+            this.core.skillProposalRead = undefined
+        })
+      const task = promise.then(
+        () => undefined,
+        () => undefined,
+      )
+      this.core.skillProposalRead = {
+        sessionId: input.sessionId,
+        key,
+        controller,
+        task,
+        promise,
+        readers: 1,
+      }
+      return promise
     })
   }
 
@@ -686,6 +776,9 @@ export class SkillsCoordinator {
       this.core.universalDiscovery.controller.abort()
     if (this.core.skillDocumentOwner?.sessionId === sessionId)
       this.core.skillDocumentOwner.controller.abort()
+    if (this.proposalReadWaiter?.sessionId === sessionId) this.proposalReadWaiter.controller.abort()
+    if (this.core.skillProposalRead?.sessionId === sessionId)
+      this.core.skillProposalRead.controller.abort()
   }
 
   cancelUnobservedCatalogs(sessionIds: readonly string[]): void {

@@ -118,7 +118,11 @@ import type { RoleDelegationCoordinator } from './coordinators/role-delegation-c
 import type { RunExecutor } from './coordinators/run-executor'
 import type { SendAndSteerCoordinator } from './coordinators/send-and-steer-coordinator'
 import type { SideChatCoordinator } from './coordinators/side-chat-coordinator'
-import type { SkillsCoordinator, UniversalDiscovery } from './coordinators/skills-coordinator'
+import type {
+  SkillProposalRead,
+  SkillsCoordinator,
+  UniversalDiscovery,
+} from './coordinators/skills-coordinator'
 import type { PactSkillStorage } from './pact-skills/catalog'
 
 import { buildUnavailableRequiredAgentError } from '../runtime-preparation/readiness-cache-store'
@@ -272,6 +276,7 @@ export class ConversationRuntimeCore {
   readonly occupiedRecoveryAdapters = new Set<AgentAdapter>()
   universalDiscovery: UniversalDiscovery | undefined
   skillDocumentOwner: SkillDocumentOwner | undefined
+  skillProposalRead: SkillProposalRead | undefined
   readonly nativeObservations = new Map<string, NativeObservation>()
   readonly unrecordedArchiveFailures = new Map<string, { sessionId: string; error: unknown }>()
   unrecordedArchiveFailureOverflow = false
@@ -937,6 +942,7 @@ export class ConversationRuntimeCore {
       [...this.routingOpenInputs.keys()].some(sessionOverlaps) ||
       (this.universalDiscovery?.sessionId && sessionOverlaps(this.universalDiscovery.sessionId)) ||
       (this.skillDocumentOwner?.sessionId && sessionOverlaps(this.skillDocumentOwner.sessionId)) ||
+      (this.skillProposalRead?.sessionId && sessionOverlaps(this.skillProposalRead.sessionId)) ||
       [...this.skillDiscoveries.values()].some((owner) => sessionOverlaps(owner.sessionId)) ||
       [...this.nativeChecks.entries()].some(([key, owner]) => {
         const sessionId = key.split(':')[0]

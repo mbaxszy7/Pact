@@ -485,4 +485,63 @@ describe('M2 Universal Skills UI components', () => {
     await waitFor(() => expect(screen.getByText(/SECOND_MD/u)).toBeTruthy())
     expect(screen.queryByText(/Loading file/i)).toBeNull()
   })
+
+  it('clears stale preview content on secondary import file failure and locks mode tabs while installing', async () => {
+    const reviewId = '77777777-7777-4777-8777-777777777777'
+    const installDeferred =
+      Promise.withResolvers<Awaited<ReturnType<DesktopBridge['installReviewedSkill']>>>()
+    const bridge = stubBridge({
+      pickAndInspectLocalSkillDirectory: vi.fn<DesktopBridge['pickAndInspectLocalSkillDirectory']>(
+        async () => ({
+          ok: true as const,
+          value: {
+            canceled: false as const,
+            reviewId,
+            sourceKind: 'local' as const,
+            name: 'multi-local',
+            description: 'Local multi-file skill.',
+            contentHash: HASH_A,
+            hasScripts: false,
+            files: ['SKILL.md', 'references/broken.md'],
+            skillMarkdown: '---\nname: multi-local\ndescription: Local.\n---\n# PRIMARY_MD\n',
+            findings: [],
+            conflictExists: false,
+            expiresAt: '2026-12-27T01:00:00.000Z',
+          },
+        }),
+      ),
+      readSkillImportReviewFile: vi.fn<DesktopBridge['readSkillImportReviewFile']>(async () => ({
+        ok: false as const,
+        error: { code: 'VALIDATION', message: 'Cannot read secondary file.' },
+      })),
+      installReviewedSkill: vi.fn<DesktopBridge['installReviewedSkill']>(
+        () => installDeferred.promise,
+      ),
+    })
+
+    render(<SkillsSettingsView />)
+    await waitFor(() => expect(screen.getByText('ui-atelier')).toBeTruthy())
+    fireEvent.click(screen.getByRole('button', { name: 'Add skill' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Choose local folder…' }))
+    await waitFor(() => expect(screen.getByText(/# PRIMARY_MD/u)).toBeTruthy())
+
+    // Failing secondary file read MUST clear previous SKILL.md preview and display the error
+    fireEvent.click(screen.getByRole('tab', { name: 'references/broken.md' }))
+    await waitFor(() => expect(screen.getByText('Cannot read secondary file.')).toBeTruthy())
+    expect(screen.queryByText(/# PRIMARY_MD/u)).toBeNull()
+
+    // While installing is in flight, mode tabs MUST be disabled and cannot discard review
+    fireEvent.click(screen.getByRole('checkbox'))
+    fireEvent.click(screen.getByRole('button', { name: 'Install skill' }))
+    const blankTab = screen.getByRole<HTMLButtonElement>('tab', { name: 'Blank template' })
+    expect(blankTab.disabled).toBe(true)
+    fireEvent.click(blankTab)
+    expect(bridge.discardSkillImportReview).not.toHaveBeenCalled()
+
+    installDeferred.resolve({
+      ok: true,
+      value: { ...globalSkill, name: 'multi-local', description: 'Local multi-file skill.' },
+    })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  })
 })

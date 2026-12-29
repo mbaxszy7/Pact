@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { StrictMode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type {
@@ -208,5 +209,56 @@ describe('M4b SkillProposalCard & centered details/diff modal', () => {
         proposal: { ...proposal, status: 'expired', resolvedAt: '2026-12-27T00:31:00.000Z' },
       },
     })
+  })
+
+  it('coalesces StrictMode double-mount reads to 1 IPC, locks Confirm on loadError, and recovers via Retry', async () => {
+    const proposal = makeProposal({
+      id: 'proposal-strict-retry',
+      operation: 'create',
+      expectedHash: null,
+    })
+    const detail: SkillChangeProposalDetail = {
+      proposal,
+      currentContent: null,
+      proposedContent: '---\nname: ui-audit\ndescription: StrictMode.\n---\n# Strict Body\n',
+      findings: [],
+      hasSupportingFiles: false,
+    }
+    const readSkillChangeProposal = vi
+      .fn<DesktopBridge['readSkillChangeProposal']>()
+      .mockResolvedValueOnce({
+        ok: false,
+        error: { code: 'WORKSPACE_BUSY', message: 'Temporary busy state.' },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        value: detail,
+      })
+    const resolveSkillChangeProposal = vi.fn<DesktopBridge['resolveSkillChangeProposal']>()
+    vi.stubGlobal('pact', { readSkillChangeProposal, resolveSkillChangeProposal })
+
+    render(
+      <StrictMode>
+        <LocaleProvider>
+          <SkillProposalCard proposal={proposal} />
+        </LocaleProvider>
+      </StrictMode>,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'View details' }))
+    await waitFor(() => expect(screen.getByText('Temporary busy state.')).toBeTruthy())
+    expect(readSkillChangeProposal).toHaveBeenCalledTimes(1)
+
+    // Confirm button inside modal MUST stay disabled while loadError is active
+    const confirmButtons = screen.getAllByRole<HTMLButtonElement>('button', {
+      name: 'Confirm & save',
+    })
+    expect(confirmButtons.at(-1)!.disabled).toBe(true)
+
+    // Retry reloads and reveals SKILL.md content + enables Confirm
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    await waitFor(() => expect(screen.getByText(/# Strict Body/u)).toBeTruthy())
+    expect(readSkillChangeProposal).toHaveBeenCalledTimes(2)
+    expect(confirmButtons.at(-1)!.disabled).toBe(false)
   })
 })

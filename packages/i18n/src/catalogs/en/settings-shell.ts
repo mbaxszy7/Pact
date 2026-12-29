@@ -887,6 +887,8 @@ export const enSettingsShellCatalog = {
   'skills.has_scripts_badge': 'Includes scripts',
   'skills.toggle_aria': 'Enable skill {name}',
   'skills.modal.close_aria': 'Close skill dialog',
+  'skills.modal.description_more': 'Show full description',
+  'skills.modal.description_less': 'Show less',
   'skills.modal.scope_global': 'Pact global',
   'skills.modal.scope_project': 'Project (.agents/skills)',
   'skills.modal.scripts_notice':

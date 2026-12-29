@@ -949,3 +949,81 @@ describe('Pact Skill MCP tool authoring guidance', () => {
     expect(saveTool?.description).toMatch(/\$ARGUMENTS/u)
   })
 })
+
+describe('Skill proposal detail single-flight and write coordination', () => {
+  it('coalesces concurrent identical readSkillChangeProposal calls and drains an active read before resolveSkillChangeProposal', async () => {
+    const { db, conversation, globalSkillsDir, sessionId } = await createFixture()
+    const body = '---\nname: concurrent-read\ndescription: Single-flight test.\n---\n# Body\n'
+    const hash = validateUniversalSkill(
+      [{ path: 'SKILL.md', content: body }],
+      'concurrent-read',
+    ).contentHash!
+    const proposal = db.pactSkillsRepository.createOrGetIdempotent({
+      sessionId,
+      runId: randomUUID(),
+      nativeCallId: 'concurrent-read-1',
+      operation: 'create',
+      scope: 'global',
+      name: 'concurrent-read',
+      expectedHash: null,
+      proposedHash: hash,
+      proposedContent: body,
+      requestHash: createHash('sha256').update('concurrent-read-1').digest('hex'),
+    })
+
+    // Concurrent identical reads (e.g. React <StrictMode> double-mount) MUST coalesce and both succeed
+    const [first, second] = await Promise.all([
+      conversation.readSkillChangeProposal({ sessionId, proposalId: proposal.id }),
+      conversation.readSkillChangeProposal({ sessionId, proposalId: proposal.id }),
+    ])
+    expect(unwrapOk(first).proposedContent).toBe(body)
+    expect(unwrapOk(second).proposedContent).toBe(body)
+
+    // Starting confirm while a detail read is in flight MUST abort/drain the read and still apply cleanly
+    const [readDuringConfirm, confirmed] = await Promise.all([
+      conversation.readSkillChangeProposal({ sessionId, proposalId: proposal.id }),
+      conversation.resolveSkillChangeProposal({
+        sessionId,
+        proposalId: proposal.id,
+        decision: 'confirm',
+      }),
+    ])
+    expect(unwrapOk(confirmed).proposal.status).toBe('applied')
+    expect(readFileSync(join(globalSkillsDir, 'concurrent-read', 'SKILL.md'), 'utf8')).toBe(body)
+    expect(
+      readDuringConfirm.ok || ['TIMEOUT', 'CONFLICT'].includes(readDuringConfirm.error.code),
+    ).toBe(true)
+
+    // Starting decline while a detail read is in flight MUST NOT fail decline or leave pending state
+    const body2 = '---\nname: concurrent-decline\ndescription: Decline race test.\n---\n# Body\n'
+    const hash2 = validateUniversalSkill(
+      [{ path: 'SKILL.md', content: body2 }],
+      'concurrent-decline',
+    ).contentHash!
+    const proposal2 = db.pactSkillsRepository.createOrGetIdempotent({
+      sessionId,
+      runId: randomUUID(),
+      nativeCallId: 'concurrent-decline-1',
+      operation: 'create',
+      scope: 'global',
+      name: 'concurrent-decline',
+      expectedHash: null,
+      proposedHash: hash2,
+      proposedContent: body2,
+      requestHash: createHash('sha256').update('concurrent-decline-1').digest('hex'),
+    })
+    const [readDuringDecline, declined] = await Promise.all([
+      conversation.readSkillChangeProposal({ sessionId, proposalId: proposal2.id }),
+      conversation.resolveSkillChangeProposal({
+        sessionId,
+        proposalId: proposal2.id,
+        decision: 'decline',
+      }),
+    ])
+    expect(unwrapOk(declined).proposal.status).toBe('declined')
+    expect(db.pactSkillsRepository.getById(proposal2.id)?.proposedContent).toBeNull()
+    expect(
+      readDuringDecline.ok || ['TIMEOUT', 'CONFLICT'].includes(readDuringDecline.error.code),
+    ).toBe(true)
+  })
+})
