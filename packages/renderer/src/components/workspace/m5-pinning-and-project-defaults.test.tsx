@@ -2025,4 +2025,132 @@ describe('Sidebar error isolation and Load more cache/locate invariants (R01/R02
       Reflect.set(window, 'pact', originalPact)
     }
   })
+
+  it('forwards lead and role pinnedSkills (add, clear to [], and omit when undefined) in saveSettings without leaking permissionMode (R01-R03)', async () => {
+    const s1 = makeSession(1)
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    })
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    )
+
+    const capturedPayloads: Array<{
+      sessionId: string
+      settings: Record<string, unknown> & {
+        lead: Record<string, unknown>
+        roles: Array<Record<string, unknown>>
+      }
+    }> = []
+    let revision = s1.settingsRevision
+
+    const originalPact = Reflect.get(window, 'pact')
+    Reflect.set(window, 'pact', {
+      getSessionGroups: vi.fn<() => Promise<unknown>>(async () => ({
+        ok: true as const,
+        value: { projectId, revision: 0, groups: [] },
+      })),
+      getSessionPage: vi.fn<() => Promise<unknown>>(async () => ({
+        ok: true as const,
+        value: {
+          kind: 'page' as const,
+          projectId,
+          scope: UNGROUPED,
+          revision: 1,
+          groupRevision: 0,
+          sessions: [s1],
+          hasGroups: false,
+          hasPinned: false,
+        },
+      })),
+      saveSessionSettings: vi.fn<
+        (input: {
+          sessionId: string
+          settings: Record<string, unknown> & {
+            lead: Record<string, unknown>
+            roles: Array<Record<string, unknown>>
+          }
+        }) => Promise<unknown>
+      >(async (input) => {
+        capturedPayloads.push(input)
+        revision += 1
+        return {
+          ok: true as const,
+          value: {
+            catalogChange: {
+              kind: 'change' as const,
+              revision,
+              session: { ...s1, settingsRevision: revision },
+            },
+            modelCatalogs,
+          },
+        }
+      }),
+      onSessionCatalogChanged: vi.fn<() => () => void>(() => () => undefined),
+    })
+
+    try {
+      const { result } = renderHook(
+        () => useSessionWorkspace(true, [project], vi.fn<() => void>()),
+        { wrapper },
+      )
+      await waitFor(() => expect(result.current.catalog?.sessions).toHaveLength(1))
+
+      // 1. Adding pinnedSkills on both Lead and Custom Role must forward both arrays and strip permissionMode.
+      const advisorWithPin = {
+        ...defaultBuiltInAdvisorRole('claude'),
+        pinnedSkills: [{ scope: 'project' as const, name: 'repo-rules' }],
+      }
+      await act(async () => {
+        await result.current.saveSettings(s1.id, {
+          lead: {
+            agentId: 'codex',
+            model: null,
+            effort: null,
+            pinnedSkills: [{ scope: 'global', name: 'colleague-reply-style' }],
+          },
+          roles: [advisorWithPin],
+          permissionMode: 'full',
+        })
+      })
+      expect(capturedPayloads).toHaveLength(1)
+      expect(capturedPayloads[0]!.settings.lead.pinnedSkills).toEqual([
+        { scope: 'global', name: 'colleague-reply-style' },
+      ])
+      expect('permissionMode' in capturedPayloads[0]!.settings).toBe(false)
+      expect('permissionMode' in capturedPayloads[0]!.settings.lead).toBe(false)
+      expect(capturedPayloads[0]!.settings.roles[0]?.pinnedSkills).toEqual([
+        { scope: 'project', name: 'repo-rules' },
+      ])
+
+      // 2. Clearing pinnedSkills to explicit [] must forward [] (not omit) so persistence deletes pins.
+      await act(async () => {
+        await result.current.saveSettings(s1.id, {
+          lead: {
+            agentId: 'codex',
+            model: null,
+            effort: null,
+            pinnedSkills: [],
+          },
+          roles: [{ ...defaultBuiltInAdvisorRole('claude'), pinnedSkills: [] }],
+        })
+      })
+      expect(capturedPayloads).toHaveLength(2)
+      expect(capturedPayloads[1]!.settings.lead.pinnedSkills).toEqual([])
+      expect(capturedPayloads[1]!.settings.roles[0]?.pinnedSkills).toEqual([])
+
+      // 3. Omitted (undefined) pinnedSkills must stay omitted to preserve untouched legacy payloads.
+      await act(async () => {
+        await result.current.saveSettings(s1.id, {
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('claude')],
+        })
+      })
+      expect(capturedPayloads).toHaveLength(3)
+      expect('pinnedSkills' in capturedPayloads[2]!.settings.lead).toBe(false)
+      expect('pinnedSkills' in capturedPayloads[2]!.settings.roles[0]!).toBe(false)
+    } finally {
+      Reflect.set(window, 'pact', originalPact)
+    }
+  })
 })

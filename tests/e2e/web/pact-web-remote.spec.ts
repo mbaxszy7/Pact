@@ -326,6 +326,63 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
       getSessionGroups: async (
         input: Parameters<typeof peerDb.sessionRepository.readSessionGroups>[0],
       ) => callPeer(() => peerDb.sessionRepository.readSessionGroups(input)),
+      getSessionSettings: async (input: { sessionId: string }) =>
+        callPeer(() => {
+          const found = peerDb.sessionRepository.find(input.sessionId)
+          if (!found) throw new Error('Session not found')
+          return {
+            leadSwitchBlockReason: null,
+            session: { ...found, workspaceGeneration: 0 },
+            modelCatalogs: {
+              claude: {
+                agentId: 'claude' as const,
+                status: 'available' as const,
+                models: [],
+                checkedAt: remoteNow,
+              },
+              codex: {
+                agentId: 'codex' as const,
+                status: 'available' as const,
+                models: [],
+                checkedAt: remoteNow,
+              },
+            },
+          }
+        }),
+      saveSessionSettings: async (input: {
+        sessionId: string
+        settings: Parameters<typeof peerDb.sessionRepository.saveSettings>[1]
+        expectedRevision?: number
+        stopReadOnlyRoleIds?: readonly string[]
+      }) =>
+        callPeer(() => {
+          const catalogChange = peerDb.sessionRepository.saveSettings(
+            input.sessionId,
+            input.settings,
+            input.expectedRevision,
+            input.stopReadOnlyRoleIds,
+          )
+          return {
+            catalogChange: {
+              ...catalogChange,
+              session: { ...catalogChange.session, workspaceGeneration: 0 },
+            },
+            modelCatalogs: {
+              claude: {
+                agentId: 'claude' as const,
+                status: 'available' as const,
+                models: [],
+                checkedAt: remoteNow,
+              },
+              codex: {
+                agentId: 'codex' as const,
+                status: 'available' as const,
+                models: [],
+                checkedAt: remoteNow,
+              },
+            },
+          }
+        }),
       getConversation: async (
         input: Parameters<typeof peerDb.conversationRepository.readPage>[0],
       ) =>
@@ -596,7 +653,11 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
           },
         }
       },
-      listUniversalSkills: async (input: { scope?: string; projectId?: string }) => {
+      listUniversalSkills: async (input: {
+        scope?: string
+        projectId?: string
+        sessionId?: string
+      }) => {
         const globalSkill = {
           origin: 'universal' as const,
           id: helperHash,
@@ -621,14 +682,16 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
           hasScripts: false,
           files: ['SKILL.md'],
         }
+        const matchesProject =
+          input.projectId === remoteProjectId || input.sessionId === remoteSessionId
         const skills =
           input.scope === 'global'
             ? [globalSkill]
             : input.scope === 'project'
-              ? input.projectId === remoteProjectId
+              ? matchesProject
                 ? [projectSkill]
                 : []
-              : input.projectId === remoteProjectId
+              : matchesProject
                 ? [projectSkill, globalSkill]
                 : [globalSkill]
         return {
@@ -1083,6 +1146,58 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
     await expect(proposalCard).toHaveAttribute('data-pact-skill-proposal-status', 'applied', {
       timeout: 15_000,
     })
+
+    // 4c. Verify Session Settings Pinned Skills save, SQLite persistence, reload, and clear over real E2EE (R01-R04)
+    await page.getByRole('button', { name: 'Session settings', exact: true }).click()
+    const leadPinnedField = page.locator(
+      `[data-pact-pinned-skills-field="session-${remoteSessionId}-lead"]`,
+    )
+    await expect(leadPinnedField).toBeVisible({ timeout: 15_000 })
+    await expect(leadPinnedField).toContainText('0 / 8')
+    await leadPinnedField.getByRole('button', { name: 'Pin skill' }).click()
+    await leadPinnedField.getByRole('button', { name: /host-global-e2e-skill/ }).click()
+    await expect(leadPinnedField).toContainText('1 / 8')
+
+    // Also pin a project skill on Chief Advisor role
+    const sessionSettingsRegion = page.getByRole('region', { name: 'Session settings' })
+    await sessionSettingsRegion.getByRole('button', { name: 'Edit', exact: true }).first().click()
+    const rolePinnedField = page.locator('[data-pact-pinned-skills-field$="-role"]')
+    await expect(rolePinnedField).toBeVisible({ timeout: 15_000 })
+    await rolePinnedField.getByRole('button', { name: 'Pin skill' }).click()
+    await rolePinnedField.getByRole('button', { name: /web-e2e-skill/ }).click()
+    await expect(rolePinnedField).toContainText('1 / 8')
+    await page.getByRole('button', { name: 'Save role', exact: true }).click()
+
+    await page.getByRole('button', { name: 'Save changes', exact: true }).click()
+    await expect(page.getByText('Up to date')).toBeVisible({ timeout: 15_000 })
+    await expect(leadPinnedField).toContainText('1 / 8')
+    await expect(leadPinnedField).toContainText('host-global-e2e-skill')
+
+    const persistedAfterPin = peerDb.sessionRepository.find(remoteSessionId)
+    expect(persistedAfterPin?.settings.lead.pinnedSkills).toEqual([
+      { scope: 'global', name: 'host-global-e2e-skill' },
+    ])
+    expect(persistedAfterPin?.settings.roles[0]?.pinnedSkills).toEqual([
+      { scope: 'project', name: 'web-e2e-skill' },
+    ])
+
+    // Close & reopen Session settings to verify live remote reload keeps pinned skills
+    await page.getByRole('button', { name: 'Close Session settings', exact: true }).click()
+    await expect(leadPinnedField).toHaveCount(0)
+    await page.getByRole('button', { name: 'Session settings', exact: true }).click()
+    await expect(leadPinnedField).toBeVisible({ timeout: 15_000 })
+    await expect(leadPinnedField).toContainText('1 / 8')
+    await expect(leadPinnedField).toContainText('host-global-e2e-skill')
+
+    // Unpin Lead skill and save -> clears back to 0 / 8 in UI and SQLite
+    await leadPinnedField.getByRole('button', { name: 'Unpin skill host-global-e2e-skill' }).click()
+    await page.getByRole('button', { name: 'Save changes', exact: true }).click()
+    await expect(page.getByText('Up to date')).toBeVisible({ timeout: 15_000 })
+    await expect(leadPinnedField).toContainText('0 / 8')
+    const persistedAfterUnpin = peerDb.sessionRepository.find(remoteSessionId)
+    expect(persistedAfterUnpin?.settings.lead.pinnedSkills).toBeUndefined()
+    await page.getByRole('button', { name: 'Close Session settings', exact: true }).click()
+    await expect(leadPinnedField).toHaveCount(0)
 
     // Click real Code Trail Card rendered in conversation -> launches Code Lens Workbench + Code Trail walkthrough
     const trailStartBtn = page.locator(`[data-pact-code-trail-start="${remoteTrailId}"]`)

@@ -1883,7 +1883,7 @@ export function useSessionWorkspace(
       const resolvedExpectedRevision =
         expectedRevision ??
         (cachedEditor?.session.id === sessionId ? cachedEditor.session.settingsRevision : undefined)
-      // Session projections also carry permissions; only Lead model/effort/speed and active roles cross this contract.
+      // Session projections also carry permissions; only Lead settings and active roles cross this contract.
       const saved = unwrapRpcResult(
         await window.pact.saveSessionSettings({
           sessionId,
@@ -1899,6 +1899,9 @@ export function useSessionWorkspace(
               capability: settings.lead.capability ?? 'write',
               ...(settings.lead.instructions !== undefined
                 ? { instructions: settings.lead.instructions.trim() }
+                : {}),
+              ...(settings.lead.pinnedSkills !== undefined
+                ? { pinnedSkills: settings.lead.pinnedSkills }
                 : {}),
             },
             roles: settings.roles
@@ -1930,11 +1933,13 @@ export function useSessionWorkspace(
                   effort: typeof role.effort
                   speed?: typeof role.speed
                   instructions: string
+                  pinnedSkills?: typeof role.pinnedSkills
                   position: number
                   definitionRevision?: number
                 } = base
                 if (role.writeScope !== undefined) next.writeScope = role.writeScope
                 if (role.speed !== undefined) next.speed = role.speed
+                if (role.pinnedSkills !== undefined) next.pinnedSkills = role.pinnedSkills
                 if ('definitionRevision' in role && typeof role.definitionRevision === 'number') {
                   next.definitionRevision = role.definitionRevision
                 }
