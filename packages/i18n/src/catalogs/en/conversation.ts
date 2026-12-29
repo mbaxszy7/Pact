@@ -878,8 +878,12 @@ export const enConversationCatalog = {
   'conversation.project_menu.context_carries_over': 'Context carries over',
   'conversation.project_menu.blocked_active_work':
     'Finish active work before switching to an isolated worktree.',
+  'conversation.project_menu.blocked_active_work_exit':
+    'Finish active work before switching back to Main.',
   'conversation.project_menu.blocked_collaboration_task':
     'Finish or cancel the active Plan/Review task before switching to an isolated worktree.',
+  'conversation.project_menu.blocked_collaboration_task_exit':
+    'Finish or cancel the active Plan/Review task before switching back to Main.',
   'conversation.project_menu.new_worktree': 'New isolated worktree',
   'conversation.project_menu.base_branch_aria': 'Worktree base branch',
   'conversation.project_menu.base_head': 'Base: HEAD',

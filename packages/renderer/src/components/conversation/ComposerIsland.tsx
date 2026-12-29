@@ -675,12 +675,13 @@ function InteractiveComposerIsland({
     (snapshot?.runs.length ?? 0) === 0 &&
     draftComments.length === 0 &&
     (snapshot?.commentsRevision ?? 0) === 0
-  const canSwitchWorkspace =
+  const workspaceSwitchEligible =
     !isSideChat &&
-    !responseInProgress &&
     session.status !== 'archived' &&
     Boolean(snapshot) &&
     (isEmptySession || !effectiveWorktree || effectiveWorktree.status === 'active')
+  const canSwitchWorkspace = workspaceSwitchEligible && !responseInProgress
+  const workspaceSwitchBlockedByActiveWork = workspaceSwitchEligible && responseInProgress
   const switchingWorkspaceRef = useRef(false)
   const handleBindWorktree = async (
     target: SessionBindWorktreeTarget,
@@ -2301,6 +2302,7 @@ function InteractiveComposerIsland({
                     worktree={effectiveWorktree}
                     workspaceGeneration={effectiveWorkspaceGeneration}
                     canSwitchWorkspace={canSwitchWorkspace}
+                    workspaceSwitchBlockedByActiveWork={workspaceSwitchBlockedByActiveWork}
                     isEmptySession={isEmptySession}
                     switchingWorkspace={switchingWorkspace}
                     onBindWorktree={onBindWorktree ? handleBindWorktree : undefined}

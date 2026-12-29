@@ -786,8 +786,11 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.project_menu.editable_until_first': '发首条消息前可切换',
   'conversation.project_menu.context_carries_over': '自动延续当前对话',
   'conversation.project_menu.blocked_active_work': '请等待当前任务完成后再切入 Worktree。',
+  'conversation.project_menu.blocked_active_work_exit': '请等待当前任务完成后再切回主目录。',
   'conversation.project_menu.blocked_collaboration_task':
     '请先完成或取消当前的 Plan/Review 协作任务后再切入 Worktree。',
+  'conversation.project_menu.blocked_collaboration_task_exit':
+    '请先完成或取消当前的 Plan/Review 协作任务后再切回主目录。',
   'conversation.project_menu.new_worktree': '新建独立 Worktree',
   'conversation.project_menu.base_branch_aria': 'Worktree 基准分支',
   'conversation.project_menu.base_head': '基准：HEAD',

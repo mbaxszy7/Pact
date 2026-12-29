@@ -9,12 +9,14 @@ import {
   FolderOpen,
   GitBranch,
   GitCommitHorizontal,
+  Info,
   LoaderCircle,
   RefreshCw,
 } from 'lucide-react'
 import {
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -50,6 +52,52 @@ function focusMenu(menu: HTMLDivElement | null): void {
   ;(item ?? menu).focus()
 }
 
+function WorktreeBlockedInfoHint({
+  blockedKind,
+  reason,
+}: {
+  readonly blockedKind: 'blocked_active_work' | 'blocked_collaboration_task'
+  readonly reason: string
+}): React.JSX.Element {
+  const tooltipId = useId()
+  const [dismissed, setDismissed] = useState(false)
+  return (
+    <span
+      data-pact-worktree-transition-blocked={blockedKind}
+      className="group/wt-blocked relative inline-flex shrink-0 items-center"
+      onMouseEnter={() => setDismissed(false)}
+    >
+      <button
+        type="button"
+        aria-label={reason}
+        aria-describedby={!dismissed ? tooltipId : undefined}
+        onFocus={() => setDismissed(false)}
+        onKeyDown={(event) => {
+          if (event.key === 'Escape' && !dismissed) {
+            event.preventDefault()
+            setDismissed(true)
+            event.stopPropagation()
+          }
+        }}
+        className="inline-flex size-5 cursor-help items-center justify-center rounded-full text-secondary transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
+      >
+        <Info aria-hidden="true" className="size-3.5" strokeWidth={1.85} />
+      </button>
+      {!dismissed ? (
+        <span
+          id={tooltipId}
+          role="tooltip"
+          className="pointer-events-none invisible absolute top-full right-0 z-30 w-56 max-w-[calc(100vw-5rem)] pt-1.5 opacity-0 transition-opacity duration-150 group-hover/wt-blocked:visible group-hover/wt-blocked:opacity-100 group-focus-within/wt-blocked:visible group-focus-within/wt-blocked:opacity-100 motion-reduce:transition-none"
+        >
+          <span className="block rounded-lg border border-border bg-surface-raised px-3 py-2 text-left text-caption font-normal leading-relaxed text-primary shadow-popover">
+            {reason}
+          </span>
+        </span>
+      ) : null}
+    </span>
+  )
+}
+
 /** Disposable view of the selected Project; Utility owns directory and Git inspection. */
 export function ProjectContextMenu({
   projectId,
@@ -58,6 +106,7 @@ export function ProjectContextMenu({
   worktree,
   workspaceGeneration = 0,
   canSwitchWorkspace = false,
+  workspaceSwitchBlockedByActiveWork = false,
   isEmptySession = true,
   switchingWorkspace = false,
   onBindWorktree,
@@ -76,6 +125,7 @@ export function ProjectContextMenu({
   worktree?: SessionWorktreeSummary | undefined
   workspaceGeneration?: number | undefined
   canSwitchWorkspace?: boolean | undefined
+  workspaceSwitchBlockedByActiveWork?: boolean | undefined
   isEmptySession?: boolean | undefined
   switchingWorkspace?: boolean | undefined
   onBindWorktree?:
@@ -478,6 +528,22 @@ export function ProjectContextMenu({
       return
     }
     if (event.key === 'Tab') {
+      if (kind === 'folder') {
+        const focusables = [
+          ...event.currentTarget.querySelectorAll<HTMLElement>(
+            'button:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])',
+          ),
+        ]
+        const index = focusables.findIndex((item) => item === document.activeElement)
+        const staysInside =
+          focusables.length > 0 &&
+          (index === -1
+            ? !event.shiftKey
+            : event.shiftKey
+              ? index > 0
+              : index < focusables.length - 1)
+        if (staysInside) return
+      }
       ;(kind === 'folder' ? folderMenu : branchMenu).current?.hidePopover()
       return
     }
@@ -539,30 +605,55 @@ export function ProjectContextMenu({
     transitionAvailability === 'exit_to_main',
   )
   const isLockedWorktree = Boolean(
-    worktree && (!canSwitchWorkspace || transitionAvailability === 'locked_in_worktree'),
+    worktree &&
+    ((!canSwitchWorkspace && !workspaceSwitchBlockedByActiveWork) ||
+      transitionAvailability === 'locked_in_worktree'),
   )
   const showWorktreeHeaderCard = Boolean(worktree && !isEmptySession)
   const isPromoteMode =
-    transitionAvailability === 'promote_from_main' ||
-    (!transitionAvailability && !isEmptySession && !worktree)
+    transitionAvailability === 'promote_from_main' || (!isEmptySession && !worktree)
   const isBlockedTransition =
     transitionAvailability === 'blocked_active_work' ||
     transitionAvailability === 'blocked_collaboration_task'
+  const activeWorkBlocked =
+    workspaceSwitchBlockedByActiveWork &&
+    Boolean(onBindWorktree) &&
+    ((worktree !== undefined && (worktree.status === 'active' || isEmptySession)) ||
+      (worktreeOverview?.isGitRepo ?? (git?.state === 'branch' || git?.state === 'detached')))
+  const blockedTransitionReason: 'blocked_active_work' | 'blocked_collaboration_task' | undefined =
+    !onBindWorktree
+      ? undefined
+      : canSwitchWorkspace && isBlockedTransition
+        ? transitionAvailability
+        : activeWorkBlocked && !isLockedWorktree
+          ? 'blocked_active_work'
+          : undefined
+  const blockedTransitionMessage = blockedTransitionReason
+    ? blockedTransitionReason === 'blocked_collaboration_task'
+      ? showWorktreeHeaderCard
+        ? t('conversation.project_menu.blocked_collaboration_task_exit')
+        : t('conversation.project_menu.blocked_collaboration_task')
+      : showWorktreeHeaderCard
+        ? t('conversation.project_menu.blocked_active_work_exit')
+        : t('conversation.project_menu.blocked_active_work')
+    : undefined
   const showWorktreeSwitcher =
     !showWorktreeHeaderCard &&
     !isLockedWorktree &&
-    canSwitchWorkspace &&
     Boolean(onBindWorktree) &&
-    (transitionAvailability
-      ? transitionAvailability === 'empty_switch' || transitionAvailability === 'promote_from_main'
-      : !sessionId &&
-        (worktreeOverview?.isGitRepo ??
-          (Boolean(worktree) || git?.state === 'branch' || git?.state === 'detached')))
+    (Boolean(blockedTransitionReason) ||
+      (canSwitchWorkspace &&
+        (transitionAvailability
+          ? transitionAvailability === 'empty_switch' ||
+            transitionAvailability === 'promote_from_main'
+          : !sessionId &&
+            (worktreeOverview?.isGitRepo ??
+              (Boolean(worktree) || git?.state === 'branch' || git?.state === 'detached')))))
   const showWorktreeOverviewFeedback =
     !showWorktreeSwitcher &&
     !showWorktreeHeaderCard &&
     !isLockedWorktree &&
-    !isBlockedTransition &&
+    !blockedTransitionReason &&
     canSwitchWorkspace &&
     Boolean(onBindWorktree) &&
     !worktreeOverview &&
@@ -574,17 +665,19 @@ export function ProjectContextMenu({
   const activeOtherWorktrees = (worktreeOverview?.worktrees ?? []).filter(
     (item) => Boolean(item.activeSessionId) && item.activeSessionId !== sessionId,
   )
+  const currentMainBranch =
+    worktreeOverview?.currentBranch ?? (!worktree && git?.state === 'branch' ? git.name : undefined)
   const branchOptions = worktreeOverview?.branches.length
     ? worktreeOverview.branches
-    : worktreeOverview?.currentBranch
-      ? [worktreeOverview.currentBranch]
+    : currentMainBranch
+      ? [currentMainBranch]
       : []
   const effectiveBaseRef =
     selectedBaseRefState &&
     selectedBaseRefState.projectId === projectId &&
     (branchOptions.length === 0 || branchOptions.includes(selectedBaseRefState.value))
       ? selectedBaseRefState.value
-      : (worktreeOverview?.currentBranch ?? branchOptions[0] ?? '')
+      : (currentMainBranch ?? branchOptions[0] ?? '')
 
   const runWorkspaceSwitch = async (
     target: SessionBindWorktreeTarget,
@@ -617,6 +710,9 @@ export function ProjectContextMenu({
   const applyWorkspaceSwitch = async (target: SessionBindWorktreeTarget): Promise<void> => {
     if (
       !onBindWorktree ||
+      !canSwitchWorkspace ||
+      !canSwitchWorkspaceRef.current ||
+      Boolean(blockedTransitionReason) ||
       switchingWorkspace ||
       switchingRef.current ||
       inspectingDirtyMain ||
@@ -701,8 +797,11 @@ export function ProjectContextMenu({
   const handleRequestExitToMain = async (): Promise<void> => {
     if (
       !onBindWorktree ||
+      !canSwitchWorkspace ||
+      !canSwitchWorkspaceRef.current ||
       !sessionId ||
       !worktree ||
+      Boolean(blockedTransitionReason) ||
       switchingWorkspace ||
       switchingRef.current ||
       inspectingExit ||
@@ -922,17 +1021,15 @@ export function ProjectContextMenu({
             ? t('conversation.project_menu.worktree_actions_aria')
             : t('conversation.project_menu.folder_actions_aria')
         }
-        className={`pact-project-popover pact-composer-popover ${showWorktreeSwitcher || canExitWorktreeToMain ? '!w-[min(332px,calc(100vw-32px))]' : ''}`}
+        className={`pact-project-popover pact-composer-popover ${showWorktreeSwitcher || canExitWorktreeToMain || Boolean(blockedTransitionReason) ? '!w-[min(332px,calc(100vw-32px))]' : ''}`}
         style={{ positionAnchor: `--${folderId}` }}
         onKeyDown={(event) => {
           if (
-            event.target instanceof HTMLInputElement ||
-            event.target instanceof HTMLSelectElement
+            (event.target instanceof HTMLInputElement ||
+              event.target instanceof HTMLSelectElement) &&
+            event.key !== 'Escape' &&
+            event.key !== 'Tab'
           ) {
-            if (event.key === 'Escape') {
-              event.preventDefault()
-              close('folder')
-            }
             return
           }
           menuKeyDown(event, 'folder')
@@ -1092,15 +1189,39 @@ export function ProjectContextMenu({
                     <ArrowRight aria-hidden="true" className="size-3" />
                   </span>
                 </button>
-              ) : isBlockedTransition ? (
-                <p
-                  data-pact-worktree-transition-blocked={transitionAvailability}
-                  className="mx-1.5 mb-1.5 rounded-control bg-surface-muted px-2.5 py-1.5 text-caption leading-relaxed text-secondary"
-                >
-                  {transitionAvailability === 'blocked_collaboration_task'
-                    ? t('conversation.project_menu.blocked_collaboration_task')
-                    : t('conversation.project_menu.blocked_active_work')}
-                </p>
+              ) : blockedTransitionReason && blockedTransitionMessage ? (
+                <div className="mx-1.5 mb-1.5 flex items-center gap-1.5 rounded-control border border-border bg-surface px-2.5 py-1.5 text-caption">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-pact-worktree-exit-trigger
+                    disabled
+                    className="min-w-0 flex-1 text-left opacity-55 disabled:cursor-default"
+                  >
+                    <span className="flex items-center gap-1.5 font-medium text-primary">
+                      <Folder
+                        aria-hidden="true"
+                        className="size-3.5 shrink-0 text-focus"
+                        strokeWidth={1.85}
+                      />
+                      <span className="shrink-0">
+                        {t('conversation.project_menu.switch_back_to_main')}
+                      </span>
+                      {worktreeOverview?.currentBranch || worktreeOverview?.detachedCommit ? (
+                        <span className="truncate font-mono text-[11px] text-focus">
+                          {worktreeOverview.currentBranch ?? worktreeOverview.detachedCommit}
+                        </span>
+                      ) : null}
+                    </span>
+                    <span className="mt-0.5 block text-[11px] text-tertiary">
+                      {t('conversation.project_menu.switch_back_carries_over')}
+                    </span>
+                  </button>
+                  <WorktreeBlockedInfoHint
+                    blockedKind={blockedTransitionReason}
+                    reason={blockedTransitionMessage}
+                  />
+                </div>
               ) : canSwitchWorkspace &&
                 Boolean(onBindWorktree) &&
                 !isLockedWorktree &&
@@ -1158,7 +1279,7 @@ export function ProjectContextMenu({
                       ? 'bg-navigation-selected text-primary'
                       : 'hover:bg-row-hover text-primary'
                   }`}
-                  disabled={acting || transitionControlsBusy}
+                  disabled={acting || transitionControlsBusy || Boolean(blockedTransitionReason)}
                   onClick={() => {
                     if (worktree) void applyWorkspaceSwitch({ mode: 'main' })
                     else close('folder')
@@ -1180,9 +1301,7 @@ export function ProjectContextMenu({
                             ? t('terminal.dir_menu.project_root')
                             : (context?.folderName ??
                               t('conversation.project_menu.project_fallback')))}
-                        {worktreeOverview?.currentBranch
-                          ? ` · ${worktreeOverview.currentBranch}`
-                          : ''}
+                        {currentMainBranch ? ` · ${currentMainBranch}` : ''}
                       </span>
                     </span>
                   </span>
@@ -1193,9 +1312,21 @@ export function ProjectContextMenu({
               ) : null}
 
               <div className="space-y-2 rounded-control border border-border bg-surface-muted p-2">
-                <div className="flex items-center gap-1.5 text-caption font-medium text-primary">
-                  <GitBranch aria-hidden="true" className="size-3.5 text-focus" strokeWidth={1.9} />
-                  <span>{t('conversation.project_menu.new_worktree')}</span>
+                <div className="flex items-center justify-between gap-2 text-caption font-medium text-primary">
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <GitBranch
+                      aria-hidden="true"
+                      className="size-3.5 shrink-0 text-focus"
+                      strokeWidth={1.9}
+                    />
+                    <span className="truncate">{t('conversation.project_menu.new_worktree')}</span>
+                  </span>
+                  {blockedTransitionReason && blockedTransitionMessage ? (
+                    <WorktreeBlockedInfoHint
+                      blockedKind={blockedTransitionReason}
+                      reason={blockedTransitionMessage}
+                    />
+                  ) : null}
                 </div>
                 <div className="grid grid-cols-2 gap-1.5">
                   <SettingsSelect
@@ -1203,7 +1334,11 @@ export function ProjectContextMenu({
                     inline
                     aria-label={t('conversation.project_menu.base_branch_aria')}
                     value={effectiveBaseRef}
-                    disabled={loadingWorktrees || branchOptions.length === 0}
+                    disabled={
+                      loadingWorktrees ||
+                      branchOptions.length === 0 ||
+                      (!worktreeOverview && Boolean(blockedTransitionReason))
+                    }
                     onChange={(event) =>
                       setSelectedBaseRefState({ projectId, value: event.target.value })
                     }
@@ -1229,7 +1364,7 @@ export function ProjectContextMenu({
                 </div>
                 <button
                   type="button"
-                  disabled={acting || transitionControlsBusy}
+                  disabled={acting || transitionControlsBusy || Boolean(blockedTransitionReason)}
                   onClick={() =>
                     void applyWorkspaceSwitch({
                       mode: 'new',
@@ -1252,7 +1387,9 @@ export function ProjectContextMenu({
                     <button
                       key={item.id}
                       type="button"
-                      disabled={acting || transitionControlsBusy}
+                      disabled={
+                        acting || transitionControlsBusy || Boolean(blockedTransitionReason)
+                      }
                       onClick={() =>
                         void applyWorkspaceSwitch({ mode: 'reuse', worktreeId: item.id })
                       }
@@ -1305,21 +1442,6 @@ export function ProjectContextMenu({
                   ))}
                 </div>
               ) : null}
-              <div className="border-t border-border" />
-            </div>
-          ) : canSwitchWorkspace && isBlockedTransition ? (
-            <div className="space-y-1.5 px-1.5 pb-1.5">
-              <p className="pact-composer-menu-heading">
-                {context?.folderName ?? t('conversation.project_menu.folder_title')}
-              </p>
-              <p
-                data-pact-worktree-transition-blocked={transitionAvailability}
-                className="mx-1.5 rounded-control bg-surface-muted px-2.5 py-2 text-caption leading-relaxed text-secondary"
-              >
-                {transitionAvailability === 'blocked_collaboration_task'
-                  ? t('conversation.project_menu.blocked_collaboration_task')
-                  : t('conversation.project_menu.blocked_active_work')}
-              </p>
               <div className="border-t border-border" />
             </div>
           ) : showWorktreeOverviewFeedback ? (

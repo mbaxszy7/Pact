@@ -2,8 +2,9 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
-import type { DesktopBridge, ProjectContext } from '@pact/contracts'
+import type { DesktopBridge, LocaleSnapshot, ProjectContext } from '@pact/contracts'
 
+import { LocaleProvider } from '../../i18n/LocaleProvider'
 import { ProjectContextMenu } from './ProjectContextMenu'
 
 const hide = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'hidePopover')
@@ -202,7 +203,7 @@ it('renders one-way Main -> Worktree promotion UI (Context carries over, no Main
   expect(screen.getByText('Create & switch worktree')).toBeTruthy()
   expect(screen.getByText('feat/preserved-branch')).toBeTruthy()
 
-  // Blocked by active Plan/Review collaboration task hides creation controls and explains why
+  // Blocked by active Plan/Review collaboration task keeps creation UI visible with disabled CTA and info tooltip
   listProjectWorktrees.mockResolvedValueOnce({
     ok: true,
     value: {
@@ -233,7 +234,20 @@ it('renders one-way Main -> Worktree promotion UI (Context carries over, no Main
       ),
     ).toBeTruthy(),
   )
-  expect(screen.queryByText('Create & switch worktree')).toBeNull()
+  expect(screen.queryByText('Main checkout')).toBeNull()
+  const blockedCreateBtn = screen.getByRole<HTMLButtonElement>('button', {
+    name: 'Create & switch worktree',
+    hidden: true,
+  })
+  expect(blockedCreateBtn.disabled).toBe(true)
+  fireEvent.click(blockedCreateBtn)
+  expect(onBindWorktree).not.toHaveBeenCalled()
+  const blockedHint = view.container.querySelector(
+    '[data-pact-worktree-transition-blocked="blocked_collaboration_task"]',
+  )
+  expect(blockedHint?.querySelector('[role="tooltip"]')?.textContent).toBe(
+    'Finish or cancel the active Plan/Review task before switching to an isolated worktree.',
+  )
 })
 
 it('guards stale overview across refreshKey/sessionId changes and renders locked worktree UI when locked_in_worktree', async () => {
@@ -923,4 +937,317 @@ it('clears stale overview on refreshKey failure with Retry and avoids false Lock
   await waitFor(() =>
     expect(view.container.querySelector('[data-pact-worktree-exit-trigger]')).not.toBeNull(),
   )
+})
+
+it('keeps New isolated worktree visible with disabled CTA and active-work info tooltip during foreground runs, skips worktree RPC, and stays hidden on non-Git projects', async () => {
+  const f = fixture()
+  const sessionId = crypto.randomUUID()
+  f.read.mockResolvedValueOnce({
+    ok: true,
+    value: {
+      ...f.context,
+      folderName: 'web-portal',
+      git: { state: 'branch', name: 'feature/ui/demo' },
+    },
+  })
+  const listProjectWorktrees = vi.fn<NonNullable<DesktopBridge['listProjectWorktrees']>>()
+  const onBindWorktree = vi.fn<() => Promise<boolean>>(async () => true)
+  vi.stubGlobal('pact', { readProjectContext: f.read, listProjectWorktrees })
+
+  const view = render(
+    <ProjectContextMenu
+      {...f.props}
+      sessionId={sessionId}
+      canSwitchWorkspace={false}
+      workspaceSwitchBlockedByActiveWork
+      isEmptySession={false}
+      onBindWorktree={onBindWorktree}
+    />,
+  )
+
+  await waitFor(() => expect(f.read).toHaveBeenCalledOnce())
+  expect(listProjectWorktrees).not.toHaveBeenCalled()
+  expect(screen.getByText('New isolated worktree')).toBeTruthy()
+  expect(screen.getByText('Context carries over')).toBeTruthy()
+  expect(screen.queryByText('Main checkout')).toBeNull()
+  expect(screen.getByText('Base: feature/ui/demo')).toBeTruthy()
+
+  const createBtn = screen.getByRole<HTMLButtonElement>('button', {
+    name: 'Create & switch worktree',
+    hidden: true,
+  })
+  expect(createBtn.disabled).toBe(true)
+  fireEvent.click(createBtn)
+  expect(onBindWorktree).not.toHaveBeenCalled()
+
+  const blockedHint = view.container.querySelector(
+    '[data-pact-worktree-transition-blocked="blocked_active_work"]',
+  )!
+  expect(blockedHint).not.toBeNull()
+  const infoButton = blockedHint.querySelector<HTMLButtonElement>('button')!
+  expect(infoButton.getAttribute('aria-label')).toBe(
+    'Finish active work before switching to an isolated worktree.',
+  )
+  expect(blockedHint.querySelector('[role="tooltip"]')?.textContent).toBe(
+    'Finish active work before switching to an isolated worktree.',
+  )
+
+  // Escape dismisses tooltip cleanly (preventing popover light-dismiss) and mouse enter restores it
+  const escEvent = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+  act(() => {
+    infoButton.dispatchEvent(escEvent)
+  })
+  expect(escEvent.defaultPrevented).toBe(true)
+  expect(blockedHint.querySelector('[role="tooltip"]')).toBeNull()
+  fireEvent.mouseEnter(blockedHint)
+  expect(blockedHint.querySelector('[role="tooltip"]')?.textContent).toBe(
+    'Finish active work before switching to an isolated worktree.',
+  )
+
+  // Tab navigation stays open inside folderMenu so keyboard users can reach infoButton, and closes at boundaries
+  const folderMenu = view.container.querySelector<HTMLDivElement>(`#project-folder-${sessionId}`)!
+  const hidePopoverSpy = vi.spyOn(folderMenu, 'hidePopover')
+  infoButton.focus()
+  fireEvent.keyDown(infoButton, { key: 'Tab' })
+  expect(hidePopoverSpy).not.toHaveBeenCalled()
+  fireEvent.keyDown(infoButton, { key: 'Tab', shiftKey: true })
+  expect(hidePopoverSpy).toHaveBeenCalledTimes(1)
+
+  // Non-Git project stays plain folder menu even when active work is running
+  const nonGitProjectId = crypto.randomUUID()
+  f.read.mockResolvedValueOnce({
+    ok: true,
+    value: {
+      projectId: nonGitProjectId,
+      directoryPath: '/workspace/plain-dir',
+      folderName: 'plain-dir',
+      git: { state: 'none' },
+    },
+  })
+  view.rerender(
+    <ProjectContextMenu
+      {...f.props}
+      key={nonGitProjectId}
+      projectId={nonGitProjectId}
+      sessionId={sessionId}
+      refreshKey="non-git"
+      canSwitchWorkspace={false}
+      workspaceSwitchBlockedByActiveWork
+      isEmptySession={false}
+      onBindWorktree={onBindWorktree}
+    />,
+  )
+  await waitFor(() => expect(f.read).toHaveBeenCalledTimes(2))
+  expect(screen.queryByText('New isolated worktree')).toBeNull()
+  expect(view.container.querySelector('[data-pact-worktree-transition-blocked]')).toBeNull()
+})
+
+it('renders disabled Switch back to Main with exit tooltip during active worktree runs in en and zh-Hans without a false Locked badge', async () => {
+  const f = fixture()
+  const sessionId = crypto.randomUUID()
+  const worktree = {
+    id: crypto.randomUUID(),
+    branchName: 'feat/active-wt',
+    baseRef: 'dev',
+    canonicalPath: '/tmp/wt-active',
+    status: 'active' as const,
+  }
+  const listProjectWorktrees = vi.fn<NonNullable<DesktopBridge['listProjectWorktrees']>>()
+  let onLocaleChangedListener: ((snapshot: LocaleSnapshot) => void) | undefined
+  vi.stubGlobal('pact', {
+    readProjectContext: f.read,
+    listProjectWorktrees,
+    getLocaleSettings: vi.fn<DesktopBridge['getLocaleSettings']>(async () => ({
+      ok: true as const,
+      value: {
+        requested: { preference: 'en' as const, revision: 1 },
+        effective: {
+          locale: 'en' as const,
+          systemLocale: 'en' as const,
+          direction: 'ltr' as const,
+          revision: 1,
+        },
+      },
+    })),
+    updateLocaleSettings: vi.fn<DesktopBridge['updateLocaleSettings']>(),
+    onLocaleChanged: vi.fn<DesktopBridge['onLocaleChanged']>((listener) => {
+      onLocaleChangedListener = listener
+      return () => undefined
+    }),
+  })
+  const onBindWorktree = vi.fn<() => Promise<boolean>>(async () => true)
+
+  const view = render(
+    <LocaleProvider>
+      <ProjectContextMenu
+        {...f.props}
+        sessionId={sessionId}
+        worktree={worktree}
+        canSwitchWorkspace={false}
+        workspaceSwitchBlockedByActiveWork
+        isEmptySession={false}
+        onBindWorktree={onBindWorktree}
+      />
+    </LocaleProvider>,
+  )
+
+  await waitFor(() => expect(f.read).toHaveBeenCalledOnce())
+  expect(listProjectWorktrees).not.toHaveBeenCalled()
+  expect(screen.queryByText('Locked')).toBeNull()
+
+  const exitTrigger = view.container.querySelector<HTMLButtonElement>(
+    '[data-pact-worktree-exit-trigger]',
+  )!
+  expect(exitTrigger).not.toBeNull()
+  expect(exitTrigger.disabled).toBe(true)
+
+  const blockedHint = view.container.querySelector(
+    '[data-pact-worktree-transition-blocked="blocked_active_work"]',
+  )!
+  expect(blockedHint.querySelector('[role="tooltip"]')?.textContent).toBe(
+    'Finish active work before switching back to Main.',
+  )
+
+  await act(async () => {
+    onLocaleChangedListener?.({
+      requested: { preference: 'zh-Hans', revision: 2 },
+      effective: { locale: 'zh-Hans', systemLocale: 'en', direction: 'ltr', revision: 2 },
+    })
+  })
+  expect(blockedHint.querySelector('[role="tooltip"]')?.textContent).toBe(
+    '请等待当前任务完成后再切回主目录。',
+  )
+
+  // Archived or side-chat worktree (workspaceSwitchBlockedByActiveWork=false) stays Locked with no blocked hint
+  view.rerender(
+    <LocaleProvider>
+      <ProjectContextMenu
+        {...f.props}
+        sessionId={sessionId}
+        worktree={worktree}
+        canSwitchWorkspace={false}
+        workspaceSwitchBlockedByActiveWork={false}
+        isEmptySession={false}
+        onBindWorktree={onBindWorktree}
+      />
+    </LocaleProvider>,
+  )
+  expect(screen.getByText('已锁定')).toBeTruthy()
+  expect(view.container.querySelector('[data-pact-worktree-transition-blocked]')).toBeNull()
+})
+
+it('handles empty bound worktree copy/branch isolation, authoritative isGitRepo=false, and idle -> running -> idle roundtrip', async () => {
+  const f = fixture()
+  const sessionId = crypto.randomUUID()
+  const worktree = {
+    id: crypto.randomUUID(),
+    branchName: 'pact/wt-empty-branch',
+    baseRef: 'main',
+    canonicalPath: '/tmp/wt-empty',
+    status: 'active' as const,
+  }
+  f.read.mockResolvedValue({
+    ok: true,
+    value: {
+      ...f.context,
+      folderName: 'web-portal',
+      git: { state: 'branch', name: 'pact/wt-empty-branch' },
+    },
+  })
+  const listProjectWorktrees = vi
+    .fn<NonNullable<DesktopBridge['listProjectWorktrees']>>()
+    .mockResolvedValueOnce({
+      ok: true,
+      value: {
+        projectId: f.props.projectId,
+        isGitRepo: false,
+        currentBranch: null,
+        detachedCommit: null,
+        branches: [],
+        worktrees: [],
+        workspaceTransitionAvailability: 'not_git',
+      },
+    })
+    .mockResolvedValueOnce({
+      ok: true,
+      value: {
+        projectId: f.props.projectId,
+        isGitRepo: true,
+        currentBranch: 'main',
+        detachedCommit: null,
+        branches: ['main'],
+        worktrees: [],
+        workspaceTransitionAvailability: 'promote_from_main',
+      },
+    })
+  const onBindWorktree = vi.fn<() => Promise<boolean>>(async () => true)
+  vi.stubGlobal('pact', { readProjectContext: f.read, listProjectWorktrees })
+
+  // 1. Empty session already bound to a worktree during first-send active work:
+  // must NOT leak worktree branch into Main checkout / Base selector and must use enter copy on New isolated worktree card
+  const view = render(
+    <ProjectContextMenu
+      {...f.props}
+      sessionId={sessionId}
+      worktree={worktree}
+      canSwitchWorkspace={false}
+      workspaceSwitchBlockedByActiveWork
+      isEmptySession
+      onBindWorktree={onBindWorktree}
+    />,
+  )
+  await waitFor(() => expect(f.read).toHaveBeenCalledOnce())
+  expect(screen.getByText('Base: HEAD')).toBeTruthy()
+  expect(screen.queryByText('Base: pact/wt-empty-branch')).toBeNull()
+  expect(
+    view.container.querySelector(
+      '[data-pact-worktree-transition-blocked="blocked_active_work"] [role="tooltip"]',
+    )?.textContent,
+  ).toBe('Finish active work before switching to an isolated worktree.')
+
+  // 2. Authoritative isGitRepo=false from listProjectWorktrees is NOT overridden when a run starts
+  const mainSessionId = crypto.randomUUID()
+  view.rerender(
+    <ProjectContextMenu
+      {...f.props}
+      sessionId={mainSessionId}
+      refreshKey="r-notgit"
+      canSwitchWorkspace
+      workspaceSwitchBlockedByActiveWork={false}
+      isEmptySession={false}
+      onBindWorktree={onBindWorktree}
+    />,
+  )
+  await waitFor(() => expect(listProjectWorktrees).toHaveBeenCalledTimes(1))
+  view.rerender(
+    <ProjectContextMenu
+      {...f.props}
+      sessionId={mainSessionId}
+      refreshKey="r-notgit-running"
+      canSwitchWorkspace={false}
+      workspaceSwitchBlockedByActiveWork
+      isEmptySession={false}
+      onBindWorktree={onBindWorktree}
+    />,
+  )
+  expect(screen.queryByText('New isolated worktree')).toBeNull()
+
+  // 3. Idle -> running -> idle roundtrip re-fetches listProjectWorktrees and re-enables Create & switch worktree
+  view.rerender(
+    <ProjectContextMenu
+      {...f.props}
+      sessionId={mainSessionId}
+      refreshKey="r-idle-again"
+      canSwitchWorkspace
+      workspaceSwitchBlockedByActiveWork={false}
+      isEmptySession={false}
+      onBindWorktree={onBindWorktree}
+    />,
+  )
+  await waitFor(() => expect(listProjectWorktrees).toHaveBeenCalledTimes(2))
+  const createBtn = await screen.findByRole<HTMLButtonElement>('button', {
+    name: 'Create & switch worktree',
+    hidden: true,
+  })
+  expect(createBtn.disabled).toBe(false)
 })
