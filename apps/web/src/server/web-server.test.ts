@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { request as httpRequest, type IncomingMessage } from 'node:http'
 import { Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { runInNewContext } from 'node:vm'
 import { inflateSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
 
@@ -1114,5 +1115,215 @@ describe('@pact/web HTTP server & auth routes', () => {
       await runStamp({ nestedDir: true, extraIconBytes: Buffer.from([4, 6]) }),
     )
     expect(withNestedAndZChanged).not.toBe(withNested)
+  })
+
+  it('sw.js enforces 384 cache cap, protects canonical PINNED_URLS, canonicalizes SWR/cache-first writes, and honors R03 bypasses', async () => {
+    const webRoot = resolve(import.meta.dirname, '../..')
+    const swTemplate = await readFile(resolve(webRoot, 'public/sw.js'), 'utf8')
+    const capMatch = /const MAX_CACHED_ASSETS = (\d+)/u.exec(swTemplate)
+    expect(capMatch).not.toBeNull()
+    const maxCachedAssets = Number(capMatch![1])
+    expect(maxCachedAssets).toBe(384)
+
+    // Verify dist/client fits comfortably within the SW cache cap (0 when clean before build).
+    const distEntries = await readdir(resolve(webRoot, 'dist/client'), {
+      withFileTypes: true,
+      recursive: true,
+    }).catch(() => [])
+    const distFileCount = distEntries.filter((entry) => entry.isFile()).length
+    expect(maxCachedAssets).toBeGreaterThanOrEqual(distFileCount)
+
+    const origin = 'https://pact.example.com'
+    const buildAssets = ['/assets/index-entry.css', '/assets/index-entry.js']
+    const stamped = swTemplate
+      .replace('__PACT_WEB_BUILD_ID__', 'deadbeef1234')
+      .replace('/* __PACT_WEB_BUILD_ASSETS__ */ []', JSON.stringify(buildAssets))
+
+    type MockRes = {
+      ok: boolean
+      type: string
+      redirected: boolean
+      url: string
+      tag?: string
+      headers: Map<string, string>
+      clone: () => MockRes
+    }
+    const stored = new Map<string, { url: string; response: MockRes }>()
+    const mockCache = {
+      async put(key: string | { url: string }, res: MockRes) {
+        const rawUrl = typeof key === 'string' ? new URL(key, origin).href : key.url
+        // W3C Cache Storage put deletes any existing match and appends the new entry to the tail.
+        stored.delete(rawUrl)
+        stored.set(rawUrl, { url: rawUrl, response: res })
+      },
+      async keys() {
+        return Array.from(stored.values(), (entry) => ({ url: entry.url }))
+      },
+      async delete(entry: { url: string }) {
+        return stored.delete(entry.url)
+      },
+      async match(key: string | { url: string }, options?: { ignoreSearch?: boolean }) {
+        const rawUrl = typeof key === 'string' ? new URL(key, origin).href : key.url
+        const exact = stored.get(rawUrl)
+        if (exact) return exact.response
+        if (options?.ignoreSearch) {
+          const targetPath = new URL(rawUrl).pathname
+          for (const entry of stored.values()) {
+            if (new URL(entry.url).pathname === targetPath) return entry.response
+          }
+        }
+        return undefined
+      },
+    }
+
+    let fetchSeq = 0
+    const fetchOverrides = new Map<string, Partial<MockRes>>()
+    const listeners = new Map<string, (event: unknown) => void>()
+    const sandbox = {
+      URL,
+      Request: class MockRequest {
+        readonly url: string
+        readonly method = 'GET'
+        readonly headers = new Map<string, string>()
+        constructor(url: string) {
+          this.url = new URL(url, origin).href
+        }
+      },
+      Response: { error: () => ({ ok: false }) },
+      caches: {
+        async open() {
+          return mockCache
+        },
+        async keys() {
+          return []
+        },
+      },
+      fetch: async (input: string | { url: string }) => {
+        const url = typeof input === 'string' ? new URL(input, origin).href : input.url
+        const override = fetchOverrides.get(url) ?? {}
+        const res: MockRes = {
+          ok: override.ok ?? true,
+          type: override.type ?? 'basic',
+          redirected: override.redirected ?? false,
+          url: override.url ?? url,
+          tag: override.tag ?? `v${String(++fetchSeq)}`,
+          headers: override.headers ?? new Map<string, string>(),
+          clone() {
+            return { ...this, clone: this.clone }
+          },
+        }
+        return res
+      },
+      self: {
+        location: { origin },
+        clients: { claim: async () => undefined },
+        skipWaiting: () => undefined,
+        addEventListener(type: string, fn: (event: unknown) => void) {
+          listeners.set(type, fn)
+        },
+      },
+    }
+
+    runInNewContext(`${stamped}\nglobalThis.__boundedCachePut = boundedCachePut;`, sandbox)
+    const installPromises: Promise<unknown>[] = []
+    listeners.get('install')?.({
+      waitUntil(promise: Promise<unknown>) {
+        installPromises.push(promise)
+      },
+    })
+    await Promise.all(installPromises)
+
+    const pinnedPaths = [
+      '/',
+      '/manifest.webmanifest',
+      '/icons/favicon.svg',
+      '/icons/apple-touch-icon-180.png',
+      '/icons/icon-192.png',
+      '/icons/icon-512.png',
+      '/icons/icon-maskable-192.png',
+      '/icons/icon-maskable-512.png',
+      ...buildAssets,
+    ]
+    for (const path of pinnedPaths) {
+      expect(stored.has(`${origin}${path}`)).toBe(true)
+    }
+
+    const dispatchFetch = async (url: string, method = 'GET') => {
+      let responded: Promise<unknown> | undefined
+      const background: Promise<unknown>[] = []
+      listeners.get('fetch')?.({
+        request: { url, method, headers: new Map<string, string>() },
+        respondWith(promise: Promise<unknown>) {
+          responded = promise
+        },
+        waitUntil(promise: Promise<unknown>) {
+          background.push(promise)
+        },
+      })
+      const response = responded ? await responded : undefined
+      await Promise.all(background)
+      return { intercepted: responded !== undefined, response }
+    }
+
+    // R03 physical bypasses never call respondWith.
+    const bypassResults = await Promise.all(
+      [
+        `${origin}/api/auth/session`,
+        `${origin}/__pact_sandbox/frame`,
+        `${origin}/healthz`,
+        `${origin}/sw.js`,
+        'https://other.example.com/assets/x.js',
+      ].map((bypassedUrl) => dispatchFetch(bypassedUrl)),
+    )
+    expect(bypassResults.every((result) => !result.intercepted)).toBe(true)
+
+    // R03 non-cacheable responses (no-store / redirected) are never written to cache.
+    fetchOverrides.set(`${origin}/assets/no-store.js`, {
+      headers: new Map([['cache-control', 'no-store']]),
+    })
+    fetchOverrides.set(`${origin}/assets/redirected.js`, { redirected: true })
+    await dispatchFetch(`${origin}/assets/no-store.js`)
+    await dispatchFetch(`${origin}/assets/redirected.js`)
+    expect(stored.has(`${origin}/assets/no-store.js`)).toBe(false)
+    expect(stored.has(`${origin}/assets/redirected.js`)).toBe(false)
+
+    // SWR & cache-first query variants canonicalize writes to the pathname (refreshing canonical key).
+    const beforeIconTag = stored.get(`${origin}/icons/icon-192.png`)?.response.tag
+    fetchOverrides.set(`${origin}/icons/icon-192.png?v=99`, { tag: 'refreshed-icon' })
+    await dispatchFetch(`${origin}/icons/icon-192.png?v=99`)
+    expect(stored.has(`${origin}/icons/icon-192.png?v=99`)).toBe(false)
+    expect(stored.get(`${origin}/icons/icon-192.png`)?.response.tag).toBe('refreshed-icon')
+    expect(beforeIconTag).not.toBe('refreshed-icon')
+
+    await dispatchFetch(`${origin}/assets/lazy-a.js?bust=1`)
+    expect(stored.has(`${origin}/assets/lazy-a.js`)).toBe(true)
+    expect(stored.has(`${origin}/assets/lazy-a.js?bust=1`)).toBe(false)
+
+    await dispatchFetch(`${origin}/?action=new-session`)
+    expect(stored.has(`${origin}/?action=new-session`)).toBe(false)
+
+    // Direct boundedCachePut defense-in-depth: query-string variants of pinned paths are NOT pinned
+    // and cannot grow the cache past MAX_CACHED_ASSETS or evict canonical PINNED_URLS.
+    const boundedCachePut = Reflect.get(sandbox, '__boundedCachePut')
+    expect(typeof boundedCachePut).toBe('function')
+    const queryFloodCount = maxCachedAssets + 12
+    await Array.from({ length: queryFloodCount }, (_, i) => i).reduce<Promise<void>>(
+      (chain, idx) =>
+        chain.then(async () => {
+          const url = `${origin}/icons/icon-192.png?q=${String(idx)}`
+          if (typeof boundedCachePut === 'function') {
+            await boundedCachePut(mockCache, { url }, { ok: true })
+          }
+          return undefined
+        }),
+      Promise.resolve(),
+    )
+
+    expect(stored.size).toBe(maxCachedAssets)
+    for (const path of pinnedPaths) {
+      expect(stored.has(`${origin}${path}`)).toBe(true)
+    }
+    expect(stored.has(`${origin}/icons/icon-192.png?q=0`)).toBe(false)
+    expect(stored.has(`${origin}/icons/icon-192.png?q=${String(queryFloodCount - 1)}`)).toBe(true)
   })
 })

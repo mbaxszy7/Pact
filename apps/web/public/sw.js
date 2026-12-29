@@ -1,7 +1,7 @@
 const PACT_CACHE_PREFIX = 'pact-web-app-shell-'
 const BUILD_VERSION = '__PACT_WEB_BUILD_ID__'
 const CACHE_NAME = `${PACT_CACHE_PREFIX}${BUILD_VERSION}`
-const MAX_CACHED_ASSETS = 96
+const MAX_CACHED_ASSETS = 384
 const PRECACHE_URLS = [
   '/',
   '/manifest.webmanifest',
@@ -13,6 +13,9 @@ const PRECACHE_URLS = [
   '/icons/icon-maskable-512.png',
 ]
 const BUILD_ASSETS = /* __PACT_WEB_BUILD_ASSETS__ */ []
+const PINNED_URLS = new Set(
+  [...PRECACHE_URLS, ...BUILD_ASSETS].map((path) => new URL(path, self.location.origin).href),
+)
 
 function classifyRequest(request) {
   if (request.method !== 'GET' || request.headers.has('range')) return 'bypass'
@@ -63,7 +66,9 @@ async function boundedCachePut(cache, key, response) {
     await cache.put(key, response)
     const keys = await cache.keys()
     if (keys.length > MAX_CACHED_ASSETS) {
-      const excess = keys.slice(0, keys.length - MAX_CACHED_ASSETS)
+      const needed = keys.length - MAX_CACHED_ASSETS
+      const evictable = keys.filter((entry) => !PINNED_URLS.has(entry.url))
+      const excess = evictable.slice(0, needed)
       await Promise.all(excess.map((entry) => cache.delete(entry)))
     }
   } catch {
@@ -135,7 +140,8 @@ self.addEventListener('fetch', (event) => {
         }
         const fresh = await fetch(event.request)
         if (cache && isCacheableResponse(fresh, '/assets/')) {
-          event.waitUntil(boundedCachePut(cache, event.request, fresh.clone()))
+          const canonicalPath = new URL(event.request.url).pathname
+          event.waitUntil(boundedCachePut(cache, canonicalPath, fresh.clone()))
         }
         return fresh
       })(),
@@ -153,7 +159,8 @@ self.addEventListener('fetch', (event) => {
         const networkPromise = fetch(event.request)
           .then(async (fresh) => {
             if (cache && isCacheableResponse(fresh, '/')) {
-              await boundedCachePut(cache, event.request, fresh.clone())
+              const canonicalPath = new URL(event.request.url).pathname
+              await boundedCachePut(cache, canonicalPath, fresh.clone())
             }
             return fresh
           })
