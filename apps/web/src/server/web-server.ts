@@ -126,7 +126,12 @@ export async function createPactWebServer(
     authMode === 'password'
       ? (options.passwordVerifier ?? createPasswordVerifier(config.passwordHash ?? ''))
       : undefined
-  const sessions = new WebSessionStore()
+  const sessions = new WebSessionStore(
+    authMode === 'password'
+      ? { sessionFile: config.sessionFile, passwordHash: config.passwordHash }
+      : undefined,
+  )
+  await sessions.init(now())
   const limiter = new LoginRateLimiter()
   const boot = { csrfToken: randomBytes(32).toString('base64url') }
   const secure = publicOrigin?.startsWith('https://')
@@ -191,7 +196,10 @@ export async function createPactWebServer(
       lease.release(failed, now())
     }
     if (res.destroyed) return
-    const session = sessions.createSession({ rememberDevice: input.rememberDevice, now: now() })
+    const session = await sessions.issueSession({
+      rememberDevice: input.rememberDevice,
+      now: now(),
+    })
     res.setHeader('Set-Cookie', cookie(session.sessionId, session.cookieMaxAgeSeconds))
     json(res, 200, sessionResponse(session))
   }
@@ -259,7 +267,14 @@ export async function createPactWebServer(
           trustedProxyIps.has(remoteIp) &&
           trustedProxyHeader !== undefined &&
           readSingleIdentityHeader(req.rawHeaders, trustedProxyHeader) !== undefined)
-      if (!authenticated) return json(res, 401, { authenticated: false, authMode })
+      if (!authenticated) {
+        // Logout treats 401 as revoked. A concurrent or retried logout must also
+        // wait for a pending deletion to reach disk before confirming that.
+        if (path === AUTH + 'logout' && authMode === 'password' && readCookie(req, cookieName)) {
+          await sessions.flush()
+        }
+        return json(res, 401, { authenticated: false, authMode })
+      }
       if (isFrame) {
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
@@ -289,7 +304,9 @@ export async function createPactWebServer(
         const updated = session ? sessions.touchSession(session.sessionId, timestamp) : undefined
         return json(res, 200, { ok: true, expiresAt: updated?.expiresAt })
       }
-      if (session) sessions.deleteSession(session.sessionId)
+      if (session && sessions.deleteSession(session.sessionId) && !session.temporaryDevice) {
+        await sessions.flush()
+      }
       res.setHeader('Set-Cookie', cookie('', 0))
       return json(res, 200, { ok: true })
     }
@@ -351,7 +368,7 @@ export async function createPactWebServer(
         server.close((error) => {
           clearTimeout(timer)
           if (error) reject(error)
-          else resolve()
+          else resolve(sessions.drain())
         })
       })
       return closing

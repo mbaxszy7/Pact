@@ -12,9 +12,14 @@ services:
     env_file:
       - .env
     read_only: true
+    volumes:
+      - pact-web-state:/var/lib/pact-web
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
     mem_limit: 256m
     cpus: '0.50'
+
+volumes:
+  pact-web-state:

@@ -6,7 +6,7 @@ Pact does not operate a public hosted web service; `@pact/web` is shipped as an 
 
 ## Architecture & Security Model
 
-- **Zero-Database Web Server**: `@pact/web` serves static browser assets, handles website authentication in memory (up to 32 active sessions), and serves the isolated HTML preview sandbox frame (`/__pact_sandbox/frame`). It never stores your projects, code, prompts, or E2EE keys.
+- **Zero-Database Web Server**: `@pact/web` serves static browser assets, manages up to 32 active website sessions, and serves the isolated HTML preview sandbox frame (`/__pact_sandbox/frame`). It never stores your projects, code, prompts, or E2EE keys.
 - **Browser-Side E2EE in a Dedicated Worker**: All relay transport, SPAKE2 P-256 pairing, Ed25519 identity signing, ephemeral X25519 key agreement, and AES-256-GCM framing run inside a Dedicated Web Worker via `@pact/remote-client`.
 - **Two Device Persistence Modes**:
   - **Trusted Browser**: Stores a non-extractable Ed25519 `CryptoKey` and origin-bound AES-GCM wrapped relay token in IndexedDB (`pact-web-keystore-v1`).
@@ -60,6 +60,14 @@ docker compose -f apps/web/docker-compose.yml up -d --build
 ```
 
 Serve `pact-web` behind an HTTPS reverse proxy (such as Caddy or Nginx) and add `https://pact.example.com` to `PACT_RELAY_ALLOWED_WEB_ORIGINS` on your relay server.
+
+## Website sessions
+
+In password mode, **Trust this browser** keeps you signed in for seven days from login. Activity and restarts do not extend that deadline. Signing out, changing the password hash, or eviction at the 32-session limit ends the session earlier. Temporary sessions stay in memory and expire after two hours of inactivity, twelve hours total, or a server restart, whichever comes first.
+
+The Docker image sets `PACT_WEB_SESSION_FILE=/var/lib/pact-web/sessions.json`. Compose mounts the writable `pact-web-state` volume there while keeping the root filesystem read-only. Keep the same volume and exact `PACT_WEB_PASSWORD_HASH` across rebuilds. Removing the volume or regenerating the hash invalidates saved sessions. Existing memory-only sessions require one new login when upgrading.
+
+Outside Docker, set the optional `PACT_WEB_SESSION_FILE` to a file in a private writable directory outside the static web root. Leave it unset or empty for memory-only authentication. Use one server process per file. The file contains session ID hashes, CSRF tokens, timestamps, and a password hash fingerprint. Startup resets corrupt state and fails if the file cannot be safely replaced.
 
 ## PWA Installation
 

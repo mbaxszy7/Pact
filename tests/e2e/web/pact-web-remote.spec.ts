@@ -65,7 +65,9 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
 
   const webPassword = 'fixture-web-e2e-password'
   const passwordHash = await hashWebPassword(webPassword)
-  const webServer = await createPactWebServer(
+  const peerDataDir = await mkdtemp(join(tmpdir(), 'pact-web-real-e2e-'))
+  const webSessionFile = join(peerDataDir, 'web-sessions.json')
+  let webServer = await createPactWebServer(
     resolveWebServerConfig(
       {},
       {
@@ -73,6 +75,7 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
         port: 0,
         authMode: 'password',
         passwordHash,
+        sessionFile: webSessionFile,
         staticDir: webClientDistDir,
       },
     ),
@@ -86,7 +89,6 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
     allowedWebOrigins: new Set([webServer.url]),
   })
 
-  const peerDataDir = await mkdtemp(join(tmpdir(), 'pact-web-real-e2e-'))
   const peerDbPath = join(peerDataDir, 'peer.sqlite')
   const peerRepoDir = join(peerDataDir, 'remote-web-e2e')
   await mkdir(peerRepoDir, { recursive: true })
@@ -411,6 +413,12 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
                 header: {
                   ...page.header,
                   session: { ...page.header.session, workspaceGeneration: 0 },
+                  sessionIssues: {
+                    sessionId: page.header.session.id,
+                    inputGate: 'open' as const,
+                    leadDelivery: 'immediate' as const,
+                    agents: [],
+                  },
                 },
               }
             : page
@@ -1503,6 +1511,67 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
     await page.locator('[data-pact-cr-back-to-chat]').click()
     await expect(page.locator('[data-pact-code-review-workbench]')).toHaveCount(0)
     await page.setViewportSize({ width: 1440, height: 900 })
+    // R06: sessionIssues.leadDelivery from today's dev contract renders without remote schema mismatch
+    await expect(page.getByTestId('remote-version-mismatch-notice')).toHaveCount(0)
+
+    // 4z. R02: Restart Pact Web server with the same sessionFile & passwordHash -> open tab keeps CSRF continuity & reload stays signed in
+    const preRestartSession = await page.evaluate(async () => {
+      const res = await fetch('/api/auth/session', { credentials: 'same-origin' })
+      const body: unknown = await res.json()
+      const csrfToken =
+        body &&
+        typeof body === 'object' &&
+        'csrfToken' in body &&
+        typeof body.csrfToken === 'string'
+          ? body.csrfToken
+          : ''
+      return { status: res.status, csrfToken }
+    })
+    expect(preRestartSession.status).toBe(200)
+    expect(preRestartSession.csrfToken.length).toBeGreaterThan(20)
+    const restartPort = webServer.port
+    await webServer.close()
+    webServer = await createPactWebServer(
+      resolveWebServerConfig(
+        {},
+        {
+          host: '127.0.0.1',
+          port: restartPort,
+          authMode: 'password',
+          passwordHash,
+          sessionFile: webSessionFile,
+          staticDir: webClientDistDir,
+        },
+      ),
+    )
+    const postRestartContinuity = await page.evaluate(async (csrfToken) => {
+      const actRes = await fetch('/api/auth/activity', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'X-Pact-Csrf': csrfToken },
+      })
+      const sessRes = await fetch('/api/auth/session', { credentials: 'same-origin' })
+      const sessBody: unknown = await sessRes.json()
+      const nextCsrfToken =
+        sessBody &&
+        typeof sessBody === 'object' &&
+        'csrfToken' in sessBody &&
+        typeof sessBody.csrfToken === 'string'
+          ? sessBody.csrfToken
+          : ''
+      return {
+        activityStatus: actRes.status,
+        sessionStatus: sessRes.status,
+        csrfToken: nextCsrfToken,
+      }
+    }, preRestartSession.csrfToken)
+    expect(postRestartContinuity.activityStatus).toBe(200)
+    expect(postRestartContinuity.sessionStatus).toBe(200)
+    expect(postRestartContinuity.csrfToken).toBe(preRestartSession.csrfToken)
+    await page.reload()
+    await expect(page.getByText('Web E2EE Audit Session')).toBeVisible({ timeout: 15_000 })
+    await expect(page.getByRole('heading', { name: 'Sign in to Pact Web' })).toHaveCount(0)
+    await expect(page.getByTestId('remote-version-mismatch-notice')).toHaveCount(0)
 
     // 5. Multi-tab Web Locks takeover: second tab blocked -> "Use here instead" -> Tab 2 active, Tab 1 blocked
     const page2 = await context.newPage()
@@ -1521,6 +1590,13 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
     await expect(page2.getByText('Web E2EE Audit Session')).toBeVisible({ timeout: 15_000 })
 
     // 6. Sign out from Tab 2 -> both tabs reset to SignInView and /api/auth/session returns 401
+    // Capture the active session cookie BEFORE sign-out so we can replay it after restart (R03).
+    const preSignOutCookies = await context.cookies(webServer.url)
+    const activeSessionCookie = preSignOutCookies.find(
+      (cookie) => cookie.name === 'pact_session' || cookie.name === '__Host-pact_session',
+    )
+    expect(activeSessionCookie?.value.length ?? 0).toBeGreaterThan(20)
+
     await page2.evaluate(async () => {
       const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
       await bridge.webSession?.signOut()
@@ -1536,6 +1612,29 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
       return res.status
     })
     expect(afterSignOutStatus).toBe(401)
+
+    // R03: Restart server after sign-out -> replaying the pre-sign-out cookie MUST still return 401
+    const postLogoutPort = webServer.port
+    await webServer.close()
+    webServer = await createPactWebServer(
+      resolveWebServerConfig(
+        {},
+        {
+          host: '127.0.0.1',
+          port: postLogoutPort,
+          authMode: 'password',
+          passwordHash,
+          sessionFile: webSessionFile,
+          staticDir: webClientDistDir,
+        },
+      ),
+    )
+    const replayedAfterRestart = await fetch(`${webServer.url}/api/auth/session`, {
+      headers: {
+        Cookie: `${activeSessionCookie!.name}=${activeSessionCookie!.value}`,
+      },
+    })
+    expect(replayedAfterRestart.status).toBe(401)
     await page2.close()
   } finally {
     await context.close()

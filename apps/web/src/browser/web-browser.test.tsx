@@ -12,7 +12,7 @@ import {
 } from './device-keystore.js'
 import { WebMediaResourcePool } from './media-pool.js'
 import { MobileTerminalQuickBar } from './MobileTerminalQuickBar.js'
-import { PwaController } from './pwa-controller.js'
+import { PwaController, SW_UPDATE_THROTTLE_MS } from './pwa-controller.js'
 import { classifyServiceWorkerRequest } from './sw-policy.js'
 import { createWebBridge, isBlockedLocalhostUrl, type WebSessionBridgeApi } from './web-bridge.js'
 import { WebRootShell } from './WebRootShell.js'
@@ -538,6 +538,115 @@ describe('@pact/web WorkerTransportClient & WebBridge', () => {
     for (const fn of swListeners.get('controllerchange') ?? []) fn(new Event('controllerchange'))
     expect(reloadSpy).toHaveBeenCalledTimes(1)
     pwa3.dispose()
+  })
+
+  it('tracks initial installing SW and runs 5-minute throttled single-flight update() on foreground resume (R07)', async () => {
+    const swListeners = new Map<string, EventListener[]>()
+    const installingListeners: EventListener[] = []
+    const installingSw = {
+      state: 'installing',
+      postMessage: vi.fn<(message: unknown) => void>(),
+      addEventListener: (type: string, fn: EventListener) => {
+        if (type === 'statechange') installingListeners.push(fn)
+      },
+      removeEventListener: (type: string, fn: EventListener) => {
+        const idx = installingListeners.indexOf(fn)
+        if (idx >= 0) installingListeners.splice(idx, 1)
+      },
+    }
+    let resolveUpdate: (() => void) | undefined
+    const updateSpy = vi.fn<() => Promise<void>>(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveUpdate = resolve
+        }),
+    )
+    const mockRegistration = {
+      waiting: null as typeof installingSw | null,
+      installing: installingSw,
+      update: updateSpy,
+      addEventListener: vi.fn<() => void>(),
+      removeEventListener: vi.fn<() => void>(),
+    }
+    const mockSwContainer = {
+      controller: {} as object | null,
+      register: vi.fn<() => Promise<unknown>>(async () => mockRegistration),
+      addEventListener: (type: string, fn: EventListener) => {
+        const list = swListeners.get(type) ?? []
+        list.push(fn)
+        swListeners.set(type, list)
+      },
+      removeEventListener: (type: string, fn: EventListener) => {
+        swListeners.set(
+          type,
+          (swListeners.get(type) ?? []).filter((entry) => entry !== fn),
+        )
+      },
+    }
+    const origVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState')
+    let visibilityState: DocumentVisibilityState = 'visible'
+    Object.defineProperty(document, 'visibilityState', {
+      get: () => visibilityState,
+      configurable: true,
+    })
+    Object.defineProperty(window, 'isSecureContext', { value: true, configurable: true })
+    Object.defineProperty(navigator, 'serviceWorker', {
+      value: mockSwContainer,
+      configurable: true,
+    })
+
+    try {
+      let nowMs = 1_000_000
+      const pwa = new PwaController({ now: () => nowMs })
+      pwa.start()
+      await Promise.resolve()
+
+      // Initial registration.installing worker transitions to installed -> surfaces updateReady.
+      expect(pwa.getState().updateReady).toBe(false)
+      installingSw.state = 'installed'
+      mockRegistration.waiting = installingSw
+      for (const fn of installingListeners) fn(new Event('statechange'))
+      expect(pwa.getState().updateReady).toBe(true)
+
+      // Within 5-minute throttle window after initial registration -> visibilitychange does NOT call update().
+      nowMs += SW_UPDATE_THROTTLE_MS - 1_000
+      visibilityState = 'hidden'
+      document.dispatchEvent(new Event('visibilitychange'))
+      visibilityState = 'visible'
+      document.dispatchEvent(new Event('visibilitychange'))
+      expect(updateSpy).not.toHaveBeenCalled()
+
+      // Past 5-minute window -> calls update() once, and deduplicates concurrent foreground triggers while in-flight.
+      nowMs += 1_000
+      document.dispatchEvent(new Event('visibilitychange'))
+      expect(updateSpy).toHaveBeenCalledTimes(1)
+      nowMs += SW_UPDATE_THROTTLE_MS
+      document.dispatchEvent(new Event('visibilitychange'))
+      expect(updateSpy).toHaveBeenCalledTimes(1)
+
+      // Settle in-flight update() -> next foreground resume after throttle triggers again.
+      resolveUpdate?.()
+      await Promise.resolve()
+      await Promise.resolve()
+      nowMs += SW_UPDATE_THROTTLE_MS
+      document.dispatchEvent(new Event('visibilitychange'))
+      expect(updateSpy).toHaveBeenCalledTimes(2)
+      resolveUpdate?.()
+      await Promise.resolve()
+      await Promise.resolve()
+
+      // After stop(), visibilitychange listeners are cleaned up and no further update() calls occur.
+      pwa.stop()
+      nowMs += SW_UPDATE_THROTTLE_MS * 2
+      document.dispatchEvent(new Event('visibilitychange'))
+      expect(updateSpy).toHaveBeenCalledTimes(2)
+    } finally {
+      if (origVisibility) {
+        Object.defineProperty(document, 'visibilityState', origVisibility)
+      } else {
+        Reflect.deleteProperty(document, 'visibilityState')
+      }
+    }
   })
 
   it('enforces zh-TW->en fallback, appearance expectedRevision conflict, pre-delivery RUNTIME_UNAVAILABLE, and Pact-only cache cleanup', async () => {

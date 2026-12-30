@@ -31,6 +31,9 @@ COPY --from=build /workspace/apps/web/dist ./dist
 ENV NODE_ENV=production
 ENV PACT_WEB_HOST=0.0.0.0
 ENV PACT_WEB_PORT=8790
+ENV PACT_WEB_SESSION_FILE=/var/lib/pact-web/sessions.json
+
+RUN mkdir -p /var/lib/pact-web && chown node:node /var/lib/pact-web && chmod 0700 /var/lib/pact-web
 
 EXPOSE 8790
 USER node

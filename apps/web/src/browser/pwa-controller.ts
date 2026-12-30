@@ -97,10 +97,15 @@ function syncVisualViewportHeight(): void {
   }
 }
 
+export const SW_UPDATE_THROTTLE_MS = 5 * 60_000
+
 export class PwaController {
   private deferredInstallPrompt: BeforeInstallPromptEvent | undefined
   private waitingWorker: ServiceWorker | undefined
   private approvedWorker: ServiceWorker | undefined
+  private swRegistration: ServiceWorkerRegistration | undefined
+  private lastSwUpdateCheckAt = 0
+  private swUpdateInFlight = false
   private wakeLock: WakeLockSentinelLike | undefined
   private wakeLockDesired = false
   private wakeLockInFlight = false
@@ -111,12 +116,14 @@ export class PwaController {
   private swRegistered = false
   private lastBadgeCount: number | undefined
   private readonly reloadPage: () => void
+  private readonly now: () => number
   private readonly listeners = new Set<() => void>()
   private readonly cleanups: Array<() => void> = []
   private readonly candidateCleanups = new Map<ServiceWorker, () => void>()
 
-  constructor(options?: { readonly reloadPage?: () => void }) {
+  constructor(options?: { readonly reloadPage?: () => void; readonly now?: () => number }) {
     this.reloadPage = options?.reloadPage ?? (() => window.location.reload())
+    this.now = options?.now ?? Date.now
     try {
       this.notificationsEnabled = localStorage.getItem(NOTIFICATIONS_PREF_KEY) === 'true'
     } catch {
@@ -173,8 +180,11 @@ export class PwaController {
     })
 
     const onVisibility = () => {
-      if (document.visibilityState === 'visible' && this.wakeLockDesired) {
-        void this.acquireWakeLock()
+      if (document.visibilityState === 'visible') {
+        if (this.wakeLockDesired) {
+          void this.acquireWakeLock()
+        }
+        this.maybeCheckForSwUpdate()
       } else if (document.visibilityState === 'hidden') {
         void this.releaseWakeLock()
       }
@@ -223,6 +233,9 @@ export class PwaController {
     this.active = false
     this.lifecycleGen += 1
     this.swRegistered = false
+    this.swRegistration = undefined
+    this.lastSwUpdateCheckAt = 0
+    this.swUpdateInFlight = false
     this.approvedWorker = undefined
     this.waitingWorker = undefined
     this.wakeLockDesired = false
@@ -254,6 +267,8 @@ export class PwaController {
         if (!this.active || this.lifecycleGen !== myGen) {
           return undefined
         }
+        this.swRegistration = registration
+        this.lastSwUpdateCheckAt = this.now()
         const trackCandidate = (worker: ServiceWorker) => {
           if (this.candidateCleanups.has(worker)) return
           const onState = () => {
@@ -280,6 +295,9 @@ export class PwaController {
           this.setWaitingWorker(registration.waiting)
           trackCandidate(registration.waiting)
         }
+        if (registration.installing) {
+          trackCandidate(registration.installing)
+        }
         const onUpdateFound = () => {
           if (!this.active || this.lifecycleGen !== myGen) return
           const installing = registration.installing
@@ -292,6 +310,42 @@ export class PwaController {
       .catch(() => {
         if (this.lifecycleGen === myGen) {
           this.swRegistered = false
+        }
+      })
+  }
+
+  private maybeCheckForSwUpdate(): void {
+    if (
+      !this.active ||
+      !this.swRegistration ||
+      typeof this.swRegistration.update !== 'function' ||
+      this.swUpdateInFlight
+    ) {
+      return
+    }
+    const currentNow = this.now()
+    if (
+      this.lastSwUpdateCheckAt > 0 &&
+      currentNow >= this.lastSwUpdateCheckAt &&
+      currentNow - this.lastSwUpdateCheckAt < SW_UPDATE_THROTTLE_MS
+    ) {
+      return
+    }
+    const myGen = this.lifecycleGen
+    this.lastSwUpdateCheckAt = currentNow
+    this.swUpdateInFlight = true
+    let updateResult: Promise<unknown>
+    try {
+      updateResult = Promise.resolve(this.swRegistration.update())
+    } catch {
+      this.swUpdateInFlight = false
+      return
+    }
+    void updateResult
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.lifecycleGen === myGen) {
+          this.swUpdateInFlight = false
         }
       })
   }

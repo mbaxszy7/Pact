@@ -12,6 +12,7 @@ export interface WebServerConfigInput {
   readonly authMode: WebAuthMode
   readonly publicOrigin?: string | undefined
   readonly passwordHash?: string | undefined
+  readonly sessionFile?: string | undefined
   readonly trustedProxyIps?: string | readonly string[] | ReadonlySet<string> | undefined
   readonly trustedProxyHeader?: string | undefined
 }
@@ -80,6 +81,9 @@ export function resolveWebServerConfig(
     if (!passwordHash) throw new Error('PACT_WEB_PASSWORD_HASH is required in password mode.')
     parseScryptPasswordHash(passwordHash)
   }
+  const rawSessionFile = overrides.sessionFile ?? env.PACT_WEB_SESSION_FILE
+  const sessionFile =
+    authMode === 'password' && rawSessionFile?.trim() ? resolve(rawSessionFile.trim()) : undefined
   const trustedProxyIps = proxyAddresses(
     overrides.trustedProxyIps ?? env.PACT_WEB_TRUSTED_PROXY_IPS,
   )
@@ -103,6 +107,7 @@ export function resolveWebServerConfig(
     publicOrigin,
     staticDir,
     passwordHash,
+    sessionFile,
     trustedProxyIps,
     trustedProxyHeader: header?.toLowerCase(),
   }

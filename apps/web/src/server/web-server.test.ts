@@ -1,5 +1,15 @@
 import { spawn } from 'node:child_process'
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises'
 import { request as httpRequest, type IncomingMessage } from 'node:http'
 import { Socket } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -21,6 +31,7 @@ import {
   extractClientIp,
   hashWebPassword,
   LoginRateLimiter,
+  MAX_SESSION_FILE_BYTES,
   MAX_SESSIONS,
   normalizeIpAddress,
   parseScryptPasswordHash,
@@ -417,6 +428,332 @@ describe('@pact/web server config & primitives', () => {
     expect(store.readSession(extra.sessionId, halfIdle)?.lastActivityAt).toBe(t0 + 101_000)
     const afterIdle = t0 + 101_000 + 2 * 60 * 60_000
     expect(store.readSession(extra.sessionId, afterIdle)).toBeUndefined()
+  })
+
+  it('persists 7-day trusted sessions with hashed IDs, CSRF continuity, durable logout/eviction/rotation, temporary isolation, and fail-closed recovery (R01-R05)', async () => {
+    const staticDir = await makeTempStaticDir()
+    const stateDir = await mkdtemp(join(tmpdir(), 'pact-web-state-'))
+    tempDirs.push(stateDir)
+    const sessionFile = join(stateDir, 'sessions.json')
+
+    const hashA = await hashWebPassword('persist-pass-a')
+    const hashB = await hashWebPassword('persist-pass-b')
+    let clock = 1_750_000_000_000
+    const HOUR_MS = 3600_000
+    const DAY_MS = 24 * HOUR_MS
+
+    const startServer = async (passwordHash: string, file: string | undefined = sessionFile) => {
+      const cfg = resolveWebServerConfig(
+        {},
+        {
+          host: '127.0.0.1',
+          port: 0,
+          authMode: 'password',
+          passwordHash,
+          sessionFile: file,
+          staticDir,
+        },
+      )
+      const handle = await createPactWebServer(cfg, { now: () => clock })
+      activeServers.push(handle)
+      return handle
+    }
+
+    // R01 + R04: Trusted 7-day session vs temporary session on initial server
+    const server1 = await startServer(hashA)
+    const trustedLogin = await fetch(`${server1.url}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: server1.url },
+      body: JSON.stringify({ password: 'persist-pass-a', rememberDevice: true }),
+    })
+    expect(trustedLogin.status).toBe(200)
+    const trustedSetCookie = trustedLogin.headers.get('set-cookie')
+    expect(trustedSetCookie).toContain('Max-Age=604800')
+    const trustedCookie = cookiePair(trustedSetCookie)
+    const rawTrustedToken = trustedCookie.split('=')[1] ?? ''
+    expect(rawTrustedToken.length).toBeGreaterThan(20)
+    const trustedBody = await readJsonRecord(trustedLogin)
+    const trustedCsrf = String(trustedBody.csrfToken)
+    expect(trustedBody.temporaryDevice).toBe(false)
+    expect(trustedBody.expiresAt).toBe(clock + 7 * DAY_MS)
+
+    const tempLogin = await fetch(`${server1.url}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: server1.url },
+      body: JSON.stringify({ password: 'persist-pass-a', rememberDevice: false }),
+    })
+    expect(tempLogin.status).toBe(200)
+    expect(tempLogin.headers.get('set-cookie')).not.toContain('Max-Age=')
+    const tempCookie = cookiePair(tempLogin.headers.get('set-cookie'))
+    const rawTempToken = tempCookie.split('=')[1] ?? ''
+
+    // R03 + R04: Session file has 0o600 permissions, omits plaintext tokens, and excludes temporary sessions
+    const fileStat = await stat(sessionFile)
+    expect(fileStat.mode & 0o777).toBe(0o600)
+    const persistedRaw = await readFile(sessionFile, 'utf8')
+    expect(persistedRaw).not.toContain(rawTrustedToken)
+    expect(persistedRaw).not.toContain(rawTempToken)
+    expect(persistedRaw).not.toContain(hashA)
+    const parsedFile: unknown = JSON.parse(persistedRaw)
+    expect(parsedFile).toMatchObject({
+      version: 1,
+      sessions: [{ csrfToken: trustedCsrf }],
+    })
+
+    // R01: Idle +13h (past old 12h timeout) stays valid with zero /activity calls
+    clock += 13 * HOUR_MS
+    const after13h = await fetch(`${server1.url}/api/auth/session`, {
+      headers: { Cookie: trustedCookie },
+    })
+    expect(after13h.status).toBe(200)
+
+    // R02 + R04: Restart server -> trusted cookie & pre-restart CSRF still work; temporary cookie is 401
+    await server1.close()
+    const server2 = await startServer(hashA)
+    const afterRestartSession = await fetch(`${server2.url}/api/auth/session`, {
+      headers: { Cookie: trustedCookie },
+    })
+    expect(afterRestartSession.status).toBe(200)
+    const afterRestartJson = await readJsonRecord(afterRestartSession)
+    expect(afterRestartJson.csrfToken).toBe(trustedCsrf)
+
+    const afterRestartActivity = await fetch(`${server2.url}/api/auth/activity`, {
+      method: 'POST',
+      headers: {
+        Cookie: trustedCookie,
+        Origin: server2.url,
+        'X-Pact-Csrf': trustedCsrf,
+      },
+    })
+    expect(afterRestartActivity.status).toBe(200)
+
+    const tempAfterRestart = await fetch(`${server2.url}/api/auth/session`, {
+      headers: { Cookie: tempCookie },
+    })
+    expect(tempAfterRestart.status).toBe(401)
+
+    // R01: Still valid at +6d 23h, expires accurately at +7d
+    clock = 1_750_000_000_000 + 6 * DAY_MS + 23 * HOUR_MS
+    expect(
+      (await fetch(`${server2.url}/api/auth/session`, { headers: { Cookie: trustedCookie } }))
+        .status,
+    ).toBe(200)
+
+    clock = 1_750_000_000_000 + 7 * DAY_MS
+    expect(
+      (await fetch(`${server2.url}/api/auth/session`, { headers: { Cookie: trustedCookie } }))
+        .status,
+    ).toBe(401)
+
+    // R03: Logout durability across restart
+    const logoutLogin = await fetch(`${server2.url}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: server2.url },
+      body: JSON.stringify({ password: 'persist-pass-a', rememberDevice: true }),
+    })
+    const logoutCookie = cookiePair(logoutLogin.headers.get('set-cookie'))
+    const logoutCsrf = String((await readJsonRecord(logoutLogin)).csrfToken)
+    const logoutRes = await fetch(`${server2.url}/api/auth/logout`, {
+      method: 'POST',
+      headers: {
+        Cookie: logoutCookie,
+        Origin: server2.url,
+        'X-Pact-Csrf': logoutCsrf,
+      },
+    })
+    expect(logoutRes.status).toBe(200)
+    await server2.close()
+
+    const server3 = await startServer(hashA)
+    expect(
+      (await fetch(`${server3.url}/api/auth/session`, { headers: { Cookie: logoutCookie } }))
+        .status,
+    ).toBe(401)
+    await server3.close()
+
+    // R03: Eviction at MAX_SESSIONS (including via a temporary session) persists across restart
+    const evictFile = join(stateDir, 'evict-sessions.json')
+    const storeA = new WebSessionStore({ sessionFile: evictFile, passwordHash: hashA })
+    await storeA.init(clock)
+    const createdTrusted = []
+    for (let i = 0; i < MAX_SESSIONS; i += 1) {
+      createdTrusted.push(storeA.createSession({ rememberDevice: true, now: clock + i * 1000 }))
+    }
+    await storeA.flush()
+    // 33rd session is temporary -> evicts createdTrusted[0] and must persist that eviction
+    storeA.createSession({ rememberDevice: false, now: clock + 100_000 })
+    await storeA.flush()
+
+    const storeB = new WebSessionStore({ sessionFile: evictFile, passwordHash: hashA })
+    await storeB.init(clock + 101_000)
+    expect(storeB.readSession(createdTrusted[0]!.sessionId, clock + 101_000)).toBeUndefined()
+    expect(storeB.readSession(createdTrusted[1]!.sessionId, clock + 101_000)).toBeDefined()
+
+    // R03: Password hash rotation invalidates all persisted sessions
+    const storeRotated = new WebSessionStore({ sessionFile: evictFile, passwordHash: hashB })
+    await storeRotated.init(clock + 102_000)
+    expect(storeRotated.readSession(createdTrusted[1]!.sessionId, clock + 102_000)).toBeUndefined()
+
+    // R05: Corrupt JSON and oversized (> 32 KiB) session files fail closed to empty and recover cleanly
+    const corruptFile = join(stateDir, 'corrupt.json')
+    await writeFile(corruptFile, '{not valid json', { mode: 0o600 })
+    const serverCorrupt = await startServer(hashA, corruptFile)
+    expect(
+      (await fetch(`${serverCorrupt.url}/api/auth/session`, { headers: { Cookie: trustedCookie } }))
+        .status,
+    ).toBe(401)
+    const recoveredLogin = await fetch(`${serverCorrupt.url}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: serverCorrupt.url },
+      body: JSON.stringify({ password: 'persist-pass-a', rememberDevice: true }),
+    })
+    expect(recoveredLogin.status).toBe(200)
+    await serverCorrupt.close()
+
+    const oversizedFile = join(stateDir, 'oversized.json')
+    await writeFile(oversizedFile, ' '.repeat(MAX_SESSION_FILE_BYTES + 64), { mode: 0o600 })
+    const serverOversized = await startServer(hashA, oversizedFile)
+    expect(
+      (
+        await fetch(`${serverOversized.url}/api/auth/session`, {
+          headers: { Cookie: trustedCookie },
+        })
+      ).status,
+    ).toBe(401)
+    await serverOversized.close()
+
+    // R05: Symlink sessionFile and non-directory/unwritable parent fail startup fast
+    const symlinkTarget = join(stateDir, 'target.json')
+    const symlinkPath = join(stateDir, 'link.json')
+    await writeFile(symlinkTarget, '{}', { mode: 0o600 })
+    await symlink(symlinkTarget, symlinkPath)
+    await expect(startServer(hashA, symlinkPath)).rejects.toThrow(/regular file/iu)
+
+    const blockedParentFile = join(stateDir, 'not-a-dir')
+    await writeFile(blockedParentFile, 'x')
+    await expect(startServer(hashA, join(blockedParentFile, 'sessions.json'))).rejects.toThrow(
+      /ENOTDIR|EEXIST|not a directory/iu,
+    )
+
+    const readonlyDir = join(stateDir, 'ro-dir')
+    await mkdir(readonlyDir, { mode: 0o500 })
+    let readonlyError: unknown
+    try {
+      await startServer(hashA, join(readonlyDir, 'sessions.json'))
+    } catch (error) {
+      readonlyError = error
+    } finally {
+      await chmod(readonlyDir, 0o700).catch(() => undefined)
+    }
+    expect(readonlyError !== undefined || process.getuid?.() === 0).toBe(true)
+
+    // Directory path as sessionFile fails startup explicitly
+    const dirAsFile = join(stateDir, 'dir-as-session-file')
+    await mkdir(dirAsFile)
+    await expect(startServer(hashA, dirAsFile)).rejects.toThrow(/regular file/iu)
+
+    // Round-1 Finding 1: Clock rollback during POST /api/auth/activity must NOT shrink expiresAt or drop session on restart
+    const rollbackFile = join(stateDir, 'rollback-sessions.json')
+    clock = 1_760_000_000_000
+    const rollbackServer1 = await startServer(hashA, rollbackFile)
+    const rbLogin = await fetch(`${rollbackServer1.url}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: rollbackServer1.url },
+      body: JSON.stringify({ password: 'persist-pass-a', rememberDevice: true }),
+    })
+    expect(rbLogin.status).toBe(200)
+    const rbCookie = cookiePair(rbLogin.headers.get('set-cookie'))
+    const rbCsrf = String((await readJsonRecord(rbLogin)).csrfToken)
+
+    // Step wall clock backward by 5s and trigger activity + flush via a second login
+    clock -= 5_000
+    const rbActivity = await fetch(`${rollbackServer1.url}/api/auth/activity`, {
+      method: 'POST',
+      headers: { Cookie: rbCookie, Origin: rollbackServer1.url, 'X-Pact-Csrf': rbCsrf },
+    })
+    expect(rbActivity.status).toBe(200)
+    expect(Number((await readJsonRecord(rbActivity)).expiresAt)).toBe(
+      1_760_000_000_000 + 7 * DAY_MS,
+    )
+    const rbTriggerFlush = await fetch(`${rollbackServer1.url}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: rollbackServer1.url },
+      body: JSON.stringify({ password: 'persist-pass-a', rememberDevice: true }),
+    })
+    expect(rbTriggerFlush.status).toBe(200)
+    await rollbackServer1.close()
+
+    clock = 1_760_000_001_000
+    const rollbackServer2 = await startServer(hashA, rollbackFile)
+    const rbAfterRestart = await fetch(`${rollbackServer2.url}/api/auth/session`, {
+      headers: { Cookie: rbCookie },
+    })
+    expect(rbAfterRestart.status).toBe(200)
+    expect(Number((await readJsonRecord(rbAfterRestart)).expiresAt)).toBe(
+      1_760_000_000_000 + 7 * DAY_MS,
+    )
+    await rollbackServer2.close()
+
+    // Round-1 Finding 2: Failed issueSession() at MAX_SESSIONS must NOT evict T0 in memory or leak ghost session on disk
+    const atomicDir = join(stateDir, 'atomic-dir')
+    await mkdir(atomicDir, { mode: 0o700 })
+    const atomicFile = join(atomicDir, 'sessions.json')
+    const atomicStore = new WebSessionStore({ sessionFile: atomicFile, passwordHash: hashA })
+    await atomicStore.init(clock)
+    const fullTrusted = await Promise.all(
+      Array.from({ length: MAX_SESSIONS }, (_, i) =>
+        atomicStore.issueSession({ rememberDevice: true, now: clock + i * 1000 }),
+      ),
+    )
+    let failedIssue: unknown
+    let t0AliveAfterFailure = false
+    let reloadedHasB = false
+    let reloadedDroppedT0 = false
+    let reloadedKeptT1 = false
+    let persistedCountAfterAtomic = 0
+    if (process.getuid?.() !== 0) {
+      await chmod(atomicDir, 0o500)
+      try {
+        // Queue pA while directory is unwritable; pA must fail without mutating T0 or leaking A
+        await atomicStore.issueSession({ rememberDevice: true, now: clock + 50_000 }).catch((e) => {
+          failedIssue = e
+        })
+        t0AliveAfterFailure =
+          atomicStore.readSession(fullTrusted[0]!.sessionId, clock + 51_000) !== undefined
+        await chmod(atomicDir, 0o700)
+        const issuedB = await atomicStore.issueSession({
+          rememberDevice: true,
+          now: clock + 52_000,
+        })
+        const reloadedAtomic = new WebSessionStore({
+          sessionFile: atomicFile,
+          passwordHash: hashA,
+        })
+        await reloadedAtomic.init(clock + 53_000)
+        reloadedHasB = reloadedAtomic.readSession(issuedB.sessionId, clock + 53_000) !== undefined
+        reloadedDroppedT0 =
+          reloadedAtomic.readSession(fullTrusted[0]!.sessionId, clock + 53_000) === undefined
+        reloadedKeptT1 =
+          reloadedAtomic.readSession(fullTrusted[1]!.sessionId, clock + 53_000) !== undefined
+        const parsedAtomic: unknown = JSON.parse(await readFile(atomicFile, 'utf8'))
+        persistedCountAfterAtomic =
+          parsedAtomic &&
+          typeof parsedAtomic === 'object' &&
+          'sessions' in parsedAtomic &&
+          Array.isArray(parsedAtomic.sessions)
+            ? parsedAtomic.sessions.length
+            : 0
+      } finally {
+        await chmod(atomicDir, 0o700).catch(() => undefined)
+      }
+    }
+    const isRoot = process.getuid?.() === 0
+    expect(isRoot || failedIssue !== undefined).toBe(true)
+    expect(isRoot || t0AliveAfterFailure).toBe(true)
+    expect(isRoot || reloadedHasB).toBe(true)
+    expect(isRoot || reloadedDroppedT0).toBe(true)
+    expect(isRoot || reloadedKeptT1).toBe(true)
+    expect(isRoot || persistedCountAfterAtomic === MAX_SESSIONS).toBe(true)
   })
 })
 
