@@ -1,5 +1,8 @@
 import {
   resolveConfiguredAgents,
+  nativeContextBusyMessageKey,
+  resolveActiveRoles,
+  type SessionSettings,
   type DefaultSessionSettingsEditorState,
   type ProjectSessionDefaultsEditorState,
   type ProjectSessionDefaultsGetInput,
@@ -65,6 +68,8 @@ import {
   WorkspaceArchiveConflictError,
 } from '@pact/persistence'
 
+import type { Conversation } from '../conversation/conversation'
+
 import { recordDiagnostic } from '../../diagnostics/utility-log'
 import { applyLiveBackgroundSessionActivity } from '../conversation/conversation-admission-gate'
 import { DefaultSessionSettings } from '../default-session-settings/default-session-settings'
@@ -78,6 +83,26 @@ import {
   defaultResolveSessionWorkspaceRoot,
   type SessionWorkspaceRootResolver,
 } from './session-workspace-root'
+
+type SettingsRuntime = Pick<
+  Conversation,
+  'roleReplacementBlock' | 'preemptChecksForRoleReplacement'
+> &
+  Partial<Pick<Conversation, 'leadCapabilityDowngradeBlocked'>>
+
+function replacesRole(current: SessionSettings, next: SessionSettingsSaveInput['settings']) {
+  return (
+    current.lead.agentId !== next.lead.agentId ||
+    resolveActiveRoles(current.roles).some((role) => {
+      const replacement = next.roles.find((candidate) => candidate.id === role.id)
+      return (
+        !replacement ||
+        replacement.agentId !== role.agentId ||
+        (role.capability === 'write' && replacement.capability === 'read_only')
+      )
+    })
+  )
+}
 
 export class SessionWorkspace {
   private pendingCreation: SessionCreationStateInput | undefined
@@ -824,9 +849,15 @@ export class SessionWorkspace {
 
   async loadSettings(
     input: SessionSettingsInput,
+    runtime?: SettingsRuntime,
   ): Promise<RpcResult<ResolvedSessionSettingsEditorState>> {
     const context = this.findContext(input.sessionId)
     if (!context.ok) return context
+
+    const leadSwitchBlockReason = () =>
+      this.sessions.getLeadSwitchBlockReason(input.sessionId) ??
+      runtime?.roleReplacementBlock(input.sessionId) ??
+      null
 
     // Side Chat settings are frozen/immutable: return the persisted session snapshot directly
     // without running CLI readiness probes or model-catalog discovery (zero-lag first open and
@@ -837,7 +868,7 @@ export class SessionWorkspace {
         ok: true,
         value: {
           session: this.decorateSession(context.value.session),
-          leadSwitchBlockReason: this.sessions.getLeadSwitchBlockReason(input.sessionId),
+          leadSwitchBlockReason: leadSwitchBlockReason(),
           modelCatalogs: {
             claude: { agentId: 'claude', status: 'unavailable', models: [], checkedAt },
             codex: { agentId: 'codex', status: 'unavailable', models: [], checkedAt },
@@ -885,7 +916,7 @@ export class SessionWorkspace {
       ok: true,
       value: {
         session: this.decorateSession(session),
-        leadSwitchBlockReason: this.sessions.getLeadSwitchBlockReason(input.sessionId),
+        leadSwitchBlockReason: leadSwitchBlockReason(),
         modelCatalogs: prepared.value.modelCatalogs,
         ...(effectiveDefaultPermissionMode ? { effectiveDefaultPermissionMode } : {}),
       },
@@ -895,6 +926,7 @@ export class SessionWorkspace {
   async saveSettings(
     input: SessionSettingsSaveInput,
     onBatches?: (ids: readonly string[]) => void,
+    runtime?: SettingsRuntime,
   ): Promise<RpcResult<SessionSettingsSaveResult>> {
     const context = this.findContext(input.sessionId)
     if (!context.ok) return context
@@ -920,6 +952,38 @@ export class SessionWorkspace {
       const current = this.sessions.find(input.sessionId)
       if (!current || current.status === 'archived')
         throw new Error('This Session is no longer available.')
+      let expectedRevision = input.expectedRevision
+      if (runtime && replacesRole(current.settings, input.settings)) {
+        if (input.stopReadOnlyRoleIds?.length && expectedRevision === undefined)
+          throw new SessionSettingsConflictError(
+            'Refresh the current Session settings before stopping delegated work.',
+          )
+        expectedRevision ??= current.settingsRevision
+        if (expectedRevision !== current.settingsRevision)
+          throw new SessionSettingsConflictError(
+            'Session settings changed while editing. Reload settings and try again.',
+          )
+        // No await between the final owner check and the revision-fenced transaction.
+        if (
+          runtime.roleReplacementBlock(input.sessionId, false) ||
+          !(await runtime.preemptChecksForRoleReplacement(input.sessionId)) ||
+          runtime.roleReplacementBlock(input.sessionId, true)
+        ) {
+          throw new SessionSettingsConflictError(
+            'Wait for active work and native checks to finish before replacing an Agent.',
+            nativeContextBusyMessageKey,
+          )
+        }
+      } else if (
+        (current.settings.lead.capability ?? 'write') === 'write' &&
+        input.settings.lead.capability === 'read_only' &&
+        runtime?.leadCapabilityDowngradeBlocked?.(input.sessionId)
+      ) {
+        throw new SessionSettingsConflictError(
+          'Wait for the current Lead Agent operation to finish before changing Lead access level.',
+          nativeContextBusyMessageKey,
+        )
+      }
       const disabledBeforeSave = this.defaultSettings.findDisabledAgentForSettings?.(
         input.settings,
         { existingRoles: current.settings.roles },
@@ -945,7 +1009,7 @@ export class SessionWorkspace {
                 },
                 roles: input.settings.roles,
               },
-              input.expectedRevision,
+              expectedRevision,
               input.stopReadOnlyRoleIds,
               onBatches,
             ),
@@ -964,11 +1028,16 @@ export class SessionWorkspace {
     input: SessionSettingsSaveInput,
     reconcile: (sessionId: string, batchIds?: readonly string[]) => Promise<void>,
     onResult: (result: RpcResult<SessionSettingsSaveResult>) => void,
+    runtime: SettingsRuntime,
   ): Promise<void> {
     let affected: readonly string[] = []
-    let result = await this.saveSettings(input, (ids) => {
-      affected = ids
-    })
+    let result = await this.saveSettings(
+      input,
+      (ids) => {
+        affected = ids
+      },
+      runtime,
+    )
     if (result.ok || result.error.code === 'UNCERTAIN') {
       try {
         await reconcile(input.sessionId, affected)
@@ -1154,10 +1223,17 @@ export class SessionWorkspace {
         error: { code: 'CONFLICT', message: error.message, ...error.presentation },
       }
     }
-    if (error instanceof WorkspaceArchiveConflictError && error.messageKey) {
+    if (
+      error instanceof WorkspaceArchiveConflictError ||
+      (error instanceof SessionSettingsConflictError && error.messageKey)
+    ) {
       return {
         ok: false,
-        error: { code: 'CONFLICT', message: error.message, messageKey: error.messageKey },
+        error: {
+          code: 'CONFLICT',
+          message: error.message,
+          messageKey: error.messageKey ?? 'conversation.archive.busy',
+        },
       }
     }
     if (error instanceof SessionPermissionConfirmationError) {
@@ -1166,8 +1242,7 @@ export class SessionWorkspace {
     if (
       error instanceof SessionSettingsConflictError ||
       error instanceof StaleSessionGroupError ||
-      error instanceof SessionWorktreeConflictError ||
-      error instanceof WorkspaceArchiveConflictError
+      error instanceof SessionWorktreeConflictError
     ) {
       return { ok: false, error: { code: 'CONFLICT', message: error.message } }
     }

@@ -62,6 +62,7 @@ import {
   activityText,
 } from './conversation-repository/stream-chunks.js'
 import { refreshNativeSessionMetadata } from './native-presence-metadata.js'
+import { liveForkWorkSql } from './native-work-queries.js'
 import {
   collaborationTasks,
   workflowReviewFindings,
@@ -678,19 +679,7 @@ export function commitFork(
       .where(eq(sessions.id, prepared.sourceSessionId))
       .get()
     if (source?.parentSessionId) throw new Error('Side chats cannot be forked.')
-    if (
-      database
-        .select({ id: sessionForkOperations.id })
-        .from(sessionForkOperations)
-        .where(
-          and(
-            eq(sessionForkOperations.sourceSessionId, prepared.sourceSessionId),
-            eq(sessionForkOperations.ready, false),
-          ),
-        )
-        .limit(1)
-        .get()
-    )
+    if (database.get(sql`${liveForkWorkSql(prepared.sourceSessionId, true, true)} LIMIT 1`))
       throw new Error(
         'A fork from this session still needs native confirmation. Open that fork to continue.',
       )

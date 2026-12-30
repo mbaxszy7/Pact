@@ -411,6 +411,22 @@ export function hasCompletedLeadDelegationHandoffForSessionIssue(
   )
 }
 
+export function hasIncompleteVisibleOutputForSessionIssue(
+  database: Reader,
+  runId: string,
+): boolean {
+  return Boolean(
+    database.get(sql`
+    SELECT 1 FROM conversation_messages m
+    WHERE m.run_id=${runId} AND m.role='assistant' AND m.is_visible=1 AND m.state='incomplete'
+      AND (NOT EXISTS (SELECT 1 FROM conversation_output_snapshots WHERE run_id=${runId})
+        OR m.id=(SELECT source_message_id FROM conversation_output_snapshots
+          WHERE run_id=${runId} ORDER BY ordinal DESC LIMIT 1))
+      AND ${outputHasBodySql(sql`m.content`)}
+    LIMIT 1`),
+  )
+}
+
 export function hasCompleteOutputForSessionIssue(database: Reader, runId: string): boolean {
   return (
     hasCompletedRunOutput(database, runId) ||

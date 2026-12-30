@@ -2471,6 +2471,24 @@ export function runPatch(repo: ConversationRepositoryHost, runId: string): Conve
   return createPatch(repo, run.sessionId, { runs: [run] })
 }
 
+// Silent checks can complete without emitting any change. Their local result must
+// never reserve an observation sequence that subscribers cannot receive.
+export function silentCheckResult(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+): ConversationPatch {
+  return {
+    version: 'conversation-patch-v1',
+    sessionId,
+    observation: currentObservation(repo, sessionId),
+    session: sessionProjection(repo, sessionId, undefined),
+    messages: [],
+    runs: [],
+    activities: [],
+    activityStates: [],
+  }
+}
+
 export function contextPatch(
   repo: ConversationRepositoryHost,
   sessionId: string,

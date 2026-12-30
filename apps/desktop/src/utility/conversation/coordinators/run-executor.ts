@@ -775,6 +775,31 @@ export class RunExecutor {
           }
           this.core.collaboration.schedulePendingRoutedContinuations()
           this.core.liveProjection.publishIfLiveBackgroundProjectionChanged(run.sessionId)
+          if (
+            readOnlyAudit &&
+            canonicalCwd &&
+            this.core.listeners.size &&
+            !this.failedWorkspaceFinalizations.has(runId) &&
+            !this.hasOverlappingReadOnlyAudit(canonicalCwd)
+          ) {
+            for (const id of this.core.interestedSessionIds) {
+              if (id === run.sessionId) continue
+              try {
+                const peer = this.core.sessions.find(id)
+                const project = peer && this.core.projects.find(peer.projectId)
+                if (
+                  peer &&
+                  project &&
+                  canonicalizePathSync(
+                    this.core.resolveSessionWorkspaceRoot(peer, project).effectiveCwd,
+                  ) === canonicalCwd
+                )
+                  this.core.publish(this.core.conversations.metadataPatch(id))
+              } catch {
+                // Peer projection cannot change the outcome of this audit.
+              }
+            }
+          }
         }
       }
     })

@@ -234,6 +234,13 @@ export function projectSessionIssues(
   }
   for (const run of runs) {
     if (!run) continue
+    // An unbound replacement has no generation cursor to hide its retired writer.
+    if (
+      run.controlDisposition === 'abandoned' &&
+      run.nativeEffectsState !== 'pending' &&
+      !presentation?.liveBackgroundRunIds?.has(run.id)
+    )
+      continue
     if (run.rolePersistence === 'ephemeral_cold') {
       coldRuns.push(run)
       continue
@@ -289,7 +296,6 @@ export function projectSessionIssues(
     })
   }
   for (const run of coldRuns) {
-    if (run.controlDisposition === 'abandoned') continue
     buckets.push({
       key: `cold:${run.id}`,
       roleId: run.roleId,
@@ -332,6 +338,19 @@ export function projectSessionIssues(
     const state = context?.continuationState
     const draining = run && presentation?.drainingStopRunIds?.has(run.id)
     const pendingDrain = draining && run?.nativeEffectsState === 'pending'
+    const failed = run && ['failed', 'interrupted'].includes(run.status)
+    const incompleteOutput =
+      run && run.nativeOutcome !== 'failed' && incompleteResults.includes(run.id)
+    // Failed turns without a retained cursor carry a failure notice of their own.
+    const suppressBackgroundCheck =
+      (!failed || retainedCursor) &&
+      run?.nativeEffectsState === 'unknown' &&
+      ['completed', 'failed', 'interrupted'].includes(run.status) &&
+      run.dispatchPhase === 'ended' &&
+      run.nativeOutcome != null &&
+      !incompleteOutput &&
+      !presentation?.liveBackgroundRunIds?.has(run.id) &&
+      state !== 'checking'
     // Only a retained cursor can represent current work. A stale cursor must not
     // turn a newer settled result into an interruption warning.
     const uncertainWork =
@@ -341,7 +360,7 @@ export function projectSessionIssues(
         ((!['not_sent', 'rejected', 'ended'].includes(run.dispatchPhase ?? '') &&
           !run.nativeOutcome) ||
           (run.nativeEffectsState === 'pending' && !pendingDrain) ||
-          run.nativeEffectsState === 'unknown'))
+          (run.nativeEffectsState === 'unknown' && !suppressBackgroundCheck)))
     const backgroundRecovery =
       retainedCursor &&
       run?.dispatchPhase === 'ended' &&
@@ -361,14 +380,14 @@ export function projectSessionIssues(
       (state === 'responding' || state === 'waiting_user') &&
       run &&
       ['failed', 'interrupted'].includes(run.status)
-    const failed = run && ['failed', 'interrupted'].includes(run.status)
     const processing = run && ['starting', 'running', 'recovering'].includes(run.status)
     const incomplete =
-      !processing &&
-      run?.dispatchPhase === 'ended' &&
-      (!run.nativeOutcome || incompleteResults.includes(run.id))
+      !processing && run?.dispatchPhase === 'ended' && (!run.nativeOutcome || incompleteOutput)
     const unsettledEffects =
-      !processing && run && ['pending', 'unknown'].includes(run.nativeEffectsState ?? '')
+      !processing &&
+      !suppressBackgroundCheck &&
+      run &&
+      ['pending', 'unknown'].includes(run.nativeEffectsState ?? '')
     const hasPendingPermission =
       Boolean(context?.hasPendingPermission) || Boolean(context?.permissionRequests?.length)
     if (!blocked && !pending && operation?.stage !== 'failed') {
@@ -498,7 +517,8 @@ export function projectSessionIssues(
     const currentFailure = context?.recoveryFailureKind ?? run?.failureKind
     const canHaveUnconfirmedEffects =
       !run ||
-      (isWriteCapableRun(run) &&
+      (!suppressBackgroundCheck &&
+        isWriteCapableRun(run) &&
         run.nativeEffectsState !== 'settled' &&
         run.nativeEffectsState !== 'not_dispatched' &&
         run.controlDisposition !== 'abandoned' &&
@@ -569,7 +589,8 @@ export function projectSessionIssues(
       !lostForeground &&
       (run?.nativeEffectsState === 'pending' ||
         !failed ||
-        (retainedCursor && run?.dispatchPhase === 'ended'))
+        (run?.dispatchPhase === 'ended' &&
+          (retainedCursor || incomplete || presentation?.liveBackgroundRunIds?.has(run.id))))
     ) {
       phase = 'background_check'
       noticeTone = undefined

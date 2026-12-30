@@ -1128,6 +1128,7 @@ export class NativeRecoveryCoordinator {
     }
     try {
       return this.startNativeCheck(
+        run.sessionId,
         key,
         controller,
         async () => {
@@ -1175,7 +1176,7 @@ export class NativeRecoveryCoordinator {
               ) {
                 this.core.steerReceiptChecks.set(run.sessionId, receiptIntent)
               }
-              return { ok: true, value: this.core.conversations.metadataPatch(run.sessionId) }
+              return { ok: true, value: this.core.conversations.silentCheckResult(run.sessionId) }
             }
             const generation = run.bindingGeneration ?? 1
             const evidence = await runNativeCheckStage(
@@ -1233,7 +1234,8 @@ export class NativeRecoveryCoordinator {
                 ),
               )
             if (evidence.kind === 'ended') {
-              this.core.publish(this.core.conversations.settleKnownNativeEnding(run.id))
+              const settled = this.core.conversations.settleKnownNativeEnding(run.id)
+              this.core.publish(settled)
               const hasSettledOutput =
                 this.core.conversations.hasCompleteResponse(run.id) ||
                 this.core.conversations.hasCompleteBackgroundReport(run.id)
@@ -1255,7 +1257,7 @@ export class NativeRecoveryCoordinator {
                     : {}),
                 })
               recordColdDiagnostic('completed', 'ended')
-              return { ok: true, value: this.core.conversations.contextPatch(run.sessionId) }
+              return this.checkPatchOk(run.sessionId, isSilentRecovery, settled)
             }
             if (isSilentRecovery) {
               const outcome =
@@ -1346,6 +1348,31 @@ export class NativeRecoveryCoordinator {
         owner.controller.abort()
       }
     }
+  }
+
+  private checkPatchOk(
+    sessionId: string,
+    silent: boolean,
+    published: ConversationPatch,
+  ): RpcResult<ConversationPatch> {
+    return { ok: true, value: silent ? published : this.core.conversations.contextPatch(sessionId) }
+  }
+
+  preemptChecksForRoleReplacement(sessionId: string): Promise<boolean> {
+    return this.preemptNativeChecks(sessionId, 'all') ?? Promise.resolve(true)
+  }
+
+  preemptNativeChecks(sessionId: string, scope: 'silent' | 'all'): Promise<boolean> | undefined {
+    this.pendingSilentCheckSessions.delete(sessionId)
+    const completions: Array<Promise<void>> = []
+    for (const [key, owner] of this.core.nativeChecks) {
+      if (!key.startsWith(`${sessionId}:`) || (scope !== 'all' && !owner.silent)) continue
+      owner.controller.abort()
+      completions.push(owner.physicalCompletion)
+    }
+    return completions.length
+      ? waitForSilentPreemption(completions, [], () => true, 2_000)
+      : undefined
   }
 
   private pendingSilentCheckDrainScheduled = false
@@ -1768,7 +1795,7 @@ export class NativeRecoveryCoordinator {
           },
         })
       }
-      return this.inspectPreviousRun(coldTarget, 'explicit')
+      return this.inspectPreviousRun(coldTarget, silent ? 'silent_recovery' : 'explicit')
     }
     const checkedRoleId = expectedRoleId ?? explicitRun?.roleId
     const backgroundOwner = background?.owner
@@ -1784,7 +1811,12 @@ export class NativeRecoveryCoordinator {
         .forkSession({ action: 'check', sessionId, operationId: fork.id, agentId })
         .then((result) =>
           result.ok
-            ? { ok: true, value: this.core.conversations.metadataPatch(sessionId) }
+            ? {
+                ok: true,
+                value: silent
+                  ? this.core.conversations.silentCheckResult(sessionId)
+                  : this.core.conversations.metadataPatch(sessionId),
+              }
             : result,
         )
     }
@@ -1844,6 +1876,7 @@ export class NativeRecoveryCoordinator {
     let chainRunId: string | undefined = expectedRunId
     let chainRoleId: string | undefined = checkedRoleId
     return this.startNativeCheck(
+      sessionId,
       key,
       controller,
       async () => {
@@ -2161,17 +2194,16 @@ export class NativeRecoveryCoordinator {
               }
             }
             this.core.publish(this.core.conversations.recordNativeEvidence(evidence, 'retry'))
-            this.core.publish(
-              this.core.conversations.invalidateMissingNativeContext({
-                sessionId,
-                agentId,
-                roleId: resolvedRoleId,
-                expectedGeneration: generation,
-                expectedNativeSessionId: targetNativeSessionId,
-                reason: 'The native session is unavailable.',
-              }),
-            )
-            return { ok: true, value: this.core.conversations.contextPatch(sessionId) }
+            const invalidated = this.core.conversations.invalidateMissingNativeContext({
+              sessionId,
+              agentId,
+              roleId: resolvedRoleId,
+              expectedGeneration: generation,
+              expectedNativeSessionId: targetNativeSessionId,
+              reason: 'The native session is unavailable.',
+            })
+            this.core.publish(invalidated)
+            return this.checkPatchOk(sessionId, silent, invalidated)
           }
           const latestRun = this.core.conversations.findRun(run.id)
           const latestContext = this.core.conversations.nativeContext(
@@ -2200,18 +2232,21 @@ export class NativeRecoveryCoordinator {
               },
             }
           }
-          this.core.publish(this.core.conversations.recordNativeEvidence(evidence, 'retry'))
+          let lastPatch = this.core.conversations.recordNativeEvidence(evidence, 'retry')
+          this.core.publish(lastPatch)
           if (run && 'output' in evidence && evidence.output) {
             const outputPatch = await this.core.conversations.recordNativeOutputComplete(
               run.id,
               evidence.output,
               controller.signal,
             )
-            if (!currentTarget()) return changedTarget
             this.core.publish(outputPatch)
+            if (!currentTarget()) return changedTarget
+            lastPatch = outputPatch
           }
           if (run && evidence.kind === 'ended') {
-            this.core.publish(this.core.conversations.settleKnownNativeEnding(run.id))
+            lastPatch = this.core.conversations.settleKnownNativeEnding(run.id)
+            this.core.publish(lastPatch)
             if (evidence.outcome === 'completed') {
               commitDeferredTitleObservation()
             }
@@ -2263,7 +2298,7 @@ export class NativeRecoveryCoordinator {
             this.timedOutSilentCheckKeys.delete(candidateKey)
           }
           this.core.interactions.scheduleNativeTitleSync(sessionId)
-          return { ok: true, value: this.core.conversations.contextPatch(sessionId) }
+          return this.checkPatchOk(sessionId, silent, lastPatch)
         } catch (error) {
           if (this.core.disposed) return this.core.shuttingDown()
           if (timedOut || !currentTarget()) return changedTarget
@@ -2341,6 +2376,7 @@ export class NativeRecoveryCoordinator {
   }
 
   private startNativeCheck(
+    sessionId: string,
     key: string,
     controller: AbortController,
     operation: () => Promise<RpcResult<ConversationPatch>>,
@@ -2418,6 +2454,15 @@ export class NativeRecoveryCoordinator {
           this.core.nativeChecks.delete(key)
           physical.resolve()
           const postCleanupSteps: Array<() => void> = [
+            () => {
+              if (
+                !this.core.disposed &&
+                this.core.listeners.size > 0 &&
+                this.core.interestedSessionIds.has(sessionId) &&
+                this.core.sessions.find(sessionId)
+              )
+                this.core.publish(this.core.conversations.metadataPatch(sessionId))
+            },
             () => this.core.archiveAndQuit.nativeMetadataChanged(),
             () => this.core.collaboration.schedulePendingRoutedContinuations(),
             () => options.onPhysicalCompletion?.(),

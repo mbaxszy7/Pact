@@ -541,6 +541,9 @@ export class ConversationRuntimeCore {
                     ? 'CONTEXT_UNAVAILABLE'
                     : 'INTERNAL',
         message: error instanceof Error ? error.message : 'The Run could not be started.',
+        ...(error instanceof RunOperationConflictError && error.messageKey
+          ? { messageKey: error.messageKey }
+          : {}),
       },
     }
   }

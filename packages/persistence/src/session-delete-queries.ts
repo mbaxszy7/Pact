@@ -4,7 +4,11 @@ import type { SessionDeleteReceipt } from '@pact/contracts'
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
-import { updateSessionNativeMetadata } from './native-presence-metadata.js'
+import {
+  refreshNativeSessionMetadata,
+  updateSessionNativeMetadata,
+} from './native-presence-metadata.js'
+import { liveForkWorkSql } from './native-work-queries.js'
 import {
   agentRuns,
   anchoredComments,
@@ -137,46 +141,15 @@ export function hasActiveWorkspaceRecovery(
   return Boolean(activeRecoverySet)
 }
 
-/**
- * Returns true if any in-flight or unready Fork operation touches `sessionId` or any of its
- * side chats (either as source or destination). Permanently failed Forks whose intents are all
- * settled in `error` do not block permanent deletion.
- */
 export function hasActiveForkOperation(
   database: PactDrizzleDatabase | DrizzleTransaction,
   sessionId: string,
 ): boolean {
   return Boolean(
-    database
-      .select({ id: sessionForkOperations.id })
-      .from(sessionForkOperations)
-      .where(
-        and(
-          sql`(${sessionForkOperations.sourceSessionId} = ${sessionId}
-            OR ${sessionForkOperations.sessionId} = ${sessionId}
-            OR ${sessionForkOperations.sourceSessionId} IN (SELECT id FROM sessions WHERE parent_session_id = ${sessionId})
-            OR ${sessionForkOperations.sessionId} IN (SELECT id FROM sessions WHERE parent_session_id = ${sessionId}))`,
-          sql`(
-            EXISTS (
-              SELECT 1 FROM ${nativeForkIntents} i
-              WHERE i.operation_id = ${sessionForkOperations.id}
-                AND (
-                  i.native_work_state IN ('pending', 'unknown')
-                  OR i.state IN ('prepared', 'forking', 'unconfirmed', 'initializing')
-                )
-            )
-            OR (
-              ${sessionForkOperations.ready} = 0
-              AND NOT EXISTS (
-                SELECT 1 FROM ${nativeForkIntents} i
-                WHERE i.operation_id = ${sessionForkOperations.id}
-              )
-            )
-          )`,
-        ),
-      )
-      .limit(1)
-      .get(),
+    database.get(sql`
+    SELECT 1 FROM sessions WHERE (id = ${sessionId} OR parent_session_id = ${sessionId})
+      AND EXISTS (${liveForkWorkSql(sql`sessions.id`)}) LIMIT 1
+  `),
   )
 }
 
@@ -253,6 +226,7 @@ export function deleteSessionPermanently(
 
     assertArchiveCommit(tx, { kind: 'session', sessionId: input.sessionId }, input.operationId, {
       destructive: true,
+      deleteKeep: !input.removeWorktree,
     })
 
     if (hasActiveForkOperation(tx, input.sessionId)) {
@@ -622,6 +596,8 @@ export function deleteSessionPermanently(
       tx.delete(sessions).where(inArray(sessions.id, childIds)).run()
     }
     tx.delete(sessions).where(eq(sessions.id, input.sessionId)).run()
+
+    for (const sourceId of affectedForkSourceSessionIds) refreshNativeSessionMetadata(tx, sourceId)
 
     // 6. Prune unreferenced conversation_image_assets while protecting Fork-shared and held assets.
     const candidateStorageObjectIds = new Set<string>()

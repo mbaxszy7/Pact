@@ -523,11 +523,21 @@ export class ConversationLiveProjection {
       context.lastRunId ? this.core.conversations.findRun(context.lastRunId) : undefined,
     )
     const incomplete = [...runs, ...cursors].flatMap((run) => {
-      if (run?.dispatchPhase !== 'ended') return []
-      if (run.status === 'interrupted' && isStopFailure(run.failureKind)) {
-        return this.core.conversations.hasOutputUnavailable(run.id) ? [run.id] : []
+      if (run?.dispatchPhase !== 'ended' || run.nativeOutcome === 'failed') return []
+      if (
+        run.nativeOutcome === 'interrupted' ||
+        (run.status === 'interrupted' && isStopFailure(run.failureKind))
+      ) {
+        return this.core.conversations.hasOutputUnavailable(run.id) ||
+          (!isStopFailure(run.failureKind) &&
+            this.core.conversations.hasIncompleteVisibleOutputForSessionIssue(run.id))
+          ? [run.id]
+          : []
       }
-      return !this.core.conversations.hasCompleteOutputForSessionIssue(run.id) ? [run.id] : []
+      return run.nativeOutcome === 'completed' &&
+        !this.core.conversations.hasCompleteOutputForSessionIssue(run.id)
+        ? [run.id]
+        : []
     })
     const stoppingExecution = activeSessionExecutions.find(
       (entry) => entry.stopRequested && !isDelegatedReader(entry.run),
@@ -587,7 +597,7 @@ export class ConversationLiveProjection {
       issue.titleKey = isIncomplete
         ? 'conversation.issue.background_working_incomplete.title'
         : 'conversation.issue.background_working.title'
-      if (work !== 'stoppable') {
+      if (work !== 'stoppable' || run.nativeEffectsState !== 'pending') {
         issue.reason = 'The provider has not exposed a Stop target for this work.'
         issue.reasonKey = 'conversation.issue.background_working_unstoppable.reason'
         return
@@ -638,7 +648,10 @@ export class ConversationLiveProjection {
             ? 'conversation.issue.background_stop_unconfirmed_active.reason'
             : 'conversation.issue.background_stop_unconfirmed.reason'
           issue.action = 'none'
-        } else if (owner.backgroundStop || (run.nativeEffectsState === 'pending' && work)) {
+        } else if (
+          owner.backgroundStop ||
+          (work && (run.nativeEffectsState === 'pending' || liveBackgroundRunIds.has(run.id)))
+        ) {
           decorateBackgroundIssue(
             issue,
             run,

@@ -904,9 +904,22 @@ it('queries only the target Project and retains old-generation work through aban
     )
     expect(f.repo.projectHasNativeWork(f.projectId)).toBe(true)
     f.repo.recoverInterruptedRuns()
+    // Abandoned run retains its raw 'unknown' audit fact, while unblocking project workspace gates.
     expect(f.repo.findRun(run.id)?.nativeEffectsState).toBe('unknown')
+    expect(f.repo.projectHasNativeWork(f.projectId)).toBe(false)
+    // A retained unconfirmed foreground write (State Y) still protects the project checkout.
+    const unconfirmed = start(f).run
+    f.repo.recordDispatch(unconfirmed.id, 'accepted', 'codex-state-y', randomUUID())
+    f.repo.recordNativeEffects(unconfirmed.id, 'pending')
+    f.repo.recoverInterruptedRuns()
+    expect(f.repo.findRun(unconfirmed.id)).toMatchObject({
+      status: 'interrupted',
+      dispatchPhase: 'accepted',
+      nativeEffectsState: 'unknown',
+    })
     expect(f.repo.projectHasNativeWork(f.projectId)).toBe(true)
-    f.repo.recordNativeEffects(run.id, 'settled')
+    f.repo.recordNativeEvidence(evidenceFor(f, unconfirmed.id, 'ended'))
+    expect(f.repo.findRun(unconfirmed.id)?.nativeEffectsState).toBe('unknown')
     expect(f.repo.projectHasNativeWork(f.projectId)).toBe(false)
     expect(f.repo.projectHasNativeWork(randomUUID())).toBe(false)
     expect(f.repo.diagnostics().completeReads).toBe(0)
@@ -1021,7 +1034,8 @@ it('keeps creation-work identity independent of superseded recovery stages and l
       f.repo.recordNativeRebuildWork(next.id, newActor, 'wrong-candidate', 'settled'),
     ).toThrow('another creation actor')
     f.repo.recoverInterruptedRuns()
-    expect(f.repo.projectHasNativeWork(f.projectId)).toBe(true)
+    // Crashed unconfirmed rebuild with unknown work state no longer bricks workspace gates.
+    expect(f.repo.projectHasNativeWork(f.projectId)).toBe(false)
     f.repo.recordNativeRebuildWork(next.id, newActor, next.nativeSessionId, 'settled')
     f.repo.failNativeRebuild(next.id, 'Late failure after natural ending')
     expect(f.repo.projectHasNativeWork(f.projectId)).toBe(false)
@@ -1073,13 +1087,16 @@ it('uses partial unsettled-work indexes without scanning a thousand ended histor
     const production = new ConversationRepository(traced)
     queries.length = 0
     expect(production.projectHasNativeWork(f.projectId)).toBe(false)
-    const explain = (table: string) => {
-      const query = queries.find((item) => item.query.includes(`EXISTS (SELECT 1 FROM "${table}"`))
-      if (!query) throw new Error('Production native-work query was not observed.')
-      return sqlite.prepare(`EXPLAIN QUERY PLAN ${query.query}`).all(...query.params)
-    }
-    const runPlan = explain('agent_runs')
-    const creationPlan = explain('native_rebuild_operations')
+    const projectQuery = queries.find(
+      (item) =>
+        item.query.includes('FROM sessions WHERE project_id') &&
+        item.query.includes('agent_runs') &&
+        item.query.includes('native_rebuild_operations'),
+    )
+    if (!projectQuery) throw new Error('Production projectHasNativeWork query was not observed.')
+    const projectPlan = sqlite
+      .prepare(`EXPLAIN QUERY PLAN ${projectQuery.query}`)
+      .all(...projectQuery.params)
     expect(production.sessionHasNativeWork(f.sessionId)).toBe(false)
     expect(production.bindingHasUnsettledWork(f.sessionId, 'codex', 1)).toBe(false)
     const capturePlans = () =>
@@ -1117,7 +1134,7 @@ it('uses partial unsettled-work indexes without scanning a thousand ended histor
     ).toBe(true)
     expect(
       after
-        .filter((item) => item.query.includes('FROM "agent_runs"'))
+        .filter((item) => item.query.includes('agent_runs'))
         .every((item) =>
           /agent_runs_(session_unsettled_work|native_quit_unsettled)_idx/u.test(
             JSON.stringify(item.plan),
@@ -1126,15 +1143,17 @@ it('uses partial unsettled-work indexes without scanning a thousand ended histor
     ).toBe(true)
     expect(
       after
-        .filter((item) => item.query.includes('FROM "native_rebuild_operations"'))
-        .every((item) =>
-          JSON.stringify(item.plan).includes('native_rebuild_operations_unsettled_work_idx'),
+        .filter((item) => item.query.includes('native_rebuild_operations'))
+        .every(
+          (item) =>
+            JSON.stringify(item.plan).includes('native_rebuild_operations_one_pending_idx') &&
+            JSON.stringify(item.plan).includes('native_rebuild_operations_unsettled_work_idx'),
         ),
     ).toBe(true)
     const bindingPlans = after.filter((item) =>
       JSON.stringify(item.plan).includes('agent_runs_native_quit_unsettled_idx'),
     )
-    expect(bindingPlans).toHaveLength(2)
+    expect(bindingPlans.length).toBeGreaterThanOrEqual(3)
     expect(bindingPlans.every((item) => item.rows === 0)).toBe(true)
     expect(afterStats.filter((item) => item.name.includes('_unsettled'))).toEqual(
       beforeStats.filter((item) => item.name.includes('_unsettled')),
@@ -1144,12 +1163,12 @@ it('uses partial unsettled-work indexes without scanning a thousand ended histor
     ).toBeGreaterThan(
       beforeStats.find((item) => item.name === 'agent_runs_native_generation_latest_idx')!.cells,
     )
-    expect(JSON.stringify(runPlan)).toContain('agent_runs_native_quit_unsettled_idx')
-    expect(JSON.stringify(creationPlan)).toContain('native_rebuild_operations_unsettled_work_idx')
-    expect(JSON.stringify(runPlan)).toContain('sessions_project_native_work_idx')
-    expect(JSON.stringify(creationPlan)).toContain('sessions_project_native_work_idx')
-    expect(JSON.stringify(runPlan)).not.toContain('SCAN r')
-    expect(JSON.stringify(creationPlan)).not.toContain('SCAN r')
+    expect(JSON.stringify(projectPlan)).toContain('agent_runs_native_quit_unsettled_idx')
+    expect(JSON.stringify(projectPlan)).toContain('native_rebuild_operations_one_pending_idx')
+    expect(JSON.stringify(projectPlan)).toContain('native_rebuild_operations_unsettled_work_idx')
+    expect(JSON.stringify(projectPlan)).toContain('sessions_project_native_work_idx')
+    expect(JSON.stringify(projectPlan)).not.toContain('SCAN agent_runs')
+    expect(JSON.stringify(projectPlan)).not.toContain('SCAN native_rebuild_operations')
     expect(f.repo.diagnostics().completeReads).toBe(0)
   } finally {
     f.db.close()
@@ -1157,20 +1176,85 @@ it('uses partial unsettled-work indexes without scanning a thousand ended histor
 })
 
 it.each([
-  { status: 'running', control: 'retained', effects: 'settled', expected: true },
-  { status: 'running', control: 'abandoned', effects: 'settled', expected: false },
-  { status: 'failed', control: 'abandoned', effects: 'unknown', expected: true },
-  { status: 'completed', control: 'retained', effects: 'pending', expected: true },
-  { status: 'completed', control: 'retained', effects: 'settled', expected: false },
+  {
+    status: 'running',
+    control: 'retained',
+    effects: 'settled',
+    dispatchPhase: 'accepted',
+    nativeOutcome: null,
+    expected: true,
+  },
+  {
+    status: 'running',
+    control: 'abandoned',
+    effects: 'settled',
+    dispatchPhase: 'accepted',
+    nativeOutcome: null,
+    expected: false,
+  },
+  {
+    status: 'failed',
+    control: 'abandoned',
+    effects: 'unknown',
+    dispatchPhase: 'accepted',
+    nativeOutcome: null,
+    expected: false,
+  },
+  {
+    status: 'interrupted',
+    control: 'retained',
+    effects: 'unknown',
+    dispatchPhase: 'not_sent',
+    nativeOutcome: null,
+    expected: true,
+  },
+  {
+    status: 'interrupted',
+    control: 'retained',
+    effects: 'unknown',
+    dispatchPhase: 'accepted',
+    nativeOutcome: null,
+    expected: true,
+  },
+  {
+    status: 'completed',
+    control: 'retained',
+    effects: 'unknown',
+    dispatchPhase: 'ended',
+    nativeOutcome: 'completed',
+    expected: false,
+  },
+  {
+    status: 'completed',
+    control: 'retained',
+    effects: 'pending',
+    dispatchPhase: 'ended',
+    nativeOutcome: 'completed',
+    expected: true,
+  },
+  {
+    status: 'completed',
+    control: 'retained',
+    effects: 'settled',
+    dispatchPhase: 'ended',
+    nativeOutcome: 'completed',
+    expected: false,
+  },
 ] as const)(
-  'keeps native-work gate semantics for $status/$control/$effects',
-  async ({ status, control, effects, expected }) => {
+  'keeps native-work gate semantics for $status/$control/$effects/$dispatchPhase',
+  async ({ status, control, effects, dispatchPhase, nativeOutcome, expected }) => {
     const f = await fixture()
     try {
       const run = start(f).run
       f.db.drizzle
         .update(agentRuns)
-        .set({ status, controlDisposition: control, nativeEffectsState: effects })
+        .set({
+          status,
+          controlDisposition: control,
+          nativeEffectsState: effects,
+          dispatchPhase,
+          nativeOutcome,
+        })
         .where(eq(agentRuns.id, run.id))
         .run()
       expect(f.repo.sessionHasNativeWork(f.sessionId)).toBe(expected)
@@ -1211,18 +1295,27 @@ it('excludes inherited Fork Runs from both native-work gates even when their his
 })
 
 it.each(['pending', 'unknown', 'settled'] as const)(
-  'retains the Rebuild native-work branch for %s work',
+  'retains the Rebuild native-work branch for %s work on unconfirmed vs active stage',
   async (state) => {
     const f = await fixture()
     try {
       const creation = seed(f)
+      // Active seeding stage always blocks workspace gates even if work state settled early.
       f.db.drizzle
         .update(nativeRebuildOperations)
         .set({ nativeWorkState: state })
         .where(eq(nativeRebuildOperations.id, creation.id))
         .run()
-      expect(f.repo.sessionHasNativeWork(f.sessionId)).toBe(state !== 'settled')
-      expect(f.repo.projectHasNativeWork(f.projectId)).toBe(state !== 'settled')
+      expect(f.repo.sessionHasNativeWork(f.sessionId)).toBe(true)
+      expect(f.repo.projectHasNativeWork(f.projectId)).toBe(true)
+      // Once crashed into unconfirmed stage, only live pending work blocks; historical unknown unblocks.
+      f.db.drizzle
+        .update(nativeRebuildOperations)
+        .set({ stage: 'unconfirmed', nativeWorkState: state })
+        .where(eq(nativeRebuildOperations.id, creation.id))
+        .run()
+      expect(f.repo.sessionHasNativeWork(f.sessionId)).toBe(state === 'pending')
+      expect(f.repo.projectHasNativeWork(f.projectId)).toBe(state === 'pending')
     } finally {
       f.db.close()
     }
@@ -2113,8 +2206,12 @@ describe('clean user stop persistence and issue projection', () => {
           },
           f.db.sessionRepository.find(f.sessionId)!.settingsRevision,
         )
-      // Before any confirmed continuation, Lead CLI replacement and non-abandon rebuild stay blocked.
+      // Before any confirmed continuation, binding automatic continuation & session native work stay blocked,
+      // while live pending effects block Lead CLI switch (historical unknown allows escape via Settings).
+      f.repo.recordNativeEffects(interrupted.id, 'pending')
       expect(switchLeadToClaude).toThrow(SessionSettingsConflictError)
+      f.repo.recordNativeEffects(interrupted.id, 'unknown')
+      expect(f.repo.sessionHasNativeWork(f.sessionId)).toBe(true)
 
       // 2. A refused/unsent attempt does NOT supersede the earlier unknown write run.
       const refused = start(f, 'codex').run
@@ -2182,12 +2279,12 @@ describe('clean user stop persistence and issue projection', () => {
 
       expect(f.repo.bindingHasUnsettledWork(f.sessionId, 'codex', 1, LEAD_ROLE_ID)).toBe(false)
       expect(f.repo.hasUnsettledPersistentBindingWork(f.sessionId, LEAD_ROLE_ID)).toBe(false)
-      // Historical physical facts remain completely untouched for destructive checkout guards!
+      // Historical physical facts remain completely untouched while superseded State Y unblocks workspace gates!
       expect(f.repo.findRun(interrupted.id)).toMatchObject({
         nativeEffectsState: 'unknown',
         controlDisposition: 'retained',
       })
-      expect(f.repo.sessionHasNativeWork(f.sessionId)).toBe(true)
+      expect(f.repo.sessionHasNativeWork(f.sessionId)).toBe(false)
 
       // 5. A new completed + unknown (or live pending) run AFTER the settled write turn immediately blocks again.
       const laterCompletedUnknown = start(f, 'codex').run
@@ -2586,24 +2683,42 @@ describe('clean user stop persistence and issue projection', () => {
       )
       expect(incompleteDrainingIssues.agents).toEqual([])
 
-      // 4. Cold completed + nativeEffectsState='unknown' (silent-check eligible) -> NEVER masked by drainingStopRunIds; surfaces background_check.
+      // 4. Cold completed + ended + nativeOutcome='completed' + nativeEffectsState='unknown' with complete output
+      //    and zero live background owner suppresses the buttonless background_check strip, while live background
+      //    owners or missing nativeOutcome still surface background_check.
       const completedUnknown = insertCold(4, {
         status: 'completed',
         nativeOutcome: 'completed',
         nativeEffectsState: 'unknown',
       })
-      const completedUnknownIssues = projectSessionIssues(
-        f.sessionId,
-        [],
-        [completedUnknown],
-        [],
-        [],
-        [],
-        { drainingStopRunIds: new Set([completedUnknown.id]) },
-      )
-      expect(completedUnknownIssues.agents).toContainEqual(
+      expect(
+        projectSessionIssues(f.sessionId, [], [completedUnknown], [], [], [], {
+          drainingStopRunIds: new Set([completedUnknown.id]),
+        }).agents,
+      ).toEqual([])
+      expect(
+        projectSessionIssues(f.sessionId, [], [completedUnknown], [], [], [], {
+          drainingStopRunIds: new Set([completedUnknown.id]),
+          liveBackgroundRunIds: new Set([completedUnknown.id]),
+        }).agents,
+      ).toContainEqual(
         expect.objectContaining({
           runId: completedUnknown.id,
+          phase: 'background_check',
+        }),
+      )
+      const unconfirmedColdUnknown = {
+        ...completedUnknown,
+        status: 'interrupted' as const,
+        nativeOutcome: undefined,
+      }
+      expect(
+        projectSessionIssues(f.sessionId, [], [unconfirmedColdUnknown], [], [], [], {
+          drainingStopRunIds: new Set([unconfirmedColdUnknown.id]),
+        }).agents,
+      ).toContainEqual(
+        expect.objectContaining({
+          runId: unconfirmedColdUnknown.id,
           phase: 'background_check',
         }),
       )

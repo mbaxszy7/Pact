@@ -3,6 +3,7 @@ import { join, resolve } from 'node:path'
 
 import { isPathInsideRoot, workspaceGitBuffer } from '../workspace-changes/workspace-git'
 import {
+  inspectManagedWorktreeCheckout,
   isEnoent,
   pathMissing,
   samePathForPlatform,
@@ -112,6 +113,48 @@ export async function readRegisteredWorktrees(projectRoot: string, signal: Abort
       const [path, ...facts] = entry.split('\0')
       return { path: resolve(path?.slice('worktree '.length) ?? ''), facts }
     })
+}
+
+export async function verifyArchiveRemovalTargetIntact<
+  TLocation extends Parameters<typeof inspectManagedWorktreeCheckout>[0],
+>({
+  record,
+  projectDirectoryPath,
+  expected,
+  resolveExistingLocation,
+  verifyGitIdentity,
+  signal,
+}: {
+  record: { id: string; canonicalPath: string; branchName: string; status: string }
+  projectDirectoryPath: string
+  expected: { id: string; canonicalPath: string; branchName: string }
+  resolveExistingLocation: () => Promise<TLocation>
+  verifyGitIdentity: (
+    state: Awaited<ReturnType<typeof inspectManagedWorktreeCheckout>>,
+    signal: AbortSignal,
+  ) => Promise<boolean>
+  signal: AbortSignal
+}): Promise<boolean> {
+  if (
+    record.id !== expected.id ||
+    record.canonicalPath !== expected.canonicalPath ||
+    record.branchName !== expected.branchName ||
+    record.status !== 'active'
+  )
+    return false
+  const state = await inspectManagedWorktreeCheckout(
+    await resolveExistingLocation(),
+    record.canonicalPath,
+  )
+  if (state.scopeState !== 'valid' || !(await verifyGitIdentity(state, signal))) return false
+  const registered = await readRegisteredWorktrees(projectDirectoryPath, signal)
+  return registered.some(
+    (entry) =>
+      samePathForPlatform(entry.path, state.worktreeTopLevel) &&
+      entry.facts.includes(`branch refs/heads/${record.branchName}`) &&
+      entry.facts.includes('locked pact-session-worktree') &&
+      !entry.facts.some((fact) => fact === 'prunable' || fact.startsWith('prunable ')),
+  )
 }
 
 export async function assertArchiveRestoreBranch(

@@ -1810,7 +1810,8 @@ describe('Explicit Plan questions', () => {
     })
     await vi.waitFor(() => expect(repo.collaboration(f.sessionId)?.status).toBe('ready'))
     const task = await f.settled()
-    expect(repo.sessionHasNativeWork(f.sessionId)).toBe(true)
+    expect(repo.sessionHasNativeWork(f.sessionId)).toBe(false)
+    expect(repo.archives.hasNativeWork({ kind: 'session', sessionId: f.sessionId })).toBe(true)
     const question = {
       ...f.input('Who releases the request handle?'),
       freezeDrafts: false,
@@ -1827,7 +1828,8 @@ describe('Explicit Plan questions', () => {
       nativeEffectsState: 'unknown',
       controlDisposition: 'abandoned',
     })
-    expect(repo.sessionHasNativeWork(f.sessionId)).toBe(true)
+    expect(repo.sessionHasNativeWork(f.sessionId)).toBe(false)
+    expect(repo.archives.hasNativeWork({ kind: 'session', sessionId: f.sessionId })).toBe(true)
     expect(repo.collaboration(f.sessionId)?.review).toEqual(task.review)
   })
 

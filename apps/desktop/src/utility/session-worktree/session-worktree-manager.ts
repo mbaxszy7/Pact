@@ -53,6 +53,7 @@ import {
   assertArchiveRestoreHead,
   inspectInterruptedArchiveCheckout,
   assertArchiveRestoreBranch,
+  verifyArchiveRemovalTargetIntact,
   readRegisteredWorktrees,
 } from './archive-restore-checkout'
 import {
@@ -1633,7 +1634,25 @@ export class SessionWorktreeManager {
     }
   }
 
-  /** Inspects a session's isolated worktree for `ArchiveConfirmation` (bounded 2 s; fails gracefully). */
+  async archiveRemovalTargetIntact(
+    sessionId: string,
+    expected: WorkspaceArchiveWorktreeInfo,
+  ): Promise<boolean> {
+    const record = this.options.worktrees.findForSession(sessionId, { includeRemoved: true })
+    const project = record ? this.options.projects.find(record.projectId) : undefined
+    if (!record || !project) return false
+    return this.runThrowingWithDeadline(ARCHIVE_INSPECT_TIMEOUT_MS, (signal) =>
+      verifyArchiveRemovalTargetIntact({
+        record,
+        projectDirectoryPath: project.directoryPath,
+        expected,
+        resolveExistingLocation: () => this.managedRoots.resolveExistingLocation(record),
+        verifyGitIdentity: (state, s) => this.verifyManagedWorktreeGitIdentity(record, state, s),
+        signal,
+      }),
+    ).catch(() => false)
+  }
+
   async inspectWorktreeForArchive(
     sessionId: string,
   ): Promise<WorkspaceArchiveWorktreeInfo | undefined> {

@@ -18,6 +18,11 @@ import {
 import type { PactDrizzleDatabase } from '../drizzle-database.js'
 
 import { appendAgentEvent } from '../agent-event-journal.js'
+import {
+  nativeRunCandidateSql,
+  supersedeUnconfirmedNativeRebuildsTx,
+  unconfirmedForegroundWriteSql,
+} from '../native-work-queries.js'
 import { readPinnedSkills, pinnedSkillsJson } from '../pinned-skills.js'
 import {
   agentRuns,
@@ -358,6 +363,26 @@ export function resetRoleNativeContextForCliSwitch(
   nextAgentId: RuntimeAgentId,
   updatedAt: string,
 ): void {
+  // Cold writers and unbound persistent turns have no binding cursor to advance.
+  // Retire their control ownership without changing the native effects evidence.
+  transaction.run(sql`
+    UPDATE agent_runs INDEXED BY agent_runs_native_quit_unsettled_idx
+    SET control_disposition = 'abandoned'
+    WHERE session_id = ${sessionId} AND role_id = ${roleId} AND ${nativeRunCandidateSql()}
+      AND status IN ('completed','failed','interrupted') AND native_effects_state <> 'pending'
+      AND ${unconfirmedForegroundWriteSql()}
+  `)
+  supersedeUnconfirmedNativeRebuildsTx(transaction, sessionId, roleId, updatedAt)
+  advanceRoleNativeContextTx(transaction, sessionId, roleId, nextAgentId, updatedAt)
+}
+
+export function advanceRoleNativeContextTx(
+  transaction: PactDrizzleDatabase,
+  sessionId: string,
+  roleId: string,
+  nextAgentId: RuntimeAgentId,
+  updatedAt: string,
+): void {
   const existing = transaction
     .select({ bindingGeneration: nativeAgentContexts.bindingGeneration })
     .from(nativeAgentContexts)
@@ -365,13 +390,23 @@ export function resetRoleNativeContextForCliSwitch(
       and(eq(nativeAgentContexts.sessionId, sessionId), eq(nativeAgentContexts.roleId, roleId)),
     )
     .get()
-  if (!existing) return
+  const maxPersistentRunGen =
+    transaction.get<{ generation: number | null }>(sql`
+    SELECT max(binding_generation) AS generation
+    FROM agent_runs INDEXED BY agent_runs_native_role_generation_latest_idx
+    WHERE session_id = ${sessionId} AND role_id = ${roleId}
+      AND fork_source_run_id IS NULL AND role_persistence = 'persistent'
+  `)?.generation ?? 0
+  if (!existing && maxPersistentRunGen === 0) return
+  const nextGeneration = Math.max(existing?.bindingGeneration ?? 0, maxPersistentRunGen) + 1
+  const reset = buildResetRoleNativeContextValues(nextAgentId, nextGeneration, updatedAt)
   transaction
-    .update(nativeAgentContexts)
-    .set(buildResetRoleNativeContextValues(nextAgentId, existing.bindingGeneration + 1, updatedAt))
-    .where(
-      and(eq(nativeAgentContexts.sessionId, sessionId), eq(nativeAgentContexts.roleId, roleId)),
-    )
+    .insert(nativeAgentContexts)
+    .values({ sessionId, roleId, ...reset })
+    .onConflictDoUpdate({
+      target: [nativeAgentContexts.sessionId, nativeAgentContexts.roleId],
+      set: reset,
+    })
     .run()
 }
 

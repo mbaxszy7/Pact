@@ -638,11 +638,11 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
       // Current checkout has zero native work -> MUST NOT fail closed at 128!
       expect(f.flow.hasActiveWorkInWorkspaceRoot(f.projectId, f.projectDirectory)).toBe(false)
 
-      // Seed 1 overlapping session in the current checkout with unknown -> MUST protect Undo!
-      const overlapping = f.db.conversationRepository.beginRun({
+      // Seed 1 overlapping session in the current checkout with not_sent + unknown (pre-recordDispatch crash) -> MUST protect Undo (F06)!
+      const overlappingNotSent = f.db.conversationRepository.beginRun({
         sessionId: f.sessionId,
         clientMessageId: randomUUID(),
-        content: 'Overlapping unknown',
+        content: 'Overlapping not_sent unknown',
         expectedCommentsRevision: 0,
         commentIds: [],
         agentId: 'claude',
@@ -654,10 +654,48 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
         .update(agentRuns)
         .set({
           status: 'interrupted',
+          dispatchPhase: 'not_sent',
+          nativeOutcome: null,
           nativeEffectsState: 'unknown',
           nativeEffectsReason: 'pact_restarted',
         })
-        .where(eq(agentRuns.id, overlapping.run.id))
+        .where(eq(agentRuns.id, overlappingNotSent.run.id))
+        .run()
+      expect(f.flow.hasActiveWorkInWorkspaceRoot(f.projectId, f.projectDirectory)).toBe(true)
+
+      // Foreground-ended with nativeOutcome (State X) -> unblocks checkout immediately without mutating unknown!
+      f.db.drizzle
+        .update(agentRuns)
+        .set({ status: 'completed', dispatchPhase: 'ended', nativeOutcome: 'completed' })
+        .where(eq(agentRuns.id, overlappingNotSent.run.id))
+        .run()
+      expect(
+        f.db.conversationRepository.findRun(overlappingNotSent.run.id)?.nativeEffectsState,
+      ).toBe('unknown')
+      expect(f.flow.hasActiveWorkInWorkspaceRoot(f.projectId, f.projectDirectory)).toBe(false)
+
+      // Independent F06 case: accepted + NULL outcome + unknown (State Y) -> MUST protect overlapping checkout!
+      const overlappingAccepted = f.db.conversationRepository.beginRun({
+        sessionId: f.sessionId,
+        clientMessageId: randomUUID(),
+        content: 'Overlapping accepted unknown',
+        expectedCommentsRevision: f.db.conversationRepository.read(f.sessionId).commentsRevision,
+        commentIds: [],
+        agentId: 'claude',
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+      })
+      f.db.drizzle
+        .update(agentRuns)
+        .set({
+          status: 'interrupted',
+          dispatchPhase: 'accepted',
+          nativeOutcome: null,
+          nativeEffectsState: 'unknown',
+          nativeEffectsReason: 'pact_restarted',
+        })
+        .where(eq(agentRuns.id, overlappingAccepted.run.id))
         .run()
       expect(f.flow.hasActiveWorkInWorkspaceRoot(f.projectId, f.projectDirectory)).toBe(true)
     } finally {
@@ -881,20 +919,21 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
       expect(quit.value.state).toBe('idle_prepared')
       f.flow.cancelNativeQuit({ operationId: quit.value.operationId })
 
-      // 3. Permanent Delete stays strictly blocked while non-destructive Archive preview stays unblocked.
+      // 3. Unconfirmed State Y (accepted + NULL outcome + unknown) allows Permanent Delete (Keep worktree) escape hatch
+      //    while continuing to protect ordinary Archive until confirmed ended or retired.
       const deletePreview = await f.flow.prepareDeleteSession({
         operationId: randomUUID(),
         sessionId: f.sessionId,
       })
       if (!deletePreview.ok) throw new Error('Expected deletePreview ok')
-      expect(deletePreview.value.blockedReason).toBeTruthy()
+      expect(deletePreview.value.blockedReason).toBeUndefined()
 
       const archivePreview = f.flow.prepareWorkspaceArchive({
         operationId: randomUUID(),
         scope: { kind: 'session', sessionId: f.sessionId },
       })
       if (!archivePreview.ok) throw new Error('Expected archivePreview ok')
-      expect(archivePreview.value.blockedReason).toBeUndefined()
+      expect(archivePreview.value.blockedReason).toBeTruthy()
 
       // 4. Old-Run guard on settleKnownNativeEnding: newer Advisor run's pending Lead handoff survives late old Lead settlement.
       const advisorDrafts = f.db.conversationRepository.readPage({
@@ -2827,6 +2866,97 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
       expect(followUp.ok ? 'ok' : followUp.error).toBe('ok')
       await vi.waitFor(() => expect(fakeNative.actors).toBe(2))
       await vi.waitFor(() => expect(f.flow.diagnostics().activeExecutions).toBe(0))
+    } finally {
+      await f.dispose()
+    }
+  })
+
+  it('keeps observation.sequence contiguous and avoids infinite re-probe loop when Silent Check returns ended without recoverable output', async () => {
+    const f = await createFixture('claude')
+    try {
+      // Seed a persistent Lead run: completed, ended, nativeEffectsState='unknown', NO complete assistant response.
+      const started = f.db.conversationRepository.beginRun({
+        sessionId: f.sessionId,
+        clientMessageId: randomUUID(),
+        content: 'Run completed without sealed text',
+        expectedCommentsRevision: 0,
+        commentIds: [],
+        agentId: 'claude',
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+      })
+      f.db.conversationRepository.applyEvent(f.sessionId, started.run.id, {
+        type: 'session.started',
+        agentId: 'claude',
+        nativeSessionId: 'claude-sid-no-output',
+      })
+      f.db.conversationRepository.applyEvent(f.sessionId, started.run.id, {
+        type: 'turn.started',
+        agentId: 'claude',
+        turnId: 'turn-no-output',
+      })
+      f.db.conversationRepository.applyEvent(f.sessionId, started.run.id, {
+        type: 'turn.completed',
+        agentId: 'claude',
+        turnId: 'turn-no-output',
+        outcome: 'completed',
+      })
+      f.db.conversationRepository.recordNativeEffects(started.run.id, 'unknown')
+
+      let inspectCount = 0
+      fakeNative.statusCheck = async (input) => {
+        inspectCount += 1
+        return {
+          kind: 'ended',
+          outcome: 'completed',
+          source: 'stored_terminal',
+          identity: {
+            sessionId: input.sessionId,
+            agentId: input.agentId,
+            requestId: input.requestId,
+            ...(input.runId ? { runId: input.runId } : {}),
+            nativeSessionId: input.nativeSessionId,
+            ...(input.nativeTurnId ? { nativeTurnId: input.nativeTurnId } : {}),
+            bindingGeneration: input.bindingGeneration,
+          },
+        }
+      }
+
+      const patches: Array<{ sequence: number; forkBlocked?: boolean | undefined }> = []
+      const unsubscribe = f.flow.subscribe((patch) => {
+        if (patch.sessionId === f.sessionId) {
+          patches.push({ sequence: patch.observation.sequence, forkBlocked: patch.forkBlocked })
+        }
+      })
+      try {
+        f.flow.setInterests([f.sessionId])
+        const page = await f.flow.load({ scope: 'messages', sessionId: f.sessionId })
+        if (!page.ok || page.value.scope !== 'messages') {
+          throw new Error('Expected messages page')
+        }
+        const initialSeq = page.value.observation.sequence
+
+        await vi.waitFor(() => {
+          expect(inspectCount).toBe(1)
+          expect(patches.at(-1)?.forkBlocked).toBe(false)
+        })
+        // Allow post-cleanup microtasks to flush
+        await new Promise((r) => setTimeout(r, 40))
+
+        // Must run exactly once (no sequence gap -> no resync loop) and deliver strictly contiguous sequences
+        expect(inspectCount).toBe(1)
+        expect(patches.length).toBeGreaterThan(0)
+        let expectedSeq = initialSeq + 1
+        for (const entry of patches) {
+          expect(entry.sequence).toBe(expectedSeq)
+          expectedSeq += 1
+        }
+        // Final post-cleanup metadataPatch unlocks forkBlocked
+        expect(patches.at(-1)?.forkBlocked).toBe(false)
+      } finally {
+        unsubscribe()
+      }
     } finally {
       await f.dispose()
     }

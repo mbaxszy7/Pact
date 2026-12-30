@@ -859,8 +859,14 @@ describe('Conversation workspace archive', () => {
     )
     expect(f.receipt(preview.operationId).state).toBe('unresolved')
     expect(f.commit).not.toHaveBeenCalled()
+    // F01: passive readback right after failure preserves unresolved!
+    expect(f.receipt(preview.operationId).state).toBe('unresolved')
+    // F02/F03: once zero live owner and foreground ended (State X), fresh prepare reconciles prior unresolved to not_archived while preserving original unresolved task details!
     const fresh = f.prepare(scope)
-    expect(fresh.blockedReason).toContain('unconfirmed ending')
+    expect(fresh.blockedReason).toBeUndefined()
+    const reconciled = f.receipt(preview.operationId)
+    expect(reconciled.state).toBe('not_archived')
+    expect(reconciled.tasks.some((t) => t.outcome === 'unresolved')).toBe(true)
     expect(run.aborts).toBe(1)
   })
 
@@ -1023,5 +1029,30 @@ describe('Conversation workspace archive', () => {
     const sixth = recordingRun(f, 6)
     const sixthStart = await workspace.start(sixth, new AbortController().signal)
     expect(sixthStart).toContain('recording slots')
+  })
+
+  it('Stage 2 Review Finding #1: reconciles cross-scope idle unresolved operations on Project/Session prepare without releasing active sibling scopes', async () => {
+    const f = await fixture()
+    const run = await f.start()
+    const sessionScope = { kind: 'session', sessionId: run.input.sessionId } as const
+    const projectScope = { kind: 'project', projectId: f.projectId } as const
+    const preview = f.prepare(sessionScope)
+    const archived = f.archive(sessionScope, preview.operationId)
+    run.ending.resolve('interrupted')
+    await vi.waitFor(() =>
+      expect(f.db.conversationRepository.findRun(run.input.runId)?.nativeOutcome).toBe(
+        'interrupted',
+      ),
+    )
+    run.background = false
+    run.tail.resolve()
+    expect(await archived).toMatchObject({ ok: false })
+    expect(f.receipt(preview.operationId).state).toBe('unresolved')
+
+    // Cross-scope: Project prepare reconciles the idle child Session's unresolved operation!
+    const projectPreview = f.prepare(projectScope)
+    expect(projectPreview.blockedReason).toBeUndefined()
+    expect(f.receipt(preview.operationId).state).toBe('not_archived')
+    expect(f.receipt(preview.operationId).tasks.some((t) => t.outcome === 'unresolved')).toBe(true)
   })
 })

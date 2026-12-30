@@ -92,6 +92,7 @@ import type {
 } from './side-chat-persistence.js'
 
 import * as forkFacts from './conversation-fork.js'
+import { hasIncompleteVisibleOutputForSessionIssue } from './conversation-output-snapshots.js'
 import { ConversationReviewQueries } from './conversation-repository/code-review-queries.js'
 import * as collaborationQueries from './conversation-repository/collaboration-queries.js'
 import { createConversationRepositoryHost } from './conversation-repository/create-host.js'
@@ -1470,6 +1471,10 @@ export class ConversationRepository extends ConversationReviewQueries {
     return nativeControlQueries.hasCompleteBackgroundReport(this.host, runId)
   }
 
+  hasIncompleteVisibleOutputForSessionIssue(runId: string): boolean {
+    return hasIncompleteVisibleOutputForSessionIssue(this.host.database, runId)
+  }
+
   hasCompleteOutputForSessionIssue(runId: string): boolean {
     return nativeControlQueries.hasCompleteOutputForSessionIssue(this.host, runId)
   }
@@ -1487,6 +1492,10 @@ export class ConversationRepository extends ConversationReviewQueries {
       generation,
       roleId,
     )
+  }
+
+  silentCheckResult(sessionId: string): ConversationPatch {
+    return messageWindowQueries.silentCheckResult(this.host, sessionId)
   }
 
   contextPatch(sessionId: string): ConversationPatch {

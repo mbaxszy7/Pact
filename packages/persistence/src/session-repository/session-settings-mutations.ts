@@ -4,7 +4,6 @@ import {
   BUILTIN_ADVISOR_ROLE_ID,
   COLLABORATION_PROTOCOL,
   defaultLeadPermissionMode,
-  isConfirmedUnstartedRunFields,
   LEAD_ROLE_ID,
   sessionLeadModelSaveInputSchema,
   sessionSettingsSavePayloadSchema,
@@ -21,10 +20,14 @@ import {
 import type { PactDrizzleDatabase } from '../drizzle-database.js'
 
 import { readEffectiveDefaultPermissionModeTx } from '../default-session-settings-repository.js'
+import { refreshNativeSessionMetadata } from '../native-presence-metadata.js'
 import {
-  isPersistentTurnNotSupersededSql,
-  refreshNativeSessionMetadata,
-} from '../native-presence-metadata.js'
+  liveForkWorkSql,
+  liveNativeRunSql,
+  nativeRunCandidateSql,
+  rebuildWorkBranches,
+  unreadyForkChildSql,
+} from '../native-work-queries.js'
 import { readPinnedSkills, pinnedSkillsJson } from '../pinned-skills.js'
 import {
   agentRuns,
@@ -34,13 +37,12 @@ import {
   conversationMessages,
   conversationQueueOperations,
   nativeAgentContexts,
-  nativeRebuildOperations,
   sessionCatalogRevisions,
-  sessionForkOperations,
   sessionSettingsRevisions,
   sessions,
 } from '../schema/index.js'
 import { isRetiredAgentRecoverySettled } from '../session-issues.js'
+import { assertSessionAvailable } from '../workspace-archive-repository.js'
 import {
   applySessionRoleReconciliationTx,
   planSessionRoleReconciliation,
@@ -51,7 +53,10 @@ type DrizzleTransaction = Parameters<Parameters<PactDrizzleDatabase['transaction
 type SettingsRevisionValues = typeof sessionSettingsRevisions.$inferInsert
 
 export class SessionSettingsConflictError extends Error {
-  constructor(message: string) {
+  constructor(
+    message: string,
+    readonly messageKey?: string,
+  ) {
     super(message)
     this.name = 'SessionSettingsConflictError'
   }
@@ -103,41 +108,11 @@ function activeTaskQuery(sessionId: string) {
   `
 }
 
-function activeOrUnsettledRoleRunQuery(sessionId: string, roleId: string) {
+function liveRoleRunQuery(sessionId: string, roleId: string) {
   return sql`
-    SELECT id FROM ${agentRuns} INDEXED BY agent_runs_native_quit_unsettled_idx
-    WHERE ${agentRuns.sessionId} = ${sessionId}
-      AND ${agentRuns.forkSourceRunId} IS NULL
-      AND ((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned')
-        OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
-        OR (${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') AND ${agentRuns.nativeOutcome} IS NULL))
-      AND ${agentRuns.roleId} = ${roleId}
-      AND (
-        (${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned')
-        OR ${agentRuns.nativeEffectsState} = 'pending'
-        OR (
-          ${agentRuns.controlDisposition} <> 'abandoned'
-          AND (
-            ${agentRuns.nativeEffectsState} = 'unknown'
-            OR (
-              ${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted')
-              AND ${agentRuns.nativeOutcome} IS NULL
-            )
-          )
-          AND (
-            ${agentRuns.rolePersistence} <> 'persistent'
-            OR (
-              NOT EXISTS (
-                SELECT 1 FROM ${nativeAgentContexts} AS c
-                WHERE c.session_id = ${agentRuns.sessionId}
-                  AND c.role_id = ${agentRuns.roleId}
-                  AND c.binding_generation > ${agentRuns.bindingGeneration}
-              )
-              AND ${isPersistentTurnNotSupersededSql()}
-            )
-          )
-        )
-      )
+    SELECT id FROM agent_runs INDEXED BY agent_runs_native_quit_unsettled_idx
+    WHERE session_id = ${sessionId} AND role_id = ${roleId}
+      AND ${nativeRunCandidateSql()} AND ${liveNativeRunSql()}
     LIMIT 1
   `
 }
@@ -156,12 +131,8 @@ export function buildReplacementGateQueries(
         AND ${agentRuns.status} IN ('starting', 'running', 'recovering')
       LIMIT 1
     `,
-    unreadyFork: sql`
-      SELECT id FROM ${sessionForkOperations}
-      WHERE ${sessionForkOperations.sessionId} = ${sessionId}
-        AND ${sessionForkOperations.ready} = 0
-      LIMIT 1
-    `,
+    unreadyFork: sql`${unreadyForkChildSql(sessionId)}
+      UNION ALL ${liveForkWorkSql(sessionId, true)} LIMIT 1`,
     queuedInput: sql`
       SELECT id FROM ${collaborationInputs} INDEXED BY collaboration_inputs_pending_session
       WHERE ${collaborationInputs.sessionId} = ${sessionId}
@@ -206,42 +177,11 @@ export function buildReplacementGateQueries(
     activeTask: activeTaskQuery(sessionId),
     retired: retiredRoleIds.map((retiredRoleId) => ({
       retiredRoleId,
-      unsettledRun: activeOrUnsettledRoleRunQuery(sessionId, retiredRoleId),
-      pendingRebuildStage: sql`
-        SELECT id FROM ${nativeRebuildOperations} INDEXED BY native_rebuild_operations_one_pending_idx
-        WHERE ${nativeRebuildOperations.sessionId} = ${sessionId}
-          AND ${nativeRebuildOperations.roleId} = ${retiredRoleId}
-          AND ${nativeRebuildOperations.stage} IN ('preparing', 'creating', 'seeding', 'unconfirmed')
-        LIMIT 1
-      `,
-      pendingRebuildWork: sql`
-        SELECT id FROM ${nativeRebuildOperations} INDEXED BY native_rebuild_operations_unsettled_work_idx
-        WHERE ${nativeRebuildOperations.sessionId} = ${sessionId}
-          AND ${nativeRebuildOperations.roleId} = ${retiredRoleId}
-          AND ${nativeRebuildOperations.nativeWorkState} IN ('pending', 'unknown')
-          AND (${nativeRebuildOperations.nativeWorkState} = 'pending' OR ${nativeRebuildOperations.stage} <> 'superseded')
-        LIMIT 1
-      `,
+      unsettledRun: liveRoleRunQuery(sessionId, retiredRoleId),
+      ...rebuildWorkBranches(sql`session_id = ${sessionId} AND role_id = ${retiredRoleId}`),
       context: sql`
-        SELECT
-          continuation_state AS continuationState,
-          recovery_action AS recoveryAction,
-          recovery_failure_kind AS recoveryFailureKind,
-          permission_requests_json AS permissionRequestsJson,
-          latest.status, latest.failure_kind AS failureKind, latest.dispatch_phase AS dispatchPhase,
-          latest.native_turn_id AS nativeTurnId, latest.native_outcome AS nativeOutcome,
-          latest.native_effects_state AS nativeEffectsState, latest.native_effects_reason AS nativeEffectsReason
+        SELECT continuation_state AS continuationState, permission_requests_json AS permissionRequestsJson
         FROM ${nativeAgentContexts}
-        LEFT JOIN agent_runs latest ON latest.rowid = (
-          SELECT r.rowid FROM agent_runs r INDEXED BY agent_runs_native_role_generation_latest_idx
-          WHERE ${nativeAgentContexts.recoveryFailureKind} IS NOT NULL
-            AND r.session_id = ${nativeAgentContexts.sessionId}
-            AND r.role_id = ${nativeAgentContexts.roleId}
-            AND r.binding_generation = ${nativeAgentContexts.bindingGeneration}
-            AND r.agent_id = ${nativeAgentContexts.agentId}
-            AND r.role_persistence = 'persistent' AND r.fork_source_run_id IS NULL
-          ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1
-        )
         WHERE ${nativeAgentContexts.sessionId} = ${sessionId}
           AND ${nativeAgentContexts.roleId} = ${retiredRoleId}
         LIMIT 1
@@ -269,10 +209,7 @@ function assertSafeLeadCapabilityChange(transaction: DrizzleTransaction, session
   const unsettledLeadWrite = transaction.get<{ id: string }>(sql`
     SELECT id FROM ${agentRuns} INDEXED BY agent_runs_native_quit_unsettled_idx
     WHERE ${agentRuns.sessionId} = ${sessionId}
-      AND ${agentRuns.forkSourceRunId} IS NULL
-      AND ((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned')
-        OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
-        OR (${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') AND ${agentRuns.nativeOutcome} IS NULL))
+      AND ${nativeRunCandidateSql()}
       AND ${agentRuns.roleId} = ${LEAD_ROLE_ID}
       AND ${agentRuns.turnWriteAccess} = 'write'
       AND ${agentRuns.nativeEffectsState} = 'pending'
@@ -323,7 +260,7 @@ function assertSafeReviewerChange(
   const stage = Reflect.get(task, 'stage')
   if (
     (status === 'running' && (stage === 'plan_review' || stage === 'code_review')) ||
-    transaction.get(activeOrUnsettledRoleRunQuery(sessionId, reviewerRoleId))
+    transaction.get(liveRoleRunQuery(sessionId, reviewerRoleId))
   ) {
     throw new SessionSettingsConflictError(
       'Wait until the current review turn finishes before changing the reviewer role’s settings.',
@@ -336,21 +273,21 @@ export function roleReplacementBlock(
   sessionId: string,
   retiredRoleIds: readonly string[],
   carriedInputId?: string,
-): { reason: LeadSwitchBlockReason; message: string } | null {
+): { reason: LeadSwitchBlockReason; message: string; messageKey?: string } | null {
   const queries = buildReplacementGateQueries(sessionId, retiredRoleIds, carriedInputId)
   const replacingLead = retiredRoleIds.includes(LEAD_ROLE_ID)
+  if (transaction.get(queries.unreadyFork)) {
+    return {
+      reason: 'active_native_rebuild',
+      message: 'Finish initializing the forked Session before replacing an Agent.',
+    }
+  }
+
   if (transaction.get<{ id: string }>(queries.activeRun)) {
     return {
       reason: 'active_lead_run',
       message:
         'Wait until the current Agent turn finishes before replacing an Agent in this Session.',
-    }
-  }
-
-  if (transaction.get<{ id: string }>(queries.unreadyFork)) {
-    return {
-      reason: 'active_native_rebuild',
-      message: 'Finish initializing the forked Session before replacing an Agent.',
     }
   }
 
@@ -395,8 +332,9 @@ export function roleReplacementBlock(
     }
 
     if (
-      transaction.get<{ id: string }>(retired.pendingRebuildStage) ||
-      transaction.get<{ id: string }>(retired.pendingRebuildWork)
+      transaction.get(
+        sql`${retired.pendingRebuildStage} UNION ALL ${retired.pendingRebuildWork} LIMIT 1`,
+      )
     ) {
       return {
         reason: 'active_native_rebuild',
@@ -406,44 +344,14 @@ export function roleReplacementBlock(
 
     const context = transaction.get<{
       continuationState: string
-      recoveryAction: string | null
-      recoveryFailureKind: string | null
       permissionRequestsJson: string | null
-      status: string | null
-      failureKind: string | null
-      dispatchPhase: string | null
-      nativeTurnId: string | null
-      nativeOutcome: string | null
-      nativeEffectsState: string | null
-      nativeEffectsReason: string | null
     }>(retired.context)
     if (context) {
       const hasPendingPermission =
         context.permissionRequestsJson !== null && context.permissionRequestsJson !== '[]'
-      const settledRejection =
-        context.status === 'failed' &&
-        context.dispatchPhase === 'rejected' &&
-        context.nativeEffectsState === 'settled'
-      const confirmedUnstarted =
-        context.continuationState === 'ready' &&
-        context.recoveryAction === 'none' &&
-        isConfirmedUnstartedRunFields(context, true)
-      const diagnosticOnly =
-        context.failureKind !== null &&
-        context.failureKind !== 'unknown_delivery' &&
-        context.failureKind === context.recoveryFailureKind &&
-        (settledRejection || confirmedUnstarted)
-      const pendingRecovery =
-        retired.retiredRoleId === LEAD_ROLE_ID &&
-        (context.recoveryAction === 'rebuild' ||
-          ((context.recoveryAction === 'retry' || context.recoveryFailureKind !== null) &&
-            !diagnosticOnly))
       if (
-        pendingRecovery ||
         !isRetiredAgentRecoverySettled({
           continuationState: context.continuationState,
-          recoveryAction: context.recoveryAction,
-          recoveryFailureKind: context.recoveryFailureKind,
           hasPendingPermission,
         })
       ) {
@@ -531,6 +439,7 @@ export function saveSessionLeadModel(
       )
     const { lead } = current.settings
     if (lead.model !== model || lead.effort !== effort) {
+      assertSessionAvailable(transaction, sessionId, false)
       commitSettingsRevision(
         transaction,
         sessionId,
@@ -611,6 +520,7 @@ function saveSessionSettingsInternal(
       ? [LEAD_ROLE_ID, ...rolePlan.gatedRoleIds]
       : rolePlan.gatedRoleIds
 
+    assertSessionAvailable(transaction, sessionId, gatedRoleIds.length > 0)
     const plan: SessionSettingsChangePlan = {
       leadAgentChanged,
       leadCapabilityChanged: currentSettingsRow.leadCapability !== nextLeadCapability,
@@ -620,7 +530,7 @@ function saveSessionSettingsInternal(
     }
     if (plan.gatedRoleIds.length > 0) {
       const block = roleReplacementBlock(transaction, sessionId, plan.gatedRoleIds)
-      if (block) throw new SessionSettingsConflictError(block.message)
+      if (block) throw new SessionSettingsConflictError(block.message, block.messageKey)
     }
     if (plan.leadCapabilityChanged) {
       assertSafeLeadCapabilityChange(transaction, sessionId)
@@ -629,14 +539,14 @@ function saveSessionSettingsInternal(
       assertSafeReviewerChange(transaction, sessionId, plan.protectedReviewerRoleIds)
     }
 
+    if (
+      plan.leadAgentChanged &&
+      nextLeadPermissionMode === 'full' &&
+      readEffectiveDefaultPermissionModeTx(transaction, current.projectId).permissionMode !== 'full'
+    ) {
+      nextLeadPermissionMode = 'ask'
+    }
     if (plan.leadAgentChanged) {
-      if (
-        nextLeadPermissionMode === 'full' &&
-        readEffectiveDefaultPermissionModeTx(transaction, current.projectId).permissionMode !==
-          'full'
-      ) {
-        nextLeadPermissionMode = 'ask'
-      }
       resetRoleNativeContextForCliSwitch(
         transaction,
         sessionId,

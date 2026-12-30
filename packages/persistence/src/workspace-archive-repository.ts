@@ -1,4 +1,5 @@
 import { and, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm'
+import { isDeepStrictEqual } from 'node:util'
 
 import {
   workspaceArchivePreviewSchema,
@@ -12,6 +13,13 @@ import {
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
 import { isSessionLive } from './live-predicates.js'
+import {
+  liveNativeRunSql,
+  nativeRunCandidateSql,
+  unconfirmedForegroundWriteSql,
+  liveRebuildWorkSql,
+  liveForkWorkSql,
+} from './native-work-queries.js'
 import {
   agentRuns,
   projects,
@@ -143,13 +151,23 @@ export function assertSessionAvailable(
     )
 }
 
+interface ArchiveWorkOptions {
+  readonly destructive?: boolean | undefined
+  readonly strictRunIds?: readonly string[] | undefined
+  readonly deleteKeep?: boolean | undefined
+  readonly raw?: boolean | undefined
+  readonly removeWorktreeId?: string | undefined
+}
+
 export function assertArchiveCommit(
   database: PactDrizzleDatabase,
   scope: WorkspaceArchiveScope,
   operationId?: string,
-  options?: { readonly destructive?: boolean | undefined },
+  options?: ArchiveWorkOptions,
 ): void {
-  const context = new WorkspaceArchiveRepository(database).context(scope)
+  const archives = new WorkspaceArchiveRepository(database)
+  const context = archives.context(scope)
+  let strictRunIds: string[] = []
   if (
     workspaceArchiveBlocked(
       database,
@@ -157,17 +175,19 @@ export function assertArchiveCommit(
       scope.kind === 'session' ? scope.sessionId : undefined,
     )
   ) {
-    const receipt = operationId
-      ? new WorkspaceArchiveRepository(database).read(operationId)
-      : undefined
+    const receipt = operationId ? archives.read(operationId) : undefined
     if (
       !receipt ||
       receipt.state !== 'stopping' ||
       JSON.stringify(receipt.preview.scope) !== JSON.stringify(scope)
     )
       throw new WorkspaceArchiveConflictError('Another archive operation is still settling.')
+    strictRunIds = archives.readUnresolvedScopeOptions(receipt.preview.operationId).strictRunIds
   }
-  if (archiveScopeHasNativeWork(database, scope, [], options))
+  if (
+    archives.hasWorkspaceOwners(scope) ||
+    archiveScopeHasNativeWork(database, scope, [], { ...options, strictRunIds })
+  )
     throw new WorkspaceArchiveConflictError(
       'Native work has not been confirmed ended. Nothing was archived.',
     )
@@ -350,6 +370,8 @@ interface StoredArchiveResultsEnvelope {
   readonly tasks: WorkspaceArchiveReceipt['tasks']
   readonly destructive: boolean
   readonly strictRunIds: string[]
+  readonly removeWorktreeId?: string
+  readonly legacy?: true
 }
 
 const ARCHIVE_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu
@@ -395,6 +417,7 @@ function parseValidatedArchiveRow(row: {
         tasks: workspaceArchiveReceiptSchema.shape.tasks.parse(rawResults),
         destructive: true,
         strictRunIds: [],
+        legacy: true,
       },
     }
   }
@@ -404,7 +427,13 @@ function parseValidatedArchiveRow(row: {
   const tasks = Reflect.get(rawResults, 'tasks')
   const destructive = Reflect.get(rawResults, 'destructive')
   const strictRunIds = Reflect.get(rawResults, 'strictRunIds')
+  const removeWorktreeId = Reflect.get(rawResults, 'removeWorktreeId')
   if (
+    (removeWorktreeId !== undefined &&
+      (typeof removeWorktreeId !== 'string' ||
+        !destructive ||
+        preview.scope.kind !== 'session' ||
+        preview.worktree?.id !== removeWorktreeId)) ||
     !Array.isArray(tasks) ||
     typeof destructive !== 'boolean' ||
     !Array.isArray(strictRunIds) ||
@@ -418,6 +447,7 @@ function parseValidatedArchiveRow(row: {
       tasks: workspaceArchiveReceiptSchema.shape.tasks.parse(tasks),
       destructive,
       strictRunIds: [...strictRunIds],
+      ...(removeWorktreeId ? { removeWorktreeId } : {}),
     },
   }
 }
@@ -427,15 +457,13 @@ export function archiveScopeHasNativeWork(
   database: PactDrizzleDatabase,
   scope: WorkspaceArchiveScope,
   ignoredRunIds: string[] = [],
-  options?: {
-    readonly destructive?: boolean | undefined
-    readonly strictRunIds?: readonly string[] | undefined
-  },
+  options?: ArchiveWorkOptions,
 ): boolean {
-  const destructive = options?.destructive ?? true
+  // Unqualified reads and destructive crash recovery retain the raw audit fence.
+  const raw = options?.raw ?? options?.destructive === undefined
   const strictRunIds = options?.strictRunIds?.length ? [...new Set(options.strictRunIds)] : []
   const ignored = ignoredRunIds.length
-    ? sql`AND r.id NOT IN (${sql.join(
+    ? sql`AND id NOT IN (${sql.join(
         ignoredRunIds.map((id) => sql`${id}`),
         sql`, `,
       )})`
@@ -446,25 +474,24 @@ export function archiveScopeHasNativeWork(
         sql`, `,
       )}))`
     : sql``
-  const strictRunPredicate = sql`((r.status IN ('starting','running','recovering') AND r.control_disposition <> 'abandoned') OR r.native_effects_state IN ('pending','unknown')
-          OR (r.dispatch_phase IN ('possibly_sent','accepted','ended') AND r.native_outcome IS NULL))`
-  const nonDestructiveRunPredicate = sql`((r.status IN ('starting','running','recovering') AND r.control_disposition <> 'abandoned')
-          OR r.native_effects_state = 'pending'
-          OR (r.dispatch_phase IN ('possibly_sent','accepted','ended') AND r.native_outcome IS NULL AND r.native_effects_state <> 'unknown'))`
-  const runPredicate = destructive
-    ? strictRunPredicate
-    : strictRunIds.length
-      ? sql`((r.id IN (${sql.join(
-          strictRunIds.map((id) => sql`${id}`),
-          sql`, `,
-        )}) AND ${strictRunPredicate}) OR ${nonDestructiveRunPredicate})`
-      : nonDestructiveRunPredicate
-  const rebuildWorkPredicate = destructive
-    ? sql`r.native_work_state IN ('pending','unknown')`
-    : sql`r.native_work_state IN ('pending','unknown') AND r.native_work_state = 'pending'`
-  const forkWorkPredicate = destructive
-    ? sql`i.native_work_state IN ('pending','unknown')`
-    : sql`i.native_work_state IN ('pending','unknown') AND i.native_work_state = 'pending'`
+  const strict = strictRunIds.length
+    ? sql`OR agent_runs.id IN (${sql.join(
+        strictRunIds.map((id) => sql`${id}`),
+        sql`, `,
+      )})`
+    : sql``
+  const runFilter = raw
+    ? sql``
+    : sql`AND (${liveNativeRunSql()}
+    ${options?.deleteKeep && !options.removeWorktreeId ? sql`` : sql`OR ${unconfirmedForegroundWriteSql()}`}
+    ${strict})`
+  const rawHistory = raw
+    ? sql`
+      OR EXISTS (SELECT 1 FROM native_rebuild_operations INDEXED BY native_rebuild_operations_unsettled_work_idx
+        WHERE session_id = ${sessions.id} AND native_work_state IN ('pending','unknown'))
+      OR EXISTS (SELECT 1 FROM session_fork_operations f JOIN native_fork_intents i ON i.operation_id=f.id
+        WHERE (f.session_id=${sessions.id} OR f.source_session_id=${sessions.id}) AND i.native_work_state IN ('pending','unknown'))`
+    : sql``
   return Boolean(
     database
       .select({ id: sessions.id })
@@ -475,13 +502,14 @@ export function archiveScopeHasNativeWork(
             ? or(eq(sessions.id, scope.sessionId), eq(sessions.parentSessionId, scope.sessionId))
             : eq(sessions.projectId, scope.projectId),
           sql`(
-      EXISTS (SELECT 1 FROM agent_runs r WHERE r.session_id=${sessions.id} AND r.fork_source_run_id IS NULL ${ignored}
-        AND ${runPredicate})
-      OR EXISTS (SELECT 1 FROM incremental_triages r WHERE r.session_id=${sessions.id} AND r.phase='analyzing' ${ignored})
-      OR EXISTS (SELECT 1 FROM native_rebuild_operations r WHERE r.session_id=${sessions.id} AND ${rebuildWorkPredicate})
-      OR EXISTS (SELECT 1 FROM native_agent_contexts n WHERE n.session_id=${sessions.id} AND n.continuation_state IN ('responding','waiting_user') ${ignoredContexts})
-      OR EXISTS (SELECT 1 FROM session_fork_operations f JOIN native_fork_intents i ON i.operation_id=f.id
-        WHERE (f.session_id=${sessions.id} OR f.source_session_id=${sessions.id}) AND ${forkWorkPredicate})
+      EXISTS (SELECT 1 FROM agent_runs INDEXED BY agent_runs_native_quit_unsettled_idx
+        WHERE session_id=${sessions.id} AND ${nativeRunCandidateSql()} ${ignored} ${runFilter})
+      OR EXISTS (SELECT 1 FROM incremental_triages WHERE session_id=${sessions.id} AND phase='analyzing' ${ignored})
+      OR EXISTS (${liveRebuildWorkSql(sql`session_id = ${sessions.id}`)})
+      OR EXISTS (SELECT 1 FROM native_agent_contexts n WHERE n.session_id=${sessions.id}
+        AND n.continuation_state IN ('responding','waiting_user','checking','rebuilding') ${ignoredContexts})
+      OR EXISTS (${liveForkWorkSql(sql`${sessions.id}`)})
+      ${rawHistory}
     )`,
         ),
       )
@@ -549,9 +577,17 @@ export class WorkspaceArchiveRepository {
     }
   }
 
-  pendingInputs(scope: WorkspaceArchiveScope) {
+  pendingInputs(
+    scope: WorkspaceArchiveScope,
+    dispatchingOnly = false,
+    ignoreProvenUndeliveredPausedInputs = false,
+  ) {
     return this.database
-      .select({ sessionId: collaborationInputs.sessionId, id: collaborationInputs.id })
+      .select({
+        sessionId: collaborationInputs.sessionId,
+        id: collaborationInputs.id,
+        queueState: collaborationInputs.queueState,
+      })
       .from(collaborationInputs)
       .innerJoin(sessions, eq(sessions.id, collaborationInputs.sessionId))
       .where(
@@ -559,7 +595,20 @@ export class WorkspaceArchiveRepository {
           scope.kind === 'session'
             ? or(eq(sessions.id, scope.sessionId), eq(sessions.parentSessionId, scope.sessionId))
             : eq(sessions.projectId, scope.projectId),
-          inArray(collaborationInputs.state, ['accepted', 'blocked']),
+          sql`${collaborationInputs.state} IN ('accepted','blocked')`,
+          dispatchingOnly ? eq(collaborationInputs.queueState, 'dispatching') : undefined,
+          // Steer delivery state lives on the operation, not the queue row. Any
+          // ambiguous attempt keeps the fence even if a later attempt was refused.
+          ignoreProvenUndeliveredPausedInputs
+            ? sql`(
+            ${collaborationInputs.queueState} <> 'paused'
+            OR ${collaborationInputs.materializedRunId} IS NOT NULL
+            OR coalesce(json_extract(${collaborationInputs.metadataJson}, '$.claudeSuccessor.phase'),'prepared') <> 'prepared'
+            OR EXISTS (SELECT 1 FROM conversation_queue_operations op
+              WHERE op.input_id=${collaborationInputs.id} AND op.kind='steer'
+                AND op.state NOT IN ('not_started','prepared','refused'))
+          )`
+            : undefined,
         ),
       )
       .limit(6)
@@ -610,10 +659,7 @@ export class WorkspaceArchiveRepository {
   hasNativeWork(
     scope: WorkspaceArchiveScope,
     ignoredRunIds: string[] = [],
-    options?: {
-      readonly destructive?: boolean | undefined
-      readonly strictRunIds?: readonly string[] | undefined
-    },
+    options?: ArchiveWorkOptions,
   ): boolean {
     return archiveScopeHasNativeWork(this.database, scope, ignoredRunIds, options)
   }
@@ -729,12 +775,9 @@ export class WorkspaceArchiveRepository {
     })
   }
 
-  readUnresolvedScopeOptions(operationId: string): {
-    readonly destructive: boolean
-    readonly strictRunIds: string[]
-  } {
+  readUnresolvedScopeOptions(operationId: string) {
     const row = this.database.select().from(operations).where(eq(operations.id, operationId)).get()
-    if (!row) return { destructive: true, strictRunIds: [] }
+    if (!row) throw new WorkspaceArchiveConflictError('This archive operation no longer exists.')
     const { preview, results: stored } = parseValidatedArchiveRow(row)
     const targets = extractArchivePreviewTargets(preview.tasks)
     const resolved = resolveArchiveStrictRunIds(
@@ -746,6 +789,10 @@ export class WorkspaceArchiveRepository {
     return {
       destructive: stored.destructive || targets.hasUnresolved,
       strictRunIds: resolved,
+      raw: stored.destructive || targets.hasUnresolved,
+      removeWorktreeId: stored.removeWorktreeId,
+      legacy: stored.legacy,
+      resultsJson: row.resultsJson,
     }
   }
 
@@ -763,10 +810,7 @@ export class WorkspaceArchiveRepository {
     currentTasks: WorkspaceArchivePreview['tasks'],
     ownedRunIds: string[],
     retirePending: () => void,
-    options?: {
-      readonly destructive?: boolean | undefined
-      readonly strictRunIds?: readonly string[] | undefined
-    },
+    options?: ArchiveWorkOptions,
   ): WorkspaceArchiveReceipt {
     return this.database.transaction(() => {
       const receipt = this.read(operationId)
@@ -806,6 +850,10 @@ export class WorkspaceArchiveRepository {
           'The running tasks changed. Review them again before stopping anything.',
         )
       }
+      if (this.pendingInputs(receipt.preview.scope, true).length)
+        throw new WorkspaceArchiveConflictError(
+          'Other native work entered this item. Review its current state before stopping anything.',
+        )
       const ownedSet = new Set(ownedRunIds)
       const allPreviewStrictRunIds = resolveArchiveStrictRunIds(
         this.database,
@@ -839,14 +887,11 @@ export class WorkspaceArchiveRepository {
           'Another archive operation is still settling. Nothing new was stopped.',
         )
       const claimedStrictRunIds = [...new Set([...ownedRunIds, ...allPreviewStrictRunIds])]
-      const claimResultsJson =
-        options?.destructive === false
-          ? JSON.stringify({
-              tasks: [],
-              destructive: false,
-              strictRunIds: claimedStrictRunIds,
-            })
-          : '[]'
+      const claimResultsJson = JSON.stringify({
+        tasks: [],
+        destructive: options?.destructive ?? true,
+        strictRunIds: claimedStrictRunIds,
+      })
       this.database
         .update(operations)
         .set({
@@ -858,6 +903,32 @@ export class WorkspaceArchiveRepository {
         .run()
       retirePending()
       return this.read(operationId)!
+    })
+  }
+
+  markWorktreeRemovalStarted(operationId: string, worktreeId: string): void {
+    this.database.transaction((tx) => {
+      const row = tx.select().from(operations).where(eq(operations.id, operationId)).get()
+      if (!row || row.state !== 'stopping')
+        throw new WorkspaceArchiveConflictError('The archive is no longer stopping.')
+      const { preview, results } = parseValidatedArchiveRow(row)
+      if (
+        results.legacy ||
+        !results.destructive ||
+        results.removeWorktreeId ||
+        !row.sessionId ||
+        preview.worktree?.id !== worktreeId ||
+        !tx.get(sql`SELECT 1 FROM sessions WHERE id=${row.sessionId} AND worktree_id=${worktreeId}`)
+      )
+        throw new WorkspaceArchiveConflictError(
+          'The worktree no longer matches the archive confirmation.',
+        )
+      const resultsJson = JSON.stringify({ ...results, removeWorktreeId: worktreeId })
+      parseValidatedArchiveRow({ ...row, resultsJson })
+      tx.update(operations)
+        .set({ resultsJson, updatedAt: new Date().toISOString() })
+        .where(eq(operations.id, operationId))
+        .run()
     })
   }
 
@@ -877,10 +948,7 @@ export class WorkspaceArchiveRepository {
     operationId: string,
     tasks: WorkspaceArchiveReceipt['tasks'],
     commit: () => T,
-    options?: {
-      readonly destructive?: boolean | undefined
-      readonly strictRunIds?: readonly string[] | undefined
-    },
+    options?: ArchiveWorkOptions,
   ): T {
     return this.database.transaction(() => {
       const row = this.database
@@ -895,18 +963,20 @@ export class WorkspaceArchiveRepository {
         )
       const { results: stored } = parseValidatedArchiveRow(row)
       const targets = extractArchivePreviewTargets(receipt.preview.tasks)
-      const destructive =
-        options?.destructive !== false || stored.destructive || targets.hasUnresolved
-      const resolvedStrictRunIds = destructive
-        ? options?.strictRunIds
-        : resolveArchiveStrictRunIds(this.database, receipt.preview.scope, receipt.preview.tasks, [
-            ...stored.strictRunIds,
-            ...(options?.strictRunIds ?? []),
-          ])
+      const destructive = stored.destructive || Boolean(options?.destructive)
+      const resolvedStrictRunIds = resolveArchiveStrictRunIds(
+        this.database,
+        receipt.preview.scope,
+        receipt.preview.tasks,
+        [...stored.strictRunIds, ...(options?.strictRunIds ?? [])],
+      )
       if (
         archiveScopeHasNativeWork(this.database, receipt.preview.scope, [], {
           destructive,
           strictRunIds: resolvedStrictRunIds,
+          raw: stored.legacy || targets.hasUnresolved,
+          deleteKeep: options?.deleteKeep,
+          removeWorktreeId: stored.removeWorktreeId,
         })
       )
         throw new WorkspaceArchiveConflictError(
@@ -917,7 +987,12 @@ export class WorkspaceArchiveRepository {
         .update(operations)
         .set({
           state: 'archived',
-          resultsJson: JSON.stringify(tasks),
+          resultsJson: JSON.stringify({
+            ...stored,
+            tasks,
+            destructive,
+            strictRunIds: resolvedStrictRunIds,
+          }),
           updatedAt: new Date().toISOString(),
         })
         .where(and(eq(operations.id, operationId), eq(operations.state, 'stopping')))
@@ -931,32 +1006,23 @@ export class WorkspaceArchiveRepository {
     tasks: WorkspaceArchiveReceipt['tasks'],
     message: string,
     unresolved: boolean,
-    options?: {
-      readonly destructive?: boolean | undefined
-      readonly strictRunIds?: readonly string[] | undefined
-    },
+    options?: ArchiveWorkOptions,
   ): void {
     const row = this.database.select().from(operations).where(eq(operations.id, operationId)).get()
-    const validated = row ? parseValidatedArchiveRow(row) : undefined
-    const stored = validated?.results
-    const preview = validated?.preview
-    const hasUnresolvedIdentities = preview
-      ? extractArchivePreviewTargets(preview.tasks).hasUnresolved
-      : false
-    const mergedStrictRunIds = preview
-      ? resolveArchiveStrictRunIds(this.database, preview.scope, preview.tasks, [
-          ...(stored?.strictRunIds ?? []),
-          ...(options?.strictRunIds ?? []),
-        ])
-      : [...new Set([...(stored?.strictRunIds ?? []), ...(options?.strictRunIds ?? [])])]
-    const serializedResults =
-      unresolved && options?.destructive === false && !hasUnresolvedIdentities
-        ? JSON.stringify({
-            tasks,
-            destructive: false,
-            strictRunIds: mergedStrictRunIds,
-          })
-        : JSON.stringify(tasks)
+    if (!row || row.state !== 'stopping') return
+    const { preview, results: stored } = parseValidatedArchiveRow(row)
+    const strictRunIds = resolveArchiveStrictRunIds(this.database, preview.scope, preview.tasks, [
+      ...stored.strictRunIds,
+      ...(options?.strictRunIds ?? []),
+    ])
+    const serializedResults = stored.legacy
+      ? JSON.stringify(tasks)
+      : JSON.stringify({
+          ...stored,
+          tasks,
+          strictRunIds,
+          destructive: stored.destructive || Boolean(options?.destructive),
+        })
     this.database
       .update(operations)
       .set({
@@ -988,9 +1054,112 @@ export class WorkspaceArchiveRepository {
       .run()
   }
 
-  releaseResolved(operationId: string): void {
+  hasWorkspaceOwners(scope: WorkspaceArchiveScope): boolean {
+    return Boolean(
+      this.database.get(sql`
+      SELECT 1 FROM sessions s WHERE ${
+        scope.kind === 'session'
+          ? sql`(s.id=${scope.sessionId} OR s.parent_session_id=${scope.sessionId})`
+          : sql`s.project_id=${scope.projectId}`
+      } AND (
+          EXISTS (SELECT 1 FROM workspace_write_leases WHERE session_id=s.id)
+          OR EXISTS (SELECT 1 FROM workspace_change_sets WHERE session_id=s.id AND state='recording')
+        ) LIMIT 1`),
+    )
+  }
+
+  private hasPendingControl(
+    scope: WorkspaceArchiveScope,
+    ignoreProvenUndeliveredPausedInputs = false,
+  ): boolean {
+    return Boolean(
+      this.hasWorkspaceOwners(scope) ||
+      this.pendingInputs(scope, false, ignoreProvenUndeliveredPausedInputs).length ||
+      this.pendingDelegations(scope).length ||
+      this.database.get(sql`
+        SELECT 1 FROM sessions s WHERE ${
+          scope.kind === 'session'
+            ? sql`(s.id=${scope.sessionId} OR s.parent_session_id=${scope.sessionId})`
+            : sql`s.project_id=${scope.projectId}`
+        } AND (
+            EXISTS (SELECT 1 FROM collaboration_tasks WHERE session_id=s.id AND active=1
+              AND json_extract(state_json,'$.status')='running')
+            OR EXISTS (SELECT 1 FROM conversation_messages INDEXED BY conversation_messages_pending_route_idx
+              WHERE session_id=s.id AND route_pending_agent_id IS NOT NULL AND route_pending_agent_id IN ('claude','codex','agy'))
+          ) LIMIT 1`),
+    )
+  }
+
+  // Utility has verified physical owners. Re-read the exact failed operation under
+  // the write transaction; a released fence is not evidence that Stop succeeded.
+  releaseInactiveFailure(
+    operationId: string,
+    expectedReceipt: WorkspaceArchiveReceipt,
+    verification?: {
+      resultsJson: string
+      removeWorktreeId?: string | undefined
+      deleteKeep?: boolean
+    },
+  ): void {
+    this.database.transaction((tx) => {
+      const row = tx.select().from(operations).where(eq(operations.id, operationId)).get()
+      if (
+        !row ||
+        row.state !== 'unresolved' ||
+        (verification && row.resultsJson !== verification.resultsJson)
+      )
+        return
+      const archives = new WorkspaceArchiveRepository(tx)
+      const { preview, results } = parseValidatedArchiveRow(row)
+      const scope = preview.scope
+      const deleteKeep = verification?.deleteKeep === true && scope.kind === 'session'
+      const removalId = results.legacy ? preview.worktree?.id : results.removeWorktreeId
+      if (
+        results.legacy &&
+        !removalId &&
+        !tx.get(sql`
+        SELECT 1 FROM sessions WHERE id=${row.sessionId} AND worktree_id IS NULL
+      `)
+      )
+        return
+      if (
+        removalId &&
+        !tx.get(sql`
+        SELECT 1 FROM sessions s JOIN session_worktrees w ON w.id=s.worktree_id
+        WHERE s.id=${row.sessionId} AND s.project_id=${row.projectId}
+          AND w.id=${removalId} AND w.project_id=s.project_id AND w.status = 'active'
+          AND w.canonical_path=${preview.worktree!.canonicalPath} AND w.branch_name=${preview.worktree!.branchName}
+      `)
+      )
+        return
+      if (
+        removalId !== verification?.removeWorktreeId ||
+        !isDeepStrictEqual(archives.read(operationId), expectedReceipt) ||
+        archives.context(scope).projectId !== row.projectId ||
+        archives.hasNativeWork(scope, [], { destructive: false, deleteKeep })
+      )
+        return
+      if (archives.hasPendingControl(scope, true)) return
+      tx.update(operations)
+        .set({
+          state: 'not_archived',
+          message: 'Nothing was archived.',
+          updatedAt: new Date().toISOString(),
+        })
+        .where(
+          and(
+            eq(operations.id, operationId),
+            eq(operations.state, 'unresolved'),
+            eq(operations.resultsJson, row.resultsJson),
+          ),
+        )
+        .run()
+    })
+  }
+
+  releaseResolved(operationId: string, verifiedLegacyWorktreeId?: string): void {
     let receipt: WorkspaceArchiveReceipt | undefined
-    let scopeOptions: { readonly destructive: boolean; readonly strictRunIds: string[] }
+    let scopeOptions: ReturnType<WorkspaceArchiveRepository['readUnresolvedScopeOptions']>
     try {
       receipt = this.read(operationId)
       scopeOptions = this.readUnresolvedScopeOptions(operationId)
@@ -1001,6 +1170,17 @@ export class WorkspaceArchiveRepository {
     if (
       !receipt ||
       receipt.state !== 'unresolved' ||
+      scopeOptions.removeWorktreeId ||
+      (scopeOptions.legacy &&
+        receipt.preview.scope.kind === 'session' &&
+        (receipt.preview.worktree?.id ??
+          this.database
+            .select({ id: sessions.worktreeId })
+            .from(sessions)
+            .where(eq(sessions.id, receipt.preview.scope.sessionId))
+            .get()?.id ??
+          undefined) !== verifiedLegacyWorktreeId) ||
+      this.hasPendingControl(receipt.preview.scope) ||
       archiveScopeHasNativeWork(this.database, receipt.preview.scope, [], scopeOptions)
     )
       return

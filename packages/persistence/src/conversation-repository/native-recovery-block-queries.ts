@@ -5,7 +5,12 @@ import { LEAD_ROLE_ID, type ExpectedBackgroundHandoff } from '@pact/contracts'
 import type { ConversationRepositoryHost } from './context.js'
 
 import { forkBlocksInput } from '../conversation-fork.js'
-import { isPersistentTurnNotSupersededSql } from '../native-presence-metadata.js'
+import {
+  effectiveRebuildWorkSql,
+  isPersistentTurnNotSupersededSql,
+  isolatedColdHistorySql,
+  nativeRunCandidateSql,
+} from '../native-work-queries.js'
 import { agentRuns } from '../schema/index.js'
 import { confirmedWriteRisk } from './delegation-approval-prompt.js'
 import {
@@ -36,21 +41,11 @@ export interface NativeRecoveryScope {
   readonly approvedDelegationId?: string | undefined
 }
 
-// Keep the outer candidate set identical to agent_runs_native_quit_unsettled_idx.
-// Each consumer narrows it without losing possibly delivered turns with no outcome.
-export function unsettledNativeRunSql(sessionId: string) {
-  return sql`${agentRuns.sessionId} = ${sessionId} AND ${agentRuns.forkSourceRunId} IS NULL
-    AND ((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned')
-      OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
-      OR (${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') AND ${agentRuns.nativeOutcome} IS NULL))`
-}
-
 // Cold specialists and clarification turns can inherit a workflow through their
 // delegation parent without carrying collaboration_task_id on the child row.
-function isolatedColdHistorySql(scope: NativeRecoveryScope) {
+function isolatedColdRecoveryHistorySql(scope: NativeRecoveryScope) {
   return sql`(
-    role_persistence = 'ephemeral_cold' AND turn_write_access = 'read_only'
-    AND status IN ('completed','failed','interrupted') AND coalesce(native_effects_state, 'settled') <> 'pending'
+    ${isolatedColdHistorySql()}
     AND id IS NOT ${scope.parentRunId ?? null}
     AND (${scope.fanoutBatchId ?? null} IS NULL OR fanout_batch_id IS NOT ${scope.fanoutBatchId ?? null})
     AND NOT EXISTS (
@@ -127,7 +122,7 @@ export function recoveryBlockingRunQuery(
         mode === 'delegation_lead_resume' && Boolean(scope.readOnlyLead) && !handoffRunId
       blocker = sql`(
         role_persistence = 'ephemeral_cold'
-        ${mode === 'strict' ? sql`` : sql`AND NOT ${isolatedColdHistorySql(scope)}`}
+        ${mode === 'strict' ? sql`` : sql`AND NOT ${isolatedColdRecoveryHistorySql(scope)}`}
       ) OR (
         role_persistence = 'persistent'
         ${handoffRunId ? sql`AND id <> ${handoffRunId}` : sql``}
@@ -160,7 +155,7 @@ export function recoveryBlockingRunQuery(
   }
   return sql`
     SELECT id FROM ${agentRuns} INDEXED BY agent_runs_native_quit_unsettled_idx
-    WHERE ${unsettledNativeRunSql(sessionId)}
+    WHERE ${agentRuns.sessionId} = ${sessionId} AND ${nativeRunCandidateSql()}
       AND (control_disposition <> 'abandoned' OR native_effects_state = 'pending')
       ${
         mode === 'delegated_read_only' && !scope.liveSynthesisId && scope.liveWriterId
@@ -237,13 +232,7 @@ export function nativeRecoveryBlocksInput(
     return true
   if (
     db.get(sql`
-    SELECT 1 FROM native_rebuild_operations INDEXED BY native_rebuild_operations_one_pending_idx
-    WHERE session_id = ${sessionId} AND stage IN ('preparing','creating','seeding','unconfirmed')
-      ${conservative ? sql`` : sql`AND stage <> 'unconfirmed'`}
-    UNION ALL
-    SELECT 1 FROM native_rebuild_operations INDEXED BY native_rebuild_operations_unsettled_work_idx
-    WHERE session_id = ${sessionId} AND native_work_state IN ('pending','unknown')
-      ${conservative ? sql`AND (native_work_state = 'pending' OR stage <> 'superseded')` : sql`AND native_work_state = 'pending'`}
+    ${effectiveRebuildWorkSql(sql`session_id = ${sessionId}`, conservative)}
     LIMIT 1
   `)
   )

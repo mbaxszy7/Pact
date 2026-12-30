@@ -828,7 +828,7 @@ describe('SessionWorkspace Lead + Custom Roles settings', () => {
       const defaultSettingsStub = {
         loadEditorState: vi.fn<() => void>(),
         save: vi.fn<() => void>(),
-        validateSettings: async () => ({ ok: true as const, value: undefined }),
+        validateSettings: async () => ({ ok: true as const, value: { modelCatalogs: {} } }),
         findDisabledAgentForSettings: () => undefined,
       } as unknown as DefaultSessionSettings
       const workspace = new SessionWorkspace(
@@ -1106,6 +1106,185 @@ describe('SessionWorkspace Lead + Custom Roles settings', () => {
       expect(rollbackSpy).not.toHaveBeenCalled()
       expect(db.sessionRepository.find(sessionId)?.worktree?.id).toBe(wtId)
       expect(db.sessionWorktreeRepository.findById(wtId)?.status).toBe('active')
+    } finally {
+      db.close()
+    }
+  })
+
+  it('blocks role replacement BEFORE SQLite mutation when a live runtime owner exists and preempts nativeChecks cleanly', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pact-session-workspace-runtime-fence-'))
+    tempDirs.push(dir)
+    const db = await PactDatabase.open({
+      filePath: join(dir, 'pact.sqlite'),
+      migrationsFolder,
+    })
+
+    try {
+      const projectId = randomUUID()
+      db.projectCatalogRepository.add({
+        id: projectId,
+        name: 'Runtime Fence Project',
+        directoryPath: dir,
+        kind: 'directory',
+        createdAt: '2026-12-30T10:00:00.000Z',
+      })
+      const sessionId = randomUUID()
+      db.sessionRepository.create(
+        { id: sessionId, projectId, title: 'Fence Session', createdAt: '2026-12-30T10:00:00.000Z' },
+        {
+          lead: { agentId: 'claude', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('codex')],
+        },
+      )
+      const started = db.conversationRepository.beginRun({
+        sessionId,
+        clientMessageId: randomUUID(),
+        content: 'Start claude context',
+        expectedCommentsRevision: 0,
+        commentIds: [],
+        agentId: 'claude',
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+      })
+      db.conversationRepository.applyEvent(sessionId, started.run.id, {
+        type: 'session.started',
+        agentId: 'claude',
+        nativeSessionId: 'claude-sid-live-observer',
+      })
+      db.conversationRepository.applyEvent(sessionId, started.run.id, {
+        type: 'turn.completed',
+        agentId: 'claude',
+        turnId: 'turn-1',
+        outcome: 'completed',
+      })
+      // DB shows terminal unknown (State X), simulating Agy/observer still live in Utility memory!
+      db.conversationRepository.recordNativeEffects(started.run.id, 'unknown')
+      const genBefore =
+        db.conversationRepository.nativeContext(sessionId, 'claude')!.bindingGeneration ?? 1
+
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal test double for DefaultSessionSettings.
+      const defaultSettingsStub = {
+        loadEditorState: vi.fn<() => void>(),
+        save: vi.fn<() => void>(),
+        validateSettings: async () => ({ ok: true as const, value: { modelCatalogs: {} } }),
+        findDisabledAgentForSettings: () => undefined,
+      } as unknown as DefaultSessionSettings
+      const workspace = new SessionWorkspace(
+        db.projectCatalogRepository,
+        db.sessionRepository,
+        defaultSettingsStub,
+      )
+
+      const current = db.sessionRepository.find(sessionId)!
+      const switchToCodex = {
+        sessionId,
+        expectedRevision: current.settingsRevision,
+        settings: {
+          lead: { agentId: 'codex' as const, model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('codex')],
+        },
+      }
+
+      // 1. Live in-memory owner blocks BEFORE SQLite mutates binding_generation!
+      const liveRuntime = {
+        roleReplacementBlock: vi.fn<
+          (_sid: string, _inc?: boolean) => 'pending_permission_or_recovery'
+        >(() => 'pending_permission_or_recovery'),
+        preemptChecksForRoleReplacement: vi.fn<(_sid: string) => Promise<boolean>>(
+          async () => true,
+        ),
+      }
+      const blocked = await workspace.saveSettings(switchToCodex, undefined, liveRuntime)
+      expect(blocked.ok).toBe(false)
+      expect(db.sessionRepository.find(sessionId)?.settings.lead.agentId).toBe('claude')
+      expect(db.conversationRepository.nativeContext(sessionId, 'claude')?.bindingGeneration).toBe(
+        genBefore,
+      )
+
+      // 2. Active nativeCheck that fails to preempt in time also blocks before SQLite commit.
+      let checkRunning = true
+      const slowCheckRuntime = {
+        roleReplacementBlock: (_sid: string, includeChecks = true) =>
+          includeChecks && checkRunning ? ('pending_permission_or_recovery' as const) : null,
+        preemptChecksForRoleReplacement: vi.fn<(_sid: string) => Promise<boolean>>(
+          async () => false,
+        ),
+      }
+      const checkBlocked = await workspace.saveSettings(switchToCodex, undefined, slowCheckRuntime)
+      expect(checkBlocked.ok).toBe(false)
+      expect(slowCheckRuntime.preemptChecksForRoleReplacement).toHaveBeenCalledWith(sessionId)
+      expect(db.sessionRepository.find(sessionId)?.settings.lead.agentId).toBe('claude')
+
+      // 3. Once nativeCheck preempts cleanly and no live owner exists, Lead switch succeeds & advances generation!
+      const cleanRuntime = {
+        roleReplacementBlock: (_sid: string, includeChecks = true) =>
+          includeChecks && checkRunning ? ('pending_permission_or_recovery' as const) : null,
+        preemptChecksForRoleReplacement: vi.fn<(_sid: string) => Promise<boolean>>(async () => {
+          checkRunning = false
+          return true
+        }),
+      }
+      const allowed = await workspace.saveSettings(switchToCodex, undefined, cleanRuntime)
+      expect(allowed.ok).toBe(true)
+      expect(cleanRuntime.preemptChecksForRoleReplacement).toHaveBeenCalledWith(sessionId)
+      expect(db.sessionRepository.find(sessionId)?.settings.lead.agentId).toBe('codex')
+      expect(db.conversationRepository.nativeContext(sessionId, 'codex')?.bindingGeneration).toBe(
+        genBefore + 1,
+      )
+
+      // 4. Lead write -> read_only checks leadCapabilityDowngradeBlocked and surfaces localized busy key
+      const afterSwitch = db.sessionRepository.find(sessionId)!
+      const downgradeBlocked = await workspace.saveSettings(
+        {
+          sessionId,
+          expectedRevision: afterSwitch.settingsRevision,
+          settings: {
+            lead: { ...afterSwitch.settings.lead, capability: 'read_only' },
+            roles: [defaultBuiltInAdvisorRole('codex')],
+          },
+        },
+        undefined,
+        {
+          ...cleanRuntime,
+          leadCapabilityDowngradeBlocked: vi.fn<(_sid: string) => boolean>(() => true),
+        },
+      )
+      expect(downgradeBlocked).toMatchObject({
+        ok: false,
+        error: { messageKey: 'conversation.native.context_busy' },
+      })
+
+      // 5. Archive conflict on saveSettings / saveLeadModel surfaces conversation.archive.busy key
+      const archiveOpId = randomUUID()
+      db.conversationRepository.archives.prepare(
+        {
+          operationId: archiveOpId,
+          scope: { kind: 'session', sessionId },
+          title: 'Live Fence Session',
+          projectId,
+          tasks: [],
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        },
+        'utility-a',
+      )
+      db.conversationRepository.archives.claim(archiveOpId, 'utility-a', [], [], () => undefined, {
+        destructive: false,
+      })
+      db.conversationRepository.archives.fail(archiveOpId, [], 'interrupted', true)
+
+      const archiveBlocked = await workspace.saveSettings({
+        sessionId,
+        expectedRevision: afterSwitch.settingsRevision,
+        settings: {
+          lead: { ...afterSwitch.settings.lead, model: 'gpt-5.4' },
+          roles: [defaultBuiltInAdvisorRole('codex')],
+        },
+      })
+      expect(archiveBlocked).toMatchObject({
+        ok: false,
+        error: { messageKey: 'conversation.archive.busy' },
+      })
     } finally {
       db.close()
     }

@@ -17,6 +17,7 @@ import type {
 } from '@pact/contracts'
 
 import {
+  nativeContextBusyMessageKey,
   agentDisplayName,
   buildLeadCompactRosterPrompt,
   BUILTIN_ADVISOR_ROLE_ID,
@@ -791,10 +792,12 @@ export class SendAndSteerCoordinator {
   private mutateQueue(
     sessionId: string,
     mutation: () => ConversationPatch,
+    allowUnresolved = false,
   ): RpcResult<ConversationPatch> {
     if (this.core.disposed) return this.core.shuttingDown()
     if (this.core.gate.nativeQuitSealed()) return this.core.quitPrepared()
-    if (this.core.conversations.archives.blocksSession(sessionId)) return this.core.archiveBusy()
+    if (this.core.conversations.archives.blocksSession(sessionId, allowUnresolved))
+      return this.core.archiveBusy()
     try {
       const patch = mutation()
       const published = this.core.publish(patch)
@@ -834,9 +837,46 @@ export class SendAndSteerCoordinator {
   removeQueuedConversationMessage(
     input: ConversationQueueActionInput,
   ): RpcResult<ConversationPatch> {
-    return this.mutateQueue(input.sessionId, () =>
-      this.core.conversations.removeQueuedConversationMessage(input),
-    )
+    try {
+      const queue = this.core.conversations.queueState(input.sessionId)
+      const row = queue.input
+      const target =
+        row?.id === input.inputId &&
+        row.state === 'unknown' &&
+        queue.revision === input.expectedRevision &&
+        row.delivery?.canRemove
+          ? row.delivery.runId
+          : undefined
+      if (
+        target &&
+        (this.core.activeExecutions.getByRunId(target) ||
+          this.core.activeExecutions.getActiveLead(input.sessionId) ||
+          [...this.core.nativeChecks.keys()].some((key) => key.startsWith(`${input.sessionId}:`)) ||
+          this.core.nativeObservations.has(target) ||
+          [...this.core.adapters.values()].some(
+            (entry) =>
+              entry.sessionId === input.sessionId &&
+              (entry.adapter.hasActiveBackgroundWork?.(target) ||
+                (entry.agentId === 'claude' && entry.adapter.hasActiveBackgroundWork?.())),
+          ))
+      ) {
+        return {
+          ok: false,
+          error: {
+            code: 'CONFLICT',
+            message: 'Wait for the original delivery to finish before removing this message.',
+            messageKey: nativeContextBusyMessageKey,
+          },
+        }
+      }
+      return this.mutateQueue(
+        input.sessionId,
+        () => this.core.conversations.removeQueuedConversationMessage(input),
+        Boolean(target),
+      )
+    } catch (error) {
+      return this.core.sendFailure(error)
+    }
   }
   returnQueuedConversationMessage(
     input: ConversationQueueReturnInput,

@@ -5,7 +5,11 @@ import { LEAD_ROLE_ID, MAX_AGENT_OPERATIONS, type RuntimeAgentId } from '@pact/c
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
-import { hasCompleteOutputForSessionIssue } from './conversation-output-snapshots.js'
+import {
+  hasCompleteOutputForSessionIssue,
+  hasIncompleteVisibleOutputForSessionIssue,
+} from './conversation-output-snapshots.js'
+import { isPersistentTurnNotSupersededSql, nativeRunCandidateSql } from './native-work-queries.js'
 import {
   agentRuns,
   nativeAgentContexts,
@@ -63,39 +67,6 @@ function projectNativeIssueRun(
         executorId: row.executorId ?? undefined,
       }
     : undefined
-}
-
-/**
- * Binding-level continuation cursor guard ("live work or unsuperseded crash cut").
- * Live active turns and live `pending` background effects always block. A terminal historical
- * `unknown` / unacknowledged persistent run blocks only until a later persistent non-abandoned
- * turn of at-least-equal write privilege (`later.turn_write_access = 'write'` or the earlier
- * run itself was `'read_only'`) completes and settles cleanly on the same binding generation.
- * Uses `agent_runs_native_role_generation_latest_idx` (`session_id, role_id, binding_generation, created_at`)
- * with zero table scans while preserving raw `native_effects_state = 'unknown'` for destructive workspace guards.
- */
-export function isPersistentTurnNotSupersededSql() {
-  return sql`(
-    ${agentRuns.status} IN ('starting', 'running', 'recovering')
-    OR ${agentRuns.nativeEffectsState} = 'pending'
-    OR NOT EXISTS (
-      SELECT 1 FROM ${agentRuns} AS later INDEXED BY agent_runs_native_role_generation_latest_idx
-      WHERE later.session_id = ${agentRuns.sessionId}
-        AND later.role_id = ${agentRuns.roleId}
-        AND later.binding_generation = ${agentRuns.bindingGeneration}
-        AND later.created_at >= ${agentRuns.createdAt}
-        AND later.rowid > ${agentRuns}.rowid
-        AND later.agent_id = ${agentRuns.agentId}
-        AND later.fork_source_run_id IS NULL
-        AND later.role_persistence = 'persistent'
-        AND later.control_disposition <> 'abandoned'
-        AND (later.turn_write_access = 'write' OR ${agentRuns.turnWriteAccess} = 'read_only')
-        AND later.status = 'completed'
-        AND later.dispatch_phase = 'ended'
-        AND later.native_outcome = 'completed'
-        AND later.native_effects_state = 'settled'
-    )
-  )`
 }
 
 /** Issue projection also tracks unacknowledged writes on already bound roles. */
@@ -193,10 +164,7 @@ export function nativeSessionIssueMetadata(database: PactDrizzleDatabase, sessio
         eq(agentRuns.sessionId, sessionId),
         eq(agentRuns.rolePersistence, 'ephemeral_cold'),
         ne(agentRuns.controlDisposition, 'abandoned'),
-        isNull(agentRuns.forkSourceRunId),
-        sql`(${agentRuns.status} IN ('starting', 'running', 'recovering')
-          OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
-          OR (${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') AND ${agentRuns.nativeOutcome} IS NULL))`,
+        nativeRunCandidateSql(),
       ),
     )
     .orderBy(desc(agentRuns.createdAt), desc(sql`${agentRuns}.rowid`))
@@ -325,15 +293,22 @@ export function nativeSessionIssueMetadata(database: PactDrizzleDatabase, sessio
     }
   }
   const incomplete = [...candidateRunsById.values()].flatMap((run) => {
-    if (run.dispatchPhase !== 'ended') return []
-    if (run.status === 'interrupted' && isStopFailure(run.failureKind)) {
+    if (run.dispatchPhase !== 'ended' || run.nativeOutcome === 'failed') return []
+    if (
+      run.nativeOutcome === 'interrupted' ||
+      (run.status === 'interrupted' && isStopFailure(run.failureKind))
+    ) {
       return database.get(sql`
         SELECT sequence FROM agent_event_journal WHERE run_id=${run.id} AND event_type='pact.output_unavailable' LIMIT 1
-      `)
+      `) ||
+        (!isStopFailure(run.failureKind) &&
+          hasIncompleteVisibleOutputForSessionIssue(database, run.id))
         ? [run.id]
         : []
     }
-    return !hasCompleteOutputForSessionIssue(database, run.id) ? [run.id] : []
+    return run.nativeOutcome === 'completed' && !hasCompleteOutputForSessionIssue(database, run.id)
+      ? [run.id]
+      : []
   })
   return {
     issues: projectSessionIssues(sessionId, contexts, runs, cursors, incomplete, operations, {

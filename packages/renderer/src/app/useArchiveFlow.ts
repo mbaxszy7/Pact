@@ -427,6 +427,7 @@ export function useArchiveFlow({
       const receipt = unwrapRpcResult(
         await window.pact.readWorkspaceArchive({
           operationId: result.preview.operationId,
+          reconcile: true,
           ...(hostKey !== 'local' ? { targetHostKey: hostKey } : {}),
         }),
       )

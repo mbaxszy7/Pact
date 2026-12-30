@@ -5,12 +5,11 @@ import { LEAD_ROLE_ID, type ConversationPatch, type RuntimeAgentId } from '@pact
 import type { PactDrizzleDatabase } from '../drizzle-database.js'
 import type { ConversationRepositoryHost } from './context.js'
 
-import { isPersistentTurnNotSupersededSql } from '../native-presence-metadata.js'
+import { isPersistentTurnNotSupersededSql, nativeRunCandidateSql } from '../native-work-queries.js'
 import { agentRuns, conversationMessages, nativeAgentContexts, sessions } from '../schema/index.js'
 import { buildResetRoleNativeContextValues } from '../session-repository/session-role-queries.js'
 import { truncateUtf16Safe } from './helpers.js'
 import { nativeMetadataTransaction, resolvePersistentRoleId } from './native-control-queries.js'
-import { unsettledNativeRunSql } from './native-recovery-block-queries.js'
 
 // Only a later settled persistent turn on this generation can clear a historical
 // uncertainty. Live owners and pending effects always survive the cursor check.
@@ -23,7 +22,7 @@ function readOccupiedRecoveryBlockingRun(
 ) {
   return database.get<{ id: string }>(sql`
     SELECT id FROM ${agentRuns} INDEXED BY agent_runs_native_quit_unsettled_idx
-    WHERE ${unsettledNativeRunSql(sessionId)}
+    WHERE ${agentRuns.sessionId} = ${sessionId} AND ${nativeRunCandidateSql()}
       AND ${agentRuns.roleId} = ${roleId}
       AND (${agentRuns.controlDisposition} <> 'abandoned' OR ${agentRuns.nativeEffectsState} = 'pending')
       ${activeRunId === undefined ? sql`` : sql`AND ${agentRuns.id} <> ${activeRunId}`}

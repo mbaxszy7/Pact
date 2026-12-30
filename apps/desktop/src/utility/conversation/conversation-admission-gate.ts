@@ -9,6 +9,7 @@ import type {
   BackgroundStopTarget,
   ConversationSendInput,
   LeadDeliveryState,
+  LeadSwitchBlockReason,
   NativeAgentContext,
   RpcResult,
   RuntimeAgentId,
@@ -51,6 +52,7 @@ import {
   WINDOWS_CODEX_SANDBOX_POLICY_FAILURE_MESSAGE,
 } from './codex/types'
 import {
+  adapterKeyForSlot,
   BACKGROUND_INPUT_REASON,
   resolveSessionRoleConfig,
   type AdmissionClass,
@@ -2075,11 +2077,109 @@ export class ConversationAdmissionGate {
       : undefined
   }
 
+  private checkingAdapter(key: string) {
+    // A run-specific check appends its run ID. A sibling role shares the CLI prefix only.
+    return [...this.core.nativeChecks.keys()].some(
+      (check) => check === key || check.slice(0, check.lastIndexOf(':')) === key,
+    )
+  }
+
+  leadCapabilityDowngradeBlocked(sessionId: string): boolean {
+    const core = this.core
+    if (core.activeExecutions.getActiveLead(sessionId)) return true
+    for (const [runId, owner] of core.nativeObservations) {
+      if (
+        owner.sessionId === sessionId &&
+        (core.conversations.findRun(runId)?.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID
+      )
+        return true
+    }
+    const lead = core.sessions.find(sessionId)?.settings.lead
+    if (!lead) return true
+    const key = adapterKeyForSlot(sessionId, lead.agentId)
+    return (
+      !this.checkingAdapter(key) &&
+      Boolean(core.adapters.get(key)?.adapter.hasActiveBackgroundWork?.())
+    )
+  }
+
+  // Observations own their archiver until archiveTail has physically drained.
+  // These fences apply to changes of ownership, independently of Send admission.
+  nativeOwnerBlock(sessionId: string, includeChecks = true): LeadSwitchBlockReason | null {
+    const core = this.core
+    if (core.activeExecutions.hasAnyExecution(sessionId)) return 'active_lead_run'
+    if (
+      (includeChecks &&
+        [...core.nativeChecks.keys()].some((key) => key.startsWith(`${sessionId}:`))) ||
+      [...core.nativeObservations.values()].some((owner) => owner.sessionId === sessionId) ||
+      [...core.adapters].some(
+        ([key, entry]) =>
+          entry.sessionId === sessionId &&
+          (includeChecks || !this.checkingAdapter(key)) &&
+          entry.adapter.hasActiveBackgroundWork?.(),
+      ) ||
+      core.interactions.pendingNativeInteractions(sessionId).length ||
+      core.conversations.writes.occupiedSession(sessionId) ||
+      this.hasWorkspaceFinalizationBarrier(sessionId)
+    )
+      return 'pending_permission_or_recovery'
+    if (!this.optionalExecutor?.finalizingAuditSnapshots().some((entry) => entry.readOnlyAudit))
+      return null
+    const session = core.sessions.find(sessionId)
+    const project = session && core.projects.find(session.projectId)
+    if (
+      session &&
+      project &&
+      this.optionalExecutor.hasOverlappingReadOnlyAudit(
+        core.resolveSessionWorkspaceRoot(session, project).effectiveCwd,
+      )
+    )
+      return 'pending_permission_or_recovery'
+    return null
+  }
+
+  private hasWorkspaceWork(sessionId: string) {
+    const changes = this.core.workspaceChanges
+    return (
+      changes?.hasSessionWork?.(sessionId) ??
+      changes?.hasPendingFinalization({ kind: 'session', sessionId })
+    )
+  }
+
+  roleReplacementBlock(sessionId: string, includeChecks = true): LeadSwitchBlockReason | null {
+    if (this.core.triage.hasActive(sessionId)) return 'active_lead_run'
+    if (
+      this.core.disposed ||
+      this.nativeQuitSealed() ||
+      this.core.sessionWorktrees?.isSessionWorkspaceBusy(sessionId) ||
+      this.hasWorkspaceWork(sessionId) ||
+      this.core.forkPreparations.has(sessionId) ||
+      [...this.core.nativeForks.values()].some(
+        (owner) => owner.sourceSessionId === sessionId || owner.sessionId === sessionId,
+      )
+    )
+      return 'active_native_rebuild'
+    return this.nativeOwnerBlock(sessionId, includeChecks)
+  }
+
+  hasForkConflict(
+    sessionId: string,
+    options: SessionOperationOptions & { afterLockedRestore?: boolean },
+  ): boolean {
+    if (this.hasSessionOperation(sessionId, options)) return true
+    if (!options.includeBackground) return false
+    // Restore-and-Fork retains its own write reservation through the locked commit.
+    return Boolean(
+      (!options.afterLockedRestore && this.hasWorkspaceWork(sessionId)) ||
+      this.nativeOwnerBlock(sessionId),
+    )
+  }
+
   forkBlocked(sessionId: string): boolean {
     return (
       this.core.triage.isWaking(sessionId) ||
       Boolean(this.core.sessions.find(sessionId)?.worktree) ||
-      this.hasSessionOperation(sessionId, { includeBackground: true }) ||
+      this.hasForkConflict(sessionId, { includeBackground: true }) ||
       this.core.conversations.sessionHasNativeWork(sessionId) ||
       this.core.conversations.sourceHasPendingFork(sessionId) ||
       this.core.conversations.forkOperation(sessionId)?.ready === false
@@ -2111,6 +2211,8 @@ export class ConversationAdmissionGate {
       this.core.triage.activeSessions().some(belongs) ||
       (this.delegations?.activeSessionIds().some(belongs) ?? false) ||
       [...this.core.activeExecutions.values()].some((entry) => belongs(entry.run.sessionId)) ||
+      [...this.core.nativeObservations.values()].some((owner) => belongs(owner.sessionId)) ||
+      [...this.core.nativeChecks.keys()].some((key) => belongs(key.split(':')[0]!)) ||
       [...this.core.forkPreparations.keys()].some(belongs) ||
       [...this.core.nativeForks.values()].some(
         (owner) =>
@@ -2184,6 +2286,10 @@ export class ConversationAdmissionGate {
       [...this.core.activeExecutions.values()].some((entry) =>
         sessionOverlapsTarget(entry.run.sessionId),
       ) ||
+      [...this.core.nativeObservations.values()].some((owner) =>
+        sessionOverlapsTarget(owner.sessionId),
+      ) ||
+      [...this.core.nativeChecks.keys()].some((key) => sessionOverlapsTarget(key.split(':')[0]!)) ||
       [...this.core.forkPreparations.keys()].some(sessionOverlapsTarget) ||
       [...this.core.nativeForks.values()].some(
         (owner) =>
@@ -2209,7 +2315,7 @@ export class ConversationAdmissionGate {
       [...this.core.nativeChecks.keys()].some((key) => key.startsWith(`${sessionId}:`)) ||
       this.core.forkPreparations.has(sessionId) ||
       [...this.core.nativeForks.values()].some(
-        (owner) => (owner.sessionId ?? owner.sourceSessionId) === sessionId,
+        (owner) => owner.sourceSessionId === sessionId || owner.sessionId === sessionId,
       )
     )
   }

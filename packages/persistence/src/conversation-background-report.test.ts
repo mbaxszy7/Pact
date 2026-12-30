@@ -1076,9 +1076,24 @@ it('suppresses only a draining interruption, without masking real background or 
       drainingStopRunIds: new Set([run.id]),
     })
   expect(present(stopped)).toMatchObject({ inputGate: 'open', agents: [] })
-  expect(present({ ...stopped, nativeEffectsState: 'unknown' }).agents[0]?.phase).toBe(
-    'background_check',
-  )
+  // Foreground-ended terminal unknown with outcome & complete output suppresses the buttonless background_check strip.
+  expect(present({ ...stopped, nativeEffectsState: 'unknown' }).agents).toEqual([])
+  // Unconfirmed foreground outcome (State Y) or live background owner still surfaces background_check.
+  expect(
+    present({ ...stopped, nativeEffectsState: 'unknown', nativeOutcome: undefined }).agents[0]
+      ?.phase,
+  ).toBe('background_check')
+  expect(
+    projectSessionIssues(
+      f.sessionId,
+      [context],
+      [{ ...stopped, nativeEffectsState: 'unknown' }],
+      [{ ...stopped, nativeEffectsState: 'unknown' }],
+      [],
+      [],
+      { drainingStopRunIds: new Set([stopped.id]), liveBackgroundRunIds: new Set([stopped.id]) },
+    ).agents[0]?.phase,
+  ).toBe('background_check')
   expect(present(stopped, { ...context, continuationState: 'checking' }).agents[0]?.phase).toBe(
     'background_checking',
   )

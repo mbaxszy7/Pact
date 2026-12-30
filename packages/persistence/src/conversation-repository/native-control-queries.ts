@@ -27,19 +27,23 @@ import {
   hasCompleteOutputForSessionIssue as hasCompleteOutputForSessionIssueQuery,
 } from '../conversation-output-snapshots.js'
 import {
-  isPersistentTurnNotSupersededSql,
   nativeSessionIssueMetadata,
   refreshNativeSessionMetadata,
   unsupersededWriteIssueRunIdSql,
 } from '../native-presence-metadata.js'
 import {
+  isPersistentTurnNotSupersededSql,
+  liveForkWorkSql,
+  liveRebuildWorkSql,
+  nativeRunCandidateSql,
+  workspaceRunWorkSql,
+} from '../native-work-queries.js'
+import {
   agentRuns,
   conversationMessages,
   conversationOutputSnapshots,
   nativeAgentContexts,
-  nativeForkIntents,
   nativeRebuildOperations,
-  sessionForkOperations,
   sessionRoles,
   sessions,
   sessionSettingsRevisions,
@@ -1077,10 +1081,7 @@ export function bindingHasUnsettledWork(
   return Boolean(
     repo.database.get<{ id: string }>(sql`
       SELECT id FROM ${agentRuns} INDEXED BY agent_runs_native_quit_unsettled_idx
-      WHERE ${agentRuns.sessionId} = ${sessionId} AND ${agentRuns.forkSourceRunId} IS NULL
-        AND ((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned')
-          OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
-          OR (${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') AND ${agentRuns.nativeOutcome} IS NULL))
+      WHERE ${agentRuns.sessionId} = ${sessionId} AND ${nativeRunCandidateSql()}
         AND ${agentRuns.roleId} = ${targetRoleId} AND ${agentRuns.rolePersistence} = 'persistent'
         AND ${agentRuns.bindingGeneration} = ${generation}
         AND ${agentRuns.controlDisposition} <> 'abandoned'
@@ -1173,18 +1174,16 @@ export function bindingWriteGate(
       native_effects_state AS effects, executor_id AS executor, native_session_id AS nativeId,
       (native_effects_state = 'pending' OR status IN ('starting','running','recovering')) AS active
     FROM ${agentRuns} INDEXED BY agent_runs_native_quit_unsettled_idx
-    WHERE ${agentRuns.sessionId} = ${sessionId} AND ${agentRuns.forkSourceRunId} IS NULL
-      AND ((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned')
-        OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
-        OR (${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') AND ${agentRuns.nativeOutcome} IS NULL))
+    WHERE ${agentRuns.sessionId} = ${sessionId} AND ${nativeRunCandidateSql()}
       AND ${agentRuns.rolePersistence} = 'persistent'
       AND ${agentRuns.controlDisposition} <> 'abandoned'
       ${roleId ? sql`AND ${agentRuns.roleId} = ${roleId}` : sql``}
       ${excluded ? sql`AND ${agentRuns.id} <> ${excluded}` : sql``}
-      AND ${agentRuns.bindingGeneration} = coalesce((
-        SELECT c.binding_generation FROM ${nativeAgentContexts} c
+      AND coalesce((
+        SELECT c.agent_id = ${agentRuns.agentId} AND c.binding_generation = ${agentRuns.bindingGeneration}
+        FROM ${nativeAgentContexts} c
         WHERE c.session_id = ${agentRuns.sessionId} AND c.role_id = ${agentRuns.roleId}
-      ), 1)
+      ), ${agentRuns.bindingGeneration} = 1)
       AND ${isPersistentTurnNotSupersededSql()}
     ORDER BY active DESC, rowid DESC
   `)
@@ -1238,168 +1237,44 @@ export function verifyRebuildReceipt(
     throw new RunOperationConflictError('The rebuild receipt belongs to another recovery target.')
 }
 
-/**
- * Bounded indexed query returning distinct Session IDs that currently have unsettled native
- * work across the database (active runs, pending/unknown effects, native rebuilds, or fork intents).
- * Callers check `truncated` and fail closed when more than `limit` sessions have unsettled work.
- */
 export function listSessionIdsWithNativeWork(
   repo: ConversationRepositoryHost,
   limit = 128,
 ): { sessionIds: string[]; truncated: boolean } {
-  const safeLimit = Math.max(1, Math.min(limit, 256))
-  const fetchLimit = safeLimit + 1
-  const sessionIds = new Set<string>()
-  let truncated = false
-  const addId = (id: string | null | undefined): void => {
-    if (!id) return
-    if (sessionIds.size >= safeLimit && !sessionIds.has(id)) {
-      truncated = true
-      return
-    }
-    sessionIds.add(id)
-  }
-
-  const runRows = repo.database.all<{ sessionId: string }>(
-    sql`SELECT DISTINCT ${agentRuns.sessionId} AS sessionId
-      FROM ${agentRuns} INDEXED BY agent_runs_native_quit_unsettled_idx
-      WHERE ${agentRuns.forkSourceRunId} IS NULL
-        AND ((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned')
-          OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
-          OR (${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') AND ${agentRuns.nativeOutcome} IS NULL))
-      LIMIT ${fetchLimit}`,
-  )
-  if (runRows.length > safeLimit) truncated = true
-  for (const row of runRows) addId(row.sessionId)
-  if (truncated) return { sessionIds: [...sessionIds], truncated: true }
-
-  const rebuildRows = repo.database.all<{ sessionId: string }>(
-    sql`SELECT DISTINCT ${nativeRebuildOperations.sessionId} AS sessionId
-      FROM ${nativeRebuildOperations} INDEXED BY native_rebuild_operations_unsettled_work_idx
-      WHERE ${nativeRebuildOperations.nativeWorkState} IN ('pending', 'unknown')
-      LIMIT ${fetchLimit}`,
-  )
-  if (rebuildRows.length > safeLimit) truncated = true
-  for (const row of rebuildRows) addId(row.sessionId)
-  if (truncated) return { sessionIds: [...sessionIds], truncated: true }
-
-  const forkRows = repo.database.all<{ sessionId: string | null }>(
-    sql`SELECT DISTINCT ${sessionForkOperations.sessionId} AS sessionId
-      FROM ${nativeForkIntents} INDEXED BY native_fork_intents_work_idx
-      INNER JOIN ${sessionForkOperations}
-        ON ${sessionForkOperations.id} = ${nativeForkIntents.operationId}
-      WHERE ${nativeForkIntents.nativeWorkState} IN ('pending', 'unknown')
-      LIMIT ${fetchLimit}`,
-  )
-  if (forkRows.length > safeLimit) truncated = true
-  for (const row of forkRows) {
-    addId(row.sessionId)
-  }
-  return { sessionIds: [...sessionIds], truncated }
+  const { sessionIds, nextCursor } = listSessionIdsWithNativeWorkPage(repo, limit)
+  return { sessionIds, truncated: nextCursor !== undefined }
 }
 
-/**
- * Keyset-paginated indexed query over distinct Session IDs with unsettled native work.
- * Lets workspace-overlap checks scan beyond 128 unrelated historical-unknown sessions
- * using only the partial covering indexes, without triggering a global fail-closed cliff.
- */
+/** Index-range reads, including the first page. Merge only bounded distinct keys. */
 export function listSessionIdsWithNativeWorkPage(
   repo: ConversationRepositoryHost,
   limit = 128,
-  afterSessionId?: string,
+  afterSessionId = '',
 ): { sessionIds: string[]; nextCursor?: string } {
   const safeLimit = Math.max(1, Math.min(limit, 256))
-  const fetchLimit = safeLimit + 1
-  const runRows = repo.database.all<{ sessionId: string }>(
-    sql`SELECT DISTINCT ${agentRuns.sessionId} AS sessionId
-      FROM ${agentRuns} INDEXED BY agent_runs_native_quit_unsettled_idx
-      WHERE ${agentRuns.forkSourceRunId} IS NULL
-        AND ((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned')
-          OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
-          OR (${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') AND ${agentRuns.nativeOutcome} IS NULL))
-        ${afterSessionId ? sql`AND ${agentRuns.sessionId} > ${afterSessionId}` : sql``}
-      ORDER BY ${agentRuns.sessionId} ASC
-      LIMIT ${fetchLimit}`,
-  )
-  const rebuildRows = repo.database.all<{ sessionId: string }>(
-    sql`SELECT DISTINCT ${nativeRebuildOperations.sessionId} AS sessionId
-      FROM ${nativeRebuildOperations} INDEXED BY native_rebuild_operations_unsettled_work_idx
-      WHERE ${nativeRebuildOperations.nativeWorkState} IN ('pending', 'unknown')
-        ${afterSessionId ? sql`AND ${nativeRebuildOperations.sessionId} > ${afterSessionId}` : sql``}
-      ORDER BY ${nativeRebuildOperations.sessionId} ASC
-      LIMIT ${fetchLimit}`,
-  )
-  const forkRows = repo.database.all<{ sessionId: string | null }>(
-    sql`SELECT DISTINCT coalesce(${sessionForkOperations.sessionId}, ${sessionForkOperations.sourceSessionId}) AS sessionId
-      FROM ${nativeForkIntents} INDEXED BY native_fork_intents_work_idx
-      INNER JOIN ${sessionForkOperations}
-        ON ${sessionForkOperations.id} = ${nativeForkIntents.operationId}
-      WHERE ${nativeForkIntents.nativeWorkState} IN ('pending', 'unknown')
-        ${afterSessionId ? sql`AND coalesce(${sessionForkOperations.sessionId}, ${sessionForkOperations.sourceSessionId}) > ${afterSessionId}` : sql``}
-      ORDER BY coalesce(${sessionForkOperations.sessionId}, ${sessionForkOperations.sourceSessionId}) ASC
-      LIMIT ${fetchLimit}`,
-  )
-  const merged = [
-    ...new Set([
-      ...runRows.map((row) => row.sessionId),
-      ...rebuildRows.map((row) => row.sessionId),
-      ...forkRows
-        .map((row) => row.sessionId)
-        .filter((id): id is string => typeof id === 'string' && id.length > 0),
-    ]),
-  ].toSorted()
-  const hasMore =
-    merged.length > safeLimit ||
-    runRows.length > safeLimit ||
-    rebuildRows.length > safeLimit ||
-    forkRows.length > safeLimit
-  const page = merged.slice(0, safeLimit)
-  const nextCursor = hasMore && page.length > 0 ? page.at(-1) : undefined
-  return nextCursor ? { sessionIds: page, nextCursor } : { sessionIds: page }
+  const scope = sql`session_id > ${afterSessionId}`
+  const rows = repo.database.all<{ sessionId: string }>(sql`
+    SELECT session_id AS sessionId FROM (${workspaceRunWorkSql(scope)})
+    UNION
+    SELECT session_id FROM (${liveRebuildWorkSql(scope)})
+    UNION
+    SELECT session_id FROM (${liveForkWorkSql({ after: afterSessionId })})
+    ORDER BY sessionId LIMIT ${safeLimit + 1}
+  `)
+  const sessionIds = rows.slice(0, safeLimit).map((row) => row.sessionId)
+  return rows.length > safeLimit ? { sessionIds, nextCursor: sessionIds.at(-1)! } : { sessionIds }
 }
 
-/** Indexed Project-wide facts, including old bindings whose native work is not settled. */
 export function projectHasNativeWork(repo: ConversationRepositoryHost, projectId: string): boolean {
-  if (
-    repo.database
-      .select({ id: sessions.id })
-      .from(sessions)
-      .innerJoin(sessionForkOperations, eq(sessionForkOperations.sessionId, sessions.id))
-      .innerJoin(nativeForkIntents, eq(nativeForkIntents.operationId, sessionForkOperations.id))
-      .where(
-        and(
-          eq(sessions.projectId, projectId),
-          inArray(nativeForkIntents.nativeWorkState, ['pending', 'unknown']),
-        ),
-      )
-      .limit(1)
-      .get()
-  )
-    return true
-  const run = repo.database
-    .select({ id: sessions.id })
-    .from(sessions)
-    .where(
-      and(
-        eq(sessions.projectId, projectId),
-        sql`EXISTS (SELECT 1 FROM ${agentRuns} INDEXED BY agent_runs_native_quit_unsettled_idx WHERE ${agentRuns.sessionId} = ${sessions.id} AND ${agentRuns.forkSourceRunId} IS NULL AND ((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned') OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown') OR (${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') AND ${agentRuns.nativeOutcome} IS NULL)))`,
-      ),
-    )
-    .limit(1)
-    .get()
-  if (run) return true
+  const scope = sql`session_id = sessions.id`
   return Boolean(
-    repo.database
-      .select({ id: sessions.id })
-      .from(sessions)
-      .where(
-        and(
-          eq(sessions.projectId, projectId),
-          sql`EXISTS (SELECT 1 FROM ${nativeRebuildOperations} INDEXED BY native_rebuild_operations_unsettled_work_idx WHERE ${nativeRebuildOperations.sessionId} = ${sessions.id} AND ${nativeRebuildOperations.nativeWorkState} IN ('pending', 'unknown'))`,
-        ),
-      )
-      .limit(1)
-      .get(),
+    repo.database.get(sql`
+    SELECT 1 FROM sessions WHERE project_id = ${projectId} AND (
+      EXISTS (${workspaceRunWorkSql(scope)})
+      OR EXISTS (${liveRebuildWorkSql(scope)})
+      OR EXISTS (${liveForkWorkSql(sql`sessions.id`)})
+    ) LIMIT 1
+  `),
   )
 }
 
@@ -1520,10 +1395,7 @@ export function listSilentColdRecoveryCandidates(
       SELECT ${agentRuns.id} AS id, ${agentRuns.createdAt} AS created_at, ${agentRuns}.rowid AS rid
       FROM ${agentRuns} INDEXED BY agent_runs_native_quit_unsettled_idx
       WHERE ${agentRuns.sessionId} = ${sessionId}
-        AND ${agentRuns.forkSourceRunId} IS NULL
-        AND ((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned')
-          OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
-          OR (${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') AND ${agentRuns.nativeOutcome} IS NULL))
+        AND ${nativeRunCandidateSql()}
         AND ${agentRuns.rolePersistence} = 'ephemeral_cold'
         AND ${agentRuns.controlDisposition} <> 'abandoned'
         AND ${agentRuns.nativeSessionId} IS NOT NULL

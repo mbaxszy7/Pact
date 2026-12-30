@@ -738,7 +738,7 @@ it('preserves honest unknown background state without locking explicit Send afte
     if (!page.ok || page.value.scope !== 'messages') throw new Error('Missing message view')
     expect(page.value.header.sessionIssues).toMatchObject({
       inputGate: 'open',
-      agents: [expect.objectContaining({ runId: original, phase: 'background_check' })],
+      agents: [],
     })
     // Dead historical unknown stays honest in SQLite while explicit user Send is no longer locked out.
     expect(f.db.conversationRepository.findRun(original)?.nativeEffectsState).toBe('unknown')
@@ -782,16 +782,19 @@ it.each([
       repo.recordNativeEffects(original, 'unknown', 'pact_restarted')
       const page = await f.flow.load({ scope: 'messages', sessionId: f.sessionId })
       if (!page.ok || page.value.scope !== 'messages') throw new Error('Missing message view')
-      expect(page.value.header.sessionIssues).toMatchObject({
-        inputGate: 'open',
-        agents: [
-          expect.objectContaining({
-            runId: original,
-            phase: 'background_check',
-            titleKey: expect.stringMatching(/^conversation\.issue\.background_unknown/u),
-          }),
-        ],
-      })
+      expect(page.value.header.sessionIssues?.inputGate).toBe('open')
+      const projected = (page.value.header.sessionIssues?.agents ?? []).map((agent) => ({
+        runId: agent.runId,
+        phase: agent.phase,
+        unknownTitle: (agent.titleKey ?? '').startsWith('conversation.issue.background_unknown'),
+      }))
+      expect(projected).toEqual(
+        status === 'interrupted' && bodyState === 'incomplete'
+          ? [{ runId: original, phase: 'background_check', unknownTitle: true }]
+          : failureKind === 'response_too_large'
+            ? [{ runId: original, phase: 'notice', unknownTitle: false }]
+            : [],
+      )
       const nextRunId = await f.send()
       expect(nextRunId).not.toBe(original)
       expect(repo.findRun(original)?.nativeEffectsState).toBe('unknown')

@@ -1852,4 +1852,186 @@ describe('Module 1 settings: Lead + Chief Advisor, 3-CLI catalog loading, and An
       'Beta local unconflicted draft',
     )
   })
+
+  it('preserves backend active_native_rebuild fail-closed on first render, blocks on non-Lead rebuildInputRecovery, and unlocks passive unconfirmed/recovery_required', () => {
+    const sessionId = crypto.randomUUID()
+    const baseSession: CollaborationSession = {
+      id: sessionId,
+      projectId: crypto.randomUUID(),
+      title: 'Rebuild Gate Session',
+      titleSource: 'local',
+      status: 'idle',
+      activity: { state: 'idle' },
+      hasUnread: false,
+      settings: makeSessionSettings('claude', 'codex', 'ask'),
+      settingsRevision: 1,
+      createdAt: checkedAt,
+      updatedAt: checkedAt,
+    }
+    type PanelConversation = NonNullable<Parameters<typeof SessionSettingsPanel>[0]['conversation']>
+    const baseConversation: PanelConversation = {
+      sessionId,
+      session: {
+        id: sessionId,
+        title: baseSession.title,
+        titleSource: baseSession.titleSource,
+        status: 'idle' as const,
+        activity: { state: 'idle' as const },
+        hasUnread: false,
+        updatedAt: checkedAt,
+      },
+      draftComments: [],
+      commentsRevision: 0,
+      messages: [],
+      activities: [],
+      runs: [],
+      nativeContexts: [
+        {
+          sessionId,
+          agentId: 'claude',
+          roleId: 'lead',
+          bindingGeneration: 1,
+          state: 'active',
+          continuationState: 'recovery_required',
+          recoveryAction: 'rebuild',
+          permissionRequests: [],
+          updatedAt: checkedAt,
+        },
+      ],
+      rebuildOperations: [
+        {
+          agentId: 'claude',
+          roleId: 'lead',
+          operation: {
+            id: crypto.randomUUID(),
+            stage: 'unconfirmed',
+            oldGeneration: 1,
+            checkAction: 'inspect',
+          },
+        },
+      ],
+      observation: { sequence: 1, incarnation: 'inc-1' },
+    }
+
+    // (a) Backend active_native_rebuild stays disabled on first frame even without local creating rebuilds!
+    const { rerender } = render(
+      <SessionSettingsPanel
+        editorState={{
+          session: baseSession,
+          leadSwitchBlockReason: 'active_native_rebuild',
+          modelCatalogs: {
+            claude: makeCatalog('claude'),
+            codex: makeCatalog('codex'),
+            agy: makeCatalog('agy'),
+          },
+        }}
+        runtimePreparation={makePreparation({ claude: 'ready', codex: 'ready', agy: 'ready' })}
+        conversation={baseConversation}
+        loading={false}
+        saving={false}
+        onClose={vi.fn<() => void>()}
+        onRetry={vi.fn<() => void>()}
+        onSave={vi.fn<(settings: DefaultSessionSettings) => void>()}
+      />,
+    )
+    expect(
+      screen.getByRole<HTMLSelectElement>('combobox', { name: 'Lead Agent CLI' }).disabled,
+    ).toBe(true)
+
+    // (b) When backend reports null, passive recovery_required+rebuild and unconfirmed stage unlock Lead selector!
+    rerender(
+      <SessionSettingsPanel
+        editorState={{
+          session: baseSession,
+          leadSwitchBlockReason: null,
+          modelCatalogs: {
+            claude: makeCatalog('claude'),
+            codex: makeCatalog('codex'),
+            agy: makeCatalog('agy'),
+          },
+        }}
+        runtimePreparation={makePreparation({ claude: 'ready', codex: 'ready', agy: 'ready' })}
+        conversation={baseConversation}
+        loading={false}
+        saving={false}
+        onClose={vi.fn<() => void>()}
+        onRetry={vi.fn<() => void>()}
+        onSave={vi.fn<(settings: DefaultSessionSettings) => void>()}
+      />,
+    )
+    expect(
+      screen.getByRole<HTMLSelectElement>('combobox', { name: 'Lead Agent CLI' }).disabled,
+    ).toBe(false)
+
+    // (c) Lead-scoped rebuildInputRecovery (claude) blocks Lead (claude) switch while non-Lead (codex) does not!
+    rerender(
+      <SessionSettingsPanel
+        editorState={{
+          session: baseSession,
+          leadSwitchBlockReason: null,
+          modelCatalogs: {
+            claude: makeCatalog('claude'),
+            codex: makeCatalog('codex'),
+            agy: makeCatalog('agy'),
+          },
+        }}
+        runtimePreparation={makePreparation({ claude: 'ready', codex: 'ready', agy: 'ready' })}
+        conversation={{
+          ...baseConversation,
+          rebuildInputRecovery: {
+            operationId: crypto.randomUUID(),
+            agentId: 'codex',
+            messageId: crypto.randomUUID(),
+            bindingGeneration: 1,
+            state: 'pending',
+            route: { type: 'agent', agentId: 'codex' },
+            commentIds: [],
+          },
+        }}
+        loading={false}
+        saving={false}
+        onClose={vi.fn<() => void>()}
+        onRetry={vi.fn<() => void>()}
+        onSave={vi.fn<(settings: DefaultSessionSettings) => void>()}
+      />,
+    )
+    expect(
+      screen.getByRole<HTMLSelectElement>('combobox', { name: 'Lead Agent CLI' }).disabled,
+    ).toBe(false)
+
+    rerender(
+      <SessionSettingsPanel
+        editorState={{
+          session: baseSession,
+          leadSwitchBlockReason: null,
+          modelCatalogs: {
+            claude: makeCatalog('claude'),
+            codex: makeCatalog('codex'),
+            agy: makeCatalog('agy'),
+          },
+        }}
+        runtimePreparation={makePreparation({ claude: 'ready', codex: 'ready', agy: 'ready' })}
+        conversation={{
+          ...baseConversation,
+          rebuildInputRecovery: {
+            operationId: crypto.randomUUID(),
+            agentId: 'claude',
+            messageId: crypto.randomUUID(),
+            bindingGeneration: 1,
+            state: 'pending',
+            route: { type: 'primary', agentId: 'claude' },
+            commentIds: [],
+          },
+        }}
+        loading={false}
+        saving={false}
+        onClose={vi.fn<() => void>()}
+        onRetry={vi.fn<() => void>()}
+        onSave={vi.fn<(settings: DefaultSessionSettings) => void>()}
+      />,
+    )
+    expect(
+      screen.getByRole<HTMLSelectElement>('combobox', { name: 'Lead Agent CLI' }).disabled,
+    ).toBe(true)
+  })
 })

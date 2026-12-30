@@ -294,8 +294,10 @@ export function dispatchUtilityRpcRequest(
       )
       return
     case 'workspace-archive.read.request':
-      replySync('workspace-archive.receipt.response', request.requestId, () =>
-        conversation.readWorkspaceArchive(request.input.operationId),
+      replyAsync('workspace-archive.receipt.response', request.requestId, async () =>
+        conversation.readWorkspaceArchive(request.input.operationId, {
+          reconcile: request.input.reconcile === true,
+        }),
       )
       return
     case 'workspace-archive.cancel.request':
@@ -579,7 +581,7 @@ export function dispatchUtilityRpcRequest(
       return
     case 'session-settings.get.request':
       replyAsync('session-settings.response', request.requestId, () =>
-        sessionWorkspace.loadSettings(request.input),
+        sessionWorkspace.loadSettings(request.input, conversation),
       )
       return
     case 'session-settings.save.request':
@@ -588,6 +590,7 @@ export function dispatchUtilityRpcRequest(
           request.input,
           (sessionId, batches) => conversation.reconcileSessionSettingsChanged(sessionId, batches),
           send,
+          conversation,
         ),
       )
       return

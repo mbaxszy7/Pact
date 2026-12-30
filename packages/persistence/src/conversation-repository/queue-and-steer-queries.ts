@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from 'node:util'
 
 import {
   activeQueuedStopTarget,
+  nativeContextBusyMessageKey,
   canAutoDispatchWhenQueueDisabled,
   BUILTIN_ADVISOR_ROLE_ID,
   CONVERSATION_PAGE_BYTES,
@@ -38,6 +39,8 @@ import {
 import type { ConversationRepositoryHost } from './context.js'
 
 import { freezeOutputAtSteer } from '../conversation-output-snapshots.js'
+import { refreshNativeSessionMetadata } from '../native-presence-metadata.js'
+import { liveRebuildWorkSql, supersedeUnconfirmedNativeRebuildsTx } from '../native-work-queries.js'
 import {
   agentRuns,
   anchoredComments,
@@ -51,6 +54,7 @@ import {
   conversationMessages,
   conversationQueueOperations,
   conversationRunSourceRefs,
+  nativeAgentContexts,
   nativeRebuildOperations,
   roleDelegations,
   sessionRoles,
@@ -58,6 +62,7 @@ import {
   sessionSettingsRevisions,
 } from '../schema/index.js'
 import { syncMessageSearchDocTx } from '../search-index-mutations.js'
+import { buildResetRoleNativeContextValues } from '../session-repository/session-role-queries.js'
 import {
   allocateSessionMessageSequence,
   preserveMessagesBeforeCutoffMutation,
@@ -163,9 +168,8 @@ export function queuedSteerDelivery(
       canReleaseSlot:
         row.queueState === 'unknown' &&
         successor.phase !== 'prepared' &&
-        run.controlDisposition === 'abandoned' &&
-        (repo.nativeContext(row.sessionId, run.agentId, run.roleId)?.bindingGeneration ?? 0) >
-          successor.bindingGeneration,
+        !['starting', 'running', 'recovering'].includes(run.status) &&
+        run.nativeEffectsState !== 'pending',
     }
   }
   const op = repo.database
@@ -382,13 +386,13 @@ function queueOperation(
   input: ConversationQueueActionInput | ConversationQueueEnabledInput,
   kind: typeof conversationQueueOperations.$inferSelect.kind,
 ) {
-  assertSessionAvailable(repo.database, input.sessionId)
   const old = repo.database
     .select()
     .from(conversationQueueOperations)
     .where(eq(conversationQueueOperations.id, input.operationId))
     .get()
   if (old) {
+    assertSessionAvailable(repo.database, input.sessionId, old.kind === 'remove')
     if (
       old.kind !== kind ||
       old.sessionId !== input.sessionId ||
@@ -411,6 +415,11 @@ function queueOperation(
     throw new RunOperationConflictError('This queued message is no longer available.')
   const locked = row && ['dispatching', 'unknown'].includes(row.queueState)
   const delivery = locked && kind === 'remove' ? queuedSteerDelivery(repo, row) : undefined
+  assertSessionAvailable(
+    repo.database,
+    input.sessionId,
+    kind === 'remove' && row?.queueState === 'unknown' && delivery?.canReleaseSlot === true,
+  )
   if (kind !== 'steer' && locked && !(kind === 'remove' && delivery?.canReleaseSlot))
     throw new RunOperationConflictError(
       'Delivery may have started. Resolve the original delivery before changing this message.',
@@ -1044,6 +1053,48 @@ export function removeQueuedConversationMessage(
       .get()
     if (check.delivery?.canReleaseSlot) {
       const { run, operationId } = check.delivery
+      const successor = check.row && storedReceivedMetadata(check.row.metadataJson).claudeSuccessor
+      if (successor) {
+        const now = new Date().toISOString()
+        const roleId = run.roleId ?? LEAD_ROLE_ID
+        const c = nativeAgentContexts
+        const busy = sql`${c.continuationState} IN ('responding','waiting_user','checking','rebuilding')`
+        if (
+          repo.database.get(
+            sql`${liveRebuildWorkSql(sql`session_id = ${input.sessionId} AND role_id = ${roleId}`)} LIMIT 1`,
+          ) ||
+          repo.database.get(
+            sql`SELECT 1 FROM ${c} WHERE session_id = ${input.sessionId} AND role_id = ${roleId} AND ${busy} LIMIT 1`,
+          )
+        )
+          throw new RunOperationConflictError(
+            'Wait for the native operation to finish before removing this message.',
+            { messageKey: nativeContextBusyMessageKey },
+          )
+        repo.database
+          .update(agentRuns)
+          .set({ controlDisposition: 'abandoned' })
+          .where(and(eq(agentRuns.id, run.id), sql`${agentRuns.controlDisposition} <> 'abandoned'`))
+          .run()
+        const reset = repo.database
+          .update(c)
+          .set(buildResetRoleNativeContextValues('claude', successor.bindingGeneration + 1, now))
+          .where(
+            and(
+              eq(c.sessionId, input.sessionId),
+              eq(c.roleId, roleId),
+              eq(c.agentId, 'claude'),
+              eq(c.bindingGeneration, successor.bindingGeneration),
+              eq(c.nativeSessionId, successor.nativeSessionId),
+              sql`NOT (${busy})`,
+              sql`(${c.lastRunId} IS NULL OR ${c.lastRunId} = ${run.id})`,
+            ),
+          )
+          .run()
+        if (reset.changes)
+          supersedeUnconfirmedNativeRebuildsTx(repo.database, input.sessionId, roleId, now)
+        refreshNativeSessionMetadata(repo.database, input.sessionId)
+      }
       repo.database
         .update(conversationQueueOperations)
         .set({ targetRunId: run.id, bindingGeneration: run.bindingGeneration })
@@ -1053,9 +1104,7 @@ export function removeQueuedConversationMessage(
       repo.nativeFact(run.id, 'conversation.queue_item_removed', {
         operationId: input.operationId,
         inputId: input.inputId,
-        ...(check.row && storedReceivedMetadata(check.row.metadataJson).claudeSuccessor
-          ? { reservedRunId: operationId }
-          : { steerOperationId: operationId }),
+        ...(successor ? { reservedRunId: operationId } : { steerOperationId: operationId }),
         bindingGeneration: run.bindingGeneration,
         deliveryUnconfirmed: true,
         slotReleasedOnly: true,

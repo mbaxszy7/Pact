@@ -4,6 +4,7 @@ import { win32 } from 'node:path'
 
 import {
   LEAD_ROLE_ID,
+  type RuntimeAgentId,
   type SessionControlActionSummary,
   type SessionCheckpoint,
   type WorkspaceTransitionAvailability,
@@ -16,6 +17,13 @@ import {
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
 import { refreshNativeSessionMetadata } from './native-presence-metadata.js'
+import {
+  liveRebuildWorkSql,
+  nativeRunCandidateSql,
+  supersedeUnconfirmedNativeRebuildsTx,
+  unreadyForkChildSql,
+  workspaceRunWorkSql,
+} from './native-work-queries.js'
 import {
   agentRuns,
   anchoredComments,
@@ -34,13 +42,9 @@ import {
   recordSessionControlAction,
   updateSessionControlActionSummary,
 } from './session-control-queries.js'
-import {
-  hasActiveForkOperation,
-  hasActiveWorkspaceRecovery,
-  listAllChildSideChatIds,
-} from './session-delete-queries.js'
+import { hasActiveWorkspaceRecovery, listAllChildSideChatIds } from './session-delete-queries.js'
 import { projectSessionTitle } from './session-projection.js'
-import { buildResetRoleNativeContextValues } from './session-repository/session-role-queries.js'
+import { advanceRoleNativeContextTx } from './session-repository/session-role-queries.js'
 import { roleReplacementBlock } from './session-repository/session-settings-mutations.js'
 import {
   assertProjectAvailable,
@@ -679,6 +683,7 @@ export class SessionWorktreeRepository {
     })
     if (!session || session.archived || session.status === 'archived')
       return result('blocked_active_work')
+    if (db.get(unreadyForkChildSql(sessionId))) return result('blocked_active_work')
     if (session.parent) return result('blocked_side_chat')
     if (workspaceArchiveBlocked(db, session.projectId, sessionId))
       return result('blocked_active_work')
@@ -703,8 +708,7 @@ export class SessionWorktreeRepository {
       if (!wt || wt.status !== 'active' || wt.pending !== null) return result('locked_in_worktree')
     }
     family.push(...listAllChildSideChatIds(db, sessionId))
-    if (hasActiveForkOperation(db, sessionId) || hasActiveWorkspaceRecovery(db, sessionId))
-      return result('blocked_active_work')
+    if (hasActiveWorkspaceRecovery(db, sessionId)) return result('blocked_active_work')
     for (const id of family) {
       if (
         db.get(sql`SELECT 1 FROM collaboration_tasks WHERE session_id=${id} AND active=1
@@ -723,13 +727,8 @@ export class SessionWorktreeRepository {
           [...new Set([LEAD_ROLE_ID, ...roles.map((r) => r.id)])],
           id === sessionId ? queued?.id : undefined,
         ) ||
-        db.get(sql`SELECT 1 FROM agent_runs INDEXED BY agent_runs_native_quit_unsettled_idx
-            WHERE session_id=${id} AND fork_source_run_id IS NULL
-            AND ((status IN ('starting','running','recovering') AND control_disposition <> 'abandoned')
-              OR native_effects_state IN ('pending','unknown')
-              OR (dispatch_phase IN ('possibly_sent','accepted','ended') AND native_outcome IS NULL)) LIMIT 1`) ||
-        db.get(sql`SELECT 1 FROM native_rebuild_operations WHERE session_id=${id} AND
-            (stage IN ('preparing','creating','seeding','unconfirmed') OR native_work_state IN ('pending','unknown')) LIMIT 1`) ||
+        db.get(sql`${workspaceRunWorkSql(sql`session_id = ${id}`)} LIMIT 1`) ||
+        db.get(sql`${liveRebuildWorkSql(sql`session_id = ${id}`)} LIMIT 1`) ||
         db.get(sql`SELECT 1 FROM workspace_write_leases WHERE session_id=${id} LIMIT 1`) ||
         db.get(
           sql`SELECT 1 FROM workspace_change_sets WHERE session_id=${id} AND state='recording' LIMIT 1`,
@@ -873,23 +872,27 @@ export class SessionWorktreeRepository {
         .set({ workspaceGeneration: sql`${sessions.workspaceGeneration}+1`, updatedAt: now })
         .where(eq(sessions.id, id))
         .run()
-      // Keep monotonic binding generations so late callbacks cannot revive a thread in the previous workspace.
-      const contexts = tx
-        .select({
-          roleId: nativeAgentContexts.roleId,
-          agentId: nativeAgentContexts.agentId,
-          generation: nativeAgentContexts.bindingGeneration,
-        })
-        .from(nativeAgentContexts)
-        .where(eq(nativeAgentContexts.sessionId, id))
-        .all()
-      for (const ctx of contexts)
-        tx.update(nativeAgentContexts)
-          .set(buildResetRoleNativeContextValues(ctx.agentId, ctx.generation + 1, now))
-          .where(
-            and(eq(nativeAgentContexts.sessionId, id), eq(nativeAgentContexts.roleId, ctx.roleId)),
-          )
-          .run()
+      supersedeUnconfirmedNativeRebuildsTx(tx, id, undefined, now)
+      // Unbound crash history needs a generation fence just like a saved cursor.
+      const roles = tx.all<{ roleId: string; agentId: RuntimeAgentId }>(sql`
+        WITH affected(role_id) AS (
+          SELECT role_id FROM native_agent_contexts WHERE session_id = ${id}
+          UNION SELECT role_id FROM agent_runs INDEXED BY agent_runs_native_quit_unsettled_idx
+          WHERE session_id = ${id} AND ${nativeRunCandidateSql()} AND role_persistence = 'persistent'
+        )
+        SELECT a.role_id AS roleId, coalesce(
+          CASE WHEN a.role_id = ${LEAD_ROLE_ID} THEN rev.lead_agent_id ELSE sr.agent_id END,
+          (SELECT agent_id FROM agent_runs INDEXED BY agent_runs_native_role_latest_idx
+           WHERE session_id = s.id AND role_id = a.role_id AND fork_source_run_id IS NULL
+             AND role_persistence = 'persistent' ORDER BY created_at DESC, rowid DESC LIMIT 1),
+          c.agent_id
+        ) AS agentId
+        FROM affected a JOIN sessions s ON s.id = ${id}
+        LEFT JOIN session_settings_revisions rev ON rev.session_id = s.id AND rev.revision = s.settings_revision
+        LEFT JOIN session_roles sr ON sr.session_id = s.id AND sr.id = a.role_id AND sr.retired_at IS NULL
+        LEFT JOIN native_agent_contexts c ON c.session_id = s.id AND c.role_id = a.role_id
+      `)
+      for (const role of roles) advanceRoleNativeContextTx(tx, id, role.roleId, role.agentId, now)
       refreshNativeSessionMetadata(tx, id)
     }
     const baseline = input.saveBaseline()

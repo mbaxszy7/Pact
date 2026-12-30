@@ -29,6 +29,7 @@ export const workspaceArchivePrepareInputSchema = z.strictObject({
 })
 export type WorkspaceArchivePrepareInput = z.infer<typeof workspaceArchivePrepareInputSchema>
 export const workspaceArchiveOperationInputSchema = z.strictObject({
+  reconcile: z.boolean().optional(),
   operationId: z.string().uuid(),
   targetHostKey: targetHostKeySchema,
 })

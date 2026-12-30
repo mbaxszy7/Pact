@@ -1,4 +1,5 @@
 import { expect, type ElectronApplication } from '@playwright/test'
+import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
@@ -9,6 +10,7 @@ import { defaultBuiltInAdvisorRole, LEAD_ROLE_ID } from '../../../packages/contr
 import { PactDatabase } from '../../../packages/persistence/src/index.js'
 import { agentRuns, conversationMessages } from '../../../packages/persistence/src/schema/index.js'
 import { quitPact } from '../native-quit.js'
+import { ReadonlyFixtureDatabase } from '../readonly-fixture-database.js'
 import { createRuntimeFixture, test, type RuntimeFixture } from '../runtime-fixture.js'
 
 const createdAt = '2026-10-04T00:00:00.000Z'
@@ -420,6 +422,277 @@ test('failed Fork initialization recovers the same candidate once across cold re
     const facts = await fixture.readClaudeFacts()
     expect(facts.resumes?.filter((id) => id === candidate)).toHaveLength(2)
     expect(facts.count).toBe(0)
+  } finally {
+    if (app) await quitPact(app)
+    await fixture.dispose()
+  }
+})
+
+test('State X (foreground-ended unknown) unlocks Worktree, Message Fork, and Lead CLI in en and zh-Hans while preserving unknown audit fact', async () => {
+  test.setTimeout(150_000)
+  const fixture = await createRuntimeFixture({
+    mode: 'deterministic',
+    claudeConversation: 'fork_complete',
+    claudeResolvedModel: 'custom-fixture-one[1m]',
+    codexAppServer: 'fork_complete',
+  })
+  let app: ElectronApplication | undefined
+  try {
+    const directory = await realpath(
+      await fixture.createProjectDirectory('state-x-unlocked-repo', true),
+    )
+    const gitEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_TERMINAL_PROMPT: '0',
+      GIT_AUTHOR_NAME: 'Pact E2E',
+      GIT_AUTHOR_EMAIL: 'pact-e2e@example.com',
+      GIT_COMMITTER_NAME: 'Pact E2E',
+      GIT_COMMITTER_EMAIL: 'pact-e2e@example.com',
+    }
+    const runGit = (args: string[]) =>
+      execFileSync(
+        'git',
+        ['-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args],
+        {
+          cwd: directory,
+          env: gitEnv,
+          encoding: 'utf8',
+        },
+      )
+    runGit(['checkout', '-B', 'dev'])
+    await writeFile(join(directory, 'README.md'), '# State X Repo\n')
+    runGit(['add', '-A'])
+    runGit(['commit', '-m', 'init', '--quiet'])
+
+    const db = await PactDatabase.open({ filePath: fixture.databaseFile, migrationsFolder })
+    const projectId = randomUUID()
+    const sessionId = randomUUID()
+    const runId = randomUUID()
+    const userMsgId = randomUUID()
+    const assistantMsgId = randomUUID()
+    const nativeClaude = randomUUID()
+    const claudeTurn = randomUUID()
+    const claudeAnswer = randomUUID()
+    try {
+      db.projectCatalogRepository.add({
+        id: projectId,
+        name: 'State X Repo',
+        directoryPath: directory,
+        kind: 'git',
+        createdAt,
+      })
+      db.sessionRepository.create(
+        { id: sessionId, projectId, title: 'State X Idle Session', createdAt },
+        {
+          lead: { agentId: 'claude', model: 'opus', effort: 'high' },
+          roles: [defaultBuiltInAdvisorRole('codex', { model: 'gpt-fixture', effort: 'medium' })],
+        },
+        null,
+        undefined,
+        undefined,
+        { titleSource: 'user' },
+      )
+      db.drizzle
+        .insert(agentRuns)
+        .values({
+          id: runId,
+          sessionId,
+          userMessageId: userMsgId,
+          agentId: 'claude',
+          roleId: LEAD_ROLE_ID,
+          rolePersistence: 'persistent',
+          turnWriteAccess: 'write',
+          contextMode: 'incremental_handoff',
+          status: 'completed',
+          attemptCount: 1,
+          settingsRevision: 1,
+          model: 'opus',
+          effort: 'high',
+          nativeSessionId: nativeClaude,
+          nativeTurnId: claudeTurn,
+          nativeOutcome: 'completed',
+          nativeEffectsState: 'unknown',
+          nativeEffectsReason: 'native_observation_lost',
+          dispatchPhase: 'ended',
+          createdAt,
+          updatedAt: createdAt,
+        })
+        .run()
+      db.drizzle
+        .insert(conversationMessages)
+        .values([
+          {
+            id: userMsgId,
+            sessionId,
+            runId,
+            role: 'user',
+            agentId: null,
+            content: 'Summarize the worktree architecture.',
+            state: 'complete',
+            sequence: 0,
+            createdAt,
+            updatedAt: createdAt,
+          },
+          {
+            id: assistantMsgId,
+            sessionId,
+            runId,
+            role: 'assistant',
+            agentId: 'claude',
+            replyToMessageId: userMsgId,
+            content: 'Completed architecture summary with historical unknown effects.',
+            state: 'complete',
+            sequence: 1,
+            createdAt,
+            updatedAt: createdAt,
+          },
+        ])
+        .run()
+    } finally {
+      db.close()
+    }
+
+    const projectKey = directory.replace(/[^a-zA-Z0-9]/gu, '-')
+    await mkdir(join(fixture.claudeHome, 'projects', projectKey), { recursive: true })
+    await writeFile(
+      join(fixture.claudeHome, 'projects', projectKey, `${nativeClaude}.jsonl`),
+      [
+        {
+          type: 'user',
+          uuid: claudeTurn,
+          parentUuid: null,
+          sessionId: nativeClaude,
+          timestamp: createdAt,
+          cwd: directory,
+          message: { role: 'user', content: 'Summarize the worktree architecture.' },
+        },
+        {
+          type: 'assistant',
+          uuid: claudeAnswer,
+          parentUuid: claudeTurn,
+          sessionId: nativeClaude,
+          timestamp: createdAt,
+          cwd: directory,
+          message: {
+            role: 'assistant',
+            id: 'state-x-claude-answer',
+            model: 'custom-fixture-one[1m]',
+            content: [
+              {
+                type: 'text',
+                text: 'Completed architecture summary with historical unknown effects.',
+              },
+            ],
+            stop_reason: 'end_turn',
+            usage: { input_tokens: 0, output_tokens: 0 },
+          },
+        },
+      ]
+        .map((record) => `${JSON.stringify(record)}\n`)
+        .join(''),
+    )
+
+    const visualDir = process.env.PACT_CAPTURE_VISUAL_DIR
+    app = await fixture.launch({ PACT_TEST_SYSTEM_LOCALE: 'en-US' })
+    await app.evaluate(({ BrowserWindow }) => {
+      const win = BrowserWindow.getAllWindows()[0]
+      if (!win) return
+      const bounds = win.getBounds()
+      win.setSize(Math.max(bounds.width, 1360), Math.max(bounds.height, 860))
+    })
+    const page = await app.firstWindow()
+    await expect(page.locator('html')).toHaveAttribute('lang', 'en')
+
+    // 1. English (en): zero buttonless unknown warning, unlocked Worktree, Fork, and Lead CLI
+    const sessionButton = page.getByRole('button', { name: 'State X Idle Session', exact: true })
+    await expect(sessionButton.locator('output')).toHaveCount(0)
+    await sessionButton.click()
+    await expect(
+      page.getByText('Completed architecture summary with historical unknown effects.'),
+    ).toBeVisible()
+    await expect(page.getByText('Background task status unknown')).toHaveCount(0)
+
+    const folderTrigger = page
+      .locator('.pact-project-context button[popovertarget^="project-folder-"]')
+      .first()
+    await expect(folderTrigger).toBeVisible()
+    await folderTrigger.click()
+    const createWorktreeEn = page.getByRole('button', { name: /Create & switch worktree/u })
+    await expect(createWorktreeEn).toBeVisible()
+    await expect(createWorktreeEn).toBeEnabled()
+    if (visualDir) {
+      await page.screenshot({ path: join(visualDir, 'state-x-en-main.png') })
+    }
+    await folderTrigger.click()
+
+    const answer = page.locator(`[data-pact-message-id="${assistantMsgId}"]`)
+    await answer.hover()
+    await expect(
+      answer.getByRole('button', { name: 'Fork conversation from this reply' }),
+    ).toBeEnabled()
+
+    await page.getByRole('button', { name: 'Session settings', exact: true }).click()
+    const leadCliEn = page.getByRole('combobox', { name: 'Lead Agent CLI' })
+    await expect(leadCliEn).toBeVisible()
+    await expect(leadCliEn).toBeEnabled()
+    if (visualDir) {
+      await page.screenshot({ path: join(visualDir, 'state-x-en-settings.png') })
+    }
+    await page.getByRole('button', { name: 'Close Session settings', exact: true }).click()
+
+    // 2. Switch live to Simplified Chinese (zh-Hans) and verify identical unlocked UX + localized copy
+    await page.getByRole('button', { name: /^(?:Open settings|Settings\b)/u }).click()
+    await page.getByRole('button', { name: 'Appearance', exact: true }).click()
+    await page.getByRole('combobox', { name: 'Language' }).selectOption('zh-Hans')
+    await expect(page.locator('html')).toHaveAttribute('lang', 'zh-Hans')
+    await page.getByRole('button', { name: '返回应用', exact: true }).click()
+    await page.getByRole('button', { name: 'State X Idle Session', exact: true }).click()
+    await expect(page.getByText('后台任务状态未确认')).toHaveCount(0)
+
+    await folderTrigger.click()
+    const createWorktreeZh = page.getByRole('button', { name: /创建并切换 Worktree/u })
+    await expect(createWorktreeZh).toBeVisible()
+    await expect(createWorktreeZh).toBeEnabled()
+    if (visualDir) {
+      await page.screenshot({ path: join(visualDir, 'state-x-zh-main.png') })
+    }
+    await folderTrigger.click()
+
+    await page.getByRole('button', { name: '会话设置', exact: true }).click()
+    const leadCliZh = page.getByRole('combobox', { name: '主 Agent CLI' })
+    await expect(leadCliZh).toBeVisible()
+    await expect(leadCliZh).toBeEnabled()
+    if (visualDir) {
+      await page.screenshot({ path: join(visualDir, 'state-x-zh-settings.png') })
+    }
+    await page.getByRole('button', { name: '关闭会话设置', exact: true }).click()
+
+    // 3. Execute real Message Fork end-to-end on the State X session and confirm historical unknown audit fact is preserved
+    await answer.hover()
+    const forkButtonZh = answer.getByRole('button', { name: '从此回复分叉新会话' })
+    await expect(forkButtonZh).toBeEnabled()
+    await forkButtonZh.click()
+    const forkDialog = page.getByRole('dialog')
+    await expect(forkDialog).toBeVisible()
+    await forkDialog.getByRole('button', { name: '创建分叉', exact: true }).click()
+    await expect(forkDialog).toHaveCount(0, { timeout: 25_000 })
+    await expect(
+      page.getByText('Completed architecture summary with historical unknown effects.'),
+    ).toBeVisible()
+
+    const ro = ReadonlyFixtureDatabase.open(fixture)
+    try {
+      const sourceRun = ro.drizzle
+        .select()
+        .from(agentRuns)
+        .all()
+        .find((row) => row.id === runId)
+      expect(sourceRun?.nativeEffectsState).toBe('unknown')
+    } finally {
+      ro.close()
+    }
   } finally {
     if (app) await quitPact(app)
     await fixture.dispose()

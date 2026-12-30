@@ -392,6 +392,13 @@ export class SessionRepository {
     return nativeInitializedQuery(this.database)
   }
 
+  nativeAttentionRefreshPage(after = ''): string[] {
+    return this.database
+      .all<{ id: string }>(sql`SELECT id FROM sessions WHERE needs_attention=1
+       AND id > ${after} ORDER BY id LIMIT 25`)
+      .map((row) => row.id)
+  }
+
   nativeInitializationPage(after?: string): string[] {
     return nativeInitializationPageQuery(this.database, after)
   }
@@ -1640,7 +1647,9 @@ export class SessionRepository {
     }
     if (
       target.status === 'archived' &&
-      archiveScopeHasNativeWork(this.database, { kind: 'session', sessionId })
+      archiveScopeHasNativeWork(this.database, { kind: 'session', sessionId }, [], {
+        destructive: false,
+      })
     ) {
       throw new WorkspaceArchiveConflictError(
         'This archive is still settling. Check its result before restoring.',

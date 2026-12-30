@@ -243,6 +243,18 @@ export class Conversation {
     this.collaboration.schedulePendingRoutedContinuations()
   }
 
+  leadCapabilityDowngradeBlocked(sessionId: string) {
+    return this.gate.leadCapabilityDowngradeBlocked(sessionId)
+  }
+
+  roleReplacementBlock(sessionId: string, includeChecks = true) {
+    return this.gate.roleReplacementBlock(sessionId, includeChecks)
+  }
+
+  preemptChecksForRoleReplacement(sessionId: string) {
+    return this.recovery.preemptChecksForRoleReplacement(sessionId)
+  }
+
   reconcileSessionSettingsChanged(sessionId: string, batches?: readonly string[]): Promise<void> {
     return this.core.reconcileSessionSettingsChanged(sessionId, batches)
   }
@@ -347,8 +359,13 @@ export class Conversation {
     return this.archiveAndQuit.prepareWorkspaceArchiveWithWorktreeStatus(input)
   }
 
-  readWorkspaceArchive(operationId: string): RpcResult<WorkspaceArchiveReceipt> {
-    return this.archiveAndQuit.readWorkspaceArchive(operationId)
+  readWorkspaceArchive(operationId: string): RpcResult<WorkspaceArchiveReceipt>
+  readWorkspaceArchive(
+    operationId: string,
+    options: { reconcile?: boolean },
+  ): RpcResult<WorkspaceArchiveReceipt> | Promise<RpcResult<WorkspaceArchiveReceipt>>
+  readWorkspaceArchive(operationId: string, options?: { reconcile?: boolean }) {
+    return this.archiveAndQuit.readWorkspaceArchive(operationId, options ?? {})
   }
 
   cancelWorkspaceArchive(operationId: string): RpcResult<WorkspaceArchiveReceipt> {
@@ -375,9 +392,9 @@ export class Conversation {
 
   hasActiveSessionWork(sessionId: string): boolean {
     return (
-      this.core.workspaceChanges?.hasActiveSessionWrite(sessionId) ||
+      this.core.workspaceChanges?.hasSessionWork(sessionId) ||
       this.core.collaborationActions.has(sessionId) ||
-      this.core.interactions.pendingNativeInteractions(sessionId).length > 0 ||
+      Boolean(this.gate.nativeOwnerBlock(sessionId)) ||
       this.core.triage.hasActive(sessionId) ||
       this.core.gate.hasSessionOperation(sessionId, {
         includeBackground: true,

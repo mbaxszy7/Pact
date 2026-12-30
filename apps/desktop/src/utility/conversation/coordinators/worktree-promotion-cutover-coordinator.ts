@@ -1,6 +1,6 @@
 import type { WorktreePromotion } from '@pact/persistence'
 
-import { LEAD_ROLE_ID, type SessionWorktreeBindInput } from '@pact/contracts'
+import { LEAD_ROLE_ID, resolveActiveRoles, type SessionWorktreeBindInput } from '@pact/contracts'
 
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 
@@ -152,11 +152,18 @@ export class WorktreePromotionCutoverCoordinator {
       core.collaborationActions.has(sessionId)
     )
       return true
+    const hasUnconfirmedWrite = () =>
+      core.gate.hasUnknownBackgroundForAutomaticWrite(sessionId, LEAD_ROLE_ID) ||
+      resolveActiveRoles(session.settings.roles).some(
+        (role) =>
+          role.capability === 'write' &&
+          core.gate.hasUnknownBackgroundForAutomaticWrite(sessionId, role.id),
+      )
     if (
       trigger.nativeEffectsState !== 'settled' ||
       (!conversations.hasCompleteResponse(trigger.id) &&
         !conversations.hasCompleteBackgroundReport(trigger.id)) ||
-      core.gate.hasUnknownBackgroundForAutomaticWrite(sessionId, LEAD_ROLE_ID) ||
+      hasUnconfirmedWrite() ||
       session.settingsRevision !== trigger.settingsRevision ||
       trigger.roleId !== LEAD_ROLE_ID ||
       trigger.turnWriteAccess !== 'write' ||
@@ -213,6 +220,7 @@ export class WorktreePromotionCutoverCoordinator {
         indirect() ||
         current?.id !== op.id ||
         current.status !== 'promoting' ||
+        hasUnconfirmedWrite() ||
         repo.superseded(op) ||
         core.sessions.find(sessionId)?.settingsRevision !== session.settingsRevision
       )

@@ -52,6 +52,7 @@ import type { PactDrizzleDatabase } from '../drizzle-database.js'
 import type { ConversationRepositoryHost } from './context.js'
 
 import { appendAgentEvent } from '../agent-event-journal.js'
+import { liveRebuildWorkSql } from '../native-work-queries.js'
 import {
   agentEventJournal,
   agentRuns,
@@ -241,32 +242,7 @@ export function pendingNativeRebuild(
   return row ? nativeRebuildOperation(repo, row.id) : undefined
 }
 
-/**
- * Transitions legacy pre-upgrade `unconfirmed` rebuild candidates for a role to `superseded`
- * when a fresh persistent Run is admitted, releasing execution control ownership while preserving
- * `nativeWorkState`, candidate identity, and audit rows for destructive Archive/Delete/Undo guards.
- */
-export function supersedeUnconfirmedNativeRebuildsTx(
-  transaction: PactDrizzleDatabase,
-  sessionId: string,
-  roleId: string,
-  now: string,
-): void {
-  transaction
-    .update(nativeRebuildOperations)
-    .set({
-      stage: 'superseded',
-      updatedAt: now,
-    })
-    .where(
-      and(
-        eq(nativeRebuildOperations.sessionId, sessionId),
-        eq(nativeRebuildOperations.roleId, roleId),
-        eq(nativeRebuildOperations.stage, 'unconfirmed'),
-      ),
-    )
-    .run()
-}
+export { supersedeUnconfirmedNativeRebuildsTx } from '../native-work-queries.js'
 
 export function lastNativeRebuild(
   repo: ConversationRepositoryHost,
@@ -1856,14 +1832,7 @@ export function nativeContexts(
           ne(context.permissionRequestsJson, '[]'),
           isNotNull(context.recoveryAction),
           isNotNull(context.recoveryFailureKind),
-          sql`${context.roleId} IN (
-            SELECT role_id FROM ${nativeRebuildOperations} INDEXED BY native_rebuild_operations_one_pending_idx
-            WHERE session_id = ${sessionId} AND stage IN ('preparing', 'creating', 'seeding', 'unconfirmed')
-          )`,
-          sql`${context.roleId} IN (
-            SELECT role_id FROM ${nativeRebuildOperations} INDEXED BY native_rebuild_operations_unsettled_work_idx
-            WHERE session_id = ${sessionId} AND native_work_state IN ('pending', 'unknown')
-          )`,
+          sql`EXISTS (${liveRebuildWorkSql(sql`session_id = ${sessionId} AND role_id = ${context.roleId}`)})`,
         ),
       ),
     )

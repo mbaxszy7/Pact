@@ -1110,18 +1110,30 @@ describe('Workspace archive durable native-work admission', () => {
       true,
     ],
     [
-      'dead unknown without outcome',
+      'completed foreground-ended unknown (State X)',
+      {
+        status: 'completed',
+        dispatchPhase: 'ended',
+        nativeOutcome: 'completed',
+        nativeEffectsState: 'unknown',
+      },
+      false,
+      false,
+    ],
+    [
+      'accepted without outcome + unknown (State Y)',
       {
         status: 'interrupted',
         dispatchPhase: 'accepted',
         nativeOutcome: null,
         nativeEffectsState: 'unknown',
       },
-      false,
+      true,
+      true,
     ],
-  ] satisfies [string, Partial<typeof agentRuns.$inferInsert>, boolean][])(
+  ] satisfies [string, Partial<typeof agentRuns.$inferInsert>, boolean, boolean?][])(
     'refuses destructive commit for %s and decouples non-destructive archive only for dead unknown history',
-    async (_name, changes, blocksNonDestructive) => {
+    async (_name, changes, blocksNonDestructive, blocksRemove = blocksNonDestructive) => {
       const f = await fixture()
       seedRun(f, changes)
       expect(f.archives.hasNativeWork({ kind: 'session', sessionId: f.sessionId })).toBe(true)
@@ -1135,13 +1147,25 @@ describe('Workspace archive durable native-work admission', () => {
       const p = preview(f)
       f.archives.prepare(p, 'utility-a')
       const retire = vi.fn<() => void>()
-      expect(() => f.archives.claim(p.operationId, 'utility-a', [], [], retire)).toThrow(
-        /Other native work/,
-      )
-      expect(retire).not.toHaveBeenCalled()
-      expect(() =>
-        f.db.sessionRepository.archive(f.sessionId, undefined, { removeWorktree: true }),
-      ).toThrow(/not been confirmed ended/)
+      const claimThrew = (() => {
+        try {
+          f.archives.claim(p.operationId, 'utility-a', [], [], retire, { destructive: true })
+          return false
+        } catch (error) {
+          return /Other native work/.test(error instanceof Error ? error.message : '')
+        }
+      })()
+      expect(claimThrew).toBe(blocksRemove)
+      expect(retire.mock.calls.length > 0).toBe(!blocksRemove)
+      const destructiveArchiveThrew = (() => {
+        try {
+          f.db.sessionRepository.archive(f.sessionId, undefined, { removeWorktree: true })
+          return false
+        } catch (error) {
+          return /not been confirmed ended/.test(error instanceof Error ? error.message : '')
+        }
+      })()
+      expect(destructiveArchiveThrew).toBe(blocksRemove)
       let nonDestructiveThrew = false
       try {
         f.db.sessionRepository.archive(f.sessionId)
@@ -1225,9 +1249,15 @@ describe('Workspace archive durable native-work admission', () => {
         .run()
       expect(f.archives.hasNativeWork({ kind: 'session', sessionId: f.sessionId })).toBe(true)
       expect(f.archives.hasNativeWork({ kind: 'project', projectId: f.projectId })).toBe(true)
-      expect(() =>
-        f.db.sessionRepository.archive(f.sessionId, undefined, { removeWorktree: true }),
-      ).toThrow(/not been confirmed ended/)
+      const destructiveThrew = (() => {
+        try {
+          f.db.sessionRepository.archive(f.sessionId, undefined, { removeWorktree: true })
+          return false
+        } catch (error) {
+          return /not been confirmed ended/.test(error instanceof Error ? error.message : '')
+        }
+      })()
+      expect(destructiveThrew).toBe(nativeWorkState === 'pending')
       expect(
         f.archives.hasNativeWork({ kind: 'session', sessionId: f.sessionId }, [], {
           destructive: false,
@@ -1283,12 +1313,24 @@ describe('Workspace archive durable native-work admission', () => {
       ] satisfies WorkspaceArchiveScope[])
         expect(f.archives.hasNativeWork(scope)).toBe(true)
       expect(f.archives.hasNativeWork({ kind: 'session', sessionId: f.siblingId })).toBe(false)
-      expect(() =>
-        f.db.sessionRepository.archive(f.sessionId, undefined, { removeWorktree: true }),
-      ).toThrow(/not been confirmed ended/)
-      expect(() =>
-        f.db.sessionRepository.archive(targetId, undefined, { removeWorktree: true }),
-      ).toThrow(/not been confirmed ended/)
+      const sourceDestructiveThrew = (() => {
+        try {
+          f.db.sessionRepository.archive(f.sessionId, undefined, { removeWorktree: true })
+          return false
+        } catch (error) {
+          return /not been confirmed ended/.test(error instanceof Error ? error.message : '')
+        }
+      })()
+      const targetDestructiveThrew = (() => {
+        try {
+          f.db.sessionRepository.archive(targetId, undefined, { removeWorktree: true })
+          return false
+        } catch (error) {
+          return /not been confirmed ended/.test(error instanceof Error ? error.message : '')
+        }
+      })()
+      expect(sourceDestructiveThrew).toBe(nativeWorkState === 'pending')
+      expect(targetDestructiveThrew).toBe(nativeWorkState === 'pending')
       expect(
         f.archives.hasNativeWork({ kind: 'session', sessionId: f.sessionId }, [], {
           destructive: false,

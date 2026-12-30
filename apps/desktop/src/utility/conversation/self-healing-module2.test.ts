@@ -884,12 +884,14 @@ describe('Module 2: Auto context-carryover, returned-input decoupling, and local
       expect(JSON.stringify(lastInput.promptEnvelope.handoffContext ?? [])).toContain(
         'Standalone background report evidence.',
       )
-      // Destructive archive/delete still sees the preserved unknown native_work_state on the superseded rebuild row!
+      // Raw audit check still sees the preserved unknown native_work_state on the superseded rebuild row,
+      // while user-facing archive/delete (destructive: true) no longer bricks on dead superseded rebuilds!
+      expect(f.repo.archives.hasNativeWork({ kind: 'session', sessionId: f.sessionId })).toBe(true)
       expect(
         f.repo.archives.hasNativeWork({ kind: 'session', sessionId: f.sessionId }, [], {
           destructive: true,
         }),
-      ).toBe(true)
+      ).toBe(false)
     } finally {
       await f.dispose()
     }
@@ -1139,9 +1141,9 @@ describe('Module 2: Auto context-carryover, returned-input decoupling, and local
             id: runId,
             agentId: 'codex' as const,
             roleId: rid,
-            status: 'completed' as const,
-            dispatchPhase: 'ended' as const,
-            nativeOutcome: 'completed' as const,
+            status: 'interrupted' as const,
+            dispatchPhase: 'accepted' as const,
+            nativeOutcome: undefined,
             nativeEffectsState: 'unknown' as const,
             nativeEffectsReason: 'pact_restarted',
             bindingGeneration: 1,

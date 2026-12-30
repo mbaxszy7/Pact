@@ -136,10 +136,18 @@ export class ForkCoordinator {
         ok: false,
         error: { code: 'CONFLICT', message: 'Side chats cannot be forked.' },
       }
+    const cleanup =
+      input.action === 'prepare' || input.action === 'create'
+        ? this.core.recovery.preemptNativeChecks(sourceSessionId, 'silent')
+        : undefined
+    const drained = !cleanup || (await cleanup)
     this.core.recovery.preemptSilentNativeChecksForCapacity()
     if (
+      !drained ||
+      this.core.disposed ||
+      this.core.gate.nativeQuitSealed() ||
       this.core.gate.operationCount() >= MAX_AGENT_OPERATIONS ||
-      this.core.gate.hasSessionOperation(sourceSessionId, {
+      this.core.gate.hasForkConflict(sourceSessionId, {
         includeBackground: input.action !== 'check',
       })
     )
@@ -231,7 +239,7 @@ export class ForkCoordinator {
             this.core.disposed ||
             this.core.gate.nativeQuitSealed() ||
             this.core.conversations.archives.blocksSession(sourceSessionId) ||
-            this.core.gate.hasSessionOperation(sourceSessionId, {
+            this.core.gate.hasForkConflict(sourceSessionId, {
               includeBackground: true,
               ignoreFork: owner,
             }) ||
@@ -281,7 +289,7 @@ export class ForkCoordinator {
           throw new Error('The source session is being archived or deleted.')
         }
         if (
-          this.core.gate.hasSessionOperation(operation.sourceSessionId, {
+          this.core.gate.hasForkConflict(operation.sourceSessionId, {
             includeBackground: true,
             ignoreFork: owner,
           }) ||
@@ -560,10 +568,15 @@ export class ForkCoordinator {
         }),
       }
     }
+    const cleanup = this.core.recovery.preemptNativeChecks(input.sessionId, 'silent')
+    const drained = !cleanup || (await cleanup)
     this.core.recovery.preemptSilentNativeChecksForCapacity()
     if (
+      !drained ||
+      this.core.disposed ||
+      this.core.gate.nativeQuitSealed() ||
       this.core.gate.operationCount() >= MAX_AGENT_OPERATIONS ||
-      this.core.gate.hasSessionOperation(input.sessionId, { includeBackground: true })
+      this.core.gate.hasForkConflict(input.sessionId, { includeBackground: true })
     ) {
       return {
         ok: false,
@@ -678,7 +691,7 @@ export class ForkCoordinator {
         throw new Error('Restore and fork preparation was cancelled.')
       }
       if (
-        this.core.gate.hasSessionOperation(input.sessionId, {
+        this.core.gate.hasForkConflict(input.sessionId, {
           includeBackground: true,
           ignoreFork: owner,
         }) ||
@@ -734,8 +747,9 @@ export class ForkCoordinator {
                 throw new Error('Restore completed, but forking was cancelled.')
               }
               if (
-                this.core.gate.hasSessionOperation(input.sessionId, {
+                this.core.gate.hasForkConflict(input.sessionId, {
                   includeBackground: true,
+                  afterLockedRestore: true,
                   ignoreFork: owner,
                 }) ||
                 this.core.conversations.sessionHasNativeWork(input.sessionId)
@@ -1260,7 +1274,7 @@ export class ForkCoordinator {
           )
         const operation = this.core.conversations.forkOperation(sessionId)!
         if (
-          this.core.gate.hasSessionOperation(operation.sourceSessionId, {
+          this.core.gate.hasForkConflict(operation.sourceSessionId, {
             includeBackground: true,
             ignoreFork: owner,
           }) ||

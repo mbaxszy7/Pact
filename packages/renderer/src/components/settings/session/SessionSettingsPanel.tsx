@@ -68,12 +68,11 @@ const UNAMBIGUOUS_COLLABORATION_STATUSES: ReadonlySet<CollaborationSession['stat
   'reviewing',
 ])
 
-const ACTIVE_REBUILD_STAGES = new Set(['preparing', 'creating', 'seeding', 'unconfirmed'])
+const ACTIVE_REBUILD_STAGES = new Set(['preparing', 'creating', 'seeding'])
 
 const CONVERSATION_AUTHORITATIVE_SWITCH_BLOCKS: ReadonlySet<LeadSwitchBlockReason> = new Set([
   'active_lead_run',
   'active_collaboration_workflow',
-  'active_native_rebuild',
 ])
 
 function resolveLiveLeadSwitchBlockReason(
@@ -138,8 +137,7 @@ function resolveLiveLeadSwitchBlockReason(
         ((ctx.permissionRequests?.length ?? 0) > 0 ||
           ['responding', 'waiting_user', 'checking', 'rebuilding'].includes(
             ctx.continuationState ?? '',
-          ) ||
-          (ctx.continuationState === 'recovery_required' && ctx.recoveryAction === 'rebuild')),
+          )),
     )
   ) {
     return 'pending_permission_or_recovery'
@@ -168,8 +166,7 @@ function hasAmbiguousLeadRecoveryEvidence(
       (ctx) =>
         (ctx.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
         ctx.agentId === retiredLeadAgent &&
-        ctx.continuationState === 'recovery_required' &&
-        ctx.recoveryAction !== 'rebuild',
+        ctx.continuationState === 'recovery_required',
     )
   )
 }

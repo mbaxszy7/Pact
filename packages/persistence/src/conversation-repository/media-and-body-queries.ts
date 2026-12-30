@@ -18,6 +18,7 @@ import { createHash, randomUUID } from 'node:crypto'
 
 import {
   FROZEN_EXECUTION_INPUT_ITEMS,
+  LEAD_ROLE_ID,
   storedCommentAnchor,
   WORKSPACE_STATE_SYNC_MAX_EVENTS,
   WORKSPACE_STATE_SYNC_MAX_FILES_PER_EVENT,
@@ -47,6 +48,7 @@ import {
 import type { ConversationRepositoryHost } from './context.js'
 
 import * as forkFacts from '../conversation-fork.js'
+import { liveForkWorkSql, liveRebuildWorkSql, workspaceRunWorkSql } from '../native-work-queries.js'
 import {
   agentEventJournal,
   agentRuns,
@@ -62,7 +64,6 @@ import {
   conversationMessages,
   conversationQueueOperations,
   nativeAgentContexts,
-  nativeRebuildOperations,
   sessionForkOperations,
   sessions,
   type nativeForkIntents,
@@ -1560,17 +1561,7 @@ export function sourceHasPendingFork(
   repo: ConversationRepositoryHost,
   sourceSessionId: string,
 ): boolean {
-  return !!repo.database
-    .select({ id: sessionForkOperations.id })
-    .from(sessionForkOperations)
-    .where(
-      and(
-        eq(sessionForkOperations.sourceSessionId, sourceSessionId),
-        eq(sessionForkOperations.ready, false),
-      ),
-    )
-    .limit(1)
-    .get()
+  return Boolean(repo.database.get(sql`${liveForkWorkSql(sourceSessionId, true, true)} LIMIT 1`))
 }
 
 export function forkIntent(
@@ -1617,20 +1608,12 @@ export function recoverForkIntents(repo: ConversationRepositoryHost) {
 }
 
 export function sessionHasNativeWork(repo: ConversationRepositoryHost, sessionId: string): boolean {
-  // Keep completed history outside this gate. Literal predicates make the
-  // existing partial indexes eligible; their access path is a resource invariant.
-  return (
-    !!repo.database.get<{ id: string }>(sql`
-        SELECT id FROM ${agentRuns} INDEXED BY agent_runs_session_unsettled_work_idx
-        WHERE ${agentRuns.sessionId} = ${sessionId} AND ${agentRuns.forkSourceRunId} IS NULL
-          AND ((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned') OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown'))
-        LIMIT 1
-      `) ||
-    !!repo.database.get<{ id: string }>(sql`
-        SELECT id FROM ${nativeRebuildOperations} INDEXED BY native_rebuild_operations_unsettled_work_idx
-        WHERE ${nativeRebuildOperations.sessionId} = ${sessionId} AND ${nativeRebuildOperations.nativeWorkState} IN ('pending', 'unknown')
-        LIMIT 1
-      `)
+  const scope = sql`session_id = ${sessionId}`
+  return Boolean(
+    repo.database.get(sql`
+    ${workspaceRunWorkSql(scope, LEAD_ROLE_ID)}
+    UNION ALL ${liveRebuildWorkSql(scope)} LIMIT 1
+  `),
   )
 }
 

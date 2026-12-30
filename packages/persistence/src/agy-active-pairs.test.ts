@@ -383,7 +383,7 @@ describe('Module 1 persistence: Antigravity (agy), Lead CLI switching, and Custo
       /Wait until the current Agent turn finishes/,
     )
 
-    // Gate 2: Unsettled nativeEffectsState blocks Lead CLI switch
+    // Gate 2: Live pending nativeEffectsState blocks Lead CLI switch; terminal unknown allows escape
     const codexNativeId = firstTurn.nativeSessionId!
     repo.applyEvent(sessionId, activeRun.id, {
       agentId: 'codex',
@@ -392,7 +392,7 @@ describe('Module 1 persistence: Antigravity (agy), Lead CLI switching, and Custo
     })
     const queuedId = enqueueInput(db, sessionId, activeRun.id, 'codex', 'Queued follow-up')
     db.drizzle.delete(collaborationInputs).where(eq(collaborationInputs.id, queuedId)).run()
-    repo.recordNativeEffects(activeRun.id, 'unknown')
+    repo.recordNativeEffects(activeRun.id, 'pending')
     repo.failRun(activeRun.id, 'quota_or_rate_limit', 'Codex rate limit reached.', false)
     repo.setContinuation(sessionId, 'codex', 'ready', undefined, undefined, undefined, LEAD_ROLE_ID)
     expect(() => sessions.saveSettings(sessionId, withLead(main, 'agy', 'claude'))).toThrow(
@@ -611,7 +611,8 @@ describe('Module 1 persistence: Antigravity (agy), Lead CLI switching, and Custo
     expect(retainedProjectDefault.session.settings.lead.agentId).toBe('agy')
     expect(retainedProjectDefault.session.settings.lead.permissionMode).toBe('full')
 
-    // Yet if a cold/retired specialist run ever has unsettled 'unknown' native effects, nativeIssueMetadata still surfaces it!
+    // Completed foreground-ended cold unknown suppresses the buttonless background_check strip,
+    // while live pending native effects still surface in nativeIssueMetadata!
     const advisorRun = runAndComplete(db, sessionId, 'claude', 'Advisor check', 'Advisor answer', {
       roleId: BUILTIN_ADVISOR_ROLE_ID,
       roleSlug: 'advisor',
@@ -619,6 +620,10 @@ describe('Module 1 persistence: Antigravity (agy), Lead CLI switching, and Custo
       rolePersistence: 'ephemeral_cold',
     })
     repo.recordNativeEffects(advisorRun.id, 'unknown')
+    expect(repo.nativeIssueMetadata(sessionId).agents.map((a) => a.runId)).not.toContain(
+      advisorRun.id,
+    )
+    repo.recordNativeEffects(advisorRun.id, 'pending')
     expect(repo.nativeIssueMetadata(sessionId).agents.map((a) => a.runId)).toContain(advisorRun.id)
   })
 
@@ -2057,10 +2062,10 @@ describe('Module 1 persistence: Antigravity (agy), Lead CLI switching, and Custo
         )
         .run()
 
-      // Block if dispatchPhase is 'possibly_sent' (uncertain delivery)
+      // Block if live pending effects remain (terminal possibly_sent/unknown allows escape hatch)
       db.drizzle
         .update(agentRuns)
-        .set({ dispatchPhase: 'possibly_sent', nativeOutcome: null })
+        .set({ dispatchPhase: 'possibly_sent', nativeOutcome: null, nativeEffectsState: 'pending' })
         .where(eq(agentRuns.id, failing.id))
         .run()
       expect(() =>
@@ -2068,7 +2073,7 @@ describe('Module 1 persistence: Antigravity (agy), Lead CLI switching, and Custo
       ).toThrow(/background effects and turn status to settle/)
       db.drizzle
         .update(agentRuns)
-        .set({ dispatchPhase: 'rejected' })
+        .set({ dispatchPhase: 'rejected', nativeEffectsState: 'settled' })
         .where(eq(agentRuns.id, failing.id))
         .run()
 

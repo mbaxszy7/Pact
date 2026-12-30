@@ -536,8 +536,12 @@ describe('App archive flow through DesktopBridge', () => {
     await waitFor(() => expect(check.disabled).toBe(false))
     expect(context.bridge.archiveSession).toHaveBeenCalledTimes(2)
     expect(context.bridge.prepareWorkspaceArchive).toHaveBeenCalledTimes(2)
-    for (const [input] of context.bridge.readWorkspaceArchive.mock.calls)
-      expect(input).toEqual({ operationId })
+    expect(context.bridge.readWorkspaceArchive.mock.calls.map(([input]) => input)).toEqual([
+      { operationId },
+      { operationId },
+      { operationId, reconcile: true },
+      { operationId, reconcile: true },
+    ])
     expect(context.bridge.cancelWorkspaceArchive).not.toHaveBeenCalled()
     expect(screen.getByRole('button', { name: 'Undo archive of C' })).not.toBeNull()
     expect(screen.getByRole('button', { name: 'Archive Session A' })).not.toBeNull()
@@ -588,7 +592,10 @@ describe('App archive flow through DesktopBridge', () => {
     fireEvent.click(within(dialog()).getByRole('button', { name: 'Close' }))
     fireEvent.click(screen.getByRole('button', { name: 'Archive Session A' }))
     await waitFor(() => expect(context.bridge.readWorkspaceArchive).toHaveBeenCalledTimes(2))
-    expect(context.bridge.readWorkspaceArchive).toHaveBeenLastCalledWith({ operationId })
+    expect(context.bridge.readWorkspaceArchive).toHaveBeenLastCalledWith({
+      operationId,
+      reconcile: true,
+    })
     expect(context.bridge.prepareWorkspaceArchive).toHaveBeenCalledTimes(1)
     expect(context.bridge.archiveSession).toHaveBeenCalledTimes(1)
     expect(screen.getByRole('button', { name: 'Archive Session A' })).not.toBeNull()
