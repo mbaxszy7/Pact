@@ -11,6 +11,7 @@ import type { DefaultSessionSettings, NativeProbeResult, RuntimeAgentId } from '
 
 import { defaultBuiltInAdvisorRole, LEAD_ROLE_ID } from '@pact/contracts'
 
+import { appendAgentEvent } from './agent-event-journal.js'
 import { seedHistoricalAnswerAttempt } from './answer-attempt.test-support.js'
 import { freezeOutputAtSteer } from './conversation-output-snapshots.js'
 import { ConversationRepository } from './conversation-repository.js'
@@ -2813,6 +2814,292 @@ describe('clean user stop persistence and issue projection', () => {
       })
     } finally {
       f.db.close()
+    }
+  })
+
+  it('R04/R12: exempts verified handed-off live owners in delegation_lead_resume, rejects NULL-broken chains, and preserves unhandled_user_input freezes', async () => {
+    const db = await PactDatabase.open({ filePath: ':memory:', migrationsFolder })
+    const projectId = randomUUID()
+    const sessionId = randomUUID()
+    const createdAt = new Date().toISOString()
+    try {
+      db.projectCatalogRepository.add({
+        id: projectId,
+        name: 'Handed Off Synthesis',
+        kind: 'directory',
+        directoryPath: '/handed-off-synthesis',
+        createdAt,
+      })
+      db.sessionRepository.create(
+        { id: sessionId, projectId, title: 'Handed Off Synthesis', createdAt },
+        {
+          lead: { agentId: 'claude', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('codex')],
+        },
+      )
+      const repo = db.conversationRepository
+      const current = db.sessionRepository.find(sessionId)!
+      const nativeSessionId = randomUUID()
+      const executorId = randomUUID()
+
+      // Seed R2 (parent, background_handed_off -> R3) and a completed read-only delegation under R2.
+      const r2 = repo.beginRun({
+        sessionId,
+        clientMessageId: randomUUID(),
+        content: 'R2 parent prompt',
+        expectedCommentsRevision: 0,
+        commentIds: [],
+        agentId: 'claude',
+        settingsRevision: current.settingsRevision,
+        model: null,
+        effort: null,
+      })
+      repo.recordExecutor(r2.run.id, executorId)
+      repo.recordDispatch(r2.run.id, 'accepted', nativeSessionId, executorId)
+      repo.applyEvent(sessionId, r2.run.id, {
+        type: 'session.started',
+        agentId: 'claude',
+        nativeSessionId,
+      })
+      repo.applyEvent(sessionId, r2.run.id, {
+        type: 'turn.started',
+        agentId: 'claude',
+        turnId: 'turn-r2',
+      })
+      repo.applyEvent(sessionId, r2.run.id, {
+        type: 'text.completed',
+        agentId: 'claude',
+        turnId: 'turn-r2',
+        outputId: 'out-r2',
+        text: 'R2 started delegation and background.',
+      })
+      const enqueued = repo.enqueueRoleDelegation({
+        sessionId,
+        rootUserMessageId: r2.run.userMessageId,
+        parentRunId: r2.run.id,
+        nativeCallId: 'call-r2-ro',
+        roleSlug: 'advisor',
+        goal: 'Check logs',
+        doneCriteria: 'Return summary',
+      })
+      if (!enqueued.ok) throw new Error(`Expected enqueued delegation: ${JSON.stringify(enqueued)}`)
+      repo.applyEvent(sessionId, r2.run.id, {
+        type: 'turn.completed',
+        agentId: 'claude',
+        turnId: 'turn-r2',
+        outcome: 'completed',
+      })
+      repo.recordNativeEffects(r2.run.id, 'pending', 'background_active')
+      repo.reconcileLeadTurnDelegations(r2.run.id, { planSubmitted: false })
+      const spec = repo.beginDelegatedSpecialistRun({
+        delegationId: enqueued.delegationId,
+        authorization: { mode: 'auto', isGitRepo: false },
+        expectedBackground: {
+          runId: r2.run.id,
+          executorId,
+          nativeSessionId,
+          bindingGeneration: 1,
+        },
+      })
+      if (!spec.ok) throw new Error(spec.reason)
+      repo.applyEvent(sessionId, spec.run.id, {
+        type: 'turn.started',
+        agentId: 'codex',
+        turnId: 'turn-spec',
+      })
+      repo.applyEvent(sessionId, spec.run.id, {
+        type: 'text.completed',
+        agentId: 'codex',
+        turnId: 'turn-spec',
+        outputId: 'out-spec',
+        text: 'Specialist report ready.',
+      })
+      repo.applyEvent(sessionId, spec.run.id, {
+        type: 'turn.completed',
+        agentId: 'codex',
+        turnId: 'turn-spec',
+        outcome: 'completed',
+      })
+      repo.recordNativeEffects(spec.run.id, 'settled', 'native_observation_released')
+      repo.settleDelegatedSpecialistRun({
+        delegationId: enqueued.delegationId,
+        expectedSpecialistRunId: spec.run.id,
+        status: 'completed',
+        outcomeKind: 'done',
+        resultSummary: 'Specialist report ready.',
+      })
+
+      // Seed intervening R3 handing off live background from R2 and completing foreground with output.
+      const draftsForR3 = repo.readPage({ scope: 'drafts', sessionId })
+      const r3 = repo.beginRun({
+        sessionId,
+        clientMessageId: randomUUID(),
+        content: 'R3 intervening question',
+        expectedCommentsRevision: draftsForR3.scope === 'drafts' ? draftsForR3.commentsRevision : 0,
+        commentIds: [],
+        agentId: 'claude',
+        settingsRevision: current.settingsRevision,
+        model: null,
+        effort: null,
+      })
+      repo.writes.inheritClaudeBackground(
+        { runId: r2.run.id, executorId, nativeSessionId, bindingGeneration: 1 },
+        sessionId,
+        r3.run.id,
+      )
+      repo.recordDispatch(r3.run.id, 'accepted', nativeSessionId, executorId)
+      repo.applyEvent(sessionId, r3.run.id, {
+        type: 'turn.started',
+        agentId: 'claude',
+        turnId: 'turn-r3',
+      })
+      repo.applyEvent(sessionId, r3.run.id, {
+        type: 'text.completed',
+        agentId: 'claude',
+        turnId: 'turn-r3',
+        outputId: 'out-r3',
+        text: 'R3 answered foreground cleanly.',
+      })
+      repo.applyEvent(sessionId, r3.run.id, {
+        type: 'turn.completed',
+        agentId: 'claude',
+        turnId: 'turn-r3',
+        outcome: 'completed',
+      })
+
+      const expectedR3 = {
+        runId: r3.run.id,
+        executorId,
+        nativeSessionId,
+        bindingGeneration: 1,
+      }
+      // 1. nativeRecoveryBlocksInput('delegation_lead_resume') exempts verified handed-off R3.
+      expect(repo.ordinaryHandedOffLiveOwner(sessionId, r2.run.id, expectedR3)).toBe(true)
+      expect(
+        repo.nativeRecoveryBlocksInput(sessionId, 'delegation_lead_resume', {
+          parentRunId: r2.run.id,
+          expectedHandoff: expectedR3,
+          readOnlyLead: true,
+        }),
+      ).toBe(false)
+
+      // 2. NULL-column intermediate persistent Lead row MUST break hasUnbrokenHandoffChain (3-valued SQL guard).
+      const nullBrokenId = randomUUID()
+      const nullMsgId = randomUUID()
+      db.drizzle.run(sql`
+        INSERT INTO conversation_messages (
+          id, session_id, run_id, role, content, state, sequence, is_visible, content_revision, created_at, updated_at
+        ) VALUES (
+          ${nullMsgId}, ${sessionId}, NULL, 'user', 'intermediate', 'complete', 50, 0, 1, ${createdAt}, ${createdAt}
+        )
+      `)
+      // Insert with rowid between r2 and r3 by testing an explicit chain r2 -> nullBroken -> r4.
+      const r4MsgId = randomUUID()
+      const r4Id = randomUUID()
+      db.drizzle.run(sql`
+        INSERT INTO agent_runs (
+          id, session_id, user_message_id, agent_id, role_id, role_slug, role_display_name,
+          run_purpose, role_capability, role_persistence, context_mode, turn_write_access,
+          status, dispatch_phase, native_outcome, native_effects_state, native_effects_reason,
+          control_disposition, executor_id, native_session_id, binding_generation,
+          attempt_count, settings_revision, created_at, updated_at
+        ) VALUES (
+          ${nullBrokenId}, ${sessionId}, ${nullMsgId}, 'claude', 'lead', 'lead', 'Lead',
+          'ordinary', 'write', 'persistent', 'incremental_handoff', 'write',
+          'completed', 'ended', NULL, 'settled', 'background_handed_off',
+          'retained', NULL, NULL, 1, 1, ${current.settingsRevision}, ${createdAt}, ${createdAt}
+        )
+      `)
+      db.drizzle.run(sql`
+        INSERT INTO conversation_messages (
+          id, session_id, run_id, role, content, state, sequence, is_visible, content_revision, created_at, updated_at
+        ) VALUES (
+          ${r4MsgId}, ${sessionId}, NULL, 'user', 'r4 live', 'complete', 51, 0, 1, ${createdAt}, ${createdAt}
+        )
+      `)
+      db.drizzle.run(sql`
+        INSERT INTO agent_runs (
+          id, session_id, user_message_id, agent_id, role_id, role_slug, role_display_name,
+          run_purpose, role_capability, role_persistence, context_mode, turn_write_access,
+          status, dispatch_phase, native_outcome, native_effects_state, control_disposition,
+          executor_id, native_session_id, binding_generation, attempt_count, settings_revision,
+          created_at, updated_at
+        ) VALUES (
+          ${r4Id}, ${sessionId}, ${r4MsgId}, 'claude', 'lead', 'lead', 'Lead',
+          'ordinary', 'write', 'persistent', 'incremental_handoff', 'write',
+          'completed', 'ended', 'completed', 'pending', 'retained',
+          ${executorId}, ${nativeSessionId}, 1, 1, ${current.settingsRevision}, ${createdAt}, ${createdAt}
+        )
+      `)
+      db.drizzle.run(
+        sql`UPDATE native_agent_contexts SET last_run_id=${r4Id} WHERE session_id=${sessionId} AND role_id='lead'`,
+      )
+      expect(
+        repo.ordinaryHandedOffLiveOwner(sessionId, r2.run.id, {
+          runId: r4Id,
+          executorId,
+          nativeSessionId,
+          bindingGeneration: 1,
+        }),
+      ).toBe(false)
+      expect(
+        repo.nativeRecoveryBlocksInput(sessionId, 'delegation_lead_resume', {
+          parentRunId: r2.run.id,
+          expectedHandoff: {
+            runId: r4Id,
+            executorId,
+            nativeSessionId,
+            bindingGeneration: 1,
+          },
+          readOnlyLead: true,
+        }),
+      ).toBe(true)
+
+      // Clean up synthetic broken rows and restore native cursor to R3.
+      db.drizzle.run(sql`DELETE FROM agent_runs WHERE id IN (${nullBrokenId}, ${r4Id})`)
+      db.drizzle.run(sql`DELETE FROM conversation_messages WHERE id IN (${nullMsgId}, ${r4MsgId})`)
+      db.drizzle.run(
+        sql`UPDATE native_agent_contexts SET last_run_id=${r3.run.id} WHERE session_id=${sessionId} AND role_id='lead'`,
+      )
+
+      // 3. R04 negative freeze check: if R3 has pact.output_unavailable, beginDelegationResumeLeadRun keeps strictFrozenResume=true (unhandled_user_input).
+      appendAgentEvent(db.drizzle, {
+        sessionId,
+        runId: r3.run.id,
+        eventType: 'pact.output_unavailable',
+        payload: JSON.stringify({ reason: 'missing_output' }),
+        createdAt,
+      })
+      const frozenResume = repo.beginDelegationResumeLeadRun({
+        delegationId: enqueued.delegationId,
+        expectedHandoff: expectedR3,
+        writerActiveReadOnly: true,
+      })
+      expect(frozenResume?.intentChanged).toBe(true)
+      expect(frozenResume?.strictFrozenResume).toBe(true)
+      expect(frozenResume?.freezeReason).toBe('unhandled_user_input')
+
+      // Revert that unstarted synthesis, remove pact.output_unavailable, and verify clean unfrozen resume!
+      repo.revertUnstartedDelegationResumeLeadRun({
+        sessionId,
+        runId: frozenResume!.run.id,
+        reason: 'reset for positive check',
+        disposition: 'defer_handoff',
+      })
+      db.drizzle.run(
+        sql`DELETE FROM agent_event_journal WHERE run_id=${r3.run.id} AND event_type='pact.output_unavailable'`,
+      )
+      const unfrozenResume = repo.beginDelegationResumeLeadRun({
+        delegationId: enqueued.delegationId,
+        expectedHandoff: expectedR3,
+        writerActiveReadOnly: true,
+      })
+      expect(unfrozenResume?.intentChanged).toBe(true)
+      expect(unfrozenResume?.strictFrozenResume).toBe(false)
+      expect(unfrozenResume?.freezeReason).toBeUndefined()
+      expect(unfrozenResume?.run.turnWriteAccess).toBe('read_only')
+    } finally {
+      db.close()
     }
   })
 })

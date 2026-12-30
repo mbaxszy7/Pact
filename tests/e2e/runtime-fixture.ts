@@ -1574,10 +1574,10 @@ const scheduleReply=async(prefix,readSource,callTask)=>{
   if(action==='hold'){
     return {text:'Held turn settled '+arg,hold:arg}
   }
-  if(action==='fan'||action==='fan-gate'||action==='edit'||action==='background'){
+  if(action==='fan'||action==='fan-gate'||action==='fan-bg'||action==='edit'||action==='background'){
     const jobs=arg.split(',')
-    return {tools:jobs.map((job,index)=>({tool:'delegate_role',args:{roleSlug:action==='fan'||action==='fan-gate'?job:'writer',goal:'Check [pact-job:'+job+']',doneCriteria:'Report '+job,...(action==='fan-gate'&&index===0?{deliveryMode:'on_result'}:{})}})),
-      background:action==='background'?arg:undefined,text:'Dispatched '+arg}
+    return {tools:jobs.map((job,index)=>({tool:'delegate_role',args:{roleSlug:action==='fan'||action==='fan-gate'||action==='fan-bg'?job:'writer',goal:'Check [pact-job:'+job+']',doneCriteria:'Report '+job,...(action==='fan-gate'&&index===0?{deliveryMode:'on_result'}:{})}})),
+      background:action==='background'?arg:action==='fan-bg'?jobs[0]:undefined,text:'Dispatched '+arg}
   }
   if(action==='cancel'){
     const list=await callTask('list_active_tasks',{})
@@ -1823,7 +1823,7 @@ for (;;) {
   const message = JSON.parse(line.value)
   if (message.type === 'control_request') {
     if (message.request.subtype === 'initialize') { collaborationPrefix = message.request.appendSystemPrompt ?? ''; sdkServers = message.request.sdkMcpServers ?? []; sdkHooks=message.request.hooks??{} }
-    if (scenario === 'background_task' && message.request.subtype === 'stop_task') {
+    if ((scenario === 'background_task' || scenario === 'scheduling') && message.request.subtype === 'stop_task') {
       const stoppedTaskId = message.request.task_id ?? 'bg-work-1'
       facts.stoppedTasks = [...(facts.stoppedTasks ?? []), stoppedTaskId]; persist()
       send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response: {} } })

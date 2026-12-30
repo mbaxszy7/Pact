@@ -14,11 +14,10 @@ import {
 import { agentRuns } from '../schema/index.js'
 import { confirmedWriteRisk } from './delegation-approval-prompt.js'
 import {
-  ordinaryHandedOffLiveOwner,
+  isDelegationBackgroundOwner,
   provenBackgroundReader,
   synthesisPeerSql,
 } from './delegation-background.js'
-import { liveLeadBackground } from './native-control-queries.js'
 
 export type NativeRecoveryBlockMode =
   | 'strict'
@@ -238,24 +237,21 @@ export function nativeRecoveryBlocksInput(
   )
     return true
   const handoff = scope.expectedHandoff
-  const handoffRunId =
+  let handoffRunId: string | undefined
+  if (
     mode === 'delegated_write' &&
     scope.parentRunId &&
     provenBackgroundReader(repo, sessionId, scope.parentRunId)
-      ? scope.parentRunId
-      : mode === 'delegated_read_only' &&
-          handoff &&
-          scope.parentRunId &&
-          ((handoff.runId === scope.parentRunId &&
-            liveLeadBackground(repo, sessionId, handoff.runId, handoff)) ||
-            ordinaryHandedOffLiveOwner(repo, sessionId, scope.parentRunId, handoff))
-        ? handoff.runId
-        : mode === 'delegation_lead_resume' &&
-            handoff &&
-            handoff.runId === scope.parentRunId &&
-            liveLeadBackground(repo, sessionId, handoff.runId, handoff)
-          ? handoff.runId
-          : undefined
+  ) {
+    handoffRunId = scope.parentRunId
+  } else if (
+    (mode === 'delegated_read_only' || mode === 'delegation_lead_resume') &&
+    scope.parentRunId &&
+    handoff &&
+    isDelegationBackgroundOwner(repo, sessionId, scope.parentRunId, handoff)
+  ) {
+    handoffRunId = handoff.runId
+  }
   return Boolean(db.get(recoveryBlockingRunQuery(sessionId, mode, scope, handoffRunId, confirmed)))
 }
 

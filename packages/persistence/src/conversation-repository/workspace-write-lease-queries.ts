@@ -5,6 +5,8 @@ import { resolve } from 'node:path'
 
 import type { ExpectedBackgroundHandoff, WorkspaceIdentity } from '@pact/contracts'
 
+import { activeQueuedStopTarget } from '@pact/contracts'
+
 import type { ConversationRepositoryHost } from './context.js'
 
 import { appendAgentEvent } from '../agent-event-journal.js'
@@ -13,6 +15,7 @@ import {
   workspaceReviewEvidence as evidence,
 } from '../schema/index.js'
 import { ordinaryLiveParent } from './delegation-background.js'
+import { storedReceivedMetadata } from './helpers.js'
 import { recordNativeEffects } from './native-control-queries.js'
 import { repointOrClearAwaitingDelegationOnPlanTx } from './role-delegation-queries.js'
 import { RunOperationConflictError } from './types.js'
@@ -271,6 +274,26 @@ export class WorkspaceWriteLeaseQueries {
           WHERE session_id=${sessionId} AND coalesce(effect_run_id,run_id)=${from.runId}`)
         tx.run(sql`UPDATE native_agent_contexts SET last_run_id=${nextId}
           WHERE session_id=${sessionId} AND role_id='lead' AND last_run_id=${from.runId}`)
+        const queued = this.host.receivedCollaborationInput(sessionId)
+        if (
+          queued &&
+          queued.anchorRunId === from.runId &&
+          queued.anchorRunId !== queued.id &&
+          queued.state === 'accepted' &&
+          !queued.taskId &&
+          queued.actor === 'claude' &&
+          (queued.queueState === 'queued' || queued.queueState === 'paused')
+        ) {
+          const meta = storedReceivedMetadata(queued.metadataJson)
+          if (
+            !meta.claudeSuccessor &&
+            !activeQueuedStopTarget(meta, queued.inputId, queued.digest)
+          ) {
+            tx.run(sql`UPDATE collaboration_inputs SET anchor_run_id=${nextId}
+              WHERE id=${queued.id} AND session_id=${sessionId} AND anchor_run_id=${from.runId}
+                AND state='accepted' AND queue_state IN ('queued','paused')`)
+          }
+        }
         recordNativeEffects(this.host, from.runId, 'settled', 'background_handed_off', nextId)
       },
       { behavior: 'immediate' },

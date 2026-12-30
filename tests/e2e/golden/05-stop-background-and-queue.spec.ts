@@ -7,6 +7,10 @@ import { promisify } from 'node:util'
 
 import { defaultBuiltInAdvisorRole } from '../../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../../packages/persistence/src/index.js'
+import {
+  agentEventJournal,
+  roleDelegations,
+} from '../../../packages/persistence/src/schema/index.js'
 import { quitPact } from '../native-quit.js'
 import { ReadonlyFixtureDatabase } from '../readonly-fixture-database.js'
 import { createRuntimeFixture, test } from '../runtime-fixture.js'
@@ -405,6 +409,215 @@ test('Full access Claude Lead stays continuously writable across multi-turn live
     await expect
       .poll(async () => (await fixture.readClaudeFacts()).stoppedTasks ?? [], { timeout: 15_000 })
       .toContain('bg-work-1')
+  } finally {
+    observer?.close()
+    if (app) await quitPact(app)
+    db.close()
+    await fixture.dispose()
+  }
+})
+
+test('handed-off Claude live background auto-synthesizes completed read-only fan-out immediately and restores write access on subsequent user turn', async () => {
+  const fixture = await createRuntimeFixture({
+    mode: 'deterministic',
+    claudeConversation: 'scheduling',
+    codexAppServer: 'scheduling',
+  })
+  const gitDir = await fixture.createProjectDirectory('handed-off-fanout-synthesis', true)
+  await initGitCommit(gitDir)
+  const db = await PactDatabase.open({ filePath: fixture.databaseFile, migrationsFolder })
+  const projectId = randomUUID()
+  const sessionId = randomUUID()
+  const createdAt = new Date().toISOString()
+  let observer: ReadonlyFixtureDatabase | undefined
+  let app: ElectronApplication | undefined
+  try {
+    db.projectCatalogRepository.add({
+      id: projectId,
+      name: 'Handed Off Fanout Synthesis',
+      directoryPath: gitDir,
+      kind: 'git',
+      createdAt,
+    })
+    db.sessionRepository.create(
+      { id: sessionId, projectId, title: 'Handed Off Fanout Session', createdAt },
+      {
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [
+          defaultBuiltInAdvisorRole('codex'),
+          {
+            id: randomUUID(),
+            slug: 'alpha',
+            isBuiltin: false,
+            displayName: 'Alpha Triage',
+            specialty: 'Read-only triage',
+            capability: 'read_only',
+            writeScope: null,
+            agentId: 'codex',
+            model: null,
+            effort: null,
+            speed: 'native',
+            instructions: '',
+            position: 1,
+          },
+          {
+            id: randomUUID(),
+            slug: 'beta',
+            isBuiltin: false,
+            displayName: 'Beta Triage',
+            specialty: 'Read-only triage',
+            capability: 'read_only',
+            writeScope: null,
+            agentId: 'codex',
+            model: null,
+            effort: null,
+            speed: 'native',
+            instructions: '',
+            position: 2,
+          },
+        ],
+      },
+    )
+    db.sessionRepository.savePermission({
+      sessionId,
+      agentId: 'claude',
+      mode: 'full',
+      expectedRevision: db.sessionRepository.find(sessionId)!.settingsRevision,
+      confirmedFullAccess: true,
+    })
+    db.close()
+
+    app = await fixture.launch()
+    const page = await app.firstWindow()
+    observer = ReadonlyFixtureDatabase.open(fixture)
+
+    await page.getByRole('button', { name: 'Handed Off Fanout Session', exact: true }).click()
+    await expect(
+      page.getByRole('heading', { name: 'Handed Off Fanout Session', exact: true }),
+    ).toBeVisible()
+    const composer = page.getByRole('combobox', { name: 'Message', exact: true })
+
+    // Turn 1 (R2): dispatches 2 held read-only specialists (alpha, beta) AND starts a live Claude background job (task-alpha).
+    await submitSessionMessage(page, composer, '[pact-test:fan-bg:alpha,beta]')
+    await expect(page.getByText('Dispatched alpha,beta', { exact: true })).toBeVisible({
+      timeout: 30_000,
+    })
+    await expect(page.getByText('Working in background', { exact: true })).toBeVisible({
+      timeout: 15_000,
+    })
+    await expect
+      .poll(
+        () =>
+          observer!.drizzle
+            .select({ sessionId: roleDelegations.sessionId, status: roleDelegations.status })
+            .from(roleDelegations)
+            .all()
+            .filter((row) => row.sessionId === sessionId && row.status === 'running').length,
+        { timeout: 20_000 },
+      )
+      .toBe(2)
+
+    // Turn 2 (R3): user sends an intervening question while alpha, beta, and task-alpha are all running.
+    await submitSessionMessage(page, composer, 'Intervening question [pact-test:reply:r3-ok]')
+    await expect(page.getByText('Foreground reply r3-ok', { exact: true })).toBeVisible({
+      timeout: 30_000,
+    })
+    await expect(page.getByText('Working in background', { exact: true })).toBeVisible()
+
+    // Release both read-only specialists while bg-alpha stays held -> Lead must auto-synthesize immediately WITHOUT any user R4!
+    await Promise.all([
+      writeFile(join(fixture.directory, 'release-alpha'), 'ready'),
+      writeFile(join(fixture.directory, 'release-beta'), 'ready'),
+    ])
+    await expect(
+      page.getByText('Joined reports: alpha completed, beta completed', { exact: true }),
+    ).toBeVisible({ timeout: 30_000 })
+    await expect(page.getByText('Working in background', { exact: true })).toBeVisible()
+
+    await expect
+      .poll(() => {
+        const runs = observer!.conversationRepository
+          .read(sessionId)
+          .runs.filter((run) => (run.roleId ?? 'lead') === 'lead')
+        return runs.map((run) => ({
+          purpose: run.runPurpose ?? 'ordinary',
+          write: run.turnWriteAccess,
+          status: run.status,
+          effects: run.nativeEffectsState,
+          reason: run.nativeEffectsReason ?? null,
+        }))
+      })
+      .toEqual([
+        {
+          purpose: 'ordinary',
+          write: 'write',
+          status: 'completed',
+          effects: 'settled',
+          reason: 'background_handed_off',
+        },
+        {
+          purpose: 'ordinary',
+          write: 'write',
+          status: 'completed',
+          effects: 'settled',
+          reason: 'background_handed_off',
+        },
+        {
+          purpose: 'delegation_synthesis',
+          write: 'read_only',
+          status: 'completed',
+          effects: 'pending',
+          reason: 'background_inherited',
+        },
+      ])
+
+    const leadRunsAfterS1 = observer.conversationRepository
+      .read(sessionId)
+      .runs.filter((run) => (run.roleId ?? 'lead') === 'lead')
+    const s1 = leadRunsAfterS1[2]!
+    const s1ResumePayload = observer.drizzle
+      .select({
+        runId: agentEventJournal.runId,
+        eventType: agentEventJournal.eventType,
+        payload: agentEventJournal.payload,
+      })
+      .from(agentEventJournal)
+      .all()
+      .find((row) => row.runId === s1.id && row.eventType === 'delegation.lead_resumed')
+    expect(s1ResumePayload).toBeDefined()
+    expect(JSON.parse(s1ResumePayload!.payload)).toMatchObject({
+      intentChanged: true,
+      strictFrozenResume: false,
+    })
+
+    // Turn 3 (R4): subsequent user message while background is still live seamlessly recovers full write mode!
+    await submitSessionMessage(page, composer, 'Apply fix [pact-test:modify-hold:after]')
+    await writeFile(join(fixture.directory, 'release-after'), 'ready')
+    await expect(page.getByText('Held edit settled after', { exact: true })).toBeVisible({
+      timeout: 30_000,
+    })
+    await expect
+      .poll(() => readFile(join(gitDir, 'edit-after.txt'), 'utf8').catch(() => ''), {
+        timeout: 15_000,
+      })
+      .toBe('from-after\n')
+
+    const leadRunsAfterR4 = observer.conversationRepository
+      .read(sessionId)
+      .runs.filter((run) => (run.roleId ?? 'lead') === 'lead')
+    expect(leadRunsAfterR4[3]?.runPurpose ?? 'ordinary').toBe('ordinary')
+    expect(leadRunsAfterR4[3]).toMatchObject({
+      turnWriteAccess: 'write',
+      status: 'completed',
+      nativeEffectsState: 'pending',
+    })
+
+    // Independent Stop background clears task-alpha cleanly.
+    const stopBgBtn = page.getByRole('button', { name: 'Stop background', exact: true })
+    await expect(stopBgBtn).toBeVisible()
+    await stopBgBtn.click()
+    await expect(stopBgBtn).toHaveCount(0, { timeout: 20_000 })
+    await expect(composer).toBeEnabled()
   } finally {
     observer?.close()
     if (app) await quitPact(app)

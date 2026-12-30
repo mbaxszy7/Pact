@@ -73,7 +73,17 @@ export async function submitClaudeSuccessor(
     ...old,
     id: runId,
     userMessageId: id,
+    runPurpose: 'ordinary',
+    roleCapability: turn.roleCapability,
     turnWriteAccess: turn.turnWriteAccess,
+    permissionMode: turn.permissionMode,
+    model: turn.model ?? null,
+    effort: turn.effort ?? null,
+    speed: turn.speed,
+    delegationId: undefined,
+    fanoutBatchId: undefined,
+    collaboration: undefined,
+    forkSourceRunId: undefined,
     settingsRevision: begin.settingsRevision,
     status: 'starting',
     dispatchPhase: 'not_sent',
@@ -185,8 +195,7 @@ export async function submitClaudeSuccessor(
         core.sessions.find(sessionId)?.settingsRevision !== begin.settingsRevision ||
         core.conversations.archives.blocksSession(sessionId) ||
         core.conversations.tasks.hasBlockingUnstartedWake(sessionId) ||
-        core.executor.hasFailedWorkspaceFinalization(sessionId) ||
-        core.executor.isSessionFinalizingWorkspaceChanges(sessionId)
+        core.gate.hasWorkspaceFinalizationBarrier(sessionId, undefined, true)
       )
         throw new RunOperationConflictError('The Claude successor is no longer authorized.')
     }
@@ -257,5 +266,6 @@ export async function submitClaudeSuccessor(
     throw error
   } finally {
     reader?.retire()
+    if (!started && !core.disposed) core.collaboration.schedulePendingRoutedContinuations(sessionId)
   }
 }

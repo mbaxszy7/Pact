@@ -386,6 +386,7 @@ export class RoleDelegationExecution {
     if (this.hasUnsettledBatchEffectsForClarification(delegation)) {
       return false
     }
+    if (this.host.core.gate.hasPendingLeadSendReservation(delegation.sessionId)) return false
     const initial = this.host.core.gate.delegationBackgroundAdmission(delegation)
     if (
       initial.kind === 'blocked' ||
@@ -453,6 +454,8 @@ export class RoleDelegationExecution {
             if (prepSignal.aborted || this.host.core.disposed) return 'prep_failed' as const
             if (this.host.core.gate.nativeQuitSealed()) return 'done' as const
             if (this.host.isDelegationBreakerPaused(delegation)) return 'breaker_paused' as const
+            if (this.host.core.gate.hasPendingLeadSendReservation(delegation.sessionId))
+              return 'deferred' as const
             const admission = this.host.core.gate.delegationBackgroundAdmission(delegation)
             if (
               this.host.core.conversations.nativeRecoveryBlocksInput(

@@ -132,7 +132,7 @@ function hasUnbrokenHandoffChain(
           SELECT 1 FROM agent_runs x INDEXED BY agent_runs_native_role_latest_idx
           WHERE x.session_id=p.session_id AND x.role_id='lead'
             AND x.role_persistence='persistent' AND x.rowid>p.rowid AND x.rowid<o.rowid
-            AND NOT (
+            AND NOT coalesce(
               (
                 x.agent_id='claude' AND x.delegation_id IS NULL
                 AND x.collaboration_task_id IS NULL AND x.collaboration_stage IS NULL
@@ -167,7 +167,7 @@ function hasUnbrokenHandoffChain(
                   SELECT 1 FROM agent_event_journal j
                   WHERE j.run_id=x.id AND j.event_type IN ('run.interrupted','delegation.lead_stop_committed')
                 )
-              )
+              ), 0
             )
         )
     `),
@@ -184,6 +184,18 @@ export function ordinaryHandedOffLiveOwner(
     hasUnbrokenHandoffChain(host, sessionId, parentRunId, expected) &&
     ordinaryLiveParent(host, sessionId, expected!.runId, expected)
   )
+}
+
+export function isDelegationBackgroundOwner(
+  host: ConversationRepositoryHost,
+  sessionId: string,
+  parentRunId: string,
+  expected?: ExpectedBackgroundHandoff,
+): boolean {
+  if (!expected) return false
+  return expected.runId === parentRunId
+    ? ordinaryLiveParent(host, sessionId, parentRunId, expected)
+    : ordinaryHandedOffLiveOwner(host, sessionId, parentRunId, expected)
 }
 
 export function isDrainingHandedOffSuccessor(
@@ -244,35 +256,20 @@ export function admitsDelegationBackground(
   const { sessionId, parentRunId, fanoutBatchId } = member
   const parent = host.findRun(parentRunId)
   if (!parent || parent.nativeEffectsState === 'unknown') return false
-  if (parent.nativeEffectsState !== 'pending') {
-    if (!expected) return true
-    if (
-      launchingWriter ||
-      !isConcurrentReadDelegation(member) ||
-      !ordinaryHandedOffLiveOwner(host, sessionId, parentRunId, expected)
+  if (!expected)
+    return (
+      parent.nativeEffectsState !== 'pending' ||
+      (launchingWriter && provenBackgroundReader(host, sessionId, parentRunId))
     )
-      return false
-    return !host.database.get(sql`
-      SELECT 1 FROM agent_runs INDEXED BY agent_runs_session_unsettled_work_idx
-      WHERE session_id=${sessionId} AND id<>${expected.runId}
-        AND native_effects_state IN ('pending', 'unknown')
-        AND fork_source_run_id IS NULL AND native_effects_state='pending'
-        AND NOT (fanout_batch_id IS ${fanoutBatchId} AND fanout_batch_id IS NOT NULL
-          AND turn_write_access='read_only' AND role_persistence='ephemeral_cold'
-          AND status IN ('starting','running','recovering','completed'))
-      LIMIT 1
-    `)
-  }
-  if (launchingWriter) return !expected && provenBackgroundReader(host, sessionId, parentRunId)
   if (
-    !expected ||
+    launchingWriter ||
     !isConcurrentReadDelegation(member) ||
-    !ordinaryLiveParent(host, sessionId, parentRunId, expected)
+    !isDelegationBackgroundOwner(host, sessionId, parentRunId, expected)
   )
     return false
   return !host.database.get(sql`
     SELECT 1 FROM agent_runs INDEXED BY agent_runs_session_unsettled_work_idx
-    WHERE session_id=${sessionId} AND id<>${parentRunId}
+    WHERE session_id=${sessionId} AND id<>${expected.runId}
       AND native_effects_state IN ('pending', 'unknown')
       AND fork_source_run_id IS NULL AND native_effects_state='pending'
       AND NOT (fanout_batch_id IS ${fanoutBatchId} AND fanout_batch_id IS NOT NULL

@@ -7,6 +7,7 @@ import {
   supersededDelegationsSchema,
   type DelegateRoleResult,
   type CollaborationReceivedMetadata,
+  type ExpectedBackgroundHandoff,
 } from '@pact/contracts'
 
 import type { ConversationRepositoryHost } from './context.js'
@@ -115,14 +116,24 @@ export function hasPendingMainInputTx(tx: Transaction, sessionId: string): boole
 
 type LeadBinding = { bindingGeneration: number; nativeSessionId: string }
 
-function completedLeadSql(leadAgentId: string, lead: LeadBinding) {
+function completedLeadSql(
+  leadAgentId: string,
+  lead: LeadBinding,
+  verifiedLiveOwner?: ExpectedBackgroundHandoff,
+) {
+  const liveOwner = verifiedLiveOwner
+    ? sql`OR (r.id=${verifiedLiveOwner.runId} AND r.native_effects_state='pending'
+        AND r.executor_id=${verifiedLiveOwner.executorId}
+        AND r.native_session_id=${verifiedLiveOwner.nativeSessionId}
+        AND r.binding_generation=${verifiedLiveOwner.bindingGeneration})`
+    : sql``
   return sql`r.role_id=${LEAD_ROLE_ID} AND r.role_persistence='persistent'
     AND r.control_disposition='retained' AND r.status='completed'
     AND r.failure_kind IS NULL AND NOT EXISTS (
       SELECT 1 FROM agent_event_journal e WHERE e.run_id=r.id AND e.event_type='pact.output_unavailable'
     )
     AND r.dispatch_phase='ended' AND r.native_outcome='completed'
-    AND r.native_turn_id IS NOT NULL AND r.native_effects_state='settled'
+    AND r.native_turn_id IS NOT NULL AND (r.native_effects_state='settled' ${liveOwner})
     AND r.agent_id=${leadAgentId} AND r.binding_generation=${lead.bindingGeneration}
     AND r.native_session_id=${lead.nativeSessionId}`
 }
@@ -131,8 +142,7 @@ function hasHandledDelegationHandoffTx(
   tx: Transaction,
   sessionId: string,
   rootRunId: string,
-  leadAgentId: string,
-  lead: LeadBinding,
+  completedLead: SQL,
   depth = 0,
   seen = new Set<string>(),
 ): boolean {
@@ -164,13 +174,13 @@ function hasHandledDelegationHandoffTx(
     if (
       !tx.get(sql`SELECT 1 FROM agent_runs r
       WHERE r.session_id=${sessionId} AND r.id=${nextRunId}
-        AND ${completedLeadSql(leadAgentId, lead)}`)
+        AND ${completedLead}`)
     )
       return false
     if (
       !hasCompletedRunOutput(tx, nextRunId) &&
       !hasCompletedBackgroundReport(tx, nextRunId) &&
-      !hasHandledDelegationHandoffTx(tx, sessionId, nextRunId, leadAgentId, lead, depth + 1, seen)
+      !hasHandledDelegationHandoffTx(tx, sessionId, nextRunId, completedLead, depth + 1, seen)
     )
       return false
   }
@@ -184,11 +194,13 @@ export function areInterveningMainInputsHandledByCurrentLeadTx(
     parentRunId,
     rootUserMessageId,
     leadAgentId,
+    expectedHandoff,
   }: {
     sessionId: string
     parentRunId: string
     rootUserMessageId: string
     leadAgentId: string
+    expectedHandoff?: ExpectedBackgroundHandoff | undefined
   },
 ): boolean {
   const lead = tx.get<
@@ -202,6 +214,8 @@ export function areInterveningMainInputsHandledByCurrentLeadTx(
       AND n.state='active' AND n.continuation_state='ready'
       AND n.agent_id=${leadAgentId} AND n.native_session_id IS NOT NULL`)
   if (!lead) return false
+  // Resume already proved this owner in this transaction. Reuse the same proof at every depth.
+  const completedLead = completedLeadSql(leadAgentId, lead, expectedHandoff)
 
   // Bound the message window before classifying it. A hidden message or missing Run
   // must remain in the window even when an earlier turn was handled successfully.
@@ -228,7 +242,7 @@ export function areInterveningMainInputsHandledByCurrentLeadTx(
     (coalesce(m.route_kind,'primary')<>'all' AND m.route_pending_agent_id IS NULL
       AND r.run_purpose='ordinary' AND r.collaboration_task_id IS NULL
       AND r.delegation_id IS NULL AND r.fork_source_run_id IS NULL
-      AND ${completedLeadSql(leadAgentId, lead)}
+      AND ${completedLead}
       AND (r.user_message_id=m.id OR EXISTS (
         SELECT 1 FROM conversation_queue_operations o INDEXED BY conversation_queue_operations_run_idx
         WHERE o.target_run_id=r.id
@@ -253,7 +267,7 @@ export function areInterveningMainInputsHandledByCurrentLeadTx(
     if (
       !hasCompletedRunOutput(tx, runId) &&
       !hasCompletedBackgroundReport(tx, runId) &&
-      !hasHandledDelegationHandoffTx(tx, sessionId, runId, leadAgentId, lead)
+      !hasHandledDelegationHandoffTx(tx, sessionId, runId, completedLead)
     )
       return false
     verifiedRuns.add(runId)

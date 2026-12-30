@@ -808,6 +808,7 @@ export function beginDelegationResumeLeadRun(
             parentRunId: delegation.parentRunId,
             rootUserMessageId: delegation.rootUserMessageId,
             leadAgentId: revRow.leadAgentId,
+            expectedHandoff: input.expectedHandoff,
           }))
       )
         resumeFreezeReason = 'unhandled_user_input'

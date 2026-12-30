@@ -318,12 +318,25 @@ export class ClaudeTurnRequest {
           signal,
         })
       const input: AgentRunInput = {
-        ...this.owner.input,
         runId: request.runId,
-        promptEnvelope,
+        sessionId: turn.sessionId,
+        nativeSessionId: turn.nativeSessionId,
+        bindingGeneration: turn.bindingGeneration,
+        cwd: turn.cwd,
+        runPurpose: 'ordinary',
+        roleId: turn.roleId,
+        rolePersistence: 'persistent',
+        roleCapability: turn.roleCapability,
+        promptEnvelope: { ...promptEnvelope, compactRoster: turn.compactRoster },
         expectedBackgroundHandoff: turn,
         turnWriteAccess: turn.turnWriteAccess,
+        requireBlockingReadOnlyHook: turn.requireBlockingReadOnlyHook ?? false,
         strictFrozenReadOnly: !!turn.requireBlockingReadOnlyHook,
+        roleInstructions: turn.roleInstructions,
+        permissionMode: turn.permissionMode,
+        model: turn.model ?? null,
+        effort: turn.effort ?? null,
+        ...(turn.speed ? { speed: turn.speed } : {}),
         host: { workflow: { sourceReader: request.sourceReader } },
       }
       yield* promptMessages(

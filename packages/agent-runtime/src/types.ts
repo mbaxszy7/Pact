@@ -82,6 +82,7 @@ export interface LiveBackgroundTurn extends ExpectedBackgroundHandoff {
   readonly requireBlockingReadOnlyHook?: boolean
   readonly codeTrail?: boolean
   readonly taskControls?: boolean
+  readonly skillProposals?: boolean
   readonly sessionId: string
   readonly roleId?: string | undefined
   readonly cwd: string

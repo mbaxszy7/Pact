@@ -40,6 +40,7 @@ import { collaboration } from './collaboration-document-queries.js'
 import { saveCollaboration } from './collaboration-stage-queries.js'
 import { clarificationApprovalJson } from './delegation-approval-prompt.js'
 import { admitsDelegationBackground } from './delegation-background.js'
+import { storedReceivedMetadata } from './helpers.js'
 import {
   cancelStaleRoleDelegationTx,
   delegationSummaryColumns,
@@ -748,6 +749,13 @@ export function beginFanoutClarificationLeadRun(
       .limit(1)
       .get()
     if (existingLeadMicroTurn) return undefined
+
+    const received = host.receivedCollaborationInput(delegation.sessionId)
+    if (
+      received?.queueState === 'dispatching' &&
+      storedReceivedMetadata(received.metadataJson).claudeSuccessor
+    )
+      return undefined
 
     const activeRuns = transaction
       .select({

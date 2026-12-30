@@ -35,6 +35,8 @@ import { writeChunkedConversationInput } from '../conversation-types'
 import { nativeSkillCatalog } from '../native-skill-catalog'
 import { resetClaudeInChromeExtensionCacheForTests } from './chrome-default'
 import {
+  acquireClaudeLiveSession,
+  buildClaudeSessionReuseSignature,
   CLAUDE_IDLE_SESSION_TTL_MS,
   ClaudeLiveSession,
   decideClaudeSessionTransition,
@@ -43,6 +45,7 @@ import {
 import {
   CLAUDE_LIVE_HANDOFF_READ_ONLY_TURN_NOTICE,
   promptMessages,
+  resolveClaudeTurnPolicy,
 } from './permissions-and-settings'
 import { CLAUDE_WAKE_LEASE_MS, ClaudeNativeWork } from './wake-lease'
 
@@ -360,6 +363,173 @@ describe('Claude persistent live session & slim wake lease', () => {
     expect(decideClaudeSessionTransition(base, { ...base, chromeEnabled: true }, true)).toEqual({
       type: 'restart_and_resume',
     })
+    expect(
+      decideClaudeSessionTransition(
+        { ...base, skillProposals: true },
+        { ...base, skillProposals: false },
+        true,
+      ),
+    ).toEqual({ type: 'reuse' })
+    expect(
+      decideClaudeSessionTransition(
+        { ...base, skillProposals: false },
+        { ...base, skillProposals: true },
+        true,
+      ),
+    ).toEqual({ type: 'restart_and_resume' })
+  })
+
+  it('guards target.skillProposals on projectHandOffBackground/successor and preserves monotonic flags across update_model_in_session', async () => {
+    vi.stubEnv('CLAUDE_CODE_ENABLE_CFC', '0')
+    resetClaudeInChromeExtensionCacheForTests()
+    onTestFinished(() => {
+      vi.unstubAllEnvs()
+      resetClaudeInChromeExtensionCacheForTests()
+    })
+    const sessionId = randomUUID()
+    const nativeSessionId = randomUUID()
+    const runId = randomUUID()
+    const cwd = '/tmp/pact-claude-live-test'
+    const baseInput = makeRunInput({
+      sessionId,
+      nativeSessionId,
+      runId,
+      cwd,
+      roleId: LEAD_ROLE_ID,
+      roleCapability: 'write',
+      turnWriteAccess: 'write',
+      rolePersistence: 'persistent',
+      promptEnvelope: {
+        ...makeRunInput({ sessionId, nativeSessionId, runId }).promptEnvelope,
+        requestSessionTitle: true,
+      },
+      host: {
+        taskControl: { listTasks: vi.fn(), getTask: vi.fn(), cancelTask: vi.fn() } as never,
+      },
+    })
+    const basePolicy = resolveClaudeTurnPolicy(baseInput, false)
+    const noSkillsSig = buildClaudeSessionReuseSignature(
+      baseInput,
+      basePolicy,
+      nativeSessionId,
+      false,
+    )
+    expect(noSkillsSig.skillProposals).toBe(false)
+    expect(noSkillsSig.taskControls).toBe(true)
+
+    // 1. Query started with skillProposals=false (e.g. cross-session hopDepth>=1) must reject
+    //    incoming handoff & post-terminal successor turns requiring skillProposals=true.
+    const liveNoSkills = new ClaudeLiveSession(noSkillsSig, () => undefined, undefined, 'exec-1')
+    try {
+      liveNoSkills.blockingHooks = true
+      liveNoSkills.query = {
+        setModel: vi.fn(async () => undefined),
+        close: vi.fn(),
+        return: vi.fn(async () => ({ done: true, value: undefined })),
+      } as never
+      liveNoSkills.iterator = { next: vi.fn() } as never
+      liveNoSkills.backgroundHandoffHandler = vi.fn() as never
+      liveNoSkills.owner = {
+        input: baseInput,
+        isControlRevoked: () => false,
+        handleHook: async () => ({}),
+        canSubmitSuccessor: () => true,
+        submitSuccessor: async () => undefined,
+        isPostTerminalWakeDelegationAllowed: () => false,
+        isPostTerminalWakeTaskControlAllowed: () => false,
+      } as never
+      const turnBase = {
+        runId,
+        nativeSessionId,
+        bindingGeneration: 1,
+        executorId: 'exec-1',
+        sessionId,
+        roleId: LEAD_ROLE_ID,
+        cwd,
+        hasSourceReader: false,
+        requestSessionTitle: false,
+        roleCapability: 'write' as const,
+        turnWriteAccess: 'write' as const,
+        taskControls: true,
+        codeTrail: false,
+        model: 'claude-sonnet-5-5',
+        effort: undefined,
+        permissionMode: 'ask' as const,
+        chromeEnabled: false,
+      }
+      expect(
+        liveNoSkills.projectHandOffBackground({ ...turnBase, skillProposals: true }, false),
+      ).toBe('unavailable')
+      expect(
+        liveNoSkills.projectHandOffBackground({ ...turnBase, skillProposals: true }, true),
+      ).toBe('unavailable')
+      expect(
+        liveNoSkills.projectHandOffBackground({ ...turnBase, skillProposals: false }, false),
+      ).toBe('available')
+      expect(
+        liveNoSkills.projectHandOffBackground({ ...turnBase, skillProposals: false }, true),
+      ).toBe('available')
+    } finally {
+      await liveNoSkills.close()
+    }
+
+    // 2. Idle Query with skillProposals=true, taskControls=true, requestSessionTitle=true reused
+    //    by delegation_synthesis with a new model preserves all monotonic startup flags on update_model_in_session.
+    const withSkillsSig: ClaudeSessionReuseSignature = {
+      ...noSkillsSig,
+      skillProposals: true,
+      taskControls: true,
+      requestSessionTitle: true,
+    }
+    const liveWithSkills = new ClaudeLiveSession(
+      withSkillsSig,
+      () => undefined,
+      undefined,
+      'exec-2',
+    )
+    try {
+      liveWithSkills.blockingHooks = true
+      liveWithSkills.query = {
+        setModel: vi.fn(async () => undefined),
+        close: vi.fn(),
+        return: vi.fn(async () => ({ done: true, value: undefined })),
+      } as never
+      liveWithSkills.iterator = { next: () => new Promise(() => undefined) } as never
+      liveWithSkills.parkIdle()
+      const liveSessions = new Map([[withSkillsSig.key, liveWithSkills]])
+      const synthInput = makeRunInput({
+        ...baseInput,
+        runId: randomUUID(),
+        runPurpose: 'delegation_synthesis',
+        model: 'claude-opus-5-5',
+        promptEnvelope: makeRunInput({ sessionId, nativeSessionId }).promptEnvelope,
+        host: {},
+      })
+      const synthPolicy = resolveClaudeTurnPolicy(synthInput, false)
+      const selection = await acquireClaudeLiveSession({
+        liveSessions,
+        input: synthInput,
+        policy: synthPolicy,
+        resolvedSessionId: nativeSessionId,
+        startupDeadline: Date.now() + 10_000,
+        signal: new AbortController().signal,
+      })
+      expect(selection.reuseLive).toBe(liveWithSkills)
+      expect(selection.reuseModelUpdate).toBe('claude-opus-5-5')
+      expect(selection.persistentSignature?.taskControls).toBe(true)
+      expect(selection.persistentSignature?.skillProposals).toBe(true)
+      expect(selection.persistentSignature?.requestSessionTitle).toBe(true)
+      // Subsequent ordinary turn at the new model reuses the same Query without restart.
+      expect(
+        decideClaudeSessionTransition(
+          selection.persistentSignature,
+          { ...withSkillsSig, model: 'claude-opus-5-5' },
+          true,
+        ),
+      ).toEqual({ type: 'reuse' })
+    } finally {
+      await liveWithSkills.close()
+    }
   })
 
   it('tracks monotonic wake candidates, observed run IDs, and bounded capacity in ClaudeNativeWork', () => {
@@ -920,7 +1090,11 @@ describe('Claude persistent live session & slim wake lease', () => {
     }
   })
 
-  async function startParkedSession(ordinaryAdvisors = 0, readOnlyBackground = false) {
+  async function startParkedSession(
+    ordinaryAdvisors = 0,
+    readOnlyBackground = false,
+    leadCapability: 'write' | 'read_only' = 'write',
+  ) {
     const dir = await mkdtemp(join(tmpdir(), 'pact-claude-e2e-live-'))
     const realDir = realpathSync(dir)
     const migrationsFolder = resolvePath(
@@ -941,7 +1115,12 @@ describe('Claude persistent live session & slim wake lease', () => {
     db.sessionRepository.create(
       { id: sessionId, projectId, title: 'Live Integration Session', createdAt: now },
       {
-        lead: { agentId: 'claude', model: 'claude-sonnet-5-5', effort: null },
+        lead: {
+          agentId: 'claude',
+          capability: leadCapability,
+          model: 'claude-sonnet-5-5',
+          effort: null,
+        },
         roles: [
           defaultBuiltInAdvisorRole(ordinaryAdvisors ? 'claude' : 'codex'),
           {
@@ -1138,7 +1317,10 @@ describe('Claude persistent live session & slim wake lease', () => {
     }
   })
 
-  async function startLiveBackground(ordinaryAdvisors = 0) {
+  async function startLiveBackground(
+    ordinaryAdvisors = 0,
+    leadCapability: 'write' | 'read_only' = 'write',
+  ) {
     const {
       db,
       coreObj,
@@ -1150,7 +1332,7 @@ describe('Claude persistent live session & slim wake lease', () => {
       run1,
       sendMsg,
       children,
-    } = await startParkedSession(ordinaryAdvisors)
+    } = await startParkedSession(ordinaryAdvisors, false, leadCapability)
     // Turn 2: real Conversation.send reuses the SAME ClaudeLiveSession and starts a live background task
     const send2 = await sendMsg('Second turn starts background watcher')
     expect(send2.ok).toBe(true)
@@ -5611,8 +5793,8 @@ describe('Claude persistent live session & slim wake lease', () => {
     30_000,
   )
 
-  it('M4 (R84-R87): keeps intentChanged synthesis deferred while R3 holds background, restores claimReady on unsent R4 failure, delivers via R4 write retry, and auto-synthesizes post-drain', async () => {
-    // --- Part A (R84, R85, R86): R2 -> 4 specialists -> R3 hands off -> specialists finish -> deferred -> R4 fails unsent -> R4 retry claims all 4 in write mode ---
+  it('M4 (R84-R87): auto-synthesizes handed-off R3 read-only with intentChanged=true & strictFrozenResume=false, restores write on R4, defers during active wake (preserving R85/R86 claimReady rollback), and upgrades to write post-drain (R87)', async () => {
+    // --- Part A (R01/R05): R2 -> 4 specialists -> R3 hands off live bg -> specialists finish -> immediate S1 read-only synthesis -> R4 recovers full write ---
     const {
       db,
       repo,
@@ -5649,76 +5831,281 @@ describe('Claude persistent live session & slim wake lease', () => {
     await vi.waitFor(() => expect(core.activeExecutions.getByRunId(run3.id)).toBeUndefined())
     expect(repo.findRun(run3.id)?.nativeEffectsState).toBe('pending')
 
-    // All 4 specialists from R2 complete while R3 still holds live background.
+    // All 4 specialists from R2 complete while R3 still holds idle live background.
     const done = 'Specialist verified.\n<pact_outcome status="done"/>'
     await Promise.all(children.map((child) => finishChild(child, done)))
     const rows = () => repo.listDelegationsForParentRun(run2.id)
     await vi.waitFor(() => expect(rows().every((r) => r.status === 'completed')).toBe(true), {
       timeout: 8000,
     })
-    await Promise.all(core.delegations.preparationCompletionsForSession(sessionId))
-    await new Promise<void>((r) => setTimeout(r, 40))
 
-    // R84: intentChanged synthesis stays deferred (no resumeClaimedAt, no resumeFailedAt, no resumeLeadRunId, no 4th prompt).
-    expect(harness.receivedPrompts).toHaveLength(3)
-    expect(
-      rows().every(
-        (r) =>
-          !repo.getRoleDelegation(r.id)?.resumeClaimedAt && !r.resumeFailedAt && !r.resumeLeadRunId,
-      ),
-    ).toBe(true)
-
-    // R86: R4 claims all 4 results via claimReady(), then fails pre-dispatch with ClaudeHandoffUnavailableError -> returnUnsentRunInput restores deliveries & resumeClaimedAt=null!
-    dispatch.mockImplementationOnce(
-      () =>
-        ({
-          [Symbol.asyncIterator]: () => ({
-            next: () =>
-              Promise.reject(new ClaudeHandoffUnavailableError('Live handoff briefly busy')),
-          }),
-        }) as never,
-    )
-    expect((await sendMsg('R4 merge results')).ok).toBe(true)
-    await vi.waitFor(() => expect(core.activeExecutions.forSession(sessionId)).toHaveLength(0), {
-      timeout: 15_000,
-    })
-    await vi.waitFor(
-      () =>
-        expect(
-          rows().every((r) => !repo.getRoleDelegation(r.id)?.resumeClaimedAt && !r.resumeLeadRunId),
-        ).toBe(true),
-      { timeout: 15_000 },
-    )
-    const deliveriesAfterFail = db.drizzle.all<{ state: string }>(
-      sql`SELECT lead_delivery_state state FROM result_deliveries WHERE session_id=${sessionId}`,
-    )
-    expect(deliveriesAfterFail).toHaveLength(4)
-    expect(deliveriesAfterFail.every((d) => d.state === 'pending')).toBe(true)
-    const r4MsgRow = db.drizzle.get<{ isVisible: number }>(
-      sql`SELECT is_visible isVisible FROM conversation_messages WHERE session_id=${sessionId} AND content='R4 merge results'`,
-    )
-    expect(r4MsgRow?.isVisible).toBe(0)
-    expect(repo.rebuildInputRecovery(sessionId)?.state).toBe('pending')
-
-    // R85: R4 retry succeeds in full write mode and receives all 4 delegationResolutions!
-    const retryRes = await sendMsg('R4 merge results retry')
-    if (!retryRes.ok) throw new Error(`R4 retry failed: ${JSON.stringify(retryRes.error)}`)
-    expect(retryRes.ok).toBe(true)
+    // R01: Auto-synthesis S1 fires immediately on R3's warm live session without waiting for R4 or bg drain!
     await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(4), { timeout: 15_000 })
+    const s1Call = dispatch.mock.calls.at(-1)![0]
+    expect(s1Call.turnWriteAccess).toBe('read_only')
+    expect(s1Call.strictFrozenReadOnly).toBe(true)
+    expect(s1Call.expectedBackgroundHandoff).toEqual({
+      runId: run3.id,
+      executorId: run3.executorId,
+      nativeSessionId,
+      bindingGeneration: run3.bindingGeneration,
+    })
+    expect(s1Call.promptEnvelope.delegationResolutions).toHaveLength(4)
+    expect(s1Call.promptEnvelope.message.content).toContain(
+      'These results were requested earlier. Reconcile them with all intervening user messages and your replies.',
+    )
+    const s1Run = repo.findRun(s1Call.runId)!
+    expect(s1Run.runPurpose).toBe('delegation_synthesis')
+    const s1Facts = repo.delegationResumeFacts(s1Run.id)
+    expect(s1Facts.intentChanged).toBe(true)
+    expect(s1Facts.strictFrozenResume).toBe(false)
+    expect(s1Facts.freezeReason).toBeUndefined()
+    expect(rows().every((r) => r.resumeLeadRunId === s1Run.id)).toBe(true)
+
+    // S1 completes foreground while retaining the live background (R3 -> background_handed_off -> S1).
+    harness.push({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      session_id: nativeSessionId,
+      user_message_uuid: s1Run.id,
+      result: 'S1 synthesized all 4 results while monitoring background',
+    } as SDKMessage)
+    await vi.waitFor(() => expect(core.activeExecutions.getByRunId(s1Run.id)).toBeUndefined())
+    expect(repo.findRun(s1Run.id)?.nativeEffectsState).toBe('pending')
+    expect(repo.findRun(run3.id)?.nativeEffectsReason).toBe('background_handed_off')
+    const leaseAfterS1 = db.drizzle.get<{ runId: string | null; effectRunId: string | null }>(
+      sql`SELECT run_id runId, effect_run_id effectRunId FROM workspace_write_leases WHERE session_id=${sessionId}`,
+    )
+    expect(leaseAfterS1?.effectRunId).toBe(s1Run.id)
+
+    // R05: Subsequent user message R4 seamlessly recovers full write access from S1 while bg is still live!
+    const r4Res = await sendMsg('R4 apply edits now')
+    if (!r4Res.ok) throw new Error(`R4 send failed: ${JSON.stringify(r4Res.error)}`)
+    await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(5), { timeout: 15_000 })
     const r4Call = dispatch.mock.calls.at(-1)![0]
     expect(r4Call.turnWriteAccess).toBe('write')
-    expect(r4Call.promptEnvelope.delegationResolutions).toHaveLength(4)
+    expect(r4Call.strictFrozenReadOnly).toBe(false)
+    expect(r4Call.expectedBackgroundHandoff?.runId).toBe(s1Run.id)
     harness.push({
       type: 'result',
       subtype: 'success',
       is_error: false,
       session_id: nativeSessionId,
       user_message_uuid: r4Call.runId,
-      result: 'R4 synthesized all 4 results in write mode',
+      result: 'R4 applied edits in full write mode',
     } as SDKMessage)
     await vi.waitFor(() => expect(repo.findRun(r4Call.runId)?.status).toBe('completed'))
+    expect(harness.spawnCount()).toBe(1)
 
-    // --- Part B (R87): When no R4 arrives and R3's background drains cleanly, auto-synthesis restores write mode on the warm persistent session ---
+    // --- Part B (R03 + R87): Active wake short barrier defers synthesis without injecting into wake;
+    //     when wake ends with a NEW long background task (bg-live-2), S1 auto-synthesizes immediately;
+    //     and when wake ends with complete background drain (R87), auto-synthesis upgrades to full write mode! ---
+    const w = await startLiveBackground(2)
+    const wDispatch = vi.spyOn(w.adapter, 'run')
+    await vi.waitFor(
+      () => {
+        expect(w.children.length).toBe(2)
+        expect(w.core.delegations.isAdvancingOrPreparing(w.sessionId)).toBe(false)
+      },
+      { timeout: 15_000 },
+    )
+    expect((await w.sendMsg('R3 takes background before wake')).ok).toBe(true)
+    await vi.waitFor(() => expect(w.harness.receivedPrompts).toHaveLength(3), { timeout: 15_000 })
+    const wRun3 = w.repo.findRun(wDispatch.mock.calls.at(-1)![0].runId)!
+    w.harness.push({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      session_id: w.nativeSessionId,
+      user_message_uuid: wRun3.id,
+      result: 'R3 finished foreground',
+    } as SDKMessage)
+    await vi.waitFor(() => expect(w.core.activeExecutions.getByRunId(wRun3.id)).toBeUndefined())
+
+    // Enter active wake on R3 (wake_running) before specialists settle.
+    w.harness.push({
+      type: 'system',
+      subtype: 'task_notification',
+      task_id: 'bg-live-1',
+      status: 'completed',
+      session_id: w.nativeSessionId,
+      user_message_uuid: wRun3.id,
+    } as unknown as SDKMessage)
+    w.harness.push({
+      type: 'assistant',
+      uuid: randomUUID(),
+      session_id: w.nativeSessionId,
+      parent_tool_use_id: null,
+      message: {
+        id: 'r3-active-wake-msg',
+        model: 'claude-sonnet-5-5',
+        content: [{ type: 'tool_use', id: 'r3-wake-tool', name: 'Read', input: {} }],
+      },
+    } as SDKMessage)
+    await vi.waitFor(
+      () => expect(w.adapter.isBackgroundWakeRunning(wRun3.id, wRun3.executorId!)).toBe(true),
+      { timeout: 5_000 },
+    )
+
+    // Both specialists finish while R3 is actively waking -> must stay deferred (no injection into active wake).
+    await Promise.all(w.children.map((child) => finishChild(child, done)))
+    await vi.waitFor(
+      () =>
+        expect(
+          w.repo.listDelegationsForParentRun(w.run2.id).every((r) => r.status === 'completed'),
+        ).toBe(true),
+      { timeout: 8000 },
+    )
+    await Promise.all(w.core.delegations.preparationCompletionsForSession(w.sessionId))
+    await new Promise<void>((r) => setTimeout(r, 40))
+    expect(w.harness.receivedPrompts).toHaveLength(3)
+    expect(
+      w.repo
+        .listDelegationsForParentRun(w.run2.id)
+        .every((r) => !w.repo.getRoleDelegation(r.id)?.resumeClaimedAt && !r.resumeLeadRunId),
+    ).toBe(true)
+
+    // Wake finishes AND spawns a NEW long background task (bg-live-2) -> R3 stays pending,
+    // yet notifyBackgroundWorkIfChanged immediately wakes reconciler and dispatches S1!
+    w.harness.push({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'bg-live-2',
+      session_id: w.nativeSessionId,
+      user_message_uuid: wRun3.id,
+    } as unknown as SDKMessage)
+    w.harness.push({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      session_id: w.nativeSessionId,
+      result: 'Wake update done; started long Jenkins watcher bg-live-2.',
+    } as SDKMessage)
+    await vi.waitFor(() => expect(w.harness.receivedPrompts).toHaveLength(4), { timeout: 15_000 })
+    const postWakeSynth = wDispatch.mock.calls.at(-1)![0]
+    expect(w.repo.findRun(postWakeSynth.runId)?.runPurpose).toBe('delegation_synthesis')
+    expect(postWakeSynth.turnWriteAccess).toBe('read_only')
+    expect(postWakeSynth.expectedBackgroundHandoff?.runId).toBe(wRun3.id)
+    w.harness.push({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      session_id: w.nativeSessionId,
+      user_message_uuid: postWakeSynth.runId,
+      result: 'Post-wake auto-synthesis delivered while bg-live-2 keeps running.',
+    } as SDKMessage)
+    await vi.waitFor(() => expect(w.repo.findRun(postWakeSynth.runId)?.status).toBe('completed'))
+
+    // --- Part C (R85/R86): When S1 hits a transient pre-dispatch handoff error (defer_handoff) and R4 competes via claimReady(),
+    //     an unsent R4 failure restores deliveries & resumeClaimedAt=null, and R4 retry consumes all results in full write mode ---
+    const c = await startLiveBackground(2)
+    const cDispatch = vi.spyOn(c.adapter, 'run')
+    await vi.waitFor(() => expect(c.children.length).toBe(2), { timeout: 15_000 })
+    expect((await c.sendMsg('R3 takes background for R85/R86')).ok).toBe(true)
+    await vi.waitFor(() => expect(c.harness.receivedPrompts).toHaveLength(3), { timeout: 15_000 })
+    const cRun3 = c.repo.findRun(cDispatch.mock.calls.at(-1)![0].runId)!
+    c.harness.push({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      session_id: c.nativeSessionId,
+      user_message_uuid: cRun3.id,
+      result: 'R3 done',
+    } as SDKMessage)
+    await vi.waitFor(() => expect(c.core.activeExecutions.getByRunId(cRun3.id)).toBeUndefined())
+
+    // Fail S1's first auto-synthesis attempt pre-dispatch with ClaudeHandoffUnavailableError (defer_handoff),
+    // pause reconciler auto-retry during the R86->R85 race window so R4 claims deliveries via claimReady(),
+    // fails pre-dispatch (R86 rollback), and then R4 retry consumes both results in full write mode (R85).
+    const rejectHandoffOnce = () => {
+      void c.sessionId
+      return {
+        [Symbol.asyncIterator]: () => ({
+          next: () =>
+            Promise.reject(new ClaudeHandoffUnavailableError('Live handoff briefly busy')),
+        }),
+      } as never
+    }
+    const reconcileSpy = vi
+      .spyOn(c.core.delegations, 'reconcilePendingSessions')
+      .mockResolvedValue(undefined)
+    try {
+      cDispatch.mockImplementationOnce(rejectHandoffOnce)
+      await Promise.all(c.children.map((child) => finishChild(child, done)))
+      await vi.waitFor(
+        () =>
+          expect(
+            c.repo.listDelegationsForParentRun(c.run2.id).every((r) => r.status === 'completed'),
+          ).toBe(true),
+        { timeout: 8000 },
+      )
+      // Wait for S1's single defer_handoff revert so deliveries are back to pending.
+      await vi.waitFor(
+        () => {
+          const deliveries = c.db.drizzle.all<{ state: string }>(
+            sql`SELECT lead_delivery_state state FROM result_deliveries WHERE session_id=${c.sessionId}`,
+          )
+          const reverted = c.db.drizzle.get<{ c: number }>(
+            sql`SELECT count(*) c FROM agent_event_journal WHERE session_id=${c.sessionId} AND event_type='delegation.handoff_deferred'`,
+          )
+          expect(reverted?.c).toBe(1)
+          expect(deliveries).toHaveLength(2)
+          expect(deliveries.every((d) => d.state === 'pending')).toBe(true)
+        },
+        { timeout: 15_000 },
+      )
+      cDispatch.mockImplementationOnce(rejectHandoffOnce)
+      expect((await c.sendMsg('R4 merge results')).ok).toBe(true)
+      await vi.waitFor(
+        () => expect(c.core.activeExecutions.forSession(c.sessionId)).toHaveLength(0),
+        {
+          timeout: 15_000,
+        },
+      )
+      await vi.waitFor(
+        () =>
+          expect(
+            c.repo
+              .listDelegationsForParentRun(c.run2.id)
+              .every((r) => !c.repo.getRoleDelegation(r.id)?.resumeClaimedAt && !r.resumeLeadRunId),
+          ).toBe(true),
+        { timeout: 15_000 },
+      )
+      const cDeliveriesAfterFail = c.db.drizzle.all<{ state: string }>(
+        sql`SELECT lead_delivery_state state FROM result_deliveries WHERE session_id=${c.sessionId}`,
+      )
+      expect(cDeliveriesAfterFail).toHaveLength(2)
+      expect(cDeliveriesAfterFail.every((d) => d.state === 'pending')).toBe(true)
+      const cR4MsgRow = c.db.drizzle.get<{ isVisible: number }>(
+        sql`SELECT is_visible isVisible FROM conversation_messages WHERE session_id=${c.sessionId} AND content='R4 merge results'`,
+      )
+      expect(cR4MsgRow?.isVisible).toBe(0)
+      expect(c.repo.rebuildInputRecovery(c.sessionId)?.state).toBe('pending')
+
+      // R85: R4 retry succeeds in full write mode and receives both delegationResolutions!
+      const retryRes = await c.sendMsg('R4 merge results retry')
+      if (!retryRes.ok) throw new Error(`R4 retry failed: ${JSON.stringify(retryRes.error)}`)
+      expect(retryRes.ok).toBe(true)
+      await vi.waitFor(() => expect(c.harness.receivedPrompts).toHaveLength(4), { timeout: 15_000 })
+      const cR4Call = cDispatch.mock.calls.at(-1)![0]
+      expect(cR4Call.turnWriteAccess).toBe('write')
+      expect(cR4Call.promptEnvelope.delegationResolutions).toHaveLength(2)
+      c.harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: c.nativeSessionId,
+        user_message_uuid: cR4Call.runId,
+        result: 'R4 synthesized both results in write mode',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(c.repo.findRun(cR4Call.runId)?.status).toBe('completed'))
+    } finally {
+      reconcileSpy.mockRestore()
+    }
+
+    // --- Part D (R87): When deferred by active wake and R3's background then drains cleanly,
+    //     auto-synthesis restores write mode on the warm persistent session ---
     const b = await startLiveBackground(2)
     const bDispatch = vi.spyOn(b.adapter, 'run')
     await vi.waitFor(
@@ -5740,6 +6127,30 @@ describe('Claude persistent live session & slim wake lease', () => {
       result: 'R3 finished',
     } as SDKMessage)
     await vi.waitFor(() => expect(b.core.activeExecutions.getByRunId(bRun3.id)).toBeUndefined())
+    // Hold R3 inside an active wake so synthesis defers until the wake drains bg-live-1 completely.
+    b.harness.push({
+      type: 'system',
+      subtype: 'task_notification',
+      task_id: 'bg-live-1',
+      status: 'completed',
+      session_id: b.nativeSessionId,
+      user_message_uuid: bRun3.id,
+    } as unknown as SDKMessage)
+    b.harness.push({
+      type: 'assistant',
+      uuid: randomUUID(),
+      session_id: b.nativeSessionId,
+      parent_tool_use_id: null,
+      message: {
+        id: 'b-r3-wake-msg',
+        model: 'claude-sonnet-5-5',
+        content: [{ type: 'tool_use', id: 'b-r3-wake-tool', name: 'Read', input: {} }],
+      },
+    } as SDKMessage)
+    await vi.waitFor(
+      () => expect(b.adapter.isBackgroundWakeRunning(bRun3.id, bRun3.executorId!)).toBe(true),
+      { timeout: 5_000 },
+    )
     await Promise.all(b.children.map((child) => finishChild(child, done)))
     await vi.waitFor(
       () =>
@@ -5752,12 +6163,14 @@ describe('Claude persistent live session & slim wake lease', () => {
     // Drain R3's live background without sending R4 -> auto-synthesis fires with restored write access and reuses the warm Query!
     const callsBeforeDrain = bDispatch.mock.calls.length
     b.harness.push({
-      type: 'system',
-      subtype: 'task_notification',
-      task_id: 'bg-live-1',
-      status: 'completed',
+      type: 'user',
+      uuid: randomUUID(),
       session_id: b.nativeSessionId,
-      user_message_uuid: bRun3.id,
+      parent_tool_use_id: null,
+      message: {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'b-r3-wake-tool', content: 'ok' }],
+      },
     } as unknown as SDKMessage)
     b.harness.push({
       type: 'result',
@@ -5790,7 +6203,660 @@ describe('Claude persistent live session & slim wake lease', () => {
       result: 'Post-drain auto-synthesis complete.',
     } as SDKMessage)
     await vi.waitFor(() => expect(b.repo.findRun(synthCall.runId)?.status).toBe('completed'))
-  }, 45_000)
+  }, 60_000)
+
+  it('R02/R06/R10/R11: supports multi-hop handed-off auto-synthesis, S1 wake -> ordinary R4 post-terminal successor, handed-off silent Lead clarification, and read-only Lead compatibility', async () => {
+    const done = 'Specialist verified.\n<pact_outcome status="done"/>'
+
+    // --- 1. R02 & R06: Multi-hop R2 -> R3 -> R3b -> S1 auto-synthesis, then S1 enters wake_running -> queued user R4 delivers as ordinary write successor ---
+    {
+      const { repo, core, adapter, harness, sendMsg, children, nativeSessionId } =
+        await startLiveBackground(2)
+      const dispatch = vi.spyOn(adapter, 'run')
+      await vi.waitFor(() => expect(children.length).toBe(2), { timeout: 15_000 })
+
+      // Hop 1: R2 -> R3
+      expect((await sendMsg('R3 hop 1')).ok).toBe(true)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(3), { timeout: 15_000 })
+      const run3 = repo.findRun(dispatch.mock.calls.at(-1)![0].runId)!
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run3.id,
+        result: 'R3 done',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(core.activeExecutions.getByRunId(run3.id)).toBeUndefined())
+
+      // Hop 2: R3 -> R3b
+      expect((await sendMsg('R3b hop 2')).ok).toBe(true)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(4), { timeout: 15_000 })
+      const run3b = repo.findRun(dispatch.mock.calls.at(-1)![0].runId)!
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run3b.id,
+        result: 'R3b done',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(core.activeExecutions.getByRunId(run3b.id)).toBeUndefined())
+
+      // Specialists finish -> S1 auto-synthesizes against latest chain owner R3b!
+      await Promise.all(children.map((child) => finishChild(child, done)))
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(5), { timeout: 15_000 })
+      const s1Call = dispatch.mock.calls.at(-1)![0]
+      const s1Run = repo.findRun(s1Call.runId)!
+      expect(s1Run.runPurpose).toBe('delegation_synthesis')
+      expect(s1Call.expectedBackgroundHandoff?.runId).toBe(run3b.id)
+      expect(repo.delegationResumeFacts(s1Run.id).strictFrozenResume).toBe(false)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: s1Run.id,
+        result: 'S1 multi-hop synthesis complete',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(core.activeExecutions.getByRunId(s1Run.id)).toBeUndefined())
+      expect(repo.findRun(s1Run.id)?.nativeEffectsState).toBe('pending')
+
+      // R06: S1 enters wake_running -> queued user R4 submits as post-terminal successor with clean ordinary + write semantics!
+      harness.push({
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'bg-live-1',
+        status: 'completed',
+        session_id: nativeSessionId,
+        user_message_uuid: s1Run.id,
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'assistant',
+        uuid: randomUUID(),
+        session_id: nativeSessionId,
+        parent_tool_use_id: null,
+        message: {
+          id: 's1-wake-msg',
+          model: 'claude-sonnet-5-5',
+          content: [{ type: 'tool_use', id: 's1-wake-tool', name: 'Read', input: {} }],
+        },
+      } as SDKMessage)
+      await vi.waitFor(
+        () => expect(adapter.isBackgroundWakeRunning(s1Run.id, s1Run.executorId!)).toBe(true),
+        { timeout: 5_000 },
+      )
+
+      expect((await sendMsg('R4 queued during S1 wake')).ok).toBe(true)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(6), { timeout: 15_000 })
+      const r4Frame = harness.receivedPrompts[5]!
+      const r4Id = r4Frame.uuid!
+      const frameText =
+        typeof r4Frame.message.content === 'string'
+          ? r4Frame.message.content
+          : JSON.stringify(r4Frame.message.content)
+      expect(frameText).not.toContain('This synthesis turn is restricted to read-only inspection.')
+      expect(frameText).not.toContain('This turn is temporarily read-only')
+      expect(frameText).toContain('R4 queued during S1 wake')
+
+      // CLI echoes R4 consumption -> materializes ordinary writable R4 on the same warm session!
+      harness.push({
+        type: 'assistant',
+        uuid: randomUUID(),
+        session_id: nativeSessionId,
+        parent_tool_use_id: null,
+        user_message_uuids: [r4Id],
+        message: {
+          id: 'r4-echo-msg',
+          model: 'claude-sonnet-5-5',
+          content: [{ type: 'text', text: 'R4 running in write mode.' }],
+        },
+      } as unknown as SDKMessage)
+      await vi.waitFor(() => expect(repo.findRun(r4Id)?.status).toBe('running'), {
+        timeout: 15_000,
+      })
+      const r4Run = repo.findRun(r4Id)!
+      expect(r4Run.runPurpose ?? 'ordinary').toBe('ordinary')
+      expect(r4Run.turnWriteAccess).toBe('write')
+      expect(r4Run.roleCapability).toBe('write')
+      expect(repo.findRun(s1Run.id)?.nativeEffectsReason).toBe('background_handed_off')
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: r4Id,
+        result: 'R4 finished cleanly',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(repo.findRun(r4Id)?.status).toBe('completed'), {
+        timeout: 15_000,
+      })
+    }
+
+    // --- 2. R10: Silent Lead clarification (pending_lead) launches on first settlement under handed-off R3 ---
+    {
+      const { repo, core, adapter, harness, run2, sendMsg, children, nativeSessionId } =
+        await startLiveBackground(2)
+      const dispatch = vi.spyOn(adapter, 'run')
+      await vi.waitFor(() => expect(children.length).toBe(2), { timeout: 15_000 })
+
+      expect((await sendMsg('R3 takes background before clarify')).ok).toBe(true)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(3), { timeout: 15_000 })
+      const run3 = repo.findRun(dispatch.mock.calls.at(-1)![0].runId)!
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run3.id,
+        result: 'R3 done',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(core.activeExecutions.getByRunId(run3.id)).toBeUndefined())
+
+      // Specialist 0 asks Lead for silent clarification while R3 holds live background.
+      await finishChild(
+        children[0]!,
+        '<pact_needs_lead>{"question":"Which target branch?"}</pact_needs_lead>',
+      )
+      // Cold Lead clarification micro-turn must launch immediately without waiting for background drain!
+      await vi.waitFor(() => expect(children.length).toBe(3), { timeout: 15_000 })
+      await finishChild(children[2]!, '<pact_lead_clarification>dev</pact_lead_clarification>')
+      // Specialist 0 re-launches with answer, then both finish -> S1 auto-synthesizes on R3!
+      await vi.waitFor(() => expect(children.length).toBe(4), { timeout: 15_000 })
+      await Promise.all([finishChild(children[1]!, done), finishChild(children[3]!, done)])
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(4), { timeout: 15_000 })
+      const s1Call = dispatch.mock.calls.at(-1)![0]
+      expect(repo.findRun(s1Call.runId)?.runPurpose).toBe('delegation_synthesis')
+      expect(s1Call.expectedBackgroundHandoff?.runId).toBe(run3.id)
+      expect(
+        repo.listDelegationsForParentRun(run2.id).every((r) => r.resumeLeadRunId === s1Call.runId),
+      ).toBe(true)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: s1Call.runId,
+        result: 'Clarified synthesis complete.',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(repo.findRun(s1Call.runId)?.status).toBe('completed'))
+    }
+
+    // --- 3. R11: read_only-configured Lead session with handed-off R3 auto-synthesizes cleanly without L1004 conflict ---
+    {
+      const { repo, core, adapter, harness, run2, sendMsg, children, nativeSessionId } =
+        await startLiveBackground(2, 'read_only')
+      const dispatch = vi.spyOn(adapter, 'run')
+      await vi.waitFor(() => expect(children.length).toBe(2), { timeout: 15_000 })
+
+      expect((await sendMsg('R3 takes background')).ok).toBe(true)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(3), { timeout: 15_000 })
+      const run3 = repo.findRun(dispatch.mock.calls.at(-1)![0].runId)!
+      expect(run3.roleCapability).toBe('read_only')
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run3.id,
+        result: 'R3 done',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(core.activeExecutions.getByRunId(run3.id)).toBeUndefined())
+
+      await Promise.all(children.map((child) => finishChild(child, done)))
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(4), { timeout: 15_000 })
+      const s1Call = dispatch.mock.calls.at(-1)![0]
+      const s1Run = repo.findRun(s1Call.runId)!
+      expect(s1Run.runPurpose).toBe('delegation_synthesis')
+      expect(s1Run.roleCapability).toBe('read_only')
+      expect(s1Call.expectedBackgroundHandoff?.runId).toBe(run3.id)
+      expect(repo.delegationResumeFacts(s1Run.id).strictFrozenResume).toBe(false)
+      expect(
+        repo.listDelegationsForParentRun(run2.id).every((r) => r.resumeLeadRunId === s1Run.id),
+      ).toBe(true)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: s1Run.id,
+        result: 'Read-only Lead synthesis complete.',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(repo.findRun(s1Run.id)?.status).toBe('completed'))
+    }
+  }, 60_000)
+
+  it('Astra XHigh R1 guards: shields dispatching Claude successor from pending_lead & reader-audit finalization, prioritizes live queued R4 over S1, and migrates paused/disabled anchor across R3->S1', async () => {
+    const done = 'Specialist verified.\n<pact_outcome status="done"/>'
+
+    // --- 1. Finding 1a: R3 in wake_running with dispatching successor R4 (echo withheld) blocks pending_lead preemption until R4 settles ---
+    {
+      const { repo, core, adapter, harness, sessionId, sendMsg, children, nativeSessionId } =
+        await startLiveBackground(2)
+      const dispatch = vi.spyOn(adapter, 'run')
+      await vi.waitFor(() => expect(children.length).toBe(2), { timeout: 15_000 })
+
+      expect((await sendMsg('R3 enters wake for successor race')).ok).toBe(true)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(3), { timeout: 15_000 })
+      const run3 = repo.findRun(dispatch.mock.calls.at(-1)![0].runId)!
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run3.id,
+        result: 'R3 done',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(core.activeExecutions.getByRunId(run3.id)).toBeUndefined())
+
+      harness.push({
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'bg-live-1',
+        status: 'completed',
+        session_id: nativeSessionId,
+        user_message_uuid: run3.id,
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'assistant',
+        uuid: randomUUID(),
+        session_id: nativeSessionId,
+        parent_tool_use_id: null,
+        message: {
+          id: 'r3-wake-clarify-race',
+          model: 'claude-sonnet-5-5',
+          content: [{ type: 'tool_use', id: 'r3-wake-tool-c', name: 'Read', input: {} }],
+        },
+      } as SDKMessage)
+      await vi.waitFor(
+        () => expect(adapter.isBackgroundWakeRunning(run3.id, run3.executorId!)).toBe(true),
+        { timeout: 5_000 },
+      )
+
+      // Submit R4 via post-terminal successor and hold CLI echo so queue stays dispatching/possibly_sent.
+      expect((await sendMsg('R4 successor during wake')).ok).toBe(true)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(4), { timeout: 15_000 })
+      const r4Id = harness.receivedPrompts[3]!.uuid!
+      expect(repo.queueState(sessionId).input?.state).toBe('dispatching')
+
+      // Specialist 0 requests silent Lead clarification while R4 is dispatching -> must NOT launch cold Lead!
+      await finishChild(
+        children[0]!,
+        '<pact_needs_lead>{"question":"Target branch during successor?"}</pact_needs_lead>',
+      )
+      await new Promise((r) => setTimeout(r, 80))
+      expect(children.length).toBe(2)
+
+      // Now CLI echoes R4 -> R4 materializes cleanly as ordinary/write (not unknown)!
+      harness.push({
+        type: 'assistant',
+        uuid: randomUUID(),
+        session_id: nativeSessionId,
+        parent_tool_use_id: null,
+        user_message_uuids: [r4Id],
+        message: {
+          id: 'r4-clarify-echo',
+          model: 'claude-sonnet-5-5',
+          content: [{ type: 'text', text: 'R4 materialized cleanly.' }],
+        },
+      } as unknown as SDKMessage)
+      await vi.waitFor(() => expect(repo.findRun(r4Id)?.status).toBe('running'), {
+        timeout: 15_000,
+      })
+      expect(repo.findRun(r4Id)?.turnWriteAccess).toBe('write')
+      expect(repo.queueState(sessionId).input).toBeNull()
+
+      // Finish R4 foreground (preserving live bg or draining) -> silent clarification Lead launches exactly once!
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: r4Id,
+        result: 'R4 finished',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(repo.findRun(r4Id)?.status).toBe('completed'), {
+        timeout: 15_000,
+      })
+      await vi.waitFor(() => expect(children.length).toBe(3), { timeout: 15_000 })
+      await finishChild(children[2]!, '<pact_lead_clarification>dev</pact_lead_clarification>')
+      await vi.waitFor(() => expect(children.length).toBe(4), { timeout: 15_000 })
+      await Promise.all([finishChild(children[1]!, done), finishChild(children[3]!, done)])
+    }
+
+    // --- 2. Finding 1b: Concurrent healthy delegated reader audit finalization does not abort consumed successor ---
+    {
+      const { repo, core, adapter, harness, sessionId, run2, sendMsg, children, nativeSessionId } =
+        await startLiveBackground(2)
+      const dispatch = vi.spyOn(adapter, 'run')
+      await vi.waitFor(() => expect(children.length).toBe(2), { timeout: 15_000 })
+
+      expect((await sendMsg('R3 enters wake for reader-audit race')).ok).toBe(true)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(3), { timeout: 15_000 })
+      const run3 = repo.findRun(dispatch.mock.calls.at(-1)![0].runId)!
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run3.id,
+        result: 'R3 done',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(core.activeExecutions.getByRunId(run3.id)).toBeUndefined())
+
+      harness.push({
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'bg-live-1',
+        status: 'completed',
+        session_id: nativeSessionId,
+        user_message_uuid: run3.id,
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'assistant',
+        uuid: randomUUID(),
+        session_id: nativeSessionId,
+        parent_tool_use_id: null,
+        message: {
+          id: 'r3-wake-audit-race',
+          model: 'claude-sonnet-5-5',
+          content: [{ type: 'tool_use', id: 'r3-wake-tool-a', name: 'Read', input: {} }],
+        },
+      } as SDKMessage)
+      await vi.waitFor(
+        () => expect(adapter.isBackgroundWakeRunning(run3.id, run3.executorId!)).toBe(true),
+        { timeout: 5_000 },
+      )
+
+      expect((await sendMsg('R4 successor during reader audit')).ok).toBe(true)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(4), { timeout: 15_000 })
+      const r4Id = harness.receivedPrompts[3]!.uuid!
+
+      // Simulate an in-flight read-only specialist audit finalization while R4 echoes!
+      const readerRunId = repo.listDelegationsForParentRun(run2.id)[0]!.specialistRunId!
+      const readerAuditGate = Promise.withResolvers<void>()
+      const finalizingMap = Reflect.get(core.executor, 'finalizingWorkspaceChanges') as Map<
+        string,
+        { sessionId: string; readOnlyAudit: boolean; promise: Promise<void> }
+      >
+      finalizingMap.set(readerRunId, {
+        sessionId,
+        readOnlyAudit: true,
+        promise: readerAuditGate.promise,
+      })
+      try {
+        harness.push({
+          type: 'assistant',
+          uuid: randomUUID(),
+          session_id: nativeSessionId,
+          parent_tool_use_id: null,
+          user_message_uuids: [r4Id],
+          message: {
+            id: 'r4-audit-echo',
+            model: 'claude-sonnet-5-5',
+            content: [{ type: 'text', text: 'R4 materialized despite concurrent reader audit.' }],
+          },
+        } as unknown as SDKMessage)
+        await vi.waitFor(() => expect(repo.findRun(r4Id)?.status).toBe('running'), {
+          timeout: 15_000,
+        })
+        expect(repo.queueState(sessionId).input).toBeNull()
+        expect(repo.findRun(r4Id)?.turnWriteAccess).toBe('write')
+      } finally {
+        finalizingMap.delete(readerRunId)
+        readerAuditGate.resolve()
+      }
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: r4Id,
+        result: 'R4 finished cleanly',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(repo.findRun(r4Id)?.status).toBe('completed'), {
+        timeout: 15_000,
+      })
+      await Promise.all(children.map((child) => finishChild(child, done)))
+    }
+
+    // --- 3a. Finding 2a: Enabled queued R4 on R3 takes priority over S1 and consumes results once via claimReady() ---
+    {
+      const { repo, adapter, harness, sessionId, sendMsg, children, nativeSessionId } =
+        await startLiveBackground(2)
+      const dispatch = vi.spyOn(adapter, 'run')
+      await vi.waitFor(() => expect(children.length).toBe(2), { timeout: 15_000 })
+
+      expect((await sendMsg('R3 foreground active')).ok).toBe(true)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(3), { timeout: 15_000 })
+      const run3 = repo.findRun(dispatch.mock.calls.at(-1)![0].runId)!
+
+      // Queue R4 while R3 foreground is still running (anchorRunId = run3.id), then settle R2 specialists.
+      expect((await sendMsg('R4 queued on active R3')).ok).toBe(true)
+      expect(repo.receivedCollaborationInput(sessionId)?.anchorRunId).toBe(run3.id)
+      await Promise.all(children.map((child) => finishChild(child, done)))
+
+      // Finish R3 foreground while bg-live-1 stays live -> R4 dispatches directly on R3 in write mode with both results!
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run3.id,
+        result: 'R3 done',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(4), { timeout: 15_000 })
+      const r4Call = dispatch.mock.calls.at(-1)![0]
+      const r4Run = repo.findRun(r4Call.runId)!
+      expect(r4Run.runPurpose ?? 'ordinary').toBe('ordinary')
+      expect(r4Call.turnWriteAccess).toBe('write')
+      expect(r4Call.expectedBackgroundHandoff?.runId).toBe(run3.id)
+      expect(r4Call.promptEnvelope.delegationResolutions).toHaveLength(2)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: r4Run.id,
+        result: 'R4 consumed results in write mode',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(repo.findRun(r4Run.id)?.status).toBe('completed'), {
+        timeout: 15_000,
+      })
+    }
+
+    // --- 3b. Finding 2b: Disabled queue on R3 lets S1 synthesize & atomically migrate anchor_run_id to S1; re-enabling delivers R4 immediately without drain or double delivery ---
+    {
+      const { flow, repo, core, adapter, harness, sessionId, sendMsg, children, nativeSessionId } =
+        await startLiveBackground(2)
+      const dispatch = vi.spyOn(adapter, 'run')
+      await vi.waitFor(() => expect(children.length).toBe(2), { timeout: 15_000 })
+
+      expect((await sendMsg('R3 foreground active for disabled queue')).ok).toBe(true)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(3), { timeout: 15_000 })
+      const run3 = repo.findRun(dispatch.mock.calls.at(-1)![0].runId)!
+
+      expect((await sendMsg('R4 queued then disabled')).ok).toBe(true)
+      expect(repo.receivedCollaborationInput(sessionId)?.anchorRunId).toBe(run3.id)
+      expect(
+        flow.setConversationQueueEnabled({
+          sessionId,
+          enabled: false,
+          expectedRevision: repo.queueState(sessionId).revision,
+          operationId: randomUUID(),
+        }).ok,
+      ).toBe(true)
+
+      await Promise.all(children.map((child) => finishChild(child, done)))
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run3.id,
+        result: 'R3 done',
+      } as SDKMessage)
+
+      // S1 auto-synthesizes on R3 and atomically migrates queued R4's anchorRunId from R3 to S1!
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(4), { timeout: 15_000 })
+      const s1Call = dispatch.mock.calls.at(-1)![0]
+      const s1Run = repo.findRun(s1Call.runId)!
+      expect(s1Run.runPurpose).toBe('delegation_synthesis')
+      expect(s1Call.turnWriteAccess).toBe('read_only')
+      expect(repo.receivedCollaborationInput(sessionId)?.anchorRunId).toBe(s1Run.id)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: s1Run.id,
+        result: 'S1 synthesized while queue disabled',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(core.activeExecutions.getByRunId(s1Run.id)).toBeUndefined())
+      expect(repo.findRun(s1Run.id)?.nativeEffectsState).toBe('pending')
+
+      // Re-enabling queue delivers R4 immediately on S1's live background in write mode (no drain needed, no double delivery)!
+      expect(
+        flow.setConversationQueueEnabled({
+          sessionId,
+          enabled: true,
+          expectedRevision: repo.queueState(sessionId).revision,
+          operationId: randomUUID(),
+        }).ok,
+      ).toBe(true)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(5), { timeout: 15_000 })
+      const r4Call = dispatch.mock.calls.at(-1)![0]
+      const r4Run = repo.findRun(r4Call.runId)!
+      expect(r4Run.runPurpose ?? 'ordinary').toBe('ordinary')
+      expect(r4Call.turnWriteAccess).toBe('write')
+      expect(r4Call.expectedBackgroundHandoff?.runId).toBe(s1Run.id)
+      expect(r4Call.promptEnvelope.delegationResolutions ?? []).toHaveLength(0)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: r4Run.id,
+        result: 'R4 delivered on S1 live background',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(repo.findRun(r4Run.id)?.status).toBe('completed'), {
+        timeout: 15_000,
+      })
+    }
+
+    // --- 4. Round 2 Finding 1: Single read-only specialist (fanoutBatchId=null) with queued R4 on R3 does not deadlock; S1 runs & migrates anchor to S1, then R4 delivers ---
+    {
+      const { repo, core, adapter, harness, sessionId, sendMsg, children, nativeSessionId } =
+        await startLiveBackground(1)
+      const dispatch = vi.spyOn(adapter, 'run')
+      await vi.waitFor(() => expect(children.length).toBe(1), { timeout: 15_000 })
+
+      expect((await sendMsg('R3 foreground active for single specialist')).ok).toBe(true)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(3), { timeout: 15_000 })
+      const run3 = repo.findRun(dispatch.mock.calls.at(-1)![0].runId)!
+
+      expect((await sendMsg('R4 queued on R3 beside single specialist')).ok).toBe(true)
+      expect(repo.receivedCollaborationInput(sessionId)?.anchorRunId).toBe(run3.id)
+      await finishChild(children[0]!, done)
+
+      // Finish R3 foreground keeping live background -> S1 synthesizes single NULL-batch delegation & migrates R4 anchor to S1!
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run3.id,
+        result: 'R3 done',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(4), { timeout: 15_000 })
+      const s1Call = dispatch.mock.calls.at(-1)![0]
+      const s1Run = repo.findRun(s1Call.runId)!
+      expect(s1Run.runPurpose).toBe('delegation_synthesis')
+      expect(repo.receivedCollaborationInput(sessionId)?.anchorRunId).toBe(s1Run.id)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: s1Run.id,
+        result: 'S1 synthesized single specialist',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(core.activeExecutions.getByRunId(s1Run.id)).toBeUndefined())
+
+      // R4 delivers immediately on S1's live background in write mode without waiting for drain!
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(5), { timeout: 15_000 })
+      const r4Call = dispatch.mock.calls.at(-1)![0]
+      const r4Run = repo.findRun(r4Call.runId)!
+      expect(r4Run.runPurpose ?? 'ordinary').toBe('ordinary')
+      expect(r4Call.turnWriteAccess).toBe('write')
+      expect(r4Call.expectedBackgroundHandoff?.runId).toBe(s1Run.id)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: r4Run.id,
+        result: 'R4 done on S1',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(repo.findRun(r4Run.id)?.status).toBe('completed'), {
+        timeout: 15_000,
+      })
+    }
+
+    // --- 5. Round 2 Finding 2: User sending R4 while ephemeral_cold silent Lead clarification & sibling specialist are running anchors on persistent R3 and delivers once settled ---
+    {
+      const { repo, core, adapter, harness, sessionId, sendMsg, children, nativeSessionId } =
+        await startLiveBackground(2)
+      const dispatch = vi.spyOn(adapter, 'run')
+      await vi.waitFor(() => expect(children.length).toBe(2), { timeout: 15_000 })
+
+      expect((await sendMsg('R3 takes background before clarify+R4')).ok).toBe(true)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(3), { timeout: 15_000 })
+      const run3 = repo.findRun(dispatch.mock.calls.at(-1)![0].runId)!
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run3.id,
+        result: 'R3 done',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(core.activeExecutions.getByRunId(run3.id)).toBeUndefined())
+
+      // Specialist 0 triggers ephemeral_cold Lead clarification while Specialist 1 is still active.
+      await finishChild(
+        children[0]!,
+        '<pact_needs_lead>{"question":"Target branch?"}</pact_needs_lead>',
+      )
+      await vi.waitFor(() => expect(children.length).toBe(3), { timeout: 15_000 })
+
+      // User sends R4 during active cold clarification -> must anchor on persistent R3 (not cold clarify/specialist)!
+      expect((await sendMsg('R4 sent during cold clarification')).ok).toBe(true)
+      expect(repo.receivedCollaborationInput(sessionId)?.anchorRunId).toBe(run3.id)
+
+      // Finish clarification -> Specialist 0 re-launches & completes alongside Specialist 1 -> R4 delivers on R3 while bg stays live!
+      await finishChild(children[2]!, '<pact_lead_clarification>dev</pact_lead_clarification>')
+      await vi.waitFor(() => expect(children.length).toBe(4), { timeout: 15_000 })
+      await Promise.all([finishChild(children[1]!, done), finishChild(children[3]!, done)])
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(4), { timeout: 15_000 })
+      const r4Call = dispatch.mock.calls.at(-1)![0]
+      const r4Run = repo.findRun(r4Call.runId)!
+      expect(r4Run.runPurpose ?? 'ordinary').toBe('ordinary')
+      expect(r4Call.turnWriteAccess).toBe('write')
+      expect(r4Call.expectedBackgroundHandoff?.runId).toBe(run3.id)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: r4Run.id,
+        result: 'R4 delivered after cold clarification',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(repo.findRun(r4Run.id)?.status).toBe('completed'), {
+        timeout: 15_000,
+      })
+    }
+  }, 60_000)
 
   it('M4 (R97): verifies indexed EXPLAIN QUERY PLAN for hot handoff and delegation SQL queries', async () => {
     const { db, sessionId, run1, run2, nativeSessionId } = await startLiveBackground(0)
@@ -5899,7 +6965,31 @@ describe('Claude persistent live session & slim wake lease', () => {
       WHERE id=${run3.id}
     `)
 
-    // Finish R2's 2 specialists so triage.ready(sessionId) is truthy while R3 holds live background.
+    // Hold R3 in an active wake while finishing R2's 2 specialists so auto-synthesis stays legitimately
+    // deferred and triage.ready(sessionId) remains unclaimed/pending for Guards 3 & 4.
+    harness.push({
+      type: 'system',
+      subtype: 'task_notification',
+      task_id: 'bg-live-1',
+      status: 'completed',
+      session_id: nativeSessionId,
+      user_message_uuid: run3.id,
+    } as unknown as SDKMessage)
+    harness.push({
+      type: 'assistant',
+      uuid: randomUUID(),
+      session_id: nativeSessionId,
+      parent_tool_use_id: null,
+      message: {
+        id: 'guard-wake-msg',
+        model: 'claude-sonnet-5-5',
+        content: [{ type: 'tool_use', id: 'guard-wake-tool', name: 'Read', input: {} }],
+      },
+    } as SDKMessage)
+    await vi.waitFor(
+      () => expect(adapter.isBackgroundWakeRunning(run3.id, run3.executorId!)).toBe(true),
+      { timeout: 5_000 },
+    )
     const done = 'Verified.\n<pact_outcome status="done"/>'
     await Promise.all(children.map((child) => finishChild(child, done)))
     await vi.waitFor(
@@ -5909,6 +6999,7 @@ describe('Claude persistent live session & slim wake lease', () => {
         ).toBe(true),
       { timeout: 8000 },
     )
+    await Promise.all(core.delegations.preparationCompletionsForSession(sessionId))
 
     // Guard 3: An unstarted write delegation blocks resolveImmediateLiveBackgroundHandoff when allowSupersedeUnstartedWrite=false and blocks projection.
     const writeDelegationId = randomUUID()

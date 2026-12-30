@@ -1805,15 +1805,7 @@ export class RoleDelegationCoordinator {
     if (freshRun.delegationId) {
       const delegation = this.core.conversations.getRoleDelegation(freshRun.delegationId)
       if (!delegation) return false
-      const admission = this.core.gate.delegationBackgroundAdmission(delegation, 'resume_prep')
-      const backgroundFailure =
-        freshRun.nativeEffectsState === 'unknown'
-          ? 'background_work_unconfirmed'
-          : admission.kind === 'blocked'
-            ? admission.reason
-            : undefined
-      const otherOrUncertainBackgroundBlocked =
-        Boolean(backgroundFailure) || admission.kind === 'deferred'
+      const unknown = freshRun.nativeEffectsState === 'unknown'
 
       // Case A: Silent read-only Lead clarification micro-turn settled.
       if ((freshRun.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID) {
@@ -1903,18 +1895,8 @@ export class RoleDelegationCoordinator {
           }
           if (
             delegation.clarification.status === 'pending_lead' &&
-            !otherOrUncertainBackgroundBlocked &&
-            !this.isBreakerAutoPaused(delegation.sessionId) &&
-            !this.core.conversations.nativeRecoveryBlocksInput(
-              delegation.sessionId,
-              'delegated_read_only',
-              {
-                ignoreFanoutBatchId: delegation.fanoutBatchId,
-                parentRunId: delegation.parentRunId,
-                expectedHandoff:
-                  admission.kind === 'concurrent_read' ? admission.background : undefined,
-              },
-            )
+            !unknown &&
+            !this.isBreakerAutoPaused(delegation.sessionId)
           ) {
             return await this.runSilentLeadClarification(delegation.id)
           }
@@ -1955,18 +1937,8 @@ export class RoleDelegationCoordinator {
               if (recorded.delegation.status === 'cancelled') return true
               if (
                 !needsLead.needsUserDecision &&
-                !otherOrUncertainBackgroundBlocked &&
-                !this.isDelegationBreakerPaused(delegation) &&
-                !this.core.conversations.nativeRecoveryBlocksInput(
-                  delegation.sessionId,
-                  'delegated_read_only',
-                  {
-                    ignoreFanoutBatchId: delegation.fanoutBatchId,
-                    parentRunId: delegation.parentRunId,
-                    expectedHandoff:
-                      admission.kind === 'concurrent_read' ? admission.background : undefined,
-                  },
-                )
+                !unknown &&
+                !this.isDelegationBreakerPaused(delegation)
               ) {
                 await this.runSilentLeadClarification(delegation.id)
               }
@@ -2016,7 +1988,16 @@ export class RoleDelegationCoordinator {
       // pending for the reconciler instead of recording a background failure.
       if (ownRunBackgroundPending || this.core.gate.deferAutoResume(freshRun.sessionId))
         return false
+      const admission = this.core.gate.delegationBackgroundAdmission(
+        afterBookkeeping,
+        'resume_prep',
+      )
       if (admission.kind === 'deferred') return false
+      const backgroundFailure = unknown
+        ? 'background_work_unconfirmed'
+        : admission.kind === 'blocked'
+          ? admission.reason
+          : undefined
       if (backgroundFailure) {
         this.recordResumeFailureAndPause(afterBookkeeping, backgroundFailure, backgroundFailure)
         return true

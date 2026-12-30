@@ -807,8 +807,11 @@ export class CollaborationAndHandoffCoordinator {
         !latestSession ||
         latestSession.status === 'archived' ||
         latestSession.settingsRevision !== session.settingsRevision ||
-        this.core.executor.isSessionFinalizingWorkspaceChanges(sessionId) ||
-        this.core.executor.hasFailedWorkspaceFinalization(sessionId) ||
+        this.core.gate.hasWorkspaceFinalizationBarrier(
+          sessionId,
+          undefined,
+          allowDelegatedReaders,
+        ) ||
         latestQueue.enabled !== queue.enabled ||
         latestQueue.revision !== queue.revision ||
         latestQueue.input?.state !== 'queued' ||
@@ -1469,6 +1472,7 @@ export class CollaborationAndHandoffCoordinator {
             isPrivilegePause ? 'cross_session_permission' : undefined,
           ),
         )
+        this.core.delegations?.reconcilePendingSessions()
       }
     }
   }
