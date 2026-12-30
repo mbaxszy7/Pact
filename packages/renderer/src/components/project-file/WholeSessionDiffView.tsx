@@ -59,11 +59,7 @@ import { ScrollArea } from '../ui/ScrollArea'
 import { OpenInSplitButton } from './OpenInSplitButton'
 import { projectFileLanguage } from './project-file-language'
 import { readError } from './useWorkspaceChangesData'
-import {
-  LineOriginPopoverCard,
-  useMonacoLineOrigins,
-  type ActiveOriginPopover,
-} from './WholeSessionLineOrigins'
+import { LineOriginPopoverCard, useMonacoLineOrigins } from './WholeSessionLineOrigins'
 import { WholeSessionRangeMenu, type WholeSessionRangeSelection } from './WholeSessionRangeMenu'
 import {
   FILE_KIND_BADGE,
@@ -1122,9 +1118,6 @@ export function WholeSessionDiffView({
     data?: SessionLineOrigins | undefined
     error?: string | undefined
   }>({ scopeKey: '' })
-  const [originPopoverState, setOriginPopoverState] = useState<
-    { scopeKey: string; popover: ActiveOriginPopover } | undefined
-  >()
 
   useEffect(() => {
     if (!lineOriginsEnabled || !lineOriginsEligible || !activePath) return undefined
@@ -1200,54 +1193,13 @@ export function WholeSessionDiffView({
           : undefined))
       : undefined
   const popoverScopeKey = `${originScopeKey}:${mode}:${diffPrefs.split ? 'split' : 'inline'}`
-  const activeOriginPopover =
-    lineOriginsEnabled &&
-    alignedOrigins &&
-    alignedOrigins.completeness !== 'unavailable' &&
-    originPopoverState?.scopeKey === popoverScopeKey
-      ? originPopoverState.popover
-      : undefined
-
-  const handleOpenOriginPopover = useCallback(
-    (next: ActiveOriginPopover): void => {
-      setOriginPopoverState((current) => {
-        if (current?.scopeKey === popoverScopeKey && current.popover.pinned && !next.pinned) {
-          return current
-        }
-        return { scopeKey: popoverScopeKey, popover: next }
-      })
-    },
-    [popoverScopeKey],
-  )
-  const handleDismissHoverOriginPopover = useCallback((): void => {
-    setOriginPopoverState((current) => {
-      if (!current || current.popover.pinned) return current
-      return undefined
-    })
-  }, [])
-  const handleCloseOriginPopover = useCallback((): void => {
-    setOriginPopoverState(undefined)
-  }, [])
-  const handleRepositionOriginPopover = useCallback(
-    (resolve: (anchorLine: number) => { top: number; left: number }): void => {
-      setOriginPopoverState((current) => {
-        if (!current || current.scopeKey !== popoverScopeKey) return current
-        const nextPos = resolve(current.popover.anchorLine ?? current.popover.block.startLine)
-        if (current.popover.top === nextPos.top && current.popover.left === nextPos.left) {
-          return current
-        }
-        return {
-          scopeKey: current.scopeKey,
-          popover: { ...current.popover, top: nextPos.top, left: nextPos.left },
-        }
-      })
-    },
-    [popoverScopeKey],
-  )
-
   const activeOriginEditor =
     mode === 'diff' ? diffEditorInstance?.getModifiedEditor() : codeEditorInstance
-  useMonacoLineOrigins({
+  const {
+    popover: activeOriginPopover,
+    closePopover: closeOriginPopover,
+    cardInteractionProps: originPopoverInteractionProps,
+  } = useMonacoLineOrigins({
     editor: activeOriginEditor,
     origins: alignedOrigins,
     active: Boolean(
@@ -1256,9 +1208,7 @@ export function WholeSessionDiffView({
       alignedOrigins &&
       alignedOrigins.completeness !== 'unavailable',
     ),
-    onOpenPopover: handleOpenOriginPopover,
-    onDismissHoverPopover: handleDismissHoverOriginPopover,
-    onRepositionPopover: handleRepositionOriginPopover,
+    scopeKey: popoverScopeKey,
   })
   const lineOriginsToggle = lineOriginsEligible
     ? {
@@ -1274,7 +1224,7 @@ export function WholeSessionDiffView({
             }
             return next
           })
-          setOriginPopoverState(undefined)
+          closeOriginPopover()
         },
       }
     : undefined
@@ -1283,8 +1233,9 @@ export function WholeSessionDiffView({
       <LineOriginPopoverCard
         popover={activeOriginPopover}
         completeness={alignedOrigins.completeness}
-        onClose={handleCloseOriginPopover}
+        onClose={closeOriginPopover}
         onJumpToMessage={onJumpToMessage}
+        interactionProps={originPopoverInteractionProps}
       />
     ) : undefined
 
@@ -1567,7 +1518,7 @@ export function WholeSessionDiffView({
                 aria-pressed={mode === option}
                 onClick={() => {
                   setMode(option)
-                  setOriginPopoverState(undefined)
+                  closeOriginPopover()
                 }}
                 className={`relative z-10 h-6 cursor-pointer rounded-[10px] px-2.5 text-caption font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus ${
                   mode === option ? 'text-primary' : 'text-secondary hover:text-primary'
@@ -1652,7 +1603,7 @@ export function WholeSessionDiffView({
                 prefs={diffPrefs}
                 hunkState={hunkState}
                 onChangePrefs={(updater) => {
-                  setOriginPopoverState(undefined)
+                  closeOriginPopover()
                   onChangeDiffPrefs(updater)
                 }}
                 onGoToHunk={(direction) => diffViewerRef.current?.goToHunk(direction)}

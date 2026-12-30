@@ -1,7 +1,8 @@
 import type * as monaco from 'monaco-editor/editor/editor.api.js'
+import type { FocusEvent } from 'react'
 
 import { ArrowUpRight, X } from 'lucide-react'
-import { useEffect, useMemo, useRef } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import type { I18nRuntime } from '@pact/i18n'
 
@@ -19,6 +20,7 @@ const POPOVER_ESTIMATED_HEIGHT_PX = 156
 const POPOVER_EDGE_INSET_PX = 12
 const POPOVER_LINE_OFFSET_PX = 26
 const HOVER_OPEN_DELAY_MS = 140
+export const HOVER_CLOSE_DELAY_MS = 250
 // Matches monaco.editor.MouseTargetType.GUTTER_LINE_NUMBERS (pinned by unit test).
 export const MONACO_GUTTER_LINE_NUMBERS_TARGET = 3
 
@@ -28,6 +30,23 @@ export interface ActiveOriginPopover {
   readonly top: number
   readonly left?: number | undefined
   readonly pinned: boolean
+}
+
+export interface LineOriginPopoverInteractionProps {
+  readonly onMouseEnter?: (() => void) | undefined
+  readonly onMouseLeave?: (() => void) | undefined
+  readonly onFocusCapture?: (() => void) | undefined
+  readonly onBlurCapture?: ((event: FocusEvent<HTMLElement>) => void) | undefined
+  readonly onCardUnmount?: (() => void) | undefined
+}
+
+interface ScopedOriginPopover {
+  readonly scopeKey: string
+  readonly popover: ActiveOriginPopover
+}
+
+function isSameOriginBlock(a: SessionLineOriginBlock, b: SessionLineOriginBlock): boolean {
+  return a.startLine === b.startLine && a.endLine === b.endLine && a.sourceKey === b.sourceKey
 }
 
 export function findLineOriginBlock(
@@ -96,28 +115,94 @@ export function useMonacoLineOrigins({
   editor,
   origins,
   active,
-  onOpenPopover,
-  onDismissHoverPopover,
-  onRepositionPopover,
+  scopeKey,
 }: {
   editor: monaco.editor.ICodeEditor | undefined
   origins: SessionLineOrigins | undefined
   active: boolean
-  onOpenPopover: (next: ActiveOriginPopover) => void
-  onDismissHoverPopover: () => void
-  onRepositionPopover?:
-    | ((resolve: (anchorLine: number) => { top: number; left: number }) => void)
-    | undefined
-}): void {
+  scopeKey: string
+}): {
+  readonly popover: ActiveOriginPopover | undefined
+  readonly closePopover: () => void
+  readonly cardInteractionProps: LineOriginPopoverInteractionProps
+} {
   const { formatters } = useI18n()
-  const onOpenRef = useRef(onOpenPopover)
-  const onDismissRef = useRef(onDismissHoverPopover)
-  const onRepositionRef = useRef(onRepositionPopover)
-  useEffect(() => {
-    onOpenRef.current = onOpenPopover
-    onDismissRef.current = onDismissHoverPopover
-    onRepositionRef.current = onRepositionPopover
-  }, [onOpenPopover, onDismissHoverPopover, onRepositionPopover])
+  const [popoverState, setPopoverState] = useState<ScopedOriginPopover | undefined>()
+  const popoverStateRef = useRef<ScopedOriginPopover | undefined>(undefined)
+  const scopeKeyRef = useRef(scopeKey)
+  const hoverOpenTimerRef = useRef<number | undefined>(undefined)
+  const hoverCloseTimerRef = useRef<number | undefined>(undefined)
+  const cardHoveredRef = useRef(false)
+  const cardFocusedRef = useRef(false)
+
+  const commitPopoverState = useCallback(
+    (
+      updater: (current: ScopedOriginPopover | undefined) => ScopedOriginPopover | undefined,
+    ): void => {
+      const next = updater(popoverStateRef.current)
+      if (next === popoverStateRef.current) return
+      popoverStateRef.current = next
+      setPopoverState(next)
+    },
+    [],
+  )
+
+  const clearHoverOpenTimer = useCallback((): void => {
+    if (hoverOpenTimerRef.current !== undefined) {
+      window.clearTimeout(hoverOpenTimerRef.current)
+      hoverOpenTimerRef.current = undefined
+    }
+  }, [])
+
+  const clearHoverCloseTimer = useCallback((): void => {
+    if (hoverCloseTimerRef.current !== undefined) {
+      window.clearTimeout(hoverCloseTimerRef.current)
+      hoverCloseTimerRef.current = undefined
+    }
+  }, [])
+
+  const closePopover = useCallback((): void => {
+    clearHoverOpenTimer()
+    clearHoverCloseTimer()
+    cardHoveredRef.current = false
+    cardFocusedRef.current = false
+    commitPopoverState(() => undefined)
+  }, [clearHoverCloseTimer, clearHoverOpenTimer, commitPopoverState])
+
+  const dismissHoverImmediate = useCallback((): void => {
+    clearHoverOpenTimer()
+    clearHoverCloseTimer()
+    commitPopoverState((current) => {
+      if (!current || current.popover.pinned) return current
+      cardHoveredRef.current = false
+      cardFocusedRef.current = false
+      return undefined
+    })
+  }, [clearHoverCloseTimer, clearHoverOpenTimer, commitPopoverState])
+
+  const scheduleHoverClose = useCallback((): void => {
+    clearHoverOpenTimer()
+    const current = popoverStateRef.current
+    if (!current || current.scopeKey !== scopeKeyRef.current || current.popover.pinned) {
+      clearHoverCloseTimer()
+      return
+    }
+    if (cardHoveredRef.current || cardFocusedRef.current) {
+      clearHoverCloseTimer()
+      return
+    }
+    if (hoverCloseTimerRef.current !== undefined) return
+    hoverCloseTimerRef.current = window.setTimeout(() => {
+      hoverCloseTimerRef.current = undefined
+      if (cardHoveredRef.current || cardFocusedRef.current) return
+      commitPopoverState((latest) => {
+        if (!latest || latest.scopeKey !== scopeKeyRef.current || latest.popover.pinned) {
+          return latest
+        }
+        return undefined
+      })
+    }, HOVER_CLOSE_DELAY_MS)
+  }, [clearHoverCloseTimer, clearHoverOpenTimer, commitPopoverState])
 
   const startLineMap = useMemo(() => {
     const map = new Map<number, SessionLineOriginBlock>()
@@ -129,6 +214,7 @@ export function useMonacoLineOrigins({
   }, [origins])
 
   useEffect(() => {
+    scopeKeyRef.current = scopeKey
     if (
       !editor ||
       !active ||
@@ -136,7 +222,19 @@ export function useMonacoLineOrigins({
       origins.completeness === 'unavailable' ||
       origins.blocks.length === 0
     ) {
+      clearHoverOpenTimer()
+      clearHoverCloseTimer()
+      cardHoveredRef.current = false
+      cardFocusedRef.current = false
+      commitPopoverState(() => undefined)
       return undefined
+    }
+    if (popoverStateRef.current && popoverStateRef.current.scopeKey !== scopeKey) {
+      clearHoverOpenTimer()
+      clearHoverCloseTimer()
+      cardHoveredRef.current = false
+      cardFocusedRef.current = false
+      commitPopoverState(() => undefined)
     }
 
     const rawOptions = editor.getRawOptions()
@@ -161,14 +259,6 @@ export function useMonacoLineOrigins({
     }
 
     applyGutterOptions()
-
-    let hoverTimer: number | undefined
-    const clearHoverTimer = (): void => {
-      if (hoverTimer !== undefined) {
-        window.clearTimeout(hoverTimer)
-        hoverTimer = undefined
-      }
-    }
 
     const resolveTop = (lineNumber: number): number => {
       const lineTop = editor.getTopForLineNumber(lineNumber) - editor.getScrollTop()
@@ -202,67 +292,105 @@ export function useMonacoLineOrigins({
     const isGutterTarget = (type: number): boolean => type === MONACO_GUTTER_LINE_NUMBERS_TARGET
 
     const mouseDownDisposable = editor.onMouseDown((event) => {
-      if (!isGutterTarget(event.target.type)) return
+      if (!isGutterTarget(event.target.type)) {
+        dismissHoverImmediate()
+        return
+      }
       const lineNumber = event.target.position?.lineNumber
-      if (!lineNumber) return
-      const block = findLineOriginBlock(origins.blocks, lineNumber)
-      if (!block) return
-      clearHoverTimer()
+      const block = lineNumber ? findLineOriginBlock(origins.blocks, lineNumber) : undefined
+      if (!lineNumber || !block) {
+        dismissHoverImmediate()
+        return
+      }
+      clearHoverOpenTimer()
+      clearHoverCloseTimer()
       const existingSelection = editor.getSelection?.()
       if (existingSelection && !existingSelection.isEmpty()) {
         editor.setPosition?.({ lineNumber, column: 1 })
       }
-      onOpenRef.current({
-        block,
-        anchorLine: lineNumber,
-        top: resolveTop(lineNumber),
-        left: resolveLeft(),
-        pinned: true,
-      })
-    })
-
-    const mouseMoveDisposable = editor.onMouseMove((event) => {
-      clearHoverTimer()
-      if (!isGutterTarget(event.target.type)) {
-        onDismissRef.current()
-        return
-      }
-      const lineNumber = event.target.position?.lineNumber
-      if (!lineNumber) return
-      const block = findLineOriginBlock(origins.blocks, lineNumber)
-      if (!block) return
-      hoverTimer = window.setTimeout(() => {
-        hoverTimer = undefined
-        onOpenRef.current({
+      commitPopoverState(() => ({
+        scopeKey,
+        popover: {
           block,
           anchorLine: lineNumber,
           top: resolveTop(lineNumber),
           left: resolveLeft(),
-          pinned: false,
+          pinned: true,
+        },
+      }))
+    })
+
+    const mouseMoveDisposable = editor.onMouseMove((event) => {
+      if (!isGutterTarget(event.target.type)) {
+        scheduleHoverClose()
+        return
+      }
+      const lineNumber = event.target.position?.lineNumber
+      const block = lineNumber ? findLineOriginBlock(origins.blocks, lineNumber) : undefined
+      if (!lineNumber || !block) {
+        scheduleHoverClose()
+        return
+      }
+      clearHoverCloseTimer()
+      const current = popoverStateRef.current
+      if (current?.scopeKey === scopeKey && current.popover.pinned) {
+        clearHoverOpenTimer()
+        return
+      }
+      if (
+        current?.scopeKey === scopeKey &&
+        !current.popover.pinned &&
+        isSameOriginBlock(current.popover.block, block)
+      ) {
+        clearHoverOpenTimer()
+        return
+      }
+      clearHoverOpenTimer()
+      hoverOpenTimerRef.current = window.setTimeout(() => {
+        hoverOpenTimerRef.current = undefined
+        if (cardHoveredRef.current || cardFocusedRef.current) return
+        commitPopoverState((latest) => {
+          if (latest?.scopeKey === scopeKey && latest.popover.pinned) return latest
+          return {
+            scopeKey,
+            popover: {
+              block,
+              anchorLine: lineNumber,
+              top: resolveTop(lineNumber),
+              left: resolveLeft(),
+              pinned: false,
+            },
+          }
         })
       }, HOVER_OPEN_DELAY_MS)
     })
 
     const mouseLeaveDisposable = editor.onMouseLeave(() => {
-      clearHoverTimer()
-      onDismissRef.current()
+      scheduleHoverClose()
     })
 
     const scrollDisposable = editor.onDidScrollChange(() => {
-      clearHoverTimer()
-      onDismissRef.current()
+      dismissHoverImmediate()
     })
 
     const layoutDisposable = editor.onDidLayoutChange(() => {
       applyGutterOptions()
-      onRepositionRef.current?.((anchorLine) => ({
-        top: resolveTop(anchorLine),
-        left: resolveLeft(),
-      }))
+      commitPopoverState((current) => {
+        if (!current || current.scopeKey !== scopeKey) return current
+        const anchorLine = current.popover.anchorLine ?? current.popover.block.startLine
+        const nextTop = resolveTop(anchorLine)
+        const nextLeft = resolveLeft()
+        if (current.popover.top === nextTop && current.popover.left === nextLeft) return current
+        return {
+          scopeKey: current.scopeKey,
+          popover: { ...current.popover, top: nextTop, left: nextLeft },
+        }
+      })
     })
 
     return () => {
-      clearHoverTimer()
+      clearHoverOpenTimer()
+      clearHoverCloseTimer()
       mouseDownDisposable.dispose()
       mouseMoveDisposable.dispose()
       mouseLeaveDisposable.dispose()
@@ -278,7 +406,62 @@ export function useMonacoLineOrigins({
         // Editor may already be disposed during rapid mode switches.
       }
     }
-  }, [active, editor, formatters, origins, startLineMap])
+  }, [
+    active,
+    clearHoverCloseTimer,
+    clearHoverOpenTimer,
+    commitPopoverState,
+    dismissHoverImmediate,
+    editor,
+    formatters,
+    origins,
+    scheduleHoverClose,
+    scopeKey,
+    startLineMap,
+  ])
+
+  const cardInteractionProps = useMemo<LineOriginPopoverInteractionProps>(
+    () => ({
+      onMouseEnter: () => {
+        cardHoveredRef.current = true
+        clearHoverOpenTimer()
+        clearHoverCloseTimer()
+      },
+      onMouseLeave: () => {
+        cardHoveredRef.current = false
+        scheduleHoverClose()
+      },
+      onFocusCapture: () => {
+        cardFocusedRef.current = true
+        clearHoverOpenTimer()
+        clearHoverCloseTimer()
+      },
+      onBlurCapture: (event) => {
+        const nextTarget = event.relatedTarget
+        if (nextTarget instanceof Node && event.currentTarget.contains(nextTarget)) return
+        cardFocusedRef.current = false
+        scheduleHoverClose()
+      },
+      onCardUnmount: () => {
+        cardHoveredRef.current = false
+        cardFocusedRef.current = false
+        clearHoverCloseTimer()
+      },
+    }),
+    [clearHoverCloseTimer, clearHoverOpenTimer, scheduleHoverClose],
+  )
+
+  const popover =
+    editor &&
+    active &&
+    origins &&
+    origins.completeness !== 'unavailable' &&
+    origins.blocks.length > 0 &&
+    popoverState?.scopeKey === scopeKey
+      ? popoverState.popover
+      : undefined
+
+  return { popover, closePopover, cardInteractionProps }
 }
 
 export function LineOriginPopoverCard({
@@ -286,11 +469,13 @@ export function LineOriginPopoverCard({
   completeness,
   onClose,
   onJumpToMessage,
+  interactionProps,
 }: {
   popover: ActiveOriginPopover
   completeness: SessionLineOrigins['completeness']
   onClose: () => void
   onJumpToMessage?: ((userMessageId: string) => void) | undefined
+  interactionProps?: LineOriginPopoverInteractionProps | undefined
 }): React.JSX.Element {
   const { t, formatters } = useI18n()
   const { block } = popover
@@ -299,6 +484,13 @@ export function LineOriginPopoverCard({
     block.startLine === block.endLine
       ? t('changes.origins.line_single', { line: block.startLine })
       : t('changes.origins.line_span', { start: block.startLine, end: block.endLine })
+  const onCardUnmountRef = useRef(interactionProps?.onCardUnmount)
+
+  useEffect(() => {
+    onCardUnmountRef.current = interactionProps?.onCardUnmount
+  }, [interactionProps?.onCardUnmount])
+
+  useEffect(() => () => onCardUnmountRef.current?.(), [])
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent): void => {
@@ -312,9 +504,14 @@ export function LineOriginPopoverCard({
   }, [onClose])
 
   return (
+    // oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- Hover-bridge popover region tracks pointer/focus entry so inner controls remain reachable.
     <section
       aria-label={t('changes.origins.popover_aria')}
       data-pact-line-origin-popover
+      onMouseEnter={interactionProps?.onMouseEnter}
+      onMouseLeave={interactionProps?.onMouseLeave}
+      onFocusCapture={interactionProps?.onFocusCapture}
+      onBlurCapture={interactionProps?.onBlurCapture}
       style={{ top: `${popover.top}px`, left: `${popover.left ?? POPOVER_EDGE_INSET_PX}px` }}
       className="absolute z-20 w-76 max-w-[calc(100%-1.5rem)] rounded-xl border border-border bg-surface-raised p-3 text-caption shadow-popover"
     >

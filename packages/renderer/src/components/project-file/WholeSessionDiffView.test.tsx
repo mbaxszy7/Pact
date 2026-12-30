@@ -26,10 +26,10 @@ import { LocaleProvider } from '../../i18n/LocaleProvider'
 import { CodeReviewEntryContext } from '../code-review/CodeReviewEntryContext'
 import {
   formatLineOriginGutterNumber,
+  HOVER_CLOSE_DELAY_MS,
   LineOriginPopoverCard,
   MONACO_GUTTER_LINE_NUMBERS_TARGET,
   useMonacoLineOrigins,
-  type ActiveOriginPopover,
 } from './WholeSessionLineOrigins'
 import { WorkspaceChangesPanel, type WorkspaceChangesPanelState } from './WorkspaceChangesPanel'
 
@@ -1356,7 +1356,7 @@ describe('Uncommitted working tree diff (M3-2 3B guards)', () => {
     expect(onClose).toHaveBeenCalledTimes(1)
   })
 
-  it('pins MONACO_GUTTER_LINE_NUMBERS_TARGET to monaco enum, opens/dismisses popover on type 3 only, and preserves raw lineNumbersMinChars when inactive or restored (Findings #1 & #3)', () => {
+  it('pins MONACO_GUTTER_LINE_NUMBERS_TARGET, keeps hover popover alive across gap/card enter/focus, prevents multi-line jump, dismisses cleanly, and preserves Monaco options (R01-R07)', () => {
     expect(MONACO_GUTTER_LINE_NUMBERS_TARGET).toBe(
       monaco.editor.MouseTargetType.GUTTER_LINE_NUMBERS,
     )
@@ -1365,9 +1365,12 @@ describe('Uncommitted working tree diff (M3-2 3B guards)', () => {
     try {
       let mouseDownCb: ((event: monaco.editor.IEditorMouseEvent) => void) | undefined
       let mouseMoveCb: ((event: monaco.editor.IEditorMouseEvent) => void) | undefined
+      let mouseLeaveCb: (() => void) | undefined
+      let scrollCb: (() => void) | undefined
       let layoutChangeCb: (() => void) | undefined
       const updateOptions = vi.fn<(opts: monaco.editor.IEditorOptions) => void>()
       const setPosition = vi.fn<(pos: { lineNumber: number; column: number }) => void>()
+      const onJumpToMessage = vi.fn<(userMessageId: string) => void>()
       const relativeHost = document.createElement('div')
       relativeHost.className = 'relative'
       let hostWidth = 1200
@@ -1404,14 +1407,22 @@ describe('Uncommitted working tree diff (M3-2 3B guards)', () => {
           mouseMoveCb = cb
           return { dispose: () => undefined }
         },
-        onMouseLeave: () => ({ dispose: () => undefined }),
-        onDidScrollChange: () => ({ dispose: () => undefined }),
+        onMouseLeave: (cb: () => void) => {
+          mouseLeaveCb = cb
+          return { dispose: () => undefined }
+        },
+        onDidScrollChange: (cb: () => void) => {
+          scrollCb = cb
+          return { dispose: () => undefined }
+        },
         onDidLayoutChange: (cb: () => void) => {
           layoutChangeCb = cb
           return { dispose: () => undefined }
         },
       } as unknown as monaco.editor.ICodeEditor
 
+      const msg1 = crypto.randomUUID()
+      const msg2 = crypto.randomUUID()
       const origins = {
         sessionId: crypto.randomUUID(),
         path: 'src/a.ts',
@@ -1420,48 +1431,76 @@ describe('Uncommitted working tree diff (M3-2 3B guards)', () => {
         completeness: 'complete' as const,
         unavailableReason: null,
         unavailableReasonCode: null,
-        inspectedSteps: 1,
+        inspectedSteps: 2,
         blocks: [
           {
             startLine: 1,
-            endLine: 10,
+            endLine: 5,
             sourceKey: 'run:1',
             origin: {
               kind: 'recorded_step' as const,
               runId: crypto.randomUUID(),
               changeSetId: crypto.randomUUID(),
-              userMessageId: crypto.randomUUID(),
+              userMessageId: msg1,
               agentId: 'codex' as const,
               roleId: 'lead',
               roleSlug: null,
               roleDisplayName: null,
-              promptSummary: 'Test step',
+              promptSummary: 'First block step',
               promptKind: 'text' as const,
               timestampIso: '2026-12-28T06:26:00.000Z',
+            },
+          },
+          {
+            startLine: 6,
+            endLine: 10,
+            sourceKey: 'run:2',
+            origin: {
+              kind: 'recorded_step' as const,
+              runId: crypto.randomUUID(),
+              changeSetId: crypto.randomUUID(),
+              userMessageId: msg2,
+              agentId: 'codex' as const,
+              roleId: 'lead',
+              roleSlug: null,
+              roleDisplayName: null,
+              promptSummary: 'Second block step',
+              promptKind: 'text' as const,
+              timestampIso: '2026-12-28T06:30:00.000Z',
             },
           },
         ],
       }
 
-      const onOpenPopover = vi.fn<(next: ActiveOriginPopover) => void>()
-      const onDismissHoverPopover = vi.fn<() => void>()
-      const onRepositionPopover =
-        vi.fn<(resolve: (anchorLine: number) => { top: number; left: number }) => void>()
-
-      function Harness({ active }: { active: boolean }) {
-        useMonacoLineOrigins({
-          editor: mockEditor,
+      function Harness({
+        active,
+        scopeKey = 'scope-1',
+        hasEditor = true,
+      }: {
+        active: boolean
+        scopeKey?: string
+        hasEditor?: boolean
+      }) {
+        const { popover, closePopover, cardInteractionProps } = useMonacoLineOrigins({
+          editor: hasEditor ? mockEditor : undefined,
           origins,
           active,
-          onOpenPopover,
-          onDismissHoverPopover,
-          onRepositionPopover,
+          scopeKey,
         })
-        return null
+        return popover ? (
+          <LineOriginPopoverCard
+            popover={popover}
+            completeness={origins.completeness}
+            onClose={closePopover}
+            onJumpToMessage={onJumpToMessage}
+            interactionProps={cardInteractionProps}
+          />
+        ) : null
       }
 
       // Inactive: MUST NOT touch Monaco options (preserves after-mode lineNumbersMinChars=3).
-      const { rerender } = render(<Harness active={false} />)
+      const { container, rerender } = render(<Harness active={false} />)
+      const getCard = () => container.querySelector<HTMLElement>('[data-pact-line-origin-popover]')
       expect(updateOptions).not.toHaveBeenCalled()
 
       // Activate: widens gutter, disables selectOnLineNumbers, & attaches listeners.
@@ -1472,77 +1511,207 @@ describe('Uncommitted working tree diff (M3-2 3B guards)', () => {
         selectOnLineNumbers: false,
       })
 
-      // Hover over GUTTER_LINE_NUMBERS (type 3) opens hover popover anchored to right split pane after 140ms.
+      // R01: Hover over GUTTER_LINE_NUMBERS (type 3) opens unpinned popover anchored to right split pane after 140ms.
       act(() => {
         mouseMoveCb?.(makeMonacoMouseEvent(monaco.editor.MouseTargetType.GUTTER_LINE_NUMBERS, 2))
         vi.advanceTimersByTime(150)
       })
-      expect(onOpenPopover).toHaveBeenCalledWith(
-        expect.objectContaining({ pinned: false, left: 612, block: origins.blocks[0] }),
-      )
+      let card = getCard()
+      expect(card).not.toBeNull()
+      expect(card?.style.top).toBe('66px')
+      expect(card?.style.left).toBe('612px')
+      expect(card?.textContent).toContain('First block step')
 
-      // Move to CONTENT_TEXT (type 6) dismisses hover popover.
+      // Moving across CONTENT_TEXT (type 6) MUST NOT dismiss synchronously at 0ms or 100ms (hover-bridge grace).
       act(() => {
         mouseMoveCb?.(makeMonacoMouseEvent(monaco.editor.MouseTargetType.CONTENT_TEXT, 2))
+        vi.advanceTimersByTime(100)
       })
-      expect(onDismissHoverPopover).toHaveBeenCalled()
+      card = getCard()
+      expect(card).not.toBeNull()
 
-      // Click on GUTTER_LINE_DECORATIONS (type 4) MUST NOT open popover; type 3 MUST pin it and collapse any prior selection.
-      onOpenPopover.mockClear()
+      // Entering card DOM triggers Monaco onMouseLeave; card MUST stay open indefinitely while hovered, and Jump to message works!
+      act(() => {
+        fireEvent.mouseEnter(card!)
+        mouseLeaveCb?.()
+        vi.advanceTimersByTime(1000)
+      })
+      card = getCard()
+      expect(card).not.toBeNull()
+      const jumpBtn = card!.querySelector<HTMLButtonElement>('[data-pact-line-origin-jump]')
+      expect(jumpBtn).not.toBeNull()
+      act(() => {
+        fireEvent.click(jumpBtn!)
+      })
+      expect(onJumpToMessage).toHaveBeenCalledWith(msg1)
+      expect(getCard()).toBeNull()
+
+      // R02: Re-open hover popover on line 2 (block 1); moving down across line 4 (same block) keeps top=66px stable.
+      act(() => {
+        mouseMoveCb?.(makeMonacoMouseEvent(monaco.editor.MouseTargetType.GUTTER_LINE_NUMBERS, 2))
+        vi.advanceTimersByTime(150)
+      })
+      expect(getCard()?.style.top).toBe('66px')
+      act(() => {
+        mouseMoveCb?.(makeMonacoMouseEvent(monaco.editor.MouseTargetType.GUTTER_LINE_NUMBERS, 4))
+        vi.advanceTimersByTime(200)
+      })
+      expect(getCard()?.style.top).toBe('66px')
+      expect(getCard()?.textContent).toContain('First block step')
+
+      // Briefly crossing block 2 (<140ms) on the way into block 1's card MUST NOT hijack the card.
+      act(() => {
+        mouseMoveCb?.(makeMonacoMouseEvent(monaco.editor.MouseTargetType.GUTTER_LINE_NUMBERS, 6))
+        vi.advanceTimersByTime(40)
+        fireEvent.mouseEnter(getCard()!)
+        vi.advanceTimersByTime(500)
+      })
+      expect(getCard()?.textContent).toContain('First block step')
+
+      // Leaving the card and hovering block 2 for >=140ms switches cleanly to block 2.
+      act(() => {
+        fireEvent.mouseLeave(getCard()!)
+        mouseMoveCb?.(makeMonacoMouseEvent(monaco.editor.MouseTargetType.GUTTER_LINE_NUMBERS, 6))
+        vi.advanceTimersByTime(150)
+      })
+      expect(getCard()?.textContent).toContain('Second block step')
+
+      // R03: Leaving card to code dismisses after HOVER_CLOSE_DELAY_MS; continuous CONTENT_TEXT moves do NOT extend deadline.
+      act(() => {
+        fireEvent.mouseEnter(getCard()!)
+        fireEvent.mouseLeave(getCard()!)
+        vi.advanceTimersByTime(100)
+      })
+      expect(getCard()).not.toBeNull()
+      act(() => {
+        mouseMoveCb?.(makeMonacoMouseEvent(monaco.editor.MouseTargetType.CONTENT_TEXT, 6))
+        vi.advanceTimersByTime(100)
+        mouseMoveCb?.(makeMonacoMouseEvent(monaco.editor.MouseTargetType.CONTENT_TEXT, 7))
+        vi.advanceTimersByTime(HOVER_CLOSE_DELAY_MS - 190)
+      })
+      expect(getCard()).toBeNull()
+
+      // R04: Editor scroll and non-gutter mouseDown dismiss unpinned hover popover immediately (0ms).
+      act(() => {
+        mouseMoveCb?.(makeMonacoMouseEvent(monaco.editor.MouseTargetType.GUTTER_LINE_NUMBERS, 2))
+        vi.advanceTimersByTime(150)
+      })
+      expect(getCard()).not.toBeNull()
+      act(() => {
+        scrollCb?.()
+      })
+      expect(getCard()).toBeNull()
+
+      act(() => {
+        mouseMoveCb?.(makeMonacoMouseEvent(monaco.editor.MouseTargetType.GUTTER_LINE_NUMBERS, 2))
+        vi.advanceTimersByTime(150)
+      })
+      expect(getCard()).not.toBeNull()
+      act(() => {
+        mouseDownCb?.(makeMonacoMouseEvent(monaco.editor.MouseTargetType.CONTENT_TEXT, 2))
+      })
+      expect(getCard()).toBeNull()
+
+      // R07: Keyboard focus inside card retains unpinned hover popover until blur leaves card + grace delay.
+      act(() => {
+        mouseMoveCb?.(makeMonacoMouseEvent(monaco.editor.MouseTargetType.GUTTER_LINE_NUMBERS, 2))
+        vi.advanceTimersByTime(150)
+      })
+      const focusedJump = getCard()!.querySelector<HTMLButtonElement>(
+        '[data-pact-line-origin-jump]',
+      )!
+      act(() => {
+        fireEvent.focus(focusedJump)
+        mouseLeaveCb?.()
+        vi.advanceTimersByTime(500)
+      })
+      expect(getCard()).not.toBeNull()
+      act(() => {
+        fireEvent.blur(focusedJump, { relatedTarget: document.body })
+        vi.advanceTimersByTime(HOVER_CLOSE_DELAY_MS + 10)
+      })
+      expect(getCard()).toBeNull()
+
+      // R05: Click on GUTTER_LINE_DECORATIONS (type 4) MUST NOT open popover; type 3 MUST pin it and collapse prior selection.
       setPosition.mockClear()
       act(() => {
         mouseDownCb?.(
           makeMonacoMouseEvent(monaco.editor.MouseTargetType.GUTTER_LINE_DECORATIONS, 2),
         )
       })
-      expect(onOpenPopover).not.toHaveBeenCalled()
+      expect(getCard()).toBeNull()
       expect(setPosition).not.toHaveBeenCalled()
 
       act(() => {
         mouseDownCb?.(makeMonacoMouseEvent(monaco.editor.MouseTargetType.GUTTER_LINE_NUMBERS, 2))
       })
       expect(setPosition).toHaveBeenCalledWith({ lineNumber: 2, column: 1 })
-      expect(onOpenPopover).toHaveBeenCalledWith(
-        expect.objectContaining({
-          pinned: true,
-          anchorLine: 2,
-          top: 66,
-          left: 612,
-          block: origins.blocks[0],
-        }),
-      )
+      expect(getCard()?.style.top).toBe('66px')
+      expect(getCard()?.style.left).toBe('612px')
 
-      // Scrolled long block: clicking line 10 while line 1 is scrolled above viewport anchors to line 10 (not block.startLine=1).
-      onOpenPopover.mockClear()
-      scrollTop = 160 // line 10 top = 200 - 160 = 40; below line 10 = 66 (never overlaps 40..60 band)
+      // Pinned popover survives mouseLeave & editor scroll.
+      act(() => {
+        mouseLeaveCb?.()
+        scrollCb?.()
+        vi.advanceTimersByTime(1000)
+      })
+      expect(getCard()).not.toBeNull()
+
+      // Scrolled long block: clicking line 10 while line 1 is scrolled above viewport anchors to line 10.
+      scrollTop = 160 // line 10 top = 200 - 160 = 40; below line 10 = 66
       act(() => {
         mouseDownCb?.(makeMonacoMouseEvent(monaco.editor.MouseTargetType.GUTTER_LINE_NUMBERS, 10))
       })
-      expect(onOpenPopover).toHaveBeenCalledWith(
-        expect.objectContaining({ pinned: true, anchorLine: 10, top: 66, left: 612 }),
-      )
+      expect(getCard()?.style.top).toBe('66px')
+      expect(getCard()?.style.left).toBe('612px')
+      expect(getCard()?.textContent).toContain('Second block step')
 
-      // Resize container from 1200->800 (split pane shrinks/clamps): layout change repositions pinned popover inside bounds.
-      onRepositionPopover.mockClear()
+      // Resize container from 1200->800 and 800->500: layout change repositions pinned popover inside bounds.
       hostWidth = 800
       editorLeft = 400
       act(() => {
         layoutChangeCb?.()
       })
-      expect(onRepositionPopover).toHaveBeenCalledTimes(1)
-      const repositioned = onRepositionPopover.mock.calls[0]?.[0](10)
-      expect(repositioned).toEqual({ top: 66, left: 412 })
+      expect(getCard()?.style.top).toBe('66px')
+      expect(getCard()?.style.left).toBe('412px')
 
-      // Narrow resize (<560 inline auto-switch, editorLeft=0): left re-anchors to 12.
       hostWidth = 500
       editorLeft = 0
       act(() => {
         layoutChangeCb?.()
       })
-      expect(onRepositionPopover.mock.calls[1]?.[0](10)).toEqual({ top: 66, left: 12 })
+      expect(getCard()?.style.top).toBe('66px')
+      expect(getCard()?.style.left).toBe('12px')
 
-      // Deactivate: restores exact snapshotted lineNumbersMinChars = 3 & selectOnLineNumbers = true.
-      rerender(<Harness active={false} />)
+      // R06: Scope round-trip (scope-1 -> scope-2 -> scope-1) MUST NOT resurrect pinned or unpinned popovers,
+      // detaching editor clears popover cleanly, and deactivating restores exact snapshotted Monaco options.
+      rerender(<Harness active scopeKey="scope-2" />)
+      expect(getCard()).toBeNull()
+      rerender(<Harness active scopeKey="scope-1" />)
+      expect(getCard()).toBeNull()
+
+      // Same round-trip check for an unpinned hover popover.
+      act(() => {
+        mouseMoveCb?.(makeMonacoMouseEvent(monaco.editor.MouseTargetType.GUTTER_LINE_NUMBERS, 2))
+        vi.advanceTimersByTime(150)
+      })
+      expect(getCard()).not.toBeNull()
+      rerender(<Harness active scopeKey="scope-2" />)
+      expect(getCard()).toBeNull()
+      rerender(<Harness active scopeKey="scope-1" />)
+      expect(getCard()).toBeNull()
+
+      // Detaching editor while active clears open popover and does not resurrect on re-attach.
+      act(() => {
+        mouseDownCb?.(makeMonacoMouseEvent(monaco.editor.MouseTargetType.GUTTER_LINE_NUMBERS, 2))
+      })
+      expect(getCard()).not.toBeNull()
+      rerender(<Harness active scopeKey="scope-1" hasEditor={false} />)
+      expect(getCard()).toBeNull()
+      rerender(<Harness active scopeKey="scope-1" hasEditor />)
+      expect(getCard()).toBeNull()
+
+      rerender(<Harness active={false} scopeKey="scope-2" />)
       expect(updateOptions).toHaveBeenLastCalledWith({
         lineNumbers: 'on',
         lineNumbersMinChars: 3,

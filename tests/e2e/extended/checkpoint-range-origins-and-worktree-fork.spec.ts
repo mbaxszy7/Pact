@@ -682,14 +682,14 @@ test('exercises Checkpoint Step Range Diff, Session Line Origins popover + jump,
       .filter({ hasText: /^\d{2}:\d{2}\s+\d+$/u })
       .first()
     await expect(clockLineNumber).toBeVisible({ timeout: 15_000 })
-    await clockLineNumber.click()
 
+    // Hover HH:mm gutter anchor -> move into code outside the popover -> unpinned hover card auto-dismisses cleanly.
+    await clockLineNumber.hover()
     const originPopover = window.getByRole('region', { name: 'Line origin details' })
-    await expect(originPopover).toBeVisible()
-    await expect(
-      originPopover.getByRole('button', { name: 'Jump to message', exact: true }),
-    ).toBeVisible()
-    // Clicking gutter line origins MUST NOT trigger Monaco whole-line selection or "+ Add comment" pill,
+    await expect(originPopover).toBeVisible({ timeout: 5_000 })
+    const jumpButton = originPopover.getByRole('button', { name: 'Jump to message', exact: true })
+    await expect(jumpButton).toBeVisible()
+    // Hovering/clicking gutter line origins MUST NOT trigger Monaco whole-line selection or "+ Add comment" pill,
     // and the popover MUST anchor to the right modified Split Diff pane rather than the far-left original pane.
     const addCommentPill = window.getByRole('button', { name: 'Comment on selected code' })
     await expect(addCommentPill).toHaveCount(0)
@@ -702,7 +702,17 @@ test('exercises Checkpoint Step Range Diff, Session Line Origins popover + jump,
     expect(modifiedPaneBox).not.toBeNull()
     expect(popoverBox!.x).toBeGreaterThanOrEqual(modifiedPaneBox!.x)
 
-    // Capture Group 1 grouped macOS Electron screenshots (en & zh-Hans, Light & Dark).
+    await window.mouse.move(
+      modifiedPaneBox!.x + modifiedPaneBox!.width - 24,
+      modifiedPaneBox!.y + 24,
+      { steps: 4 },
+    )
+    await expect(originPopover).toHaveCount(0, { timeout: 3_000 })
+
+    // Click to pin -> capture Group 1 grouped macOS Electron screenshots (en & zh-Hans, Light & Dark).
+    await clockLineNumber.click()
+    await expect(originPopover).toBeVisible()
+    await expect(addCommentPill).toHaveCount(0)
     await setThemeAndLocale(window, 'light', 'en')
     await maybeCaptureScreenshot(window, 'e2e-diff-origins-en-light.png')
     await setThemeAndLocale(window, 'dark', 'en')
@@ -714,9 +724,24 @@ test('exercises Checkpoint Step Range Diff, Session Line Origins popover + jump,
     await maybeCaptureScreenshot(window, 'e2e-diff-origins-zh-dark.png')
     await setThemeAndLocale(window, 'light', 'en')
 
-    // Click Jump to message -> navigates/scrolls to source message in conversation.
-    await originPopover.getByRole('button', { name: 'Jump to message', exact: true }).click()
-    await expect(window.getByRole('region', { name: 'Line origin details' })).toHaveCount(0)
+    // Escape closes pinned popover cleanly.
+    await window.keyboard.press('Escape')
+    await expect(originPopover).toHaveCount(0)
+
+    // Hover HH:mm gutter anchor -> move pointer smoothly across gap into popover -> wait past close grace -> click Jump to message.
+    await clockLineNumber.hover()
+    await expect(originPopover).toBeVisible({ timeout: 5_000 })
+    const jumpBox = await jumpButton.boundingBox()
+    expect(jumpBox).not.toBeNull()
+    await window.mouse.move(jumpBox!.x + jumpBox!.width / 2, jumpBox!.y + jumpBox!.height / 2, {
+      steps: 8,
+    })
+    await window.waitForTimeout(350)
+    await expect(originPopover).toBeVisible()
+    await expect(jumpButton).toBeVisible()
+    await maybeCaptureScreenshot(window, 'e2e-diff-origins-hover-jump.png')
+    await jumpButton.click()
+    await expect(originPopover).toHaveCount(0)
 
     // Selecting code text in the modified editor while Line origins is still ON MUST still show "+ Add comment".
     const codeToken = window
