@@ -3,6 +3,7 @@ productName: Pact
 asar: true
 beforePack: build/before-pack.mjs
 afterPack: build/after-pack.mjs
+afterSign: build/after-sign.mjs
 directories:
   buildResources: build
   output: release
@@ -15,6 +16,8 @@ extraResources:
 files:
   - out/**
   - '!out/native/**'
+  - '!**/node_modules/@vscode/ripgrep*/**'
+  - '!**/node_modules/@typescript/typescript-*/**'
   - package.json
   - '!**/*.map'
   - '!**/.vscode/**'
@@ -32,6 +35,8 @@ mac:
   entitlementsInherit: build/entitlements.mac.plist
   notarize: false
   extraResources:
+    - from: out/native/code-intelligence
+      to: native/code-intelligence
     - from: out/native/agy-sqlite-file-darwin-${arch}.node
       to: native/agy-sqlite-file-darwin-${arch}.node
     - from: out/native/agy-sqlite-file-darwin-${arch}.node.json
@@ -51,6 +56,8 @@ win:
   executableName: Pact
   icon: build/icon.ico
   extraResources:
+    - from: out/native/code-intelligence
+      to: native/code-intelligence
     - from: out/native/owned-process-group-win32-${arch}.exe
       to: native/owned-process-group-win32-${arch}.exe
     - from: out/native/owned-process-group-win32-${arch}.exe.json

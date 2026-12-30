@@ -79,7 +79,7 @@ Avoid using `completed`, `accepted`, `ready`, `responded` and `resolved` interch
 
 ## Current capability boundary
 
-Remote control separates relay framing (`RELAY_WIRE_VERSION = 3`) from E2EE peers (`REMOTE_PROTOCOL_VERSION = 6`), rejecting incompatible handshakes. Remote sessions share host Global/Project/Native Skills and `save/delete_pact_skill` proposals; App Settings Skill management stays local-only.
+Remote control separates relay framing (`RELAY_WIRE_VERSION = 3`) from E2EE peers (`REMOTE_PROTOCOL_VERSION = 7`), rejecting incompatible handshakes. Remote sessions share host Global/Project/Native Skills and `save/delete_pact_skill` proposals; App Settings Skill management stays local-only.
 
 The code includes runtime preparation, App/Project Session Defaults, Project/Session management (groups, pinning), Git worktrees & offline delivery, 1 Lead + Custom Roles & `delegate_role`, streaming, `@file` mentions, Skills, images, Comments, native interactions, recovery/Rebuild, Changes/Undo, step-range Diff, line origins, uncommitted Diff, external editor launcher, Lead native Fork (including Checkpoint-to-worktree Fork across Desktop, Remote Control, and Pact Web), side chats (`/btw`, `@Main`), `/plan`/`/review`, FTS5 `Cmd+K` search, integrated `MessagePort` terminals & verification scripts, context/role usage, loop circuit breaker, sandboxed rich media & workspace image preview, `en`/`zh-Hans` i18n, and bounded diagnostics.
 

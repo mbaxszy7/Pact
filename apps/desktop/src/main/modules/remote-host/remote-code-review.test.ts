@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   defaultBuiltInAdvisorRole,
   readCodeTrailResultSchema,
+  REMOTE_RPC_TIMEOUT_MS,
   type DefaultSessionSettings,
   type ReadCodeTrailResult,
   type RpcResult,
@@ -22,7 +23,6 @@ import {
 import type { UtilityProcessClient } from '../../utility-process/client'
 
 import { ProjectFileReader } from '../../../utility/project-file/project-file-reader'
-import { searchWorkspaceSymbolDefinitions } from '../../../utility/search/symbol-definition-search'
 import { WorkspaceFileSearch } from '../../../utility/search/workspace-file-search'
 import { defaultResolveSessionWorkspaceRoot } from '../../../utility/session-workspace/session-workspace-root'
 import { runDirectoryWorker } from '../../../utility/workspace-changes/directory-worker.test-support'
@@ -109,8 +109,8 @@ describe('Remote Code Lens & Code Trail security and parity (R01–R03)', () => 
       rpc: 'workspace-hunk.reject.request',
       wrapInput: true,
     })
-    expect(REMOTE_WORKSPACE_RPC_METHODS.findWorkspaceSymbolDefinitions).toEqual({
-      rpc: 'workspace-symbol.definitions.request',
+    expect(REMOTE_WORKSPACE_RPC_METHODS.queryCodeLocations).toEqual({
+      rpc: 'code-intelligence.query-locations',
       wrapInput: true,
     })
 
@@ -120,10 +120,10 @@ describe('Remote Code Lens & Code Trail security and parity (R01–R03)', () => 
     expect(REMOTE_MUTATION_METHODS.has('project-directory.list.request')).toBe(false)
     expect(REMOTE_MUTATION_METHODS.has('code-trail.read.request')).toBe(false)
     expect(REMOTE_MUTATION_METHODS.has('code-review-decisions.list.request')).toBe(false)
-    expect(REMOTE_MUTATION_METHODS.has('workspace-symbol.definitions.request')).toBe(false)
+    expect(REMOTE_MUTATION_METHODS.has('code-intelligence.query-locations')).toBe(false)
 
     expect(REMOTE_MEDIA_TIMEOUT_METHODS.has('project-directory.list.request')).toBe(true)
-    expect(REMOTE_MEDIA_TIMEOUT_METHODS.has('workspace-symbol.definitions.request')).toBe(true)
+    expect(REMOTE_RPC_TIMEOUT_MS.codeIntelligence).toBe(35_000)
     expect(REMOTE_SEND_TIMEOUT_METHODS.has('workspace-hunk.reject.request')).toBe(true)
   })
 
@@ -149,12 +149,12 @@ describe('Remote Code Lens & Code Trail security and parity (R01–R03)', () => 
         },
       }),
     )
-    const findWorkspaceSymbolDefinitions = vi.fn<
-      NonNullable<UtilityProcessClient['findWorkspaceSymbolDefinitions']>
-    >(async () => ({
-      ok: true,
-      value: { symbol: 'runApp', candidates: [], truncated: false, unsupportedReason: null },
-    }))
+    const queryCodeLocations = vi.fn<NonNullable<UtilityProcessClient['queryCodeLocations']>>(
+      async () => ({
+        ok: true,
+        value: { targets: [], truncated: false },
+      }),
+    )
     const rejectWorkspaceHunk = vi.fn<NonNullable<UtilityProcessClient['rejectWorkspaceHunk']>>(
       async () => ({
         ok: false,
@@ -174,7 +174,7 @@ describe('Remote Code Lens & Code Trail security and parity (R01–R03)', () => 
 
     const executor = makeExecutor({
       listProjectDirectory,
-      findWorkspaceSymbolDefinitions,
+      queryCodeLocations,
       rejectWorkspaceHunk,
       searchWorkspaceFiles,
       readCodeTrail,
@@ -185,14 +185,24 @@ describe('Remote Code Lens & Code Trail security and parity (R01–R03)', () => 
     expect(listProjectDirectory).toHaveBeenCalledWith({ sessionId }, true)
 
     await executor.execute(
-      'workspace-symbol.definitions.request',
-      { input: { sessionId, symbol: 'runApp', fromPath: 'src/index.ts' } },
+      'code-intelligence.query-locations',
+      {
+        input: {
+          sessionId,
+          leaseId: 'lease-1',
+          operationId: 'op-1',
+          kind: 'definition',
+          relativePath: 'src/index.ts',
+          contentHash: hash,
+          sourceKind: 'file',
+          position: { line: 0, character: 0 },
+        },
+      },
       quota,
     )
-    expect(findWorkspaceSymbolDefinitions).toHaveBeenCalledWith(
-      { sessionId, symbol: 'runApp', fromPath: 'src/index.ts' },
-      true,
-      `remote:${quota.connOwnerKey}`,
+    expect(queryCodeLocations).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId, relativePath: 'src/index.ts' }),
+      expect.objectContaining({ ownerKey: `remote:${quota.connOwnerKey}`, remoteRestricted: true }),
     )
 
     const rejectRes = await executor.execute(
@@ -397,19 +407,6 @@ describe('Remote Code Lens & Code Trail security and parity (R01–R03)', () => 
     })
     expect(localMention.hits.map((h) => h.path)).toContain('.env')
 
-    // Remote symbol search skips sensitive files in candidate ranking.
-    const remoteSymbols = await searchWorkspaceSymbolDefinitions({
-      remoteRestricted: true,
-      request: {
-        sessionId,
-        symbol: 'leakedToken',
-        fromPath: 'z-visible.ts',
-      },
-      projectKind: 'git',
-      effectiveCwd: appRoot,
-    })
-    expect(remoteSymbols.candidates.map((c) => c.path)).toEqual(['a-visible.ts'])
-
     // R03: Hunk reject enforces repoPrefix escape & sensitive path blocking BEFORE checkpoints/writes.
     const verified = await verifyGitWorktreeRoot(appRoot, new AbortController().signal, {
       allowSubdirectory: true,
@@ -578,14 +575,214 @@ describe('Remote Code Lens & Code Trail security and parity (R01–R03)', () => 
       signal,
     })
     expect(localMention.hits.map((h) => h.path)).toEqual(['visible.ts'])
+  })
 
-    const remoteSymbols = await searchWorkspaceSymbolDefinitions({
-      remoteRestricted: true,
-      request: { sessionId, symbol: 'subToken', fromPath: 'visible.ts' },
-      projectKind: 'git',
-      effectiveCwd: canonicalSub,
+  it('R01–R03: routes all 11 Code Intelligence remote RPCs with remoteRestricted=true and denies local-only config mutations', async () => {
+    const sessionId = randomUUID()
+    const projectId = randomUUID()
+    const hash = 'b'.repeat(64)
+    const attachCodeIntelligence = vi.fn<
+      NonNullable<UtilityProcessClient['attachCodeIntelligence']>
+    >(async () => ({
+      ok: true,
+      value: {
+        sessionId,
+        projectId,
+        workspaceGeneration: 'wg-1',
+        statuses: [],
+        leaseId: 'lease-r1',
+      },
+    }))
+    const releaseCodeIntelligence = vi.fn<
+      NonNullable<UtilityProcessClient['releaseCodeIntelligence']>
+    >(async () => ({ ok: true, value: { released: true } }))
+    const getCodeIntelligenceStatus = vi.fn<
+      NonNullable<UtilityProcessClient['getCodeIntelligenceStatus']>
+    >(async () => ({
+      ok: true,
+      value: {
+        sessionId,
+        projectId,
+        workspaceGeneration: 'wg-1',
+        statuses: [],
+        settingsRevision: 0,
+        customServers: [],
+      },
+    }))
+    const reprobeCodeIntelligenceServer = vi.fn<
+      NonNullable<UtilityProcessClient['reprobeCodeIntelligenceServer']>
+    >(async () => ({ ok: true, value: { statuses: [] } }))
+    const syncCodeIntelligenceDocuments = vi.fn<
+      NonNullable<UtilityProcessClient['syncCodeIntelligenceDocuments']>
+    >(async () => ({ ok: true, value: { synced: ['src/index.ts'], unsupported: [] } }))
+    const queryCodeLocations = vi.fn<NonNullable<UtilityProcessClient['queryCodeLocations']>>(
+      async () => ({ ok: true, value: { targets: [], truncated: false } }),
+    )
+    const readCodeHover = vi.fn<NonNullable<UtilityProcessClient['readCodeHover']>>(async () => ({
+      ok: true,
+      value: { hover: null },
+    }))
+    const readCodeSymbols = vi.fn<NonNullable<UtilityProcessClient['readCodeSymbols']>>(
+      async () => ({ ok: true, value: { symbols: [], truncated: false } }),
+    )
+    const searchWorkspaceText = vi.fn<NonNullable<UtilityProcessClient['searchWorkspaceText']>>(
+      async () => ({
+        ok: true,
+        value: {
+          hits: [],
+          truncated: false,
+          scopeApplied: {
+            maxFileBytes: 1_048_576,
+            respectIgnoreFiles: true,
+            excludedSensitiveFiles: true,
+          },
+        },
+      }),
+    )
+    const readCodeTarget = vi.fn<NonNullable<UtilityProcessClient['readCodeTarget']>>(async () => ({
+      ok: true,
+      value: {
+        targetId: 't1',
+        displayName: 'index.d.ts',
+        languageId: 'typescript',
+        content: 'export declare const x: number\n',
+        contentHash: hash,
+        lineCount: 1,
+        byteLength: 31,
+      },
+    }))
+    const cancelCodeIntelligenceRequest = vi.fn<
+      NonNullable<UtilityProcessClient['cancelCodeIntelligenceRequest']>
+    >(async () => ({ ok: true, value: { cancelled: true } }))
+
+    const executor = makeExecutor({
+      attachCodeIntelligence,
+      releaseCodeIntelligence,
+      getCodeIntelligenceStatus,
+      reprobeCodeIntelligenceServer,
+      syncCodeIntelligenceDocuments,
+      queryCodeLocations,
+      readCodeHover,
+      readCodeSymbols,
+      searchWorkspaceText,
+      readCodeTarget,
+      cancelCodeIntelligenceRequest,
     })
-    expect(remoteSymbols.candidates).toEqual([])
+    const quota = createRemoteConnectionQuotaState(randomUUID())
+    const expectedOwner = expect.objectContaining({
+      ownerKey: `remote:${quota.connOwnerKey}`,
+      remoteRestricted: true,
+    })
+
+    const calls: Array<[string, Record<string, unknown>]> = [
+      ['code-intelligence.attach', { input: { sessionId } }],
+      ['code-intelligence.release', { input: { leaseId: 'lease-r1' } }],
+      ['code-intelligence.status', { input: { sessionId } }],
+      ['code-intelligence.reprobe', { input: { sessionId, serverId: 'typescript' } }],
+      [
+        'code-intelligence.sync-documents',
+        {
+          input: {
+            sessionId,
+            leaseId: 'lease-r1',
+            documents: [
+              {
+                relativePath: 'src/index.ts',
+                expectedContentHash: hash,
+                sourceKind: 'file',
+              },
+            ],
+          },
+        },
+      ],
+      [
+        'code-intelligence.query-locations',
+        {
+          input: {
+            sessionId,
+            leaseId: 'lease-r1',
+            operationId: 'op-1',
+            kind: 'references',
+            relativePath: 'src/index.ts',
+            contentHash: hash,
+            sourceKind: 'file',
+            position: { line: 0, character: 0 },
+          },
+        },
+      ],
+      [
+        'code-intelligence.read-hover',
+        {
+          input: {
+            sessionId,
+            leaseId: 'lease-r1',
+            operationId: 'op-2',
+            relativePath: 'src/index.ts',
+            contentHash: hash,
+            sourceKind: 'file',
+            position: { line: 0, character: 0 },
+          },
+        },
+      ],
+      [
+        'code-intelligence.read-symbols',
+        {
+          input: {
+            sessionId,
+            leaseId: 'lease-r1',
+            operationId: 'op-3',
+            kind: 'document',
+            relativePath: 'src/index.ts',
+            contentHash: hash,
+            sourceKind: 'file',
+          },
+        },
+      ],
+      [
+        'code-intelligence.search-text',
+        { input: { sessionId, operationId: 'op-4', query: 'foo' } },
+      ],
+      [
+        'code-intelligence.read-target',
+        { input: { sessionId, leaseId: 'lease-r1', targetId: 't1' } },
+      ],
+      ['code-intelligence.cancel', { input: { sessionId, operationId: 'op-4' } }],
+    ]
+
+    for (const [method, payload] of calls) {
+      // oxlint-disable-next-line no-await-in-loop -- Assert deterministic dispatch order.
+      const res = await executor.execute(method, payload, quota)
+      expect(res.ok).toBe(true)
+    }
+
+    expect(attachCodeIntelligence).toHaveBeenCalledWith({ sessionId }, expectedOwner)
+    expect(releaseCodeIntelligence).toHaveBeenCalledWith({ leaseId: 'lease-r1' }, expectedOwner)
+    expect(getCodeIntelligenceStatus).toHaveBeenCalledWith({ sessionId }, expectedOwner)
+    expect(reprobeCodeIntelligenceServer).toHaveBeenCalledWith(
+      { sessionId, serverId: 'typescript' },
+      expectedOwner,
+    )
+    expect(syncCodeIntelligenceDocuments).toHaveBeenCalledWith(expect.anything(), expectedOwner)
+    expect(queryCodeLocations).toHaveBeenCalledWith(expect.anything(), expectedOwner)
+    expect(readCodeHover).toHaveBeenCalledWith(expect.anything(), expectedOwner)
+    expect(readCodeSymbols).toHaveBeenCalledWith(expect.anything(), expectedOwner)
+    expect(searchWorkspaceText).toHaveBeenCalledWith(expect.anything(), expectedOwner)
+    expect(readCodeTarget).toHaveBeenCalledWith(
+      { sessionId, leaseId: 'lease-r1', targetId: 't1' },
+      expectedOwner,
+    )
+    expect(cancelCodeIntelligenceRequest).toHaveBeenCalledWith(
+      { sessionId, operationId: 'op-4' },
+      expectedOwner,
+    )
+
+    // Local-only config/picker RPCs are not exposed on remote host.
+    const deniedConfig = await executor.execute(
+      'code-intelligence.configure',
+      { input: { action: 'delete_custom_server', expectedRevision: 0, serverId: 'custom-1' } },
+      quota,
+    )
+    expect(deniedConfig.ok).toBe(false)
   })
 
   it('R01 (fail-closed): withoutSensitiveCodeTrails strips traversal, absolute, home, URI, padded, encoded, clipped, and malformed trail summaries across runs/run/header.latestRun', () => {

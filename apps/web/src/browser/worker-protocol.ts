@@ -4,6 +4,7 @@ import type {
   RemoteControlStatus,
   RemoteHostCatalogEvent,
   RpcResult,
+  CodeIntelligenceChanged,
   RuntimePreparationInvalidatedEvent,
   SessionCatalogPushEvent,
 } from '@pact/contracts'
@@ -137,5 +138,6 @@ export type WorkerOutboundMessage =
       readonly type: 'runtime-preparation-invalidated'
       readonly event: RuntimePreparationInvalidatedEvent
     }
+  | { readonly type: 'code-intelligence.changed'; readonly event: CodeIntelligenceChanged }
   | { readonly type: 'remote-media-invalidated' }
   | { readonly type: 'disposed' }

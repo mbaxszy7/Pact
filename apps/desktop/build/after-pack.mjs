@@ -5,6 +5,7 @@ import {
   agySqliteFileSourceHash,
   inspectAgySqliteFileResource,
 } from './agy-sqlite-file-resource.mjs'
+import { inspectCodeIntelligenceResources } from './code-intelligence-resource.mjs'
 import {
   inspectTerminalHelperResource,
   terminalHelperSourceHash,
@@ -72,6 +73,11 @@ export default async function afterPack(context) {
     )
   else await assertNoWindowsOwnedProcessResource(resources)
 
+  await inspectCodeIntelligenceResources(
+    join(resources, 'native'),
+    context.electronPlatformName,
+    arch,
+  )
   await inspectAgySqliteFileResource(
     join(resources, 'native'),
     context.electronPlatformName,

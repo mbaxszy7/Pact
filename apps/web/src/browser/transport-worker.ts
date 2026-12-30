@@ -296,6 +296,7 @@ let workspaceClient: WorkspaceRpcClient | undefined
 let unsubConversation: (() => void) | undefined
 let unsubCatalog: (() => void) | undefined
 let unsubRemoteCatalog: (() => void) | undefined
+let unsubCode: (() => void) | undefined
 let unsubPrep: (() => void) | undefined
 const activeImageStreamAborts = new Map<string, AbortController>()
 let saveProbeSeq = 0
@@ -327,6 +328,8 @@ function cleanupWorkerRuntime(): void {
   unsubConversation?.()
   unsubCatalog?.()
   unsubRemoteCatalog?.()
+  unsubCode?.()
+  unsubCode = undefined
   unsubPrep?.()
   unsubConversation = undefined
   unsubCatalog = undefined
@@ -370,6 +373,9 @@ async function handleInit(
   unsubRemoteCatalog = router.subscribeRemoteHostCatalog((event) => {
     post({ type: 'remote-host-catalog-changed', event })
   })
+  unsubCode = workspaceClient.subscribeCodeIntelligenceChanged?.((event) =>
+    post({ type: 'code-intelligence.changed', event }),
+  )
   unsubPrep = workspaceClient.subscribeRuntimePreparationInvalidated?.((event) => {
     post({ type: 'runtime-preparation-invalidated', event })
   })

@@ -808,7 +808,6 @@ describe('useCodeTrail & Code Lens Trail UI (R08–R10)', () => {
       onRemoveCommentDraft: vi.fn<(id: string) => void>(),
       onAcceptHunk: vi.fn<() => void>(),
       onRejectHunk: vi.fn<() => void>(),
-      onSymbolJump: vi.fn<() => void>(),
     }
 
     const makeOverlayData = (stepIdx: number) => ({
@@ -1811,7 +1810,6 @@ describe('useCodeTrail & Code Lens Trail UI (R08–R10)', () => {
           onRemoveCommentDraft={vi.fn<(id: string) => void>()}
           onAcceptHunk={vi.fn<() => void>()}
           onRejectHunk={vi.fn<() => void>()}
-          onSymbolJump={vi.fn<() => void>()}
         />
       </LocaleWrapper>
     )

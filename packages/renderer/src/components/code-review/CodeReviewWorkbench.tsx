@@ -1,25 +1,7 @@
 import type * as monaco from 'monaco-editor/editor/editor.api.js'
 
-import {
-  AlertTriangle,
-  ArrowLeft,
-  ArrowRight,
-  PanelLeft,
-  RotateCcw,
-  Search,
-  Send,
-  X,
-} from 'lucide-react'
-import {
-  lazy,
-  Suspense,
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from 'react'
+import { AlertTriangle, ArrowLeft, ArrowRight, RotateCcw } from 'lucide-react'
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   Group,
   type Layout,
@@ -31,11 +13,10 @@ import {
 
 import {
   buildFileLineRangeCommentAnchor,
-  WORKSPACE_FILE_MENTION_MAX_RESULTS,
   type AnchoredComment,
+  type CodeSourceKind,
   type FileCommentAnchor,
   type Project,
-  type WorkspaceSymbolDefinitionCandidate,
 } from '@pact/contracts'
 
 import type { PreviewTab } from '../../app/preview-tabs'
@@ -44,13 +25,15 @@ import type { CodeTrailDisplayThread, CodeTrailState } from '../../app/useCodeTr
 import type { ProjectFileTarget } from '../conversation/MessageMarkdown'
 import type { DiffHunkState, ProjectDiffViewerHandle } from '../project-file/ProjectCodeViewer'
 import type { FileCommentSaveOutcome } from '../project-file/ProjectFilePanel'
+import type { HtmlViewportMode } from '../project-file/ProjectHtmlViewer'
 
 import { useIsRemoteHost, useWorkspaceHostKey } from '../../app/remote-host-scope'
+import { useCodeIntelligence, type SyncedCodeDocument } from '../../app/useCodeIntelligence'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { PreviewTabStrip } from '../project-file/PreviewTabStrip'
 import { projectFileLanguage } from '../project-file/project-file-language'
-import { ProjectBinaryFallback } from '../project-file/ProjectBinaryFallback'
 import { isDiffPanelShortcutBlocked, SavedCodeBoundary } from '../project-file/WholeSessionDiffView'
+import { CodeLensLanguageServicesModal } from './CodeLensLanguageServicesModal'
 import {
   CodeReviewEditorOverlay,
   MAX_INLINE_HUNK_ZONES,
@@ -61,123 +44,25 @@ import { CodeReviewExplorerRail } from './CodeReviewExplorerRail'
 import { CodeReviewOverlapDiscardModal } from './CodeReviewInlineComments'
 import { CodeReviewQuickOpenModal } from './CodeReviewQuickOpenModal'
 import {
-  CodeReviewSymbolPopover,
-  type CodeReviewSymbolPopoverState,
-} from './CodeReviewSymbolPopover'
+  CodeReviewRichPreviewStage,
+  normalizeWorkspaceRelativePath,
+  resolveCodeReviewStageState,
+  type CodeReviewViewMode,
+} from './CodeReviewRichPreviewStage'
+import { CodeReviewStatusBar, formatLanguageDisplay } from './CodeReviewStatusBar'
+import { LazyCodeReviewViewer } from './CodeReviewViewerShell'
 import { CodeReviewWalkthroughBar } from './CodeReviewWalkthroughBar'
+import { CodeReviewWorkbenchHeader } from './CodeReviewWorkbenchHeader'
 import { CodeTrailFloatingReturnPill, CodeTrailMissingFileStage } from './CodeTrailOverlayCards'
+import {
+  bindEditorCodeIntelligence,
+  disposePeekModelsForAuthority,
+} from './project-code-intelligence'
 import {
   normalizeMonacoLineChanges,
   useCodeReviewFileContent,
-  type CodeReviewSymbolJumpTrigger,
   type NormalizedDiffHunk,
 } from './project-code-review-addons'
-
-type CodeReviewViewerShellProps =
-  | {
-      readonly mode: 'diff'
-      readonly path: string
-      readonly before: string
-      readonly after: string
-      readonly beforeContentHash: string | undefined
-      readonly afterContentHash: string | undefined
-      readonly language: string
-      readonly renderSideBySide: boolean
-      readonly hideUnchangedRegions: boolean
-      readonly refreshToken: number
-      readonly location: { lineStart: number; lineEnd: number } | undefined
-      readonly openRequest: unknown
-      readonly suppressAutoScroll: boolean
-      readonly viewerRef: React.RefObject<ProjectDiffViewerHandle | null>
-      readonly onHunkStateChange: (state: DiffHunkState) => void
-      readonly onLineChanges: (changes: readonly monaco.editor.ILineChange[]) => void
-      readonly onDiffEditorReady: (
-        diffEditor: monaco.editor.IStandaloneDiffEditor | undefined,
-      ) => void
-      readonly onCreateComment:
-        | ((selection: { startLine: number; endLine: number }) => void)
-        | undefined
-      readonly overlay: React.ReactNode
-    }
-  | {
-      readonly mode: 'file'
-      readonly path: string
-      readonly content: string
-      readonly contentHash: string | undefined
-      readonly language: string
-      readonly location: { lineStart: number; lineEnd: number } | undefined
-      readonly openRequest: unknown
-      readonly suppressAutoScroll: boolean
-      readonly onEditorReady: (editor: monaco.editor.IStandaloneCodeEditor | undefined) => void
-      readonly onCreateComment:
-        | ((selection: { startLine: number; endLine: number }) => void)
-        | undefined
-      readonly overlay: React.ReactNode
-    }
-
-let viewerModuleInFlight: Promise<typeof import('../project-file/ProjectCodeViewer')> | undefined
-
-function loadViewerModule(): Promise<typeof import('../project-file/ProjectCodeViewer')> {
-  if (viewerModuleInFlight) return viewerModuleInFlight
-  const pending = import('../project-file/ProjectCodeViewer').catch((error: unknown) => {
-    if (viewerModuleInFlight === pending) viewerModuleInFlight = undefined
-    throw error
-  })
-  viewerModuleInFlight = pending
-  return pending
-}
-
-function createCodeReviewViewerShell(
-  module: typeof import('../project-file/ProjectCodeViewer'),
-): (props: CodeReviewViewerShellProps) => React.JSX.Element {
-  const { ProjectCodeViewer, ProjectDiffViewer } = module
-  return function CodeReviewViewerShell(props: CodeReviewViewerShellProps): React.JSX.Element {
-    if (props.mode === 'diff') {
-      return (
-        <ProjectDiffViewer
-          path={props.path}
-          before={props.before}
-          after={props.after}
-          beforeContentHash={props.beforeContentHash}
-          afterContentHash={props.afterContentHash}
-          language={props.language}
-          renderSideBySide={props.renderSideBySide}
-          hideUnchangedRegions={props.hideUnchangedRegions}
-          refreshToken={props.refreshToken}
-          location={props.location}
-          openRequest={props.openRequest}
-          suppressAutoScroll={props.suppressAutoScroll}
-          viewerRef={props.viewerRef}
-          onHunkStateChange={props.onHunkStateChange}
-          onLineChanges={props.onLineChanges}
-          onDiffEditorReady={props.onDiffEditorReady}
-          onCreateComment={props.onCreateComment}
-          overlay={props.overlay}
-        />
-      )
-    }
-    return (
-      <ProjectCodeViewer
-        path={props.path}
-        content={props.content}
-        contentHash={props.contentHash}
-        language={props.language}
-        location={props.location}
-        openRequest={props.openRequest}
-        suppressAutoScroll={props.suppressAutoScroll}
-        onEditorReady={props.onEditorReady}
-        onCreateComment={props.onCreateComment}
-        overlay={props.overlay}
-      />
-    )
-  }
-}
-
-// Single stable React.lazy shell keeps Monaco's React element type constant (never unmounting
-// on first `onEditorReady` re-render) and eliminates Suspense flashes on `diff <-> file` switches.
-const LazyCodeReviewViewer = lazy(async () => ({
-  default: createCodeReviewViewerShell(await loadViewerModule()),
-}))
 
 export interface CodeReviewWorkbenchProps {
   readonly workbench: CodeReviewWorkbenchState
@@ -189,6 +74,8 @@ export interface CodeReviewWorkbenchProps {
   readonly projectId: string
   readonly projectName: string
   readonly worktreeId?: string | undefined
+  readonly workspaceGeneration?: number | undefined
+  readonly recoveryGeneration?: number | undefined
   readonly platform?: string | undefined
   readonly draftComments: readonly AnchoredComment[]
   readonly nativeInputBlocked: boolean
@@ -202,24 +89,7 @@ export interface CodeReviewWorkbenchProps {
   readonly onToast: (message: string) => void
 }
 
-export function normalizeTrailProjectFilePath(rawPath: string): string | undefined {
-  const normalized = rawPath
-    .trim()
-    .replaceAll('\\', '/')
-    .replace(/^(?:\.\/)+/u, '')
-  if (
-    !normalized ||
-    normalized.startsWith('/') ||
-    /^(?:[a-z][a-z\d+.-]*:|~)/iu.test(normalized) ||
-    /[\0\r\n]/u.test(normalized) ||
-    normalized
-      .split('/')
-      .some((part) => !part || part === '.' || part === '..' || part.toLowerCase() === '.git')
-  ) {
-    return undefined
-  }
-  return normalized
-}
+export const normalizeTrailProjectFilePath = normalizeWorkspaceRelativePath
 
 const EMPTY_LINE_CHANGES: readonly monaco.editor.ILineChange[] = []
 const EMPTY_HUNKS: readonly NormalizedDiffHunk[] = []
@@ -228,122 +98,26 @@ function baseNameOf(path: string): string {
   return path.split('/').at(-1) ?? path
 }
 
-const RELATIVE_IMPORT_EXTENSIONS = [
-  '.ts',
-  '.tsx',
-  '.mts',
-  '.cts',
-  '.js',
-  '.jsx',
-  '.mjs',
-  '.cjs',
-  '.py',
-  '.go',
-  '.rs',
-  '.vue',
-  '.svelte',
-  '.astro',
-  '.json',
-  '.css',
-  '.scss',
-  '.less',
-  '.h',
-  '.hpp',
-  '.c',
-  '.cpp',
-  '.java',
-  '.kt',
-  '.swift',
-  '.rb',
-  '.php',
-  '.dart',
-] as const
-
-function normalizeRelativeModulePath(fromPath: string, specifier: string): string | undefined {
-  const fromSegments = fromPath.split('/').slice(0, -1)
-  const rawSegments = specifier.replaceAll('\\', '/').split('/')
-  const resolved = [...fromSegments]
-  for (const segment of rawSegments) {
-    if (!segment || segment === '.') continue
-    if (segment === '..') {
-      if (resolved.length === 0) return undefined
-      resolved.pop()
-      continue
-    }
-    resolved.push(segment)
-  }
-  return resolved.length > 0 ? resolved.join('/') : undefined
+interface DependencyTabState {
+  readonly tabId: string
+  readonly targetId: string
+  readonly displayName: string
+  readonly packageLabel?: string | undefined
+  readonly languageId: string
+  readonly content?: string | undefined
+  readonly contentHash?: string | undefined
+  readonly loading: boolean
+  readonly error?: string | undefined
+  readonly line?: number | undefined
+  readonly nonce: number
 }
 
-function buildModuleCandidatePaths(resolvedBase: string, originPath: string): string[] {
-  const candidates: string[] = [resolvedBase]
-  if (/\.js$/iu.test(resolvedBase)) {
-    const stem = resolvedBase.slice(0, -3)
-    candidates.push(`${stem}.ts`, `${stem}.tsx`)
-  } else if (/\.jsx$/iu.test(resolvedBase)) {
-    candidates.push(`${resolvedBase.slice(0, -4)}.tsx`)
-  } else if (/\.mjs$/iu.test(resolvedBase)) {
-    candidates.push(`${resolvedBase.slice(0, -4)}.mts`)
-  } else if (/\.cjs$/iu.test(resolvedBase)) {
-    candidates.push(`${resolvedBase.slice(0, -4)}.cts`)
-  }
-  const lastSegment = resolvedBase.split('/').at(-1) ?? ''
-  if (!lastSegment.includes('.')) {
-    const originExt = originPath.split('/').at(-1)?.split('.').at(-1)?.toLowerCase()
-    const prioritizedExts: string[] =
-      originExt === 'py' || originExt === 'pyi'
-        ? ['.py', '.pyi']
-        : originExt === 'c' ||
-            originExt === 'h' ||
-            originExt === 'cpp' ||
-            originExt === 'cc' ||
-            originExt === 'hpp'
-          ? ['.h', '.hpp', '.c', '.cpp']
-          : originExt === 'rs'
-            ? ['.rs']
-            : originExt === 'go'
-              ? ['.go']
-              : []
-    const orderedExts = [
-      ...prioritizedExts,
-      ...RELATIVE_IMPORT_EXTENSIONS.filter((ext) => !prioritizedExts.includes(ext)),
-    ]
-    for (const ext of orderedExts) {
-      candidates.push(`${resolvedBase}${ext}`)
-    }
-    const indexCandidates =
-      originExt === 'py' || originExt === 'pyi'
-        ? [
-            `${resolvedBase}/__init__.py`,
-            `${resolvedBase}/index.ts`,
-            `${resolvedBase}/index.tsx`,
-            `${resolvedBase}/index.js`,
-          ]
-        : originExt === 'rs'
-          ? [`${resolvedBase}/mod.rs`, `${resolvedBase}/index.ts`]
-          : [
-              `${resolvedBase}/index.ts`,
-              `${resolvedBase}/index.tsx`,
-              `${resolvedBase}/index.mts`,
-              `${resolvedBase}/index.js`,
-              `${resolvedBase}/index.jsx`,
-              `${resolvedBase}/index.mjs`,
-              `${resolvedBase}/__init__.py`,
-              `${resolvedBase}/mod.rs`,
-            ]
-    candidates.push(...indexCandidates)
-  }
-  return candidates
-}
-
-function isNarrowWorkbenchViewport(): boolean {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
-  return !window.matchMedia('(min-width: 860px)').matches
-}
-
-function isMobileWorkbenchViewport(): boolean {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
-  return !window.matchMedia('(min-width: 700px)').matches
+function isViewportBelow(minWidthPx: number): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    !window.matchMedia(`(min-width: ${minWidthPx}px)`).matches
+  )
 }
 
 export function CodeReviewWorkbench({
@@ -356,6 +130,8 @@ export function CodeReviewWorkbench({
   projectId,
   projectName,
   worktreeId,
+  workspaceGeneration,
+  recoveryGeneration,
   platform,
   draftComments,
   nativeInputBlocked,
@@ -374,8 +150,8 @@ export function CodeReviewWorkbench({
   const explorerDrawerRef = useRef<HTMLDialogElement>(null)
   const diffViewerHandleRef = useRef<ProjectDiffViewerHandle | null>(null)
   const explorerPanelRef = usePanelRef()
-  const symbolJumpSeqRef = useRef(0)
   const composerOpenNonceRef = useRef(0)
+  const depNavNonceRef = useRef(0)
   const mountedRef = useRef(true)
   const activePathRef = useRef(workbench.activePath)
   useLayoutEffect(() => {
@@ -388,20 +164,39 @@ export function CodeReviewWorkbench({
     activePathRef.current = workbench.activePath
   }, [workbench.activePath])
 
-  const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(isNarrowWorkbenchViewport)
-  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(isMobileWorkbenchViewport)
-  const [explorerOpen, setExplorerOpen] = useState<boolean>(() => !isNarrowWorkbenchViewport())
-  const [viewMode, setViewMode] = useState<'diff' | 'file'>('diff')
+  const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() => isViewportBelow(860))
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() => isViewportBelow(700))
+  const [explorerOpen, setExplorerOpen] = useState<boolean>(() => !isViewportBelow(860))
+  const [viewModeOverride, setViewModeOverride] = useState<
+    { readonly key: string; readonly mode: CodeReviewViewMode } | undefined
+  >(undefined)
+  const [htmlViewport, setHtmlViewport] = useState<HtmlViewportMode>('desktop')
+  const [imageMetaState, setImageMetaState] = useState<{
+    readonly path: string
+    readonly meta: string | undefined
+  }>({ path: '', meta: undefined })
   const [renderSideBySide, setRenderSideBySide] = useState(false)
   const [foldUnchanged, setFoldUnchanged] = useState(false)
   const [quickOpenVisible, setQuickOpenVisible] = useState(false)
+  const [quickOpenPrefix, setQuickOpenPrefix] = useState<'' | '@' | '#' | ':'>('')
+  const [searchFocusNonce, setSearchFocusNonce] = useState(0)
+  const [cursorPosition, setCursorPosition] = useState<{
+    readonly line: number
+    readonly column: number
+  }>({
+    line: 1,
+    column: 1,
+  })
+  const [lspModalState, setLspModalState] = useState<{
+    readonly open: boolean
+    readonly focusServerId?: string | undefined
+  }>({ open: false })
+  const [dependencyTabs, setDependencyTabs] = useState<readonly DependencyTabState[]>([])
+  const [activeDependencyTabId, setActiveDependencyTabId] = useState<string | undefined>(undefined)
   const [feedbackOpen, setFeedbackOpen] = useState(false)
   const [fileRetryNonce, setFileRetryNonce] = useState(0)
   // Never pre-fill feedback note per UX rule.
   const [feedbackNote, setFeedbackNote] = useState('')
-  const [symbolPopoverState, setSymbolPopoverState] = useState<
-    { readonly key: string; readonly popover: CodeReviewSymbolPopoverState } | undefined
-  >(undefined)
   const [inlineComposerState, setInlineComposerState] = useState<
     { readonly key: string; readonly composer: ActiveInlineComposerOverlayState } | undefined
   >(undefined)
@@ -523,23 +318,51 @@ export function CodeReviewWorkbench({
     trailZoneVisibilityState.token === trailVisibilityToken
       ? trailZoneVisibilityState.visible
       : true
-  const [syncedTrailStepKey, setSyncedTrailStepKey] = useState<string | undefined>(trailStepNavKey)
+  const activeChangedFile = useMemo(
+    () =>
+      activePath
+        ? (workbench.changedFiles.find((f) => f.path === activePath) ??
+          workbench.lookedUpFilesByPath?.get(activePath))
+        : undefined,
+    [activePath, workbench.changedFiles, workbench.lookedUpFilesByPath],
+  )
+  const isChangedFile = Boolean(activeChangedFile)
+
+  const [syncedTrailStep, setSyncedTrailStep] = useState<{
+    readonly key: string | undefined
+    readonly filePath?: string | undefined
+    readonly viewMode?: 'diff' | 'file' | undefined
+  }>({
+    key: trailStepNavKey,
+    filePath: activeTrailStep?.filePath,
+    viewMode: activeTrailStep?.viewMode,
+  })
   const [pendingStepFileNav, setPendingStepFileNav] = useState<
-    { readonly stepKey: string; readonly targetPath: string } | undefined
+    | { readonly stepKey: string; readonly targetPath: string; readonly holdMode: 'diff' | 'file' }
+    | undefined
   >(undefined)
 
-  if (trailStepNavKey !== syncedTrailStepKey) {
-    setSyncedTrailStepKey(trailStepNavKey)
-    if (activeTrailStep) {
-      setViewMode(activeTrailStep.viewMode)
-      if (activePath !== activeTrailStep.filePath) {
-        setPendingStepFileNav({
-          stepKey: trailStepNavKey!,
-          targetPath: activeTrailStep.filePath,
-        })
-      } else if (pendingStepFileNav !== undefined) {
-        setPendingStepFileNav(undefined)
-      }
+  if (trailStepNavKey !== syncedTrailStep.key) {
+    const prevKey = `${activePath ?? ''}:${workbench.activeLocation?.nonce ?? 0}:${syncedTrailStep.key ?? ''}:${returnToStepNonce}`
+    const prevMode =
+      viewModeOverride?.key === prevKey
+        ? viewModeOverride.mode
+        : syncedTrailStep.filePath && activePath === syncedTrailStep.filePath
+          ? syncedTrailStep.viewMode
+          : undefined
+    const holdMode: 'diff' | 'file' =
+      isChangedFile && prevMode !== 'file' && prevMode !== 'preview' ? 'diff' : 'file'
+    setSyncedTrailStep({
+      key: trailStepNavKey,
+      filePath: activeTrailStep?.filePath,
+      viewMode: activeTrailStep?.viewMode,
+    })
+    if (activeTrailStep && activePath !== activeTrailStep.filePath) {
+      setPendingStepFileNav({
+        stepKey: trailStepNavKey!,
+        targetPath: activeTrailStep.filePath,
+        holdMode,
+      })
     } else if (pendingStepFileNav !== undefined) {
       setPendingStepFileNav(undefined)
     }
@@ -574,23 +397,31 @@ export function CodeReviewWorkbench({
     })
   }, [activeTrail, activeTrailStep, trailStepNavKey, workbench])
 
-  const activeChangedFile = useMemo(
-    () =>
-      activePath
-        ? (workbench.changedFiles.find((f) => f.path === activePath) ??
-          workbench.lookedUpFilesByPath?.get(activePath))
-        : undefined,
-    [activePath, workbench.changedFiles, workbench.lookedUpFilesByPath],
+  const activeViewOverrideKey = `${activePath ?? ''}:${workbench.activeLocation?.nonce ?? 0}:${trailStepNavKey ?? ''}:${returnToStepNonce}`
+  const setViewMode = useCallback(
+    (mode: CodeReviewViewMode) => {
+      setViewModeOverride({ key: activeViewOverrideKey, mode })
+    },
+    [activeViewOverrideKey],
   )
-  const isChangedFile = Boolean(activeChangedFile)
-  const effectiveMode: 'diff' | 'file' = isChangedFile ? viewMode : 'file'
+  const manualViewMode: CodeReviewViewMode | undefined =
+    pendingStepFileNav && activePath !== pendingStepFileNav.targetPath
+      ? pendingStepFileNav.holdMode
+      : viewModeOverride?.key === activeViewOverrideKey
+        ? viewModeOverride.mode
+        : activeTrailStep && activePath === activeTrailStep.filePath
+          ? activeTrailStep.viewMode
+          : undefined
+  const effectiveMode: 'diff' | 'file' =
+    isChangedFile &&
+    manualViewMode !== 'file' &&
+    !(manualViewMode === 'preview' && activeChangedFile?.kind !== 'deleted')
+      ? 'diff'
+      : 'file'
 
   // Load active file diff or full content.
   const targetKey = `${hostKey}:${sessionId}:${workbench.scope}:${effectiveMode}:${activePath ?? ''}`
   const contentKey = `${targetKey}:${activeChangedFile?.kind ?? ''}:${workbench.refreshNonce}:${fileRetryNonce}`
-  const contentKeyRef = useRef(contentKey)
-  const symbolPopover =
-    symbolPopoverState?.key === contentKey ? symbolPopoverState.popover : undefined
   const inlineComposer =
     inlineComposerState?.key === targetKey ? inlineComposerState.composer : undefined
 
@@ -668,13 +499,53 @@ export function CodeReviewWorkbench({
             : (activeChangedFile?.after.hash ?? null)
         : (activeChangedFile?.after.hash ?? null)
   const binaryFallbackFile =
-    effectiveMode === 'file' &&
     resolvedFileState?.key === contentKey &&
     !fileLoading &&
     !fileError &&
     resolvedFileState.fullFile?.binaryFallback
       ? resolvedFileState.fullFile
       : undefined
+  const hasLineOrTrailAnchor = Boolean(
+    workbench.activeLocation !== undefined ||
+    (activeTrail && activeTrailStep && activeTrailStep.filePath === activePath),
+  )
+  const stagePath = activePath ? (displayedPath ?? activePath) : undefined
+  const stageIsRetainedOther = Boolean(stagePath && activePath && stagePath !== activePath)
+  const stageManualMode = stageIsRetainedOther
+    ? viewModeOverride?.key.startsWith(`${stagePath}:`)
+      ? viewModeOverride.mode
+      : undefined
+    : manualViewMode
+  const {
+    richCaps,
+    uiViewMode,
+    activeRichStageKind,
+    isRichPreviewActive,
+    previewSummary: richPreviewSummary,
+  } = resolveCodeReviewStageState({
+    path: stagePath,
+    content: afterContent,
+    lineCount: activeDisplayState?.fullFile?.lineCount,
+    changeKind: stageIsRetainedOther ? undefined : activeChangedFile?.kind,
+    isChangedFile: stageIsRetainedOther ? displayedMode === 'diff' : isChangedFile,
+    effectiveMode: displayedMode,
+    manualViewMode: stageManualMode,
+    hasLineOrTrailAnchor: stageIsRetainedOther ? false : hasLineOrTrailAnchor,
+    hasActiveDependencyTab: Boolean(activeDependencyTabId),
+    binaryFallbackFile,
+    hasFileError: Boolean(fileError),
+    isFileLoading: showInitialLoading,
+    imageMeta: imageMetaState.path === stagePath ? imageMetaState.meta : undefined,
+  })
+  const handleImageMetaChange = useCallback(
+    (meta: string | undefined) => {
+      if (!activePath) return
+      setImageMetaState((prev) =>
+        prev.path === activePath && prev.meta === meta ? prev : { path: activePath, meta },
+      )
+    },
+    [activePath],
+  )
 
   // Normalize Monaco diff line changes into canonical 1-based hunk descriptors with SHA-256 digests.
   const hunksKey = `${displayedRevisionKey}:${rawLineChanges.length}`
@@ -795,6 +666,7 @@ export function CodeReviewWorkbench({
     !showInitialLoading &&
     !offlineFileMissing &&
     !fileError &&
+    !isRichPreviewActive &&
     !diffPreviewUnavailable &&
     !binaryFallbackFile,
   )
@@ -1026,126 +898,234 @@ export function CodeReviewWorkbench({
       ? t('code_review.header.quick_open_shortcut')
       : t('code_review.header.quick_open_shortcut_win')
 
-  const handleSymbolJump = useCallback(
-    async (trigger: CodeReviewSymbolJumpTrigger): Promise<void> => {
-      if (!activePath) return
-      const seq = symbolJumpSeqRef.current + 1
-      symbolJumpSeqRef.current = seq
-      const originPath = trigger.sourcePath ?? activePath
-      const originKey = contentKey
-
-      // Direct relative import / #include module specifier jump.
-      if (trigger.moduleSpecifier) {
-        const resolvedBase = normalizeRelativeModulePath(originPath, trigger.moduleSpecifier)
-        if (!resolvedBase || /^[A-Za-z][A-Za-z0-9+.-]*:/u.test(resolvedBase)) {
-          onNotice(t('code_review.symbol.not_found', { symbol: trigger.moduleSpecifier }))
-          return
-        }
-        const expectedPaths = buildModuleCandidatePaths(resolvedBase, originPath)
-        const queryStem = resolvedBase
-          .split('/')
-          .slice(-2)
-          .join('/')
-          .replace(/\.(?:[cm]?[jt]sx?|py|go|rs|h|hpp|c|cpp)$/iu, '')
-          .slice(0, 128)
-        let searchRes:
-          | Awaited<ReturnType<NonNullable<typeof window.pact.searchWorkspaceFiles>>>
-          | undefined
-        try {
-          searchRes = await window.pact.searchWorkspaceFiles?.({
-            projectId,
-            activeSessionId: sessionId,
-            query: queryStem,
-            limit: WORKSPACE_FILE_MENTION_MAX_RESULTS,
-          })
-        } catch {
-          searchRes = undefined
-        }
-        if (symbolJumpSeqRef.current !== seq || contentKeyRef.current !== originKey) return
-        if (searchRes?.ok) {
-          const hitSet = new Set(searchRes.value.hits.map((hit) => hit.path))
-          const matched = expectedPaths.find((candidate) => hitSet.has(candidate))
-          if (matched) {
-            workbench.openFile(matched, { line: 1, column: 1, pin: false, transient: false })
-            return
-          }
-        }
-        onNotice(t('code_review.symbol.not_found', { symbol: trigger.moduleSpecifier }))
-        return
-      }
-
-      // Combine Tier 1 local candidates with Tier 2 Utility git-grep / bounded directory lookup.
-      const candidates: WorkspaceSymbolDefinitionCandidate[] = [...trigger.localCandidates]
-      let remoteRes:
-        | Awaited<ReturnType<NonNullable<typeof window.pact.findWorkspaceSymbolDefinitions>>>
-        | undefined
-      try {
-        remoteRes = await window.pact.findWorkspaceSymbolDefinitions?.({
-          sessionId,
-          symbol: trigger.symbol,
-          fromPath: originPath,
-          importHints: trigger.importHints,
-        })
-      } catch {
-        remoteRes = undefined
-      }
-      // Discard stale jump response if the user clicked again, switched files, or closed workbench.
-      if (symbolJumpSeqRef.current !== seq || contentKeyRef.current !== originKey) return
-      if (remoteRes?.ok) {
-        const seen = new Set(candidates.map((c) => `${c.path}:${c.line}`))
-        for (const item of remoteRes.value.candidates) {
-          const k = `${item.path}:${item.line}`
-          if (!seen.has(k)) {
-            seen.add(k)
-            candidates.push(item)
-          }
-        }
-      }
-      // Exclude the exact declaration line the user clicked on when other candidates exist.
-      const nonSelf =
-        trigger.sourceSide === 'secondary'
-          ? candidates
-          : candidates.filter((c) => !(c.path === originPath && c.line === trigger.line))
-      const effective = nonSelf.length > 0 ? nonSelf : candidates
-      if (effective.length === 0) {
-        if (remoteRes?.ok && remoteRes.value.truncated) {
-          onNotice(t('code_review.symbol.timed_out', { shortcut: quickOpenShortcut }))
-        } else {
-          onNotice(t('code_review.symbol.not_found', { symbol: trigger.symbol }))
-        }
-        return
-      }
-      if (effective.length === 1) {
-        const target = effective[0]!
-        workbench.openFile(target.path, {
-          line: target.line,
-          column: target.column,
-          pin: false,
-          transient: false,
-        })
-        return
-      }
-      setSymbolPopoverState({
-        key: originKey,
-        popover: {
-          symbol: trigger.symbol,
-          x: trigger.clientX,
-          y: trigger.clientY,
-          candidates: effective.slice(0, 12),
-        },
-      })
-    },
-    [activePath, contentKey, onNotice, projectId, quickOpenShortcut, sessionId, t, workbench],
+  const activeDependencyTab = useMemo(
+    () =>
+      activeDependencyTabId
+        ? dependencyTabs.find((tab) => tab.tabId === activeDependencyTabId)
+        : undefined,
+    [activeDependencyTabId, dependencyTabs],
   )
 
-  // Reset symbol-jump sequence whenever active file/session changes or workbench unmounts.
-  useEffect(() => {
-    contentKeyRef.current = contentKey
-    symbolJumpSeqRef.current += 1
-    return () => {
-      symbolJumpSeqRef.current += 1
+  // Determine exact LSP sourceKind per 4-row Diff truth:
+  // `file` mode & live working-tree Diff `modified` side (`uncommitted` & default `session` working_tree)
+  // bind to LSP with verified `afterContentHash`; deleted files & historical original snapshots never do.
+  const activeCodeSourceKind = useMemo<CodeSourceKind | undefined>(() => {
+    if (activeDependencyTab || !activePath) return undefined
+    if (activeChangedFile?.kind === 'deleted') return 'deleted'
+    if (displayedMode === 'file') return 'file'
+    if (workbench.scope === 'uncommitted' || workbench.scope === 'session') return 'diff_modified'
+    return 'diff_checkpoint_modified'
+  }, [activeChangedFile?.kind, activeDependencyTab, activePath, displayedMode, workbench.scope])
+
+  const syncedCodeDocuments = useMemo<readonly SyncedCodeDocument[]>(() => {
+    if (!activePath || !activeCodeSourceKind || activeDependencyTab || fileLoading) {
+      return []
     }
-  }, [contentKey])
+    if (activeCodeSourceKind !== 'file' && activeCodeSourceKind !== 'diff_modified') {
+      return []
+    }
+    if (!afterContentHash || fileError) {
+      return []
+    }
+    return [
+      {
+        relativePath: activePath,
+        expectedContentHash: afterContentHash,
+        sourceKind: activeCodeSourceKind,
+      },
+    ]
+  }, [
+    activeCodeSourceKind,
+    activeDependencyTab,
+    activePath,
+    afterContentHash,
+    fileError,
+    fileLoading,
+  ])
+
+  const codeIntelligence = useCodeIntelligence({
+    enabled: !offlineBlocked,
+    sessionId,
+    projectId,
+    activeHostKey: hostKey,
+    remoteDisconnected: offlineBlocked,
+    workspaceIdentity: `${worktreeId ?? ''}:${workspaceGeneration ?? 0}`,
+    recoveryGeneration,
+    documents: syncedCodeDocuments,
+    holdSync: Boolean(activeDependencyTab || fileLoading),
+  })
+
+  const openDependencyTarget = useCallback(
+    async (target: {
+      readonly targetId: string
+      readonly displayName: string
+      readonly packageLabel?: string | undefined
+      readonly languageId?: string | undefined
+      readonly line?: number | undefined
+      readonly column?: number | undefined
+    }): Promise<void> => {
+      const leaseId = codeIntelligence.leaseId
+      if (!leaseId) return
+      const tabId = `dep:${target.targetId}`
+      const nonce = ++depNavNonceRef.current
+      const existingLoaded = dependencyTabs.find(
+        (item) => item.tabId === tabId && item.content !== undefined && !item.error,
+      )
+      setActiveDependencyTabId(tabId)
+      setDependencyTabs((prev) => {
+        const existing = prev.find((item) => item.tabId === tabId)
+        if (existing) {
+          return prev.map((item) =>
+            item.tabId === tabId
+              ? { ...item, line: target.line, loading: !existingLoaded, nonce }
+              : item,
+          )
+        }
+        const next: DependencyTabState = {
+          tabId,
+          targetId: target.targetId,
+          displayName: target.displayName,
+          packageLabel: target.packageLabel,
+          languageId: target.languageId ?? projectFileLanguage(target.displayName) ?? 'plaintext',
+          loading: true,
+          line: target.line,
+          nonce,
+        }
+        return [...prev.slice(-3), next]
+      })
+      if (existingLoaded) return
+      try {
+        const res = await window.pact.readCodeTarget?.({
+          sessionId,
+          leaseId,
+          targetId: target.targetId,
+        })
+        if (!mountedRef.current) return
+        if (res?.ok) {
+          setDependencyTabs((prev) =>
+            prev.map((item) =>
+              item.tabId === tabId
+                ? {
+                    ...item,
+                    displayName: res.value.displayName,
+                    packageLabel: res.value.packageLabel ?? item.packageLabel,
+                    languageId: res.value.languageId || item.languageId,
+                    content: res.value.content,
+                    contentHash: res.value.contentHash,
+                    loading: false,
+                    error: undefined,
+                  }
+                : item,
+            ),
+          )
+        } else {
+          setDependencyTabs((prev) =>
+            prev.map((item) =>
+              item.tabId === tabId
+                ? {
+                    ...item,
+                    loading: false,
+                    error: res?.error.message ?? t('code_review.dependency.load_failed'),
+                  }
+                : item,
+            ),
+          )
+        }
+      } catch {
+        if (!mountedRef.current) return
+        setDependencyTabs((prev) =>
+          prev.map((item) =>
+            item.tabId === tabId
+              ? { ...item, loading: false, error: t('code_review.dependency.load_failed') }
+              : item,
+          ),
+        )
+      }
+    },
+    [codeIntelligence.leaseId, dependencyTabs, sessionId, t],
+  )
+
+  const handleOpenWorkspaceFromLsp = useCallback(
+    (
+      relativePath: string,
+      location?: { readonly line?: number | undefined; readonly column?: number | undefined },
+    ) => {
+      setActiveDependencyTabId(undefined)
+      workbench.openFile(relativePath, {
+        ...(location?.line ? { line: location.line } : {}),
+        ...(location?.column ? { column: location.column } : {}),
+        pin: false,
+        transient: false,
+        pushHistory: true,
+      })
+    },
+    [workbench],
+  )
+
+  // Bind active Code Lens Monaco editor model to the live LSP lease
+  useEffect(() => {
+    if (
+      !activeMonacoEditor ||
+      activeDependencyTab ||
+      !codeIntelligence.leaseId ||
+      !activePath ||
+      !afterContentHash ||
+      !activeCodeSourceKind ||
+      (activeCodeSourceKind !== 'file' && activeCodeSourceKind !== 'diff_modified') ||
+      isRetainedLoading
+    ) {
+      return undefined
+    }
+    return bindEditorCodeIntelligence(activeMonacoEditor, {
+      sessionId,
+      leaseId: codeIntelligence.leaseId,
+      relativePath: activePath,
+      contentHash: afterContentHash,
+      sourceKind: activeCodeSourceKind,
+      onOpenWorkspaceFile: handleOpenWorkspaceFromLsp,
+      onOpenDependencyTarget: (target) => {
+        void openDependencyTarget(target)
+      },
+    })
+  }, [
+    activeCodeSourceKind,
+    activeDependencyTab,
+    activeMonacoEditor,
+    activePath,
+    afterContentHash,
+    codeIntelligence.leaseId,
+    handleOpenWorkspaceFromLsp,
+    isRetainedLoading,
+    openDependencyTarget,
+    sessionId,
+  ])
+
+  // Clean up ephemeral Peek models when lease/editor tears down or workspace refreshes (F4)
+  const peekAuthorityRef = useRef<string | undefined>(undefined)
+  useEffect(() => {
+    if (!codeIntelligence.leaseId && !activeMonacoEditor) return undefined
+    const syncAuthority = (): void => {
+      const next = activeMonacoEditor?.getModel()?.uri.authority
+      if (next) peekAuthorityRef.current = next
+    }
+    syncAuthority()
+    const sub = activeMonacoEditor?.onDidChangeModel(() => {
+      syncAuthority()
+    })
+    return () => {
+      sub?.dispose()
+      const authority = peekAuthorityRef.current ?? activeMonacoEditor?.getModel()?.uri.authority
+      if (authority) disposePeekModelsForAuthority(authority)
+      peekAuthorityRef.current = undefined
+    }
+  }, [activeMonacoEditor, codeIntelligence.leaseId])
+
+  useEffect(() => {
+    const authority = peekAuthorityRef.current
+    if (authority && workbench.refreshNonce > 0) {
+      disposePeekModelsForAuthority(authority, 'pact-code')
+    }
+  }, [workbench.refreshNonce])
 
   const handleAcceptHunk = useCallback(
     async (hunk: NormalizedDiffHunk): Promise<void> => {
@@ -1347,13 +1327,13 @@ export function CodeReviewWorkbench({
       const nextFile = workbench.changedFiles[nextIdx]
       if (nextFile) {
         workbench.openFile(nextFile.path, { pin: false, transient: false })
-        setViewMode('diff')
+        setViewModeOverride(undefined)
       }
     },
     [activePath, workbench],
   )
 
-  // Global workbench keyboard shortcuts (`Cmd/Ctrl+P`, `Cmd/Ctrl+B`, `Alt+[` / `Alt+]`).
+  // Global workbench keyboard shortcuts (`Cmd/Ctrl+P`, `Cmd/Ctrl+Shift+O` -> @, `Cmd/Ctrl+T` -> #, `Ctrl+G` -> :, `Cmd/Ctrl+Shift+F` -> Search, `Cmd/Ctrl+B`, `Alt+[` / `Alt+]`).
   useEffect(() => {
     const isMac = platform === 'darwin'
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -1361,10 +1341,57 @@ export function CodeReviewWorkbench({
       if (
         (event.metaKey || event.ctrlKey) &&
         !event.altKey &&
+        !event.shiftKey &&
         (event.code === 'KeyP' || event.key.toLowerCase() === 'p')
       ) {
         event.preventDefault()
+        setQuickOpenPrefix('')
         setQuickOpenVisible(true)
+        return
+      }
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        event.shiftKey &&
+        !event.altKey &&
+        (event.code === 'KeyO' || event.key.toLowerCase() === 'o')
+      ) {
+        event.preventDefault()
+        setQuickOpenPrefix('@')
+        setQuickOpenVisible(true)
+        return
+      }
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        !event.shiftKey &&
+        !event.altKey &&
+        (event.code === 'KeyT' || event.key.toLowerCase() === 't')
+      ) {
+        event.preventDefault()
+        setQuickOpenPrefix('#')
+        setQuickOpenVisible(true)
+        return
+      }
+      if (
+        event.ctrlKey &&
+        !event.metaKey &&
+        !event.shiftKey &&
+        !event.altKey &&
+        (event.code === 'KeyG' || event.key.toLowerCase() === 'g')
+      ) {
+        event.preventDefault()
+        setQuickOpenPrefix(':')
+        setQuickOpenVisible(true)
+        return
+      }
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        event.shiftKey &&
+        !event.altKey &&
+        (event.code === 'KeyF' || event.key.toLowerCase() === 'f')
+      ) {
+        event.preventDefault()
+        if (!explorerOpen) toggleExplorer()
+        setSearchFocusNonce((n) => n + 1)
         return
       }
       const modKeyMatches = isMac
@@ -1404,26 +1431,40 @@ export function CodeReviewWorkbench({
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [codeTrail, platform, stepChangedFile, toggleExplorer])
+  }, [codeTrail, explorerOpen, platform, stepChangedFile, toggleExplorer])
 
-  // Adapt workbench open paths to PreviewTabStrip (filtering external / rich-block).
+  // Adapt workbench open paths + read-only external dependency tabs to PreviewTabStrip.
   const stripTabs = useMemo<PreviewTab[]>(
-    () =>
-      workbench.openPaths.map((entry) => ({
+    () => [
+      ...workbench.openPaths.map((entry) => ({
         id: entry.path,
         sessionId,
-        kind: 'file',
+        kind: 'file' as const,
         title: baseNameOf(entry.path),
         subtitle: entry.path,
         pinned: entry.pinned,
         ...(entry.transient ? { transient: true } : {}),
         lastAccessedAt: 0,
         loading: false,
-        htmlViewport: 'desktop',
+        htmlViewport: 'desktop' as const,
         dirtyOnDisk: false,
         reloadNonce: 0,
       })),
-    [sessionId, workbench.openPaths],
+      ...dependencyTabs.map((dep) => ({
+        id: dep.tabId,
+        sessionId,
+        kind: 'file' as const,
+        title: dep.displayName,
+        subtitle: dep.packageLabel ? `${dep.packageLabel}/${dep.displayName}` : dep.displayName,
+        pinned: false,
+        lastAccessedAt: 0,
+        loading: dep.loading,
+        htmlViewport: 'desktop' as const,
+        dirtyOnDisk: false,
+        reloadNonce: 0,
+      })),
+    ],
+    [dependencyTabs, sessionId, workbench.openPaths],
   )
 
   const handleRemoveDraftStable = useCallback(
@@ -1432,13 +1473,6 @@ export function CodeReviewWorkbench({
       void onRemoveCommentDraft(id)
     },
     [offlineBlocked, onRemoveCommentDraft],
-  )
-
-  const handleSymbolJumpStable = useCallback(
-    (trigger: CodeReviewSymbolJumpTrigger) => {
-      void handleSymbolJump(trigger)
-    },
-    [handleSymbolJump],
   )
 
   const handleAcceptHunkStable = useCallback(
@@ -1605,7 +1639,6 @@ export function CodeReviewWorkbench({
       onRemoveCommentDraft={handleRemoveDraftStable}
       onAcceptHunk={handleAcceptHunkStable}
       onRejectHunk={handleRejectHunkStable}
-      onSymbolJump={handleSymbolJumpStable}
     />
   )
 
@@ -1622,6 +1655,12 @@ export function CodeReviewWorkbench({
         ? {
             lineStart: workbench.activeLocation.lineStart,
             lineEnd: workbench.activeLocation.lineStart,
+            ...(workbench.activeLocation.column !== undefined
+              ? { startColumn: workbench.activeLocation.column }
+              : {}),
+            ...(workbench.activeLocation.endColumn !== undefined
+              ? { endColumn: workbench.activeLocation.endColumn }
+              : {}),
           }
         : undefined,
     [isRetainedLoading, workbench.activeLocation],
@@ -1639,6 +1678,7 @@ export function CodeReviewWorkbench({
     <CodeReviewExplorerRail
       key={`${hostKey}:${sessionId}`}
       sessionId={sessionId}
+      leaseId={codeIntelligence.leaseId}
       projectId={projectId}
       scopeRootLabel={projectName}
       changedFiles={workbench.changedFiles}
@@ -1653,17 +1693,26 @@ export function CodeReviewWorkbench({
       changedLoading={workbench.changedLoading}
       refreshNonce={workbench.refreshNonce}
       reviewedFilePaths={workbench.reviewedFilePaths}
-      activePath={activePath}
+      activePath={activeDependencyTab ? undefined : activePath}
       commentCountByPath={commentCountByPath}
       exploreOnly={isExploreChrome}
+      searchFocusNonce={searchFocusNonce}
       trailStepNumbersByPath={trailStepNumbersByPath}
       onSelectChangedFile={(path) => {
+        setActiveDependencyTabId(undefined)
         workbench.openFile(path, { pin: false, transient: false })
-        setViewMode('diff')
+        setViewModeOverride(undefined)
         if (isNarrowViewport) setExplorerOpen(false)
       }}
-      onSelectProjectFile={(path, keep) => {
-        workbench.openFile(path, { pin: false, transient: !keep })
+      onSelectProjectFile={(path, keep, location) => {
+        setActiveDependencyTabId(undefined)
+        workbench.openFile(path, {
+          ...(location?.line ? { line: location.line } : {}),
+          ...(location?.column ? { column: location.column } : {}),
+          ...(location?.endColumn ? { endColumn: location.endColumn } : {}),
+          pin: false,
+          transient: !keep,
+        })
         if (isNarrowViewport) setExplorerOpen(false)
       }}
       onLoadMoreChanged={() => void workbench.loadMoreChanged()}
@@ -1721,9 +1770,12 @@ export function CodeReviewWorkbench({
       {showPreviewTabStrip ? (
         <PreviewTabStrip
           tabs={stripTabs}
-          activeTabId={activePath}
+          activeTabId={activeDependencyTab ? activeDependencyTab.tabId : activePath}
           leadingSlot={
-            stripTabs.length > 0 || workbench.canGoBack || workbench.canGoForward ? (
+            stripTabs.length > 0 ||
+            workbench.canGoBack ||
+            workbench.canGoForward ||
+            Boolean(activeDependencyTab && activePath) ? (
               <div
                 className={`flex shrink-0 items-center gap-0.5 ${
                   stripTabs.length > 0 ? 'mr-1 border-r border-border pr-1.5' : ''
@@ -1731,12 +1783,18 @@ export function CodeReviewWorkbench({
               >
                 <button
                   type="button"
-                  disabled={!workbench.canGoBack}
+                  disabled={!workbench.canGoBack && !(activeDependencyTab && activePath)}
                   aria-label={t('code_review.walkthrough.back_aria')}
                   title={t('code_review.walkthrough.back_aria')}
                   data-pact-cr-history-back
                   className="grid size-6.5 cursor-pointer place-items-center rounded-md text-secondary transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-35"
-                  onClick={workbench.goBack}
+                  onClick={() => {
+                    if (activeDependencyTab) {
+                      setActiveDependencyTabId(undefined)
+                      return
+                    }
+                    workbench.goBack()
+                  }}
                 >
                   <ArrowLeft aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
                 </button>
@@ -1747,64 +1805,111 @@ export function CodeReviewWorkbench({
                   title={t('code_review.walkthrough.forward_aria')}
                   data-pact-cr-history-forward
                   className="grid size-6.5 cursor-pointer place-items-center rounded-md text-secondary transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-35"
-                  onClick={workbench.goForward}
+                  onClick={() => {
+                    setActiveDependencyTabId(undefined)
+                    workbench.goForward()
+                  }}
                 >
                   <ArrowRight aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
                 </button>
               </div>
             ) : undefined
           }
-          onSelectTab={(tabId) => workbench.openFile(tabId, { pushHistory: true })}
-          onPinTab={(tabId, pinned) => workbench.pinTab(tabId, pinned)}
-          onCloseTab={(tabId) => workbench.closeTab(tabId)}
-          onCloseOtherTabs={(tabId) => workbench.closeOtherTabs(tabId)}
-          onCloseTabsToRight={(tabId) => workbench.closeTabsToRight(tabId)}
+          onSelectTab={(tabId) => {
+            if (tabId.startsWith('dep:')) {
+              setActiveDependencyTabId(tabId)
+            } else {
+              setActiveDependencyTabId(undefined)
+              workbench.openFile(tabId, { pushHistory: true })
+            }
+          }}
+          onPinTab={(tabId, pinned) => {
+            if (!tabId.startsWith('dep:')) workbench.pinTab(tabId, pinned)
+          }}
+          onCloseTab={(tabId) => {
+            if (tabId.startsWith('dep:')) {
+              setDependencyTabs((prev) => prev.filter((item) => item.tabId !== tabId))
+              setActiveDependencyTabId((prev) => (prev === tabId ? undefined : prev))
+            } else {
+              workbench.closeTab(tabId)
+            }
+          }}
+          onCloseOtherTabs={(tabId) => {
+            if (tabId.startsWith('dep:')) {
+              setDependencyTabs((prev) => prev.filter((item) => item.tabId === tabId))
+            } else {
+              setDependencyTabs([])
+              setActiveDependencyTabId(undefined)
+              workbench.closeOtherTabs(tabId)
+            }
+          }}
+          onCloseTabsToRight={(tabId) => {
+            if (!tabId.startsWith('dep:')) {
+              setDependencyTabs([])
+              setActiveDependencyTabId(undefined)
+              workbench.closeTabsToRight(tabId)
+            }
+          }}
         />
       ) : null}
 
-      <CodeReviewWalkthroughBar
-        activePath={activePath}
-        changeKind={activeChangedFile?.kind}
-        isChangedFile={isChangedFile}
-        fileAccepted={isFileAccepted}
-        currentHunkIndex={currentHunkIndex}
-        totalHunks={hunks.length}
-        viewMode={effectiveMode}
-        renderSideBySide={renderSideBySide}
-        foldUnchanged={foldUnchanged}
-        fileLoading={fileLoading}
-        compactHunkMode={compactHunkMode}
-        maxInlineHunks={MAX_INLINE_HUNK_ZONES}
-        currentHunkAccepted={activeCompactHunkAccepted}
-        rejecting={workbench.rejecting}
-        acceptDisabled={offlineBlocked}
-        rejectDisabled={rejectDisabledForFile}
-        refreshDisabled={offlineBlocked}
-        rejectDisabledReason={
-          offlineBlocked
-            ? t('code_review.feedback.blocked_disconnected')
-            : t('code_review.hunk.renamed_reject_unsupported')
-        }
-        projectId={projectId}
-        sessionId={sessionId}
-        worktreeId={worktreeId}
-        platform={platform}
-        onPrevHunk={() => diffViewerHandleRef.current?.goToHunk(-1)}
-        onNextHunk={() => diffViewerHandleRef.current?.goToHunk(1)}
-        onAcceptCurrentHunk={
-          activeCompactHunk ? () => void handleAcceptHunk(activeCompactHunk) : undefined
-        }
-        onRejectCurrentHunk={
-          activeCompactHunk ? () => void handleRejectHunk(activeCompactHunk) : undefined
-        }
-        onAcceptFile={() => void handleAcceptFile()}
-        onRejectFile={() => void handleRejectFile()}
-        onViewModeChange={setViewMode}
-        onToggleSplit={() => setRenderSideBySide((v) => !v)}
-        onToggleFold={() => setFoldUnchanged((v) => !v)}
-        onRefresh={workbench.refresh}
-        onNotice={onNotice}
-      />
+      {!activeDependencyTab ? (
+        <CodeReviewWalkthroughBar
+          activePath={activePath}
+          changeKind={activeChangedFile?.kind}
+          isChangedFile={isChangedFile}
+          fileAccepted={isFileAccepted}
+          currentHunkIndex={currentHunkIndex}
+          totalHunks={hunks.length}
+          viewMode={uiViewMode}
+          supportsPreviewToggle={richCaps.canPreviewText}
+          hideTextModeToggle={richCaps.isRasterImage || Boolean(binaryFallbackFile)}
+          htmlViewport={
+            richCaps.textPreviewKind === 'html' && uiViewMode === 'preview'
+              ? htmlViewport
+              : undefined
+          }
+          onHtmlViewportChange={
+            richCaps.textPreviewKind === 'html' && uiViewMode === 'preview'
+              ? setHtmlViewport
+              : undefined
+          }
+          renderSideBySide={renderSideBySide}
+          foldUnchanged={foldUnchanged}
+          fileLoading={fileLoading}
+          compactHunkMode={compactHunkMode}
+          maxInlineHunks={MAX_INLINE_HUNK_ZONES}
+          currentHunkAccepted={activeCompactHunkAccepted}
+          rejecting={workbench.rejecting}
+          acceptDisabled={offlineBlocked}
+          rejectDisabled={rejectDisabledForFile}
+          refreshDisabled={offlineBlocked}
+          rejectDisabledReason={
+            offlineBlocked
+              ? t('code_review.feedback.blocked_disconnected')
+              : t('code_review.hunk.renamed_reject_unsupported')
+          }
+          projectId={projectId}
+          sessionId={sessionId}
+          worktreeId={worktreeId}
+          platform={platform}
+          onPrevHunk={() => diffViewerHandleRef.current?.goToHunk(-1)}
+          onNextHunk={() => diffViewerHandleRef.current?.goToHunk(1)}
+          onAcceptCurrentHunk={
+            activeCompactHunk ? () => void handleAcceptHunk(activeCompactHunk) : undefined
+          }
+          onRejectCurrentHunk={
+            activeCompactHunk ? () => void handleRejectHunk(activeCompactHunk) : undefined
+          }
+          onAcceptFile={() => void handleAcceptFile()}
+          onRejectFile={() => void handleRejectFile()}
+          onViewModeChange={setViewMode}
+          onToggleSplit={() => setRenderSideBySide((v) => !v)}
+          onToggleFold={() => setFoldUnchanged((v) => !v)}
+          onRefresh={workbench.refresh}
+          onNotice={onNotice}
+        />
+      ) : null}
 
       {offlineBlocked ? (
         <output
@@ -1817,7 +1922,49 @@ export function CodeReviewWorkbench({
       ) : null}
 
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-        {!activePath ? (
+        {activeDependencyTab ? (
+          activeDependencyTab.loading ? (
+            <div className="grid h-full place-items-center text-caption text-secondary">
+              {t('file.preview.loading')}
+            </div>
+          ) : activeDependencyTab.error ? (
+            <div className="grid h-full place-items-center p-8 text-center text-caption text-status-danger-foreground">
+              {activeDependencyTab.error}
+            </div>
+          ) : (
+            <Suspense
+              fallback={
+                <div className="grid h-full place-items-center text-caption text-secondary">
+                  {t('file.code_viewer.loading')}
+                </div>
+              }
+            >
+              <LazyCodeReviewViewer
+                mode="file"
+                path={
+                  activeDependencyTab.packageLabel
+                    ? `${activeDependencyTab.packageLabel}/${activeDependencyTab.displayName}`
+                    : activeDependencyTab.displayName
+                }
+                content={activeDependencyTab.content ?? ''}
+                contentHash={activeDependencyTab.contentHash}
+                language={activeDependencyTab.languageId || 'typescript'}
+                location={
+                  activeDependencyTab.line
+                    ? { lineStart: activeDependencyTab.line, lineEnd: activeDependencyTab.line }
+                    : undefined
+                }
+                openRequest={activeDependencyTab.nonce}
+                suppressAutoScroll={false}
+                enableCodeIntelligence
+                onCursorPositionChange={setCursorPosition}
+                onEditorReady={() => undefined}
+                onCreateComment={undefined}
+                overlay={null}
+              />
+            </Suspense>
+          )
+        ) : !activePath ? (
           <div className="grid h-full place-items-center p-8 text-center text-caption text-tertiary">
             {t('code_review.empty.select_file')}
           </div>
@@ -1882,33 +2029,30 @@ export function CodeReviewWorkbench({
               </div>
             </div>
           )
-        ) : binaryFallbackFile ? (
-          <ProjectBinaryFallback
-            file={binaryFallbackFile}
+        ) : activeRichStageKind && stagePath ? (
+          <CodeReviewRichPreviewStage
+            kind={activeRichStageKind}
+            path={stagePath}
+            sessionId={sessionId}
+            projectId={projectId}
+            worktreeId={worktreeId}
             platform={platform}
-            onCopyPath={() => {
-              void navigator.clipboard?.writeText(binaryFallbackFile.relativePath).then(
-                () => onToast(t('file.image.copied_path')),
-                () => onNotice(t('file.image.copy_failed')),
-              )
+            refreshNonce={workbench.refreshNonce}
+            file={binaryFallbackFile ?? activeDisplayState?.fullFile}
+            htmlViewport={htmlViewport}
+            onOpenWorkspaceFile={(targetPath, loc) => {
+              setActiveDependencyTabId(undefined)
+              workbench.openFile(targetPath, {
+                ...(loc?.line ? { line: loc.line } : {}),
+                pin: false,
+                transient: false,
+                pushHistory: true,
+              })
             }}
-            onRevealFile={
-              !isRemoteHost && projectId
-                ? () => {
-                    void window.pact
-                      .openInEditor?.({
-                        editorId: 'file-manager',
-                        projectId,
-                        sessionId,
-                        ...(worktreeId ? { worktreeId } : {}),
-                        targetKind: 'file',
-                        relativePath: binaryFallbackFile.relativePath,
-                        persistPreference: false,
-                      })
-                      .catch(() => undefined)
-                  }
-                : undefined
-            }
+            onSwitchToCode={() => setViewMode('file')}
+            onImageMetaChange={handleImageMetaChange}
+            onNotice={onNotice}
+            onToast={onToast}
           />
         ) : diffPreviewUnavailable ? (
           activeTrail &&
@@ -2006,6 +2150,7 @@ export function CodeReviewWorkbench({
                   location={viewerLocation}
                   openRequest={!isRetainedLoading ? workbench.activeLocation?.nonce : undefined}
                   suppressAutoScroll={suppressViewerAutoScroll}
+                  enableCodeIntelligence
                   viewerRef={diffViewerHandleRef}
                   onHunkStateChange={(state) => {
                     if (!isRetainedLoading) setDiffHunkState({ key: displayedRevisionKey, state })
@@ -2016,6 +2161,7 @@ export function CodeReviewWorkbench({
                     }
                   }}
                   onDiffEditorReady={setDiffEditor}
+                  onCursorPositionChange={setCursorPosition}
                   onCreateComment={
                     !isRetainedLoading
                       ? (selection) =>
@@ -2039,7 +2185,9 @@ export function CodeReviewWorkbench({
                   location={viewerLocation}
                   openRequest={!isRetainedLoading ? workbench.activeLocation?.nonce : undefined}
                   suppressAutoScroll={suppressViewerAutoScroll}
+                  enableCodeIntelligence
                   onEditorReady={setCodeEditor}
+                  onCursorPositionChange={setCursorPosition}
                   onCreateComment={
                     !isRetainedLoading
                       ? (selection) =>
@@ -2063,13 +2211,14 @@ export function CodeReviewWorkbench({
         (activePath !== activeTrailStep.filePath ||
           (!fileLoading &&
             !isRetainedLoading &&
-            (!trailZoneVisible || Boolean(binaryFallbackFile || offlineFileMissing)))) ? (
+            (!trailZoneVisible ||
+              isRichPreviewActive ||
+              Boolean(binaryFallbackFile || offlineFileMissing)))) ? (
           <CodeTrailFloatingReturnPill
             stepIndex={activeTrailStepIndex}
             totalSteps={activeTrail.steps.length}
             stepTitle={activeTrailStep.title}
             onReturnToStep={() => {
-              setViewMode(activeTrailStep.viewMode)
               setReturnToStepNonce((n) => n + 1)
               workbench.openFile(activeTrailStep.filePath, {
                 pin: false,
@@ -2083,6 +2232,57 @@ export function CodeReviewWorkbench({
           />
         ) : null}
       </div>
+
+      {/* Slim 24px VS Code bottom status bar + bottom-right flyout & missing-LSP toast */}
+      <CodeReviewStatusBar
+        languageLabel={formatLanguageDisplay(
+          activeDependencyTab
+            ? activeDependencyTab.languageId || 'typescript'
+            : activePath
+              ? (projectFileLanguage(activePath, afterContent || beforeContent) ?? 'plaintext')
+              : 'plaintext',
+        )}
+        cursorPosition={cursorPosition}
+        activeServer={
+          activeDependencyTab
+            ? codeIntelligence.statuses.find((s) => s.serverId === 'typescript')
+            : codeIntelligence.serverForPath(activePath)
+        }
+        dependencyPackageLabel={
+          activeDependencyTab
+            ? (activeDependencyTab.packageLabel ?? activeDependencyTab.displayName)
+            : undefined
+        }
+        isRichPreview={isRichPreviewActive}
+        previewSummary={richPreviewSummary}
+        isRemote={isRemoteHost}
+        reprobing={codeIntelligence.reprobing}
+        toastDismissed={(() => {
+          if (lspModalState.open) return true
+          const srv = activeDependencyTab ? undefined : codeIntelligence.serverForPath(activePath)
+          return srv ? codeIntelligence.isToastDismissed(srv.serverId) : true
+        })()}
+        onDismissToast={codeIntelligence.dismissToast}
+        onRestartServer={(serverId) => {
+          void codeIntelligence.reprobe({ serverId, restart: true })
+        }}
+        onRecheckServer={(serverId) => {
+          void codeIntelligence.reprobe({ serverId, refreshPath: true })
+        }}
+        onTrustWorkspace={(serverId) => {
+          void codeIntelligence.configure({
+            action: 'set_project_override',
+            projectId,
+            sessionId,
+            serverId,
+            trustedWorkspace: true,
+            enabled: true,
+          })
+        }}
+        onOpenLanguageServices={(focusServerId) => {
+          setLspModalState({ open: true, focusServerId })
+        }}
+      />
     </main>
   )
 
@@ -2095,252 +2295,47 @@ export function CodeReviewWorkbench({
       className="relative flex h-full min-h-0 w-full flex-col overflow-hidden bg-canvas text-primary"
     >
       {/* Borderless Warm Porcelain Atelier Titlebar — calm 3-zone Left / Center / Right rhythm */}
-      <header className="pact-titlebar workspace-titlebar h-12 shrink-0 bg-canvas">
-        <div
-          data-pact-cr-titlebar-content
-          className="pact-titlebar-content flex h-full min-w-0 items-center justify-between gap-2 px-3 lg:grid lg:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] lg:gap-3 lg:px-3.5"
-        >
-          {/* Left: borderless explorer toggle + quiet Back to Chat + subtle project context */}
-          <div className="flex min-w-0 items-center gap-1">
-            <button
-              ref={explorerToggleRef}
-              type="button"
-              data-pact-cr-explorer-toggle
-              aria-expanded={explorerOpen}
-              aria-label={t('code_review.header.toggle_explorer')}
-              title={t('code_review.header.toggle_explorer')}
-              className={`pact-pressable relative grid size-8 shrink-0 cursor-pointer place-items-center rounded-lg transition-colors focus-visible:outline-2 focus-visible:outline-focus ${
-                explorerOpen
-                  ? 'bg-row-selected text-primary'
-                  : 'text-secondary hover:bg-row-hover hover:text-primary'
-              }`}
-              onClick={toggleExplorer}
-            >
-              <PanelLeft aria-hidden="true" className="size-4" strokeWidth={1.75} />
-              {isMobileViewport && !isExploreChrome && totalChangedFiles > 0 ? (
-                <span
-                  aria-hidden="true"
-                  data-pact-cr-explorer-badge
-                  className="pointer-events-none absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-surface-inverse px-1 text-[10px] leading-none font-semibold tabular-nums text-inverse"
-                >
-                  {totalChangedFiles > 99 ? '99+' : totalChangedFiles}
-                </span>
-              ) : null}
-            </button>
-
-            <button
-              type="button"
-              data-pact-cr-back-to-chat
-              className="pact-pressable inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg px-2 text-caption font-medium text-secondary transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
-              onClick={workbench.closeWorkbench}
-            >
-              <ArrowLeft aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.75} />
-              <span>{t('code_review.header.back_to_chat')}</span>
-            </button>
-
-            <div
-              className="hidden min-w-0 items-center gap-1.5 text-caption lg:flex"
-              title={`${projectName} / ${sessionTitle}`}
-            >
-              <span aria-hidden="true" className="shrink-0 text-border-strong">
-                /
-              </span>
-              <span className="max-w-40 truncate text-tertiary">{projectName}</span>
-            </div>
-          </div>
-
-          {/* Center: single primary scope switcher (relocated into Explorer drawer on < 700px mobile) */}
-          {!isExploreChrome && !isMobileViewport ? (
-            scopeSwitcherElement
-          ) : (
-            <div aria-hidden="true" className="hidden lg:block" />
-          )}
-
-          {/* Right: review progress -> Quick Open -> Send feedback */}
-          <div className="flex min-w-0 shrink-0 items-center justify-end gap-1.5">
-            {!isExploreChrome ? (
-              <div
-                data-pact-cr-files-progress
-                title={t('code_review.header.files_reviewed', {
-                  reviewed: workbench.reviewedFilePaths.size,
-                  total: totalChangedFiles,
-                })}
-                className="hidden shrink-0 items-center gap-1.5 whitespace-nowrap px-1.5 text-[11.5px] font-medium tabular-nums text-secondary lg:inline-flex"
-              >
-                <span
-                  aria-hidden="true"
-                  className="inline-block h-1 w-7 overflow-hidden rounded-full bg-border-strong"
-                >
-                  <span
-                    className={`block h-full rounded-full transition-all duration-200 ${
-                      totalChangedFiles > 0 && workbench.reviewedFilePaths.size >= totalChangedFiles
-                        ? 'bg-diff-added-foreground'
-                        : 'bg-focus'
-                    }`}
-                    style={{
-                      width: `${
-                        totalChangedFiles > 0
-                          ? Math.min(
-                              100,
-                              Math.round(
-                                (workbench.reviewedFilePaths.size / totalChangedFiles) * 100,
-                              ),
-                            )
-                          : 0
-                      }%`,
-                    }}
-                  />
-                </span>
-                <span>
-                  {workbench.reviewedFilePaths.size} / {totalChangedFiles}
-                </span>
-              </div>
-            ) : null}
-
-            <button
-              type="button"
-              aria-label={t('code_review.header.quick_open')}
-              title={t('code_review.header.quick_open')}
-              data-pact-cr-quick-open-btn
-              className="pact-pressable inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg px-2 text-caption text-secondary transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
-              onClick={() => setQuickOpenVisible(true)}
-            >
-              <Search aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.75} />
-              <kbd className="hidden rounded bg-surface-muted px-1 py-0.5 font-mono text-[10px] text-tertiary lg:inline">
-                {quickOpenShortcut}
-              </kbd>
-            </button>
-
-            {/* Decoupled Send feedback trigger & popover */}
-            <div className="relative shrink-0" data-titlebar-interactive>
-              <button
-                type="button"
-                data-pact-cr-send-feedback-btn
-                className="pact-pressable inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg bg-surface-inverse px-3 text-caption font-medium text-inverse hover:brightness-95 focus-visible:outline-2 focus-visible:outline-focus"
-                onClick={() => setFeedbackOpen((v) => !v)}
-              >
-                <Send aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-                <span>
-                  {totalDraftCount > 0
-                    ? t('code_review.header.send_feedback_count', { count: totalDraftCount })
-                    : t('code_review.header.send_feedback')}
-                </span>
-              </button>
-
-              {feedbackOpen ? (
-                <dialog
-                  open
-                  aria-label={t('code_review.feedback.title')}
-                  data-pact-cr-feedback-popover
-                  className="select-text absolute top-10 right-0 left-auto z-40 m-0 w-[min(22rem,calc(100vw-1.5rem))] rounded-2xl border border-border-strong bg-surface-raised p-3.5 text-caption text-primary shadow-popover"
-                >
-                  <div className="mb-2 flex items-center justify-between gap-2">
-                    <span className="font-semibold text-primary">
-                      {t('code_review.feedback.title')}
-                    </span>
-                    <button
-                      type="button"
-                      aria-label={t('common.close')}
-                      className="grid size-5 cursor-pointer place-items-center rounded text-tertiary hover:bg-row-hover hover:text-primary"
-                      onClick={() => setFeedbackOpen(false)}
-                    >
-                      <X aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-                    </button>
-                  </div>
-
-                  {feedbackBlocked ? (
-                    <div className="mb-3 rounded-xl border border-status-warning/40 bg-status-warning-muted p-2.5 text-status-warning-foreground">
-                      <div className="flex items-start gap-2">
-                        <AlertTriangle
-                          aria-hidden="true"
-                          className="mt-0.5 size-4 shrink-0"
-                          strokeWidth={1.75}
-                        />
-                        <p className="leading-relaxed">
-                          {offlineBlocked
-                            ? t('code_review.feedback.blocked_disconnected')
-                            : nativeInputBlocked
-                              ? t('code_review.feedback.blocked_native_input')
-                              : t('code_review.feedback.blocked_recovery')}
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        className="mt-2 inline-flex h-7 cursor-pointer items-center rounded-lg bg-surface-raised px-2.5 font-medium text-primary hover:bg-row-hover"
-                        onClick={() => {
-                          setFeedbackOpen(false)
-                          workbench.closeWorkbench()
-                        }}
-                      >
-                        {t('code_review.feedback.go_to_chat')}
-                      </button>
-                    </div>
-                  ) : null}
-
-                  <p data-pact-cr-feedback-summary className="mb-2 text-secondary">
-                    {totalDraftCount === 0
-                      ? t('code_review.feedback.no_comments')
-                      : chatDraftCount > 0
-                        ? t('code_review.feedback.mixed_summary', {
-                            fileCount: fileDraftCount,
-                            chatCount: chatDraftCount,
-                          })
-                        : t('code_review.feedback.file_only_summary', { count: fileDraftCount })}
-                  </p>
-
-                  <label className="mb-1 block text-[11px] font-medium text-secondary">
-                    {t('code_review.feedback.note_label')}
-                  </label>
-                  <textarea
-                    rows={3}
-                    maxLength={4000}
-                    value={feedbackNote}
-                    placeholder={t('code_review.feedback.note_placeholder')}
-                    data-pact-cr-feedback-note
-                    className="w-full resize-none rounded-xl border border-border bg-surface px-2.5 py-2 text-[12.5px] text-primary outline-none focus:border-focus"
-                    onChange={(event) => setFeedbackNote(event.target.value)}
-                  />
-                  <p className="mt-1.5 text-[11px] text-tertiary">
-                    {t('code_review.feedback.composer_preserved')}
-                  </p>
-                  <div className="mt-3 flex items-center justify-end gap-2">
-                    <button
-                      type="button"
-                      className="pact-pressable h-7.5 cursor-pointer rounded-lg border border-border bg-surface px-2.5 font-medium text-secondary hover:bg-row-hover hover:text-primary"
-                      onClick={() => setFeedbackOpen(false)}
-                    >
-                      {t('code_review.comment.cancel')}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={!canSendFeedback}
-                      data-pact-cr-feedback-submit
-                      className="pact-pressable inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-lg bg-surface-inverse px-3 font-medium text-inverse disabled:cursor-default disabled:opacity-45"
-                      onClick={() => {
-                        const submittedNote = feedbackNote
-                        void (async () => {
-                          const ok = await workbench.sendReviewFeedback({ note: submittedNote })
-                          if (ok) {
-                            setFeedbackNote((prev) => (prev === submittedNote ? '' : prev))
-                            setFeedbackOpen(false)
-                          }
-                        })()
-                      }}
-                    >
-                      <Send aria-hidden="true" className="size-3" strokeWidth={1.75} />
-                      <span>
-                        {workbench.sendingFeedback
-                          ? t('code_review.feedback.sending')
-                          : t('code_review.feedback.send')}
-                      </span>
-                    </button>
-                  </div>
-                </dialog>
-              ) : null}
-            </div>
-          </div>
-        </div>
-      </header>
+      <CodeReviewWorkbenchHeader
+        explorerToggleRef={explorerToggleRef}
+        explorerOpen={explorerOpen}
+        isMobileViewport={isMobileViewport}
+        isExploreChrome={isExploreChrome}
+        projectName={projectName}
+        sessionTitle={sessionTitle}
+        reviewedCount={workbench.reviewedFilePaths.size}
+        totalChangedFiles={totalChangedFiles}
+        quickOpenShortcut={quickOpenShortcut}
+        scopeSwitcherElement={scopeSwitcherElement}
+        feedbackOpen={feedbackOpen}
+        feedbackBlocked={feedbackBlocked}
+        offlineBlocked={offlineBlocked}
+        nativeInputBlocked={nativeInputBlocked}
+        totalDraftCount={totalDraftCount}
+        fileDraftCount={fileDraftCount}
+        chatDraftCount={chatDraftCount}
+        feedbackNote={feedbackNote}
+        canSendFeedback={canSendFeedback}
+        sendingFeedback={workbench.sendingFeedback}
+        onToggleExplorer={toggleExplorer}
+        onCloseWorkbench={workbench.closeWorkbench}
+        onOpenQuickOpen={() => {
+          setQuickOpenPrefix('')
+          setQuickOpenVisible(true)
+        }}
+        onToggleFeedbackOpen={() => setFeedbackOpen((v) => !v)}
+        onCloseFeedback={() => setFeedbackOpen(false)}
+        onFeedbackNoteChange={setFeedbackNote}
+        onSendFeedback={() => {
+          const submittedNote = feedbackNote
+          void (async () => {
+            const ok = await workbench.sendReviewFeedback({ note: submittedNote })
+            if (ok) {
+              setFeedbackNote((prev) => (prev === submittedNote ? '' : prev))
+              setFeedbackOpen(false)
+            }
+          })()
+        }}
+      />
 
       {/* Main Warm Porcelain Atelier Split Body */}
       {isNarrowViewport ? (
@@ -2428,25 +2423,53 @@ export function CodeReviewWorkbench({
       {quickOpenVisible ? (
         <CodeReviewQuickOpenModal
           open
+          initialPrefix={quickOpenPrefix}
           projectId={projectId}
           sessionId={sessionId}
+          leaseId={codeIntelligence.leaseId}
+          activePath={activeDependencyTab ? undefined : activePath}
+          activeContentHash={activeDependencyTab ? undefined : (afterContentHash ?? undefined)}
+          activeSourceKind={activeCodeSourceKind}
           onClose={closeQuickOpen}
-          onSelectFile={(path) => workbench.openFile(path, { pin: false, transient: false })}
+          onSelectFile={(path, loc) => {
+            setActiveDependencyTabId(undefined)
+            workbench.openFile(path, {
+              ...(loc?.line ? { line: loc.line } : {}),
+              ...(loc?.column ? { column: loc.column } : {}),
+              pin: false,
+              transient: false,
+            })
+          }}
+          onSelectDependencyTarget={(target) => {
+            void openDependencyTarget(target)
+          }}
+          onGoToLine={(line) => {
+            if (activeMonacoEditor) {
+              activeMonacoEditor.setPosition({ lineNumber: line, column: 1 })
+              activeMonacoEditor.revealLineInCenter(line)
+              activeMonacoEditor.focus()
+            } else if (activePath) {
+              workbench.openFile(activePath, { line, column: 1 })
+            }
+          }}
         />
       ) : null}
 
-      <CodeReviewSymbolPopover
-        state={symbolPopover}
-        onClose={() => setSymbolPopoverState(undefined)}
-        onSelect={(candidate) => {
-          workbench.openFile(candidate.path, {
-            line: candidate.line,
-            column: candidate.column,
-            pin: false,
-            transient: false,
-          })
-        }}
-      />
+      {lspModalState.open ? (
+        <CodeLensLanguageServicesModal
+          open
+          sessionId={sessionId}
+          projectId={projectId}
+          isRemote={isRemoteHost}
+          focusServerId={lspModalState.focusServerId}
+          statuses={codeIntelligence.statuses}
+          customServers={codeIntelligence.customServers}
+          reprobing={codeIntelligence.reprobing}
+          onClose={() => setLspModalState({ open: false })}
+          onReprobe={codeIntelligence.reprobe}
+          onConfigure={codeIntelligence.configure}
+        />
+      ) : null}
 
       <CodeReviewOverlapDiscardModal
         targetPath={workbench.pendingOverlapReject?.request.path}

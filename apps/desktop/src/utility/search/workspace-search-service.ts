@@ -12,7 +12,6 @@ import {
   WORKSPACE_SEARCH_WIRE_BUDGET_BYTES,
   workspaceFileSearchInputSchema,
   workspaceFileSearchResultSchema,
-  workspaceSymbolDefinitionsInputSchema,
   type ConversationMentionPreviewInput,
   type ConversationMentionPreviewResult,
   type ConversationMentionSearchInput,
@@ -23,8 +22,6 @@ import {
   type WorkspaceSearchHit,
   type WorkspaceSearchInput,
   type WorkspaceSearchResult,
-  type WorkspaceSymbolDefinitionsInput,
-  type WorkspaceSymbolDefinitionsResult,
 } from '@pact/contracts'
 import {
   trimHitsToWireBudget,
@@ -35,8 +32,6 @@ import {
 
 import type { SessionWorkspaceRootResolver } from '../session-workspace/session-workspace-root'
 import type { WorkspaceFileSearch } from './workspace-file-search'
-
-import { searchWorkspaceSymbolDefinitions } from './symbol-definition-search'
 
 export interface WorkspaceSearchServiceOptions {
   readonly projects: ProjectCatalogRepository
@@ -328,43 +323,6 @@ export class WorkspaceSearchService {
       ok: true,
       value: conversationMentionPreviewResultSchema.parse(result),
     }
-  }
-
-  async findSymbolDefinitions(
-    rawInput: WorkspaceSymbolDefinitionsInput,
-    remoteRestricted = false,
-    callerKey?: string,
-  ): Promise<RpcResult<WorkspaceSymbolDefinitionsResult>> {
-    const parsed = workspaceSymbolDefinitionsInputSchema.safeParse(rawInput)
-    if (!parsed.success) {
-      return {
-        ok: false,
-        error: { code: 'VALIDATION', message: 'Invalid symbol definition query.' },
-      }
-    }
-    const session = this.options.sessions.find(parsed.data.sessionId)
-    if (!session || session.status === 'archived') {
-      return {
-        ok: false,
-        error: { code: 'VALIDATION', message: 'This Session is unavailable.' },
-      }
-    }
-    const project = this.options.projects.find(session.projectId)
-    if (!project || project.archivedAt) {
-      return {
-        ok: false,
-        error: { code: 'VALIDATION', message: 'This Project is unavailable.' },
-      }
-    }
-    const effectiveCwd = this.options.resolveSessionWorkspaceRoot(session, project).effectiveCwd
-    const result = await searchWorkspaceSymbolDefinitions({
-      callerKey,
-      remoteRestricted,
-      request: parsed.data,
-      projectKind: project.kind,
-      effectiveCwd,
-    })
-    return { ok: true, value: result }
   }
 
   private resolveEffectiveCwd(

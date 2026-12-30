@@ -66,7 +66,12 @@ export interface CodeReviewWorkbenchState {
   readonly reviewedFilePaths: ReadonlySet<string>
   readonly activePath: string | undefined
   readonly activeLocation:
-    | { lineStart: number; column?: number | undefined; nonce: number }
+    | {
+        lineStart: number
+        column?: number | undefined
+        endColumn?: number | undefined
+        nonce: number
+      }
     | undefined
   readonly openPaths: readonly {
     readonly path: string
@@ -89,6 +94,7 @@ export interface CodeReviewWorkbenchState {
     options?: {
       readonly line?: number | undefined
       readonly column?: number | undefined
+      readonly endColumn?: number | undefined
       readonly pin?: boolean | undefined
       readonly transient?: boolean | undefined
       readonly pushHistory?: boolean | undefined
@@ -302,7 +308,13 @@ export function useCodeReviewWorkbench({
   >([])
   const [activePath, setActivePath] = useState<string | undefined>(undefined)
   const [activeLocation, setActiveLocation] = useState<
-    { lineStart: number; column?: number | undefined; nonce: number } | undefined
+    | {
+        lineStart: number
+        column?: number | undefined
+        endColumn?: number | undefined
+        nonce: number
+      }
+    | undefined
   >(undefined)
   const [historyState, setHistoryState] = useState<{
     readonly entries: readonly CodeReviewNavigationEntry[]
@@ -444,6 +456,7 @@ export function useCodeReviewWorkbench({
       options?: {
         readonly line?: number | undefined
         readonly column?: number | undefined
+        readonly endColumn?: number | undefined
         readonly pin?: boolean | undefined
         readonly transient?: boolean | undefined
         readonly pushHistory?: boolean | undefined
@@ -510,7 +523,12 @@ export function useCodeReviewWorkbench({
 
       setActivePath(normalized)
       if (options?.line !== undefined) {
-        setActiveLocation({ lineStart: options.line, column: options.column, nonce })
+        setActiveLocation({
+          lineStart: options.line,
+          column: options.column,
+          endColumn: options.endColumn,
+          nonce,
+        })
       } else {
         setActiveLocation(undefined)
       }

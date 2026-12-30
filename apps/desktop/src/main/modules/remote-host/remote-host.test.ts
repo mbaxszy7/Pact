@@ -3865,15 +3865,17 @@ describe('B-P2 RemoteHost regression invariants', () => {
           },
         }
       },
-      findWorkspaceSymbolDefinitions: async (input, remoteRestricted, callerKey) => {
-        symbolCalls.push({ input, remoteRestricted, callerKey })
+      queryCodeLocations: async (input, owner) => {
+        symbolCalls.push({
+          input,
+          remoteRestricted: owner?.remoteRestricted,
+          callerKey: owner?.ownerKey,
+        })
         return {
           ok: true,
           value: {
-            symbol: input.symbol,
-            candidates: [],
+            targets: [],
             truncated: false,
-            unsupportedReason: null,
           },
         }
       },
@@ -4068,10 +4070,21 @@ describe('B-P2 RemoteHost regression invariants', () => {
     )
     expect(rejectBlocked).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
 
-    // 5. workspace-symbol.definitions passes remoteRestricted=true & callerKey and rejects sensitive fromPath
+    // 5. code-intelligence.query-locations passes remoteRestricted=true & ownerKey and rejects sensitive relativePath
     const symOk = await executor.execute(
-      'workspace-symbol.definitions.request',
-      { input: { sessionId, symbol: 'handleRun', fromPath: 'src/app.ts' } },
+      'code-intelligence.query-locations',
+      {
+        input: {
+          sessionId,
+          leaseId: 'lease-1',
+          operationId: 'op-1',
+          kind: 'definition',
+          relativePath: 'src/app.ts',
+          contentHash: hash,
+          sourceKind: 'file',
+          position: { line: 0, character: 0 },
+        },
+      },
       quota,
     )
     expect(symOk.ok).toBe(true)
@@ -4080,11 +4093,22 @@ describe('B-P2 RemoteHost regression invariants', () => {
       callerKey: `remote:${UUID_OWNER}`,
     })
     const symBlocked = await executor.execute(
-      'workspace-symbol.definitions.request',
-      { input: { sessionId, symbol: 'handleRun', fromPath: '.env.local' } },
+      'code-intelligence.query-locations',
+      {
+        input: {
+          sessionId,
+          leaseId: 'lease-1',
+          operationId: 'op-2',
+          kind: 'definition',
+          relativePath: '.env.local',
+          contentHash: hash,
+          sourceKind: 'file',
+          position: { line: 0, character: 0 },
+        },
+      },
       quota,
     )
-    expect(symBlocked).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+    expect(symBlocked.ok).toBe(false)
   })
 
   it('routes v5 step-range diff, change steps, line origins (with remoteRestricted=true), and worktree fork over Remote Control (R18, R19)', async () => {

@@ -1,0 +1,975 @@
+// @vitest-environment jsdom
+
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import type { CodeIntelligenceChanged, CodeServerStatus, DesktopBridge } from '@pact/contracts'
+
+import { matchServerIdForPath, useCodeIntelligence } from '../../app/useCodeIntelligence'
+import { LocaleProvider } from '../../i18n/LocaleProvider'
+import { CodeLensLanguageServicesModal } from './CodeLensLanguageServicesModal'
+import { buildHighlightedSearchPreview, CodeReviewExplorerRail } from './CodeReviewExplorerRail'
+import { CodeReviewQuickOpenModal } from './CodeReviewQuickOpenModal'
+import {
+  CodeReviewRichPreviewStage,
+  resolveCodeReviewStageState,
+} from './CodeReviewRichPreviewStage'
+import { CodeReviewStatusBar } from './CodeReviewStatusBar'
+
+const SESSION_ID = '11111111-1111-4111-8111-111111111111'
+const PROJECT_ID = '22222222-2222-4222-8222-222222222222'
+const CONTENT_HASH = 'a'.repeat(64)
+
+function makeServerStatus(overrides: Partial<CodeServerStatus> = {}): CodeServerStatus {
+  return {
+    serverId: 'typescript',
+    displayName: 'TypeScript',
+    availability: 'builtin',
+    phase: 'ready',
+    ...overrides,
+  }
+}
+
+describe('Code Lens IDE read-only UI (Stage 2B)', () => {
+  const originalPact = window.pact
+  let listProjectDirectoryMock: ReturnType<
+    typeof vi.fn<NonNullable<DesktopBridge['listProjectDirectory']>>
+  >
+  let searchWorkspaceTextMock: ReturnType<typeof vi.fn<DesktopBridge['searchWorkspaceText']>>
+
+  beforeEach(() => {
+    listProjectDirectoryMock = vi.fn<NonNullable<DesktopBridge['listProjectDirectory']>>(
+      async () => ({
+        ok: true,
+        value: {
+          sessionId: SESSION_ID,
+          scopeRootLabel: 'demo',
+          relativePath: '',
+          entries: [{ name: 'src', relativePath: 'src', kind: 'directory', ignored: false }],
+          nextCursor: null,
+          truncated: false,
+        },
+      }),
+    )
+    searchWorkspaceTextMock = vi.fn<DesktopBridge['searchWorkspaceText']>(async () => ({
+      ok: true,
+      value: {
+        hits: [
+          {
+            relativePath: 'src/service.ts',
+            range: {
+              start: { line: 4, character: 13 },
+              end: { line: 4, character: 25 },
+            },
+            previewLine: 'export class ScoreService {}',
+          },
+        ],
+        truncated: false,
+        scopeApplied: {
+          maxFileBytes: 1_048_576,
+          respectIgnoreFiles: true,
+          excludedSensitiveFiles: true,
+        },
+      },
+    }))
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Narrow test double for DesktopBridge.
+    window.pact = {
+      searchWorkspaceFiles: vi.fn<NonNullable<DesktopBridge['searchWorkspaceFiles']>>(async () => ({
+        ok: true,
+        value: {
+          query: 'app',
+          hits: [{ path: 'src/app.ts', name: 'app.ts', parentDir: 'src' }],
+          truncated: false,
+        },
+      })),
+      listProjectDirectory: listProjectDirectoryMock,
+      readCodeSymbols: vi.fn<DesktopBridge['readCodeSymbols']>(async (input) => ({
+        ok: true,
+        value: {
+          symbols:
+            input.kind === 'document'
+              ? [
+                  {
+                    name: 'renderDashboard',
+                    kind: 12,
+                    target: {
+                      kind: 'workspace',
+                      relativePath: 'src/app.ts',
+                      range: {
+                        start: { line: 14, character: 0 },
+                        end: { line: 14, character: 15 },
+                      },
+                      selectionRange: {
+                        start: { line: 14, character: 0 },
+                        end: { line: 14, character: 15 },
+                      },
+                    },
+                  },
+                ]
+              : [
+                  {
+                    name: 'ScoreService',
+                    kind: 5,
+                    containerName: 'src/service.ts',
+                    target: {
+                      kind: 'workspace',
+                      relativePath: 'src/service.ts',
+                      range: {
+                        start: { line: 4, character: 0 },
+                        end: { line: 4, character: 12 },
+                      },
+                      selectionRange: {
+                        start: { line: 4, character: 0 },
+                        end: { line: 4, character: 12 },
+                      },
+                    },
+                  },
+                ],
+          truncated: false,
+        },
+      })),
+      searchWorkspaceText: searchWorkspaceTextMock,
+      cancelCodeIntelligenceRequest: vi.fn<DesktopBridge['cancelCodeIntelligenceRequest']>(
+        async () => ({ ok: true, value: { cancelled: true } }),
+      ),
+      selectCodeIntelligenceExecutable: vi.fn<DesktopBridge['selectCodeIntelligenceExecutable']>(
+        async () => ({ ok: true, value: { path: '/usr/local/bin/my-lsp' } }),
+      ),
+    } as unknown as DesktopBridge
+  })
+
+  afterEach(() => {
+    cleanup()
+    window.pact = originalPact
+  })
+
+  it('CodeReviewQuickOpenModal uses single-input VS Code prefixes (plain, @, #, :) without segmented tabs', async () => {
+    const onSelectFile =
+      vi.fn<
+        (path: string, loc?: { line?: number | undefined; column?: number | undefined }) => void
+      >()
+    const onGoToLine = vi.fn<(line: number) => void>()
+    const onClose = vi.fn<() => void>()
+
+    render(
+      <LocaleProvider>
+        <CodeReviewQuickOpenModal
+          open
+          projectId={PROJECT_ID}
+          sessionId={SESSION_ID}
+          leaseId="lease-1"
+          activePath="src/app.ts"
+          activeContentHash={CONTENT_HASH}
+          activeSourceKind="file"
+          onClose={onClose}
+          onSelectFile={onSelectFile}
+          onGoToLine={onGoToLine}
+        />
+      </LocaleProvider>,
+    )
+
+    // No segmented mode tabs inside the single-input palette.
+    expect(screen.queryByRole('tablist')).toBeNull()
+
+    const input = document.querySelector<HTMLInputElement>(
+      '[data-pact-code-review-quick-open] input',
+    )!
+    expect(input).not.toBeNull()
+    // 1. Outline mode via @ prefix.
+    fireEvent.change(input, { target: { value: '@render' } })
+    await waitFor(() => {
+      expect(screen.getByText('renderDashboard')).toBeTruthy()
+    })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onSelectFile).toHaveBeenCalledWith('src/app.ts', { line: 15, column: 1 })
+
+    // 2. Workspace symbols mode via # prefix.
+    fireEvent.change(input, { target: { value: '#Score' } })
+    await waitFor(() => {
+      expect(screen.getByText('ScoreService')).toBeTruthy()
+    })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onSelectFile).toHaveBeenCalledWith('src/service.ts', { line: 5, column: 1 })
+
+    // 3. Go to line via : prefix.
+    fireEvent.change(input, { target: { value: ':42' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onGoToLine).toHaveBeenCalledWith(42)
+  })
+
+  it('CodeReviewExplorerRail defaults to Files when 0 diffs and queries ripgrep in Search tab', async () => {
+    const onSelectProjectFile =
+      vi.fn<
+        (
+          path: string,
+          pin: boolean,
+          loc?: { line?: number | undefined; column?: number | undefined },
+        ) => void
+      >()
+
+    const { container } = render(
+      <LocaleProvider>
+        <CodeReviewExplorerRail
+          sessionId={SESSION_ID}
+          leaseId="lease-1"
+          projectId={PROJECT_ID}
+          scopeRootLabel="demo"
+          changedFiles={[]}
+          changedLoading={false}
+          reviewedFilePaths={new Set()}
+          activePath={undefined}
+          commentCountByPath={new Map()}
+          onSelectChangedFile={vi.fn<() => void>()}
+          onSelectProjectFile={onSelectProjectFile}
+        />
+      </LocaleProvider>,
+    )
+
+    // With 0 changed files, Files tab is active by default and lists root directory.
+    await waitFor(() => {
+      expect(listProjectDirectoryMock).toHaveBeenCalled()
+    })
+
+    // Switch to 3rd Search tab and run a workspace text search.
+    const searchTab = container.querySelector('[data-pact-cr-rail-tab="search"]')!
+    expect(searchTab).not.toBeNull()
+    fireEvent.click(searchTab)
+
+    const searchInput = container.querySelector<HTMLInputElement>(
+      '[data-pact-cr-text-search-input]',
+    )!
+    expect(searchInput).not.toBeNull()
+    fireEvent.change(searchInput, { target: { value: 'ScoreService' } })
+
+    await waitFor(() => {
+      expect(searchWorkspaceTextMock).toHaveBeenCalledWith(
+        expect.objectContaining({ sessionId: SESSION_ID, query: 'ScoreService' }),
+      )
+    })
+
+    const hitRow = await waitFor(() => {
+      const el = container.querySelector('[data-pact-cr-search-hit]')
+      expect(el).not.toBeNull()
+      return el!
+    })
+    fireEvent.click(hitRow)
+    expect(onSelectProjectFile).toHaveBeenCalledWith('src/service.ts', false, {
+      line: 5,
+      column: 14,
+      endColumn: 26,
+    })
+  })
+
+  it('CodeReviewStatusBar shows 24px bar, flyout actions, missing-LSP toast, and hides local mutations in remote mode', () => {
+    const onOpenLanguageServices = vi.fn<(id?: string) => void>()
+    const onRecheckServer = vi.fn<(id?: string) => void>()
+    const onDismissToast = vi.fn<(id: string) => void>()
+
+    const missingGo = makeServerStatus({
+      serverId: 'go',
+      displayName: 'Go (gopls)',
+      availability: 'missing',
+      phase: 'idle',
+    })
+
+    const { container, rerender } = render(
+      <LocaleProvider>
+        <CodeReviewStatusBar
+          languageLabel="Go"
+          cursorPosition={{ line: 12, column: 7 }}
+          activeServer={missingGo}
+          isRemote={false}
+          reprobing={false}
+          toastDismissed={false}
+          onDismissToast={onDismissToast}
+          onRestartServer={vi.fn<() => void>()}
+          onRecheckServer={onRecheckServer}
+          onTrustWorkspace={vi.fn<() => void>()}
+          onOpenLanguageServices={onOpenLanguageServices}
+        />
+      </LocaleProvider>,
+    )
+
+    expect(container.querySelector('[data-pact-code-intelligence-toast="go"]')).not.toBeNull()
+    fireEvent.click(container.querySelector('[data-pact-code-toast-configure]')!)
+    expect(onOpenLanguageServices).toHaveBeenCalledWith('go')
+
+    // Open status flyout via { } Go button.
+    fireEvent.click(container.querySelector('[data-pact-code-status-language]')!)
+    expect(container.querySelector('[data-pact-code-status-flyout]')).not.toBeNull()
+    fireEvent.click(container.querySelector('[data-pact-status-flyout-recheck]')!)
+    expect(onRecheckServer).toHaveBeenCalledWith('go')
+
+    // Remote mode suppresses local configure/recheck buttons in toast.
+    rerender(
+      <LocaleProvider>
+        <CodeReviewStatusBar
+          languageLabel="Go"
+          cursorPosition={{ line: 12, column: 7 }}
+          activeServer={missingGo}
+          isRemote
+          reprobing={false}
+          toastDismissed={false}
+          onDismissToast={onDismissToast}
+          onRestartServer={vi.fn<() => void>()}
+          onRecheckServer={onRecheckServer}
+          onTrustWorkspace={vi.fn<() => void>()}
+          onOpenLanguageServices={onOpenLanguageServices}
+        />
+      </LocaleProvider>,
+    )
+    expect(container.querySelector('[data-pact-code-toast-configure]')).toBeNull()
+    expect(container.querySelector('[data-pact-code-toast-recheck]')).toBeNull()
+  })
+
+  it('CodeLensLanguageServicesModal supports Test Handshake, Custom LSP creation, and remote read-only mode', async () => {
+    const goStatus = makeServerStatus({
+      serverId: 'go',
+      displayName: 'Go (gopls)',
+      availability: 'available',
+      phase: 'idle',
+    })
+    const onReprobe = vi.fn<
+      () => Promise<{
+        statuses: CodeServerStatus[]
+        handshake: { serverId: string; ok: boolean }
+      }>
+    >(async () => ({
+      statuses: [makeServerStatus(), goStatus],
+      handshake: { serverId: 'go', ok: true },
+    }))
+    const onConfigure = vi.fn<() => Promise<{ ok: boolean }>>(async () => ({ ok: true }))
+
+    const { container, rerender } = render(
+      <LocaleProvider>
+        <CodeLensLanguageServicesModal
+          open
+          sessionId={SESSION_ID}
+          projectId={PROJECT_ID}
+          isRemote={false}
+          statuses={[makeServerStatus(), goStatus]}
+          customServers={[]}
+          reprobing={false}
+          onClose={vi.fn<() => void>()}
+          onReprobe={onReprobe}
+          onConfigure={onConfigure}
+        />
+      </LocaleProvider>,
+    )
+
+    // Built-in preset tab: Test Handshake invokes onReprobe with testHandshake: true.
+    const testBtn = container.querySelector('[data-pact-lsp-handshake="go"]')!
+    expect(testBtn).not.toBeNull()
+    fireEvent.click(testBtn)
+    await waitFor(() => {
+      expect(onReprobe).toHaveBeenCalledWith({ serverId: 'go', testHandshake: true })
+    })
+
+    // Switch to Custom LSP tab and open add form.
+    fireEvent.click(container.querySelector('[data-pact-lsp-tab="custom"]')!)
+    fireEvent.click(container.querySelector('[data-pact-lsp-add-custom]')!)
+    expect(container.querySelector('[data-pact-lsp-custom-form]')).not.toBeNull()
+
+    // Remote mode hides add-custom action and recheck-all button and renders read-only notice.
+    rerender(
+      <LocaleProvider>
+        <CodeLensLanguageServicesModal
+          open
+          sessionId={SESSION_ID}
+          projectId={PROJECT_ID}
+          isRemote
+          statuses={[makeServerStatus(), goStatus]}
+          customServers={[]}
+          reprobing={false}
+          onClose={vi.fn<() => void>()}
+          onReprobe={onReprobe}
+          onConfigure={onConfigure}
+        />
+      </LocaleProvider>,
+    )
+    expect(container.querySelector('[data-pact-lsp-recheck-all]')).toBeNull()
+    expect(container.querySelector('[data-pact-lsp-add-custom]')).toBeNull()
+    expect(container.textContent).toMatch(/local|host/i)
+  })
+
+  it('F3/F5/A2: guards plain HTML from Angular toast, enforces monotonic settingsRevision, supports unmodified Save/clear project override, and preserves changedError', async () => {
+    // F3: Plain .html in non-Angular workspace must NOT match angular when missing/dependencies_missing.
+    expect(
+      matchServerIdForPath(
+        'index.html',
+        [],
+        [
+          makeServerStatus({
+            serverId: 'angular',
+            displayName: 'Angular',
+            availability: 'missing',
+          }),
+        ],
+      ),
+    ).toBeUndefined()
+    expect(
+      matchServerIdForPath(
+        'index.html',
+        [],
+        [
+          makeServerStatus({
+            serverId: 'angular',
+            displayName: 'Angular',
+            availability: 'dependencies_missing',
+          }),
+        ],
+      ),
+    ).toBeUndefined()
+    expect(
+      matchServerIdForPath(
+        'app.component.html',
+        [],
+        [
+          makeServerStatus({
+            serverId: 'angular',
+            displayName: 'Angular',
+            availability: 'untrusted_workspace',
+          }),
+        ],
+      ),
+    ).toBe('angular')
+
+    // F3: Monotonic settingsRevision prevents stale out-of-order status responses from regressing expectedRevision.
+    let pushCb: ((event: CodeIntelligenceChanged) => void) | undefined
+    type StatusRes = Awaited<ReturnType<DesktopBridge['getCodeIntelligenceStatus']>>
+    let resolveStaleStatus: ((value: StatusRes) => void) | undefined
+    let statusCalls = 0
+    window.pact = {
+      ...window.pact,
+      attachCodeIntelligence: vi.fn<DesktopBridge['attachCodeIntelligence']>(async () => ({
+        ok: true,
+        value: {
+          sessionId: SESSION_ID,
+          projectId: PROJECT_ID,
+          workspaceGeneration: 'wg-1',
+          statuses: [makeServerStatus()],
+          leaseId: 'lease-1',
+        },
+      })),
+      releaseCodeIntelligence: vi.fn<DesktopBridge['releaseCodeIntelligence']>(async () => ({
+        ok: true,
+        value: { released: true },
+      })),
+      getCodeIntelligenceStatus: vi.fn<DesktopBridge['getCodeIntelligenceStatus']>(() => {
+        statusCalls += 1
+        if (statusCalls === 1) {
+          return new Promise<StatusRes>((resolve) => {
+            resolveStaleStatus = resolve
+          })
+        }
+        return Promise.resolve({
+          ok: true as const,
+          value: {
+            sessionId: SESSION_ID,
+            projectId: PROJECT_ID,
+            workspaceGeneration: 'wg-1',
+            statuses: [makeServerStatus()],
+            settingsRevision: 5,
+            customServers: [],
+          },
+        })
+      }),
+      onCodeIntelligenceChanged: vi.fn<DesktopBridge['onCodeIntelligenceChanged']>((cb) => {
+        pushCb = cb
+        return () => {
+          pushCb = undefined
+        }
+      }),
+      configureCodeIntelligenceServer: vi.fn<DesktopBridge['configureCodeIntelligenceServer']>(
+        async (input) => ({
+          ok: true,
+          value: {
+            revision: input.expectedRevision + 1,
+            statuses: [makeServerStatus()],
+            customServers: [],
+          },
+        }),
+      ),
+    }
+
+    const hook = renderHook(() =>
+      useCodeIntelligence({
+        enabled: true,
+        sessionId: SESSION_ID,
+        projectId: PROJECT_ID,
+        documents: [],
+      }),
+    )
+    await waitFor(() => expect(hook.result.current.leaseId).toBe('lease-1'))
+    act(() => {
+      pushCb?.({ type: 'code-intelligence.changed', settingsRevision: 5 })
+    })
+    await waitFor(() => expect(hook.result.current.settingsRevision).toBe(5))
+    // Resolve stale earlier status response (revision 1) -> must NOT regress from 5!
+    await act(async () => {
+      resolveStaleStatus?.({
+        ok: true,
+        value: {
+          sessionId: SESSION_ID,
+          projectId: PROJECT_ID,
+          workspaceGeneration: 'wg-1',
+          statuses: [makeServerStatus()],
+          settingsRevision: 1,
+          customServers: [],
+        },
+      })
+    })
+    expect(hook.result.current.settingsRevision).toBe(5)
+    hook.unmount()
+
+    // F5: Unmodified approval_invalidated row Save calls onConfigure; projectOnly with empty path sends clear: true.
+    const onConfigure = vi.fn<() => Promise<{ ok: boolean }>>(async () => ({ ok: true }))
+    const goInvalidated = makeServerStatus({
+      serverId: 'go',
+      displayName: 'Go (gopls)',
+      availability: 'approval_invalidated',
+      executablePath: '/opt/bin/gopls',
+    })
+    const { container, unmount } = render(
+      <LocaleProvider>
+        <CodeLensLanguageServicesModal
+          open
+          sessionId={SESSION_ID}
+          projectId={PROJECT_ID}
+          isRemote={false}
+          statuses={[goInvalidated]}
+          customServers={[]}
+          reprobing={false}
+          onClose={vi.fn<() => void>()}
+          onReprobe={vi.fn<() => Promise<undefined>>(async () => undefined)}
+          onConfigure={onConfigure}
+        />
+      </LocaleProvider>,
+    )
+    fireEvent.click(container.querySelector('[data-pact-lsp-save="go"]')!)
+    await waitFor(() => {
+      expect(onConfigure).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'set_builtin_override',
+          serverId: 'go',
+          executablePath: '/opt/bin/gopls',
+        }),
+      )
+    })
+    const execInput = container.querySelector<HTMLInputElement>('[data-pact-lsp-exec-input="go"]')!
+    fireEvent.change(execInput, { target: { value: '' } })
+    const checkboxes = container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')
+    const projectOnlyCheckbox = checkboxes[checkboxes.length - 1]!
+    fireEvent.click(projectOnlyCheckbox)
+    fireEvent.click(container.querySelector('[data-pact-lsp-save="go"]')!)
+    await waitFor(() => {
+      expect(onConfigure).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          action: 'set_project_override',
+          serverId: 'go',
+          clear: true,
+        }),
+      )
+    })
+    unmount()
+
+    // A2: Explorer rail does NOT auto-switch away from Changed tab when changedError is present.
+    const rail = render(
+      <LocaleProvider>
+        <CodeReviewExplorerRail
+          sessionId={SESSION_ID}
+          projectId={PROJECT_ID}
+          scopeRootLabel="demo"
+          changedFiles={[]}
+          changedLoading={false}
+          changedError="Git diff failed"
+          reviewedFilePaths={new Set()}
+          activePath={undefined}
+          commentCountByPath={new Map()}
+          onSelectChangedFile={vi.fn<() => void>()}
+          onSelectProjectFile={vi.fn<() => void>()}
+        />
+      </LocaleProvider>,
+    )
+    expect(rail.container.querySelector('[data-pact-cr-changed-error]')).not.toBeNull()
+    rail.unmount()
+  })
+
+  it('useCodeIntelligence re-syncs docs on settingsRevision push, re-attaches on recoveryGeneration, and skips unverified configure fallback', async () => {
+    let pushCb:
+      | ((event: { type: 'code-intelligence.changed'; settingsRevision?: number }) => void)
+      | undefined
+    let leaseCounter = 0
+    const initialStatus = makeServerStatus({
+      serverId: 'go',
+      displayName: 'Go (gopls)',
+      availability: 'missing',
+    })
+    const updatedStatus = makeServerStatus({
+      serverId: 'go',
+      displayName: 'Go (gopls)',
+      availability: 'available',
+    })
+    let statusCall = 0
+    const attachCodeIntelligence = vi.fn<() => Promise<unknown>>(async () => {
+      leaseCounter += 1
+      return {
+        ok: true as const,
+        value: {
+          leaseId: `lease-${leaseCounter}`,
+          workspaceGeneration: 'wg-1',
+          statuses: [initialStatus],
+        },
+      }
+    })
+    const releaseCodeIntelligence = vi.fn<() => Promise<unknown>>(async () => ({
+      ok: true as const,
+      value: undefined,
+    }))
+    const getCodeIntelligenceStatus = vi.fn<() => Promise<unknown>>(async () => {
+      statusCall += 1
+      if (statusCall === 3) {
+        return { ok: false as const, error: { code: 'BUSY', message: 'busy' } }
+      }
+      return {
+        ok: true as const,
+        value: {
+          sessionId: SESSION_ID,
+          projectId: PROJECT_ID,
+          workspaceGeneration: 'wg-1',
+          statuses: [statusCall >= 2 ? updatedStatus : initialStatus],
+          settingsRevision: statusCall >= 2 ? 2 : 1,
+          customServers: [],
+        },
+      }
+    })
+    const syncCodeIntelligenceDocuments = vi.fn<() => Promise<unknown>>(async () => ({
+      ok: true as const,
+      value: { syncedPaths: ['main.go'], skippedPaths: [] },
+    }))
+    const configureCodeIntelligenceServer = vi.fn<() => Promise<unknown>>(async () => ({
+      ok: true as const,
+      value: {
+        revision: 3,
+        statuses: [
+          makeServerStatus({
+            serverId: 'other-project-server',
+            displayName: 'Other Project',
+            availability: 'available',
+          }),
+        ],
+        customServers: [],
+      },
+    }))
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Narrow test stub for DesktopBridge.
+    window.pact = {
+      attachCodeIntelligence,
+      releaseCodeIntelligence,
+      getCodeIntelligenceStatus,
+      syncCodeIntelligenceDocuments,
+      configureCodeIntelligenceServer,
+      onCodeIntelligenceChanged: (cb: typeof pushCb) => {
+        pushCb = cb
+        return () => {
+          pushCb = undefined
+        }
+      },
+    } as unknown as DesktopBridge
+
+    const docs = [
+      { relativePath: 'main.go', expectedContentHash: 'a'.repeat(64), sourceKind: 'file' as const },
+    ]
+    const hook = renderHook(
+      ({ recoveryGeneration }: { recoveryGeneration: number }) =>
+        useCodeIntelligence({
+          enabled: true,
+          sessionId: SESSION_ID,
+          projectId: PROJECT_ID,
+          recoveryGeneration,
+          documents: docs,
+        }),
+      { initialProps: { recoveryGeneration: 0 } },
+    )
+    await waitFor(() => expect(hook.result.current.leaseId).toBe('lease-1'))
+    await waitFor(() => expect(syncCodeIntelligenceDocuments).toHaveBeenCalledTimes(1))
+
+    // Remote settingsRevision push triggers status refresh AND document re-sync
+    act(() => {
+      pushCb?.({ type: 'code-intelligence.changed', settingsRevision: 2 })
+    })
+    await waitFor(() => expect(syncCodeIntelligenceDocuments).toHaveBeenCalledTimes(2))
+    expect(hook.result.current.statuses[0]?.availability).toBe('available')
+
+    // Post-configure status refresh failure must NOT adopt unverified fallback payload
+    await act(async () => {
+      await hook.result.current.configure({
+        action: 'set_builtin_override',
+        serverId: 'go',
+        enabled: true,
+      })
+    })
+    expect(hook.result.current.statuses.some((s) => s.serverId === 'other-project-server')).toBe(
+      false,
+    )
+
+    // Utility recoveryGeneration bump cleanly releases old lease and re-attaches
+    hook.rerender({ recoveryGeneration: 1 })
+    await waitFor(() => expect(hook.result.current.leaseId).toBe('lease-2'))
+    expect(releaseCodeIntelligence).toHaveBeenCalledWith({ leaseId: 'lease-1' })
+    hook.unmount()
+  })
+
+  it('buildHighlightedSearchPreview highlights normal, indented, long-windowed, and regex-special matches accurately', () => {
+    const simple = buildHighlightedSearchPreview(
+      '    readonly identity: RemoteClientIdentity',
+      23,
+      43,
+      'RemoteClientIdentity',
+    )
+    expect(simple.match).toBe('RemoteClientIdentity')
+    expect(simple.before.startsWith('…')).toBe(true)
+
+    // Ripgrep 160-char backtrack window on a long single line (character=210 -> local offset=160)
+    const longPrefix = 'a'.repeat(160)
+    const windowed = buildHighlightedSearchPreview(
+      `${longPrefix}findMe(x + y)${'z'.repeat(20)}`,
+      210,
+      223,
+      'findMe(x + y)',
+    )
+    expect(windowed.match).toBe('findMe(x + y)')
+    expect(windowed.before.length).toBeLessThanOrEqual(14)
+    expect(windowed.after).toContain('z')
+  })
+
+  it('resolveCodeReviewStageState handles non-code rich previews while preserving Code Trail, line-jump, and Angular HTML defaults', () => {
+    // Untouched Markdown defaults to preview
+    const mdUntouched = resolveCodeReviewStageState({
+      path: 'docs/README.md',
+      content: '# Hello\n',
+      lineCount: 1,
+      isChangedFile: false,
+      effectiveMode: 'file',
+      manualViewMode: undefined,
+      hasLineOrTrailAnchor: false,
+      hasActiveDependencyTab: false,
+      binaryFallbackFile: undefined,
+      hasFileError: false,
+      isFileLoading: false,
+    })
+    expect(mdUntouched.uiViewMode).toBe('preview')
+    expect(mdUntouched.activeRichStageKind).toBe('markdown')
+    expect(mdUntouched.isRichPreviewActive).toBe(true)
+    expect(mdUntouched.previewSummary).toContain('Markdown')
+
+    // Code Trail or explicit line jump forces Code mode even on Markdown (R03)
+    const mdTrailAnchored = resolveCodeReviewStageState({
+      path: 'docs/README.md',
+      content: '# Hello\n',
+      lineCount: 1,
+      isChangedFile: false,
+      effectiveMode: 'file',
+      manualViewMode: undefined,
+      hasLineOrTrailAnchor: true,
+      hasActiveDependencyTab: false,
+      binaryFallbackFile: undefined,
+      hasFileError: false,
+      isFileLoading: false,
+    })
+    expect(mdTrailAnchored.uiViewMode).toBe('file')
+    expect(mdTrailAnchored.activeRichStageKind).toBeUndefined()
+
+    // Untouched HTML defaults to Code to protect Angular *.component.html LSP (R06)
+    const ngHtml = resolveCodeReviewStageState({
+      path: 'src/app/banner.component.html',
+      content: '<div>{{ title }}</div>',
+      isChangedFile: false,
+      effectiveMode: 'file',
+      manualViewMode: undefined,
+      hasLineOrTrailAnchor: false,
+      hasActiveDependencyTab: false,
+      binaryFallbackFile: undefined,
+      hasFileError: false,
+      isFileLoading: false,
+    })
+    expect(ngHtml.uiViewMode).toBe('file')
+    expect(ngHtml.richCaps.canPreviewText).toBe(true)
+    expect(ngHtml.activeRichStageKind).toBeUndefined()
+
+    // Raster images (untouched & deleted) resolve to image / deleted-image stages
+    const imgAdded = resolveCodeReviewStageState({
+      path: 'assets/logo.png',
+      content: '',
+      changeKind: 'added',
+      isChangedFile: true,
+      effectiveMode: 'diff',
+      manualViewMode: undefined,
+      hasLineOrTrailAnchor: false,
+      hasActiveDependencyTab: false,
+      binaryFallbackFile: undefined,
+      hasFileError: false,
+      isFileLoading: false,
+      imageMeta: '480 × 280 · PNG · 3.5 KB',
+    })
+    expect(imgAdded.activeRichStageKind).toBe('image')
+    expect(imgAdded.previewSummary).toBe('480 × 280 · PNG · 3.5 KB')
+
+    const imgDeleted = resolveCodeReviewStageState({
+      path: 'assets/old.webp',
+      content: '',
+      changeKind: 'deleted',
+      isChangedFile: true,
+      effectiveMode: 'diff',
+      manualViewMode: undefined,
+      hasLineOrTrailAnchor: false,
+      hasActiveDependencyTab: false,
+      binaryFallbackFile: undefined,
+      hasFileError: false,
+      isFileLoading: false,
+    })
+    expect(imgDeleted.activeRichStageKind).toBe('deleted-image')
+
+    // F3: literal filesystem paths containing `#` or `?` are classified accurately
+    const hashPng = resolveCodeReviewStageState({
+      path: 'assets/photo#1.png',
+      content: '',
+      isChangedFile: false,
+      effectiveMode: 'file',
+      manualViewMode: undefined,
+      hasLineOrTrailAnchor: false,
+      hasActiveDependencyTab: false,
+      binaryFallbackFile: undefined,
+      hasFileError: false,
+      isFileLoading: false,
+    })
+    expect(hashPng.richCaps.isRasterImage).toBe(true)
+    expect(hashPng.activeRichStageKind).toBe('image')
+
+    const falsePositiveJson = resolveCodeReviewStageState({
+      path: 'fixtures/logo.png#meta.json',
+      content: '{"ok":true}',
+      isChangedFile: false,
+      effectiveMode: 'file',
+      manualViewMode: undefined,
+      hasLineOrTrailAnchor: false,
+      hasActiveDependencyTab: false,
+      binaryFallbackFile: undefined,
+      hasFileError: false,
+      isFileLoading: false,
+    })
+    expect(falsePositiveJson.richCaps.isRasterImage).toBe(false)
+    expect(falsePositiveJson.activeRichStageKind).toBeUndefined()
+
+    // F4: deleted .md/.svg/.html files disable rich preview toggle
+    const deletedMd = resolveCodeReviewStageState({
+      path: 'docs/removed.md',
+      content: '',
+      changeKind: 'deleted',
+      isChangedFile: true,
+      effectiveMode: 'diff',
+      manualViewMode: undefined,
+      hasLineOrTrailAnchor: false,
+      hasActiveDependencyTab: false,
+      binaryFallbackFile: undefined,
+      hasFileError: false,
+      isFileLoading: false,
+    })
+    expect(deletedMd.richCaps.canPreviewText).toBe(false)
+    expect(deletedMd.activeRichStageKind).toBeUndefined()
+  })
+
+  it('F7 & A2: syncs SVG preview theme across stage transitions and hides status flyout in rich preview', () => {
+    const prevTheme = document.documentElement.dataset.theme
+    try {
+      document.documentElement.dataset.theme = 'light'
+      const svgFile = {
+        sessionId: SESSION_ID,
+        relativePath: 'assets/icon.svg',
+        content:
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="currentColor"/></svg>',
+        contentHash: CONTENT_HASH,
+        lineCount: 1,
+        updatedAt: '2026-12-30T00:00:00.000Z',
+      }
+      const noop = vi.fn<() => void>()
+      const { rerender, container } = render(
+        <LocaleProvider>
+          <CodeReviewRichPreviewStage
+            kind="deleted-image"
+            path="assets/old.png"
+            sessionId={SESSION_ID}
+            refreshNonce={0}
+            htmlViewport="desktop"
+            onOpenWorkspaceFile={noop}
+            onSwitchToCode={noop}
+            onImageMetaChange={noop}
+            onNotice={noop}
+            onToast={noop}
+          />
+        </LocaleProvider>,
+      )
+      // Flip document theme while another rich stage is active, then switch to SVG
+      document.documentElement.dataset.theme = 'dark'
+      rerender(
+        <LocaleProvider>
+          <CodeReviewRichPreviewStage
+            kind="svg"
+            path="assets/icon.svg"
+            sessionId={SESSION_ID}
+            refreshNonce={0}
+            file={svgFile}
+            htmlViewport="desktop"
+            onOpenWorkspaceFile={noop}
+            onSwitchToCode={noop}
+            onImageMetaChange={noop}
+            onNotice={noop}
+            onToast={noop}
+          />
+        </LocaleProvider>,
+      )
+      const svgEl = container.querySelector('[data-pact-cr-svg-stage] > div:last-child svg')
+      expect(svgEl).not.toBeNull()
+      // Dark theme sets Pact Midnight Slate foreground (#f2f7fb) on the sanitized SVG root
+      expect(svgEl?.getAttribute('style') ?? '').toContain('#f2f7fb')
+    } finally {
+      if (prevTheme === undefined) delete document.documentElement.dataset.theme
+      else document.documentElement.dataset.theme = prevTheme
+    }
+
+    // A2: status bar hides LSP flyout when transitioning into rich preview
+    const statusProps = {
+      languageLabel: 'TypeScript',
+      cursorPosition: { line: 1, column: 1 },
+      activeServer: makeServerStatus(),
+      isRemote: false,
+      reprobing: false,
+      toastDismissed: true,
+      onDismissToast: vi.fn<() => void>(),
+      onRestartServer: vi.fn<() => void>(),
+      onRecheckServer: vi.fn<() => void>(),
+      onTrustWorkspace: vi.fn<() => void>(),
+      onOpenLanguageServices: vi.fn<() => void>(),
+    }
+    const statusRender = render(
+      <LocaleProvider>
+        <CodeReviewStatusBar {...statusProps} isRichPreview={false} />
+      </LocaleProvider>,
+    )
+    fireEvent.click(statusRender.container.querySelector('[data-pact-code-status-language]')!)
+    expect(statusRender.container.querySelector('[data-pact-code-status-flyout]')).not.toBeNull()
+    statusRender.rerender(
+      <LocaleProvider>
+        <CodeReviewStatusBar {...statusProps} isRichPreview previewSummary="SVG · 118 B" />
+      </LocaleProvider>,
+    )
+    expect(statusRender.container.querySelector('[data-pact-code-status-flyout]')).toBeNull()
+  })
+})

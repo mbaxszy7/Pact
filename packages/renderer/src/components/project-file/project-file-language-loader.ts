@@ -85,15 +85,32 @@ export interface ProjectFileLanguageLoadOptions {
   afterDisableJson?: (() => void) | undefined
 }
 
+const jsonWorkerLeases = new Set<{ createWorker: () => Worker }>()
+
+export function getActiveJsonWorkerLease(): { createWorker: () => Worker } | undefined {
+  return jsonWorkerLeases.values().next().value
+}
+
 export async function loadProjectFileLanguage(
   language: string,
   options?: ProjectFileLanguageLoadOptions,
 ): Promise<ProjectFileLanguageSupport | undefined> {
   if (language === 'json') {
     const module = await import('./project-json-support')
+    let lease: { createWorker: () => Worker } | undefined
     return module.acquireJsonSupport({
-      beforeEnable: options?.beforeEnableJson,
-      afterDisable: options?.afterDisableJson,
+      beforeEnable: (createWorker) => {
+        lease = { createWorker }
+        jsonWorkerLeases.add(lease)
+        options?.beforeEnableJson?.(createWorker)
+      },
+      afterDisable: () => {
+        if (lease) {
+          jsonWorkerLeases.delete(lease)
+          lease = undefined
+        }
+        options?.afterDisableJson?.()
+      },
     })
   }
   await basicLanguages[language]?.()

@@ -23,6 +23,7 @@ import type {
 
 import {
   auditRemoteRpcRequest,
+  codeBuiltinServerIdSchema,
   imageReadInputSchema,
   imageReadPartSchema,
   parsePairingCode,
@@ -86,6 +87,7 @@ import {
   verifySpake2Confirmation,
   verifyTranscriptSignature,
 } from './crypto'
+import { remoteCodeOwner } from './remote-code-intelligence-rpc'
 import { RemoteControlStore, type SecretStorageAdapter } from './remote-control-store'
 import { RemotePatchCoalescer } from './remote-patch-coalescer'
 import {
@@ -279,6 +281,7 @@ export class RemoteHostService {
   private activeWorkspaceHostId: string | null = null
   private unsubscribeConversation: (() => void) | undefined
   private unsubscribeCatalogPush: (() => void) | undefined
+  private unsubscribeCode: (() => void) | undefined
   private unsubscribeRuntimePrepInvalidated: (() => void) | undefined
   private disposed = false
 
@@ -323,6 +326,28 @@ export class RemoteHostService {
     })
     this.unsubscribeCatalogPush =
       typeof rawCatalogUnsub === 'function' ? rawCatalogUnsub : undefined
+    const rawCodeUnsub = this.utilityClient.subscribeCodeIntelligenceChanged?.((event) => {
+      const statuses = event.statuses?.map(
+        ({ serverId, displayName, phase, availability, serverGeneration }) => ({
+          serverId,
+          displayName: codeBuiltinServerIdSchema.safeParse(serverId).success
+            ? displayName
+            : serverId,
+          phase,
+          availability,
+          serverGeneration,
+        }),
+      )
+      const safe = { ...event, statuses }
+      for (const peer of this.peers.values()) {
+        if (peer.confirmed && !peer.pendingDeactivation)
+          this.sendEncryptedToPeer(peer.peerId, {
+            kind: 'push.code-intelligence.changed',
+            event: safe,
+          })
+      }
+    })
+    this.unsubscribeCode = typeof rawCodeUnsub === 'function' ? rawCodeUnsub : undefined
     const rawPrepUnsub = this.utilityClient.subscribeRuntimePreparationInvalidated?.((event) => {
       this.broadcastRuntimePreparationInvalidated(event)
     })
@@ -1041,6 +1066,8 @@ export class RemoteHostService {
     this.unsubscribeConversation = undefined
     this.unsubscribeCatalogPush?.()
     this.unsubscribeCatalogPush = undefined
+    this.unsubscribeCode?.()
+    this.unsubscribeCode = undefined
     this.unsubscribeRuntimePrepInvalidated?.()
     this.unsubscribeRuntimePrepInvalidated = undefined
     this.cancelPairingInternal(false)
@@ -1828,6 +1855,8 @@ export class RemoteHostService {
       peer.inFlightRpcs -= 1
     }
     if (this.peers.get(peer.peerId) !== peer) return
+    if (method.startsWith('code-intelligence.') && execWorkspaceEpoch !== peer.workspaceEpoch)
+      return
     if (result.ok) {
       const responseValue = sanitizeRemoteRpcValueForRemoteWire(method, result.value)
       this.sendEncryptedToPeer(
@@ -2108,6 +2137,10 @@ export class RemoteHostService {
     peer: ActivePeerSession,
     options: { readonly disconnect: boolean },
   ): Promise<void> {
+    const owner = remoteCodeOwner(peer.connOwnerKey, peer.quota.resetEpoch)
+    const releaseCode = this.utilityClient
+      .releaseCodeIntelligenceOwner?.(owner)
+      .catch(() => undefined)
     peer.workspaceEpoch += 1
     peer.interestedSessionIds.clear()
     this.remoteInterestsByOwner.delete(peer.connOwnerKey)
@@ -2118,11 +2151,15 @@ export class RemoteHostService {
     const prev = peer.pendingDeactivation ?? Promise.resolve()
     const run = prev
       .catch(() => undefined)
-      .then(() =>
-        this.rpcExecutor.releaseWorkspaceLeases(peer.connOwnerKey, {
-          disconnect: options.disconnect,
-        }),
-      )
+      .then(async () => {
+        await Promise.allSettled([
+          releaseCode,
+          this.rpcExecutor.releaseWorkspaceLeases(peer.connOwnerKey, {
+            disconnect: options.disconnect,
+          }),
+        ])
+        return undefined
+      })
       .catch(() => undefined)
     const tracked = run.finally(() => {
       if (peer.pendingDeactivation === tracked) {

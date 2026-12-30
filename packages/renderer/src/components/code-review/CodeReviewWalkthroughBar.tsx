@@ -7,13 +7,18 @@ import {
   FolderOpen,
   FoldVertical,
   LoaderCircle,
+  Monitor,
   RefreshCw,
   RotateCcw,
   SlidersHorizontal,
+  Smartphone,
 } from 'lucide-react'
 import { useEffect, useId, useRef, useState } from 'react'
 
 import type { ExternalEditorId, WorkspaceFileChange } from '@pact/contracts'
+
+import type { HtmlViewportMode } from '../project-file/ProjectHtmlViewer'
+import type { CodeReviewViewMode } from './CodeReviewRichPreviewStage'
 
 import { useIsRemoteHost } from '../../app/remote-host-scope'
 import { useI18n } from '../../i18n/LocaleProvider'
@@ -26,7 +31,11 @@ export interface CodeReviewWalkthroughBarProps {
   readonly fileAccepted: boolean
   readonly currentHunkIndex: number
   readonly totalHunks: number
-  readonly viewMode: 'diff' | 'file'
+  readonly viewMode: CodeReviewViewMode
+  readonly supportsPreviewToggle?: boolean | undefined
+  readonly hideTextModeToggle?: boolean | undefined
+  readonly htmlViewport?: HtmlViewportMode | undefined
+  readonly onHtmlViewportChange?: ((viewport: HtmlViewportMode) => void) | undefined
   readonly renderSideBySide: boolean
   readonly foldUnchanged: boolean
   readonly fileLoading?: boolean | undefined
@@ -48,7 +57,7 @@ export interface CodeReviewWalkthroughBarProps {
   readonly onRejectCurrentHunk?: (() => void) | undefined
   readonly onAcceptFile: () => void
   readonly onRejectFile: () => void
-  readonly onViewModeChange: (mode: 'diff' | 'file') => void
+  readonly onViewModeChange: (mode: CodeReviewViewMode) => void
   readonly onToggleSplit: () => void
   readonly onToggleFold: () => void
   readonly onRefresh: () => void
@@ -73,6 +82,10 @@ export function CodeReviewWalkthroughBar({
   currentHunkIndex,
   totalHunks,
   viewMode,
+  supportsPreviewToggle = false,
+  hideTextModeToggle = false,
+  htmlViewport,
+  onHtmlViewportChange,
   renderSideBySide,
   foldUnchanged,
   fileLoading,
@@ -233,20 +246,22 @@ export function CodeReviewWalkthroughBar({
 
       {/* Group 2: View mode, compact hunk stepper, and unified Display options popover */}
       <div className="flex shrink-0 items-center gap-1.5 max-[699px]:contents">
-        {isChangedFile ? (
+        {!hideTextModeToggle && (isChangedFile || supportsPreviewToggle) ? (
           <div className="inline-flex shrink-0 items-center rounded-lg border border-border bg-surface-muted/60 p-0.5 max-[699px]:order-2">
-            <button
-              type="button"
-              data-pact-cr-mode-diff
-              className={`h-6 cursor-pointer whitespace-nowrap rounded-md px-2 text-[11.5px] font-medium transition-colors ${
-                viewMode === 'diff'
-                  ? 'bg-surface-raised text-primary shadow-xs'
-                  : 'text-secondary hover:text-primary'
-              }`}
-              onClick={() => onViewModeChange('diff')}
-            >
-              {t('code_review.walkthrough.mode_diff')}
-            </button>
+            {isChangedFile ? (
+              <button
+                type="button"
+                data-pact-cr-mode-diff
+                className={`h-6 cursor-pointer whitespace-nowrap rounded-md px-2 text-[11.5px] font-medium transition-colors ${
+                  viewMode === 'diff'
+                    ? 'bg-surface-raised text-primary shadow-xs'
+                    : 'text-secondary hover:text-primary'
+                }`}
+                onClick={() => onViewModeChange('diff')}
+              >
+                {t('code_review.walkthrough.mode_diff')}
+              </button>
+            ) : null}
             <button
               type="button"
               data-pact-cr-mode-file
@@ -257,7 +272,58 @@ export function CodeReviewWalkthroughBar({
               }`}
               onClick={() => onViewModeChange('file')}
             >
-              {t('code_review.walkthrough.mode_file')}
+              {supportsPreviewToggle
+                ? t('code_review.walkthrough.mode_code')
+                : t('code_review.walkthrough.mode_file')}
+            </button>
+            {supportsPreviewToggle ? (
+              <button
+                type="button"
+                data-pact-cr-mode-preview
+                className={`h-6 cursor-pointer whitespace-nowrap rounded-md px-2 text-[11.5px] font-medium transition-colors ${
+                  viewMode === 'preview'
+                    ? 'bg-surface-raised text-primary shadow-xs'
+                    : 'text-secondary hover:text-primary'
+                }`}
+                onClick={() => onViewModeChange('preview')}
+              >
+                {t('code_review.walkthrough.mode_preview')}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
+        {viewMode === 'preview' && htmlViewport && onHtmlViewportChange ? (
+          <div className="inline-flex shrink-0 items-center rounded-lg border border-border bg-surface-muted/60 p-0.5 max-[699px]:order-2">
+            <button
+              type="button"
+              data-pact-cr-html-viewport-desktop
+              aria-pressed={htmlViewport === 'desktop'}
+              title={t('file.preview.viewport_desktop_aria')}
+              aria-label={t('file.preview.viewport_desktop_aria')}
+              className={`grid size-6 cursor-pointer place-items-center rounded-md transition-colors ${
+                htmlViewport === 'desktop'
+                  ? 'bg-surface-raised text-primary shadow-xs'
+                  : 'text-secondary hover:text-primary'
+              }`}
+              onClick={() => onHtmlViewportChange('desktop')}
+            >
+              <Monitor aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+            </button>
+            <button
+              type="button"
+              data-pact-cr-html-viewport-mobile
+              aria-pressed={htmlViewport === 'mobile'}
+              title={t('file.preview.viewport_mobile_aria')}
+              aria-label={t('file.preview.viewport_mobile_aria')}
+              className={`grid size-6 cursor-pointer place-items-center rounded-md transition-colors ${
+                htmlViewport === 'mobile'
+                  ? 'bg-surface-raised text-primary shadow-xs'
+                  : 'text-secondary hover:text-primary'
+              }`}
+              onClick={() => onHtmlViewportChange('mobile')}
+            >
+              <Smartphone aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
             </button>
           </div>
         ) : null}

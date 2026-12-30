@@ -10,6 +10,7 @@ import type { LocaleController } from './locale/controller'
 import type { NativePresence } from './native-presence'
 
 import { registerAppearanceIpcHandlers } from './appearance/ipc'
+import { registerCodeIntelligenceIpc } from './code-intelligence/ipc'
 import { registerConversationIpcHandlers } from './conversation/ipc'
 import { registerFoundationIpcHandlers } from './foundation/ipc'
 import { registerLocalTelemetryIpcHandlers } from './local-telemetry/ipc'
@@ -63,6 +64,7 @@ export function registerDesktopModules(
   const externalEditors = createExternalEditorLauncher(utilityClient, {
     launchSlot: nativeLaunchSlot,
   })
+  let codeIpc: ReturnType<typeof registerCodeIntelligenceIpc> | undefined
   let conversationRef: ReturnType<typeof registerConversationIpcHandlers> | undefined
   const remoteHostService = userDataDir
     ? new RemoteHostService({
@@ -76,7 +78,10 @@ export function registerDesktopModules(
     : undefined
   const activeHostRouter = remoteHostService
     ? new ActiveHostRouter(utilityClient, remoteHostService, {
-        onWorkspaceSwitched: () => conversationRef?.clearWindowInterests(),
+        onWorkspaceSwitched: () => {
+          codeIpc?.reset()
+          conversationRef?.clearWindowInterests()
+        },
         onInterestsResyncNeeded: () => {
           void conversationRef?.resyncInterests()
         },
@@ -119,7 +124,16 @@ export function registerDesktopModules(
         },
       )
     : undefined
+  codeIpc = registerCodeIntelligenceIpc(
+    trust,
+    workspaceClient,
+    utilityClient,
+    () => activeHostRouter?.isRemoteActive() ?? false,
+    () => activeHostRouter?.getWorkspaceActivationEpoch() ?? 0,
+    () => activeHostRouter?.getRemoteInterestSyncEpoch(),
+  )
   const disposers = [
+    codeIpc.dispose,
     registerFoundationIpcHandlers(trust, utilityClient),
     registerAppearanceIpcHandlers(trust, appearance),
     ...(locale ? [registerLocaleIpcHandlers(trust, locale)] : []),

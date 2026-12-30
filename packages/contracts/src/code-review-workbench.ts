@@ -5,9 +5,6 @@ import { workspaceContentHashSchema } from './workspace-changes.js'
 export const PROJECT_DIRECTORY_LIST_DEFAULT_LIMIT = 500
 export const PROJECT_DIRECTORY_LIST_MAX_LIMIT = 500
 export const CODE_REVIEW_MAX_DECISIONS_PER_SCOPE = 2048
-export const CODE_REVIEW_MAX_SYMBOL_CANDIDATES = 12
-export const CODE_REVIEW_SYMBOL_SEARCH_TIMEOUT_MS = 1_500
-export const CODE_REVIEW_SYMBOL_SEARCH_MAX_BYTES = 128 * 1024
 
 export const codeReviewScopeKeySchema = z
   .string()
@@ -209,57 +206,3 @@ export const workspaceHunkRejectResultSchema = z.discriminatedUnion('status', [
   }),
 ])
 export type WorkspaceHunkRejectResult = z.infer<typeof workspaceHunkRejectResultSchema>
-
-export const workspaceSymbolIdentifierSchema = z
-  .string()
-  .regex(/^[A-Za-z_$][A-Za-z0-9_$]{1,127}$/u, 'Invalid symbol identifier.')
-
-export const workspaceSymbolDefinitionsInputSchema = z.strictObject({
-  sessionId: z.string().uuid(),
-  symbol: workspaceSymbolIdentifierSchema,
-  fromPath: projectDirectoryRelativePathSchema
-    .min(1)
-    .refine(
-      (path) => !path.startsWith('-') && !/^[a-z]:\//iu.test(path),
-      'Invalid workspace source path.',
-    ),
-  importHints: z.array(z.string().min(1).max(512)).max(64).optional(),
-})
-export type WorkspaceSymbolDefinitionsInput = z.infer<typeof workspaceSymbolDefinitionsInputSchema>
-
-export const workspaceSymbolDefinitionKindSchema = z.enum([
-  'function',
-  'class',
-  'interface',
-  'type',
-  'const',
-  'method',
-  'export',
-  'definition',
-])
-export type WorkspaceSymbolDefinitionKind = z.infer<typeof workspaceSymbolDefinitionKindSchema>
-
-export const workspaceSymbolDefinitionCandidateSchema = z.strictObject({
-  path: projectDirectoryRelativePathSchema.min(1),
-  line: z.number().int().positive(),
-  column: z.number().int().positive(),
-  kind: workspaceSymbolDefinitionKindSchema,
-  preview: z.string().max(240),
-  sameFile: z.boolean(),
-  importMatch: z.boolean(),
-})
-export type WorkspaceSymbolDefinitionCandidate = z.infer<
-  typeof workspaceSymbolDefinitionCandidateSchema
->
-
-export const workspaceSymbolDefinitionsResultSchema = z.strictObject({
-  symbol: workspaceSymbolIdentifierSchema,
-  candidates: z
-    .array(workspaceSymbolDefinitionCandidateSchema)
-    .max(CODE_REVIEW_MAX_SYMBOL_CANDIDATES),
-  truncated: z.boolean(),
-  unsupportedReason: z.string().max(256).nullable(),
-})
-export type WorkspaceSymbolDefinitionsResult = z.infer<
-  typeof workspaceSymbolDefinitionsResultSchema
->

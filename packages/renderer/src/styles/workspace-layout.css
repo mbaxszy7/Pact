@@ -933,16 +933,6 @@
       transform: translate3d(-16px, 0, 0);
     }
   }
-  .pact-cr-symbol-link {
-    color: var(--pact-focus, #0069e0) !important;
-    text-decoration: underline;
-    text-underline-offset: 2px;
-    cursor: pointer !important;
-  }
-
-  .monaco-editor:has(.pact-cr-symbol-link:hover) .view-lines {
-    cursor: pointer;
-  }
 }
 
 @media (forced-colors: active) {

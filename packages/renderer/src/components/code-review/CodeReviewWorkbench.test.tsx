@@ -33,13 +33,10 @@ import { CodeReviewWalkthroughBar } from './CodeReviewWalkthroughBar'
 import { CodeReviewWorkbench, type CodeReviewWorkbenchProps } from './CodeReviewWorkbench'
 import {
   estimateInlineCommentZoneHeight,
-  extractImportHintsFromText,
-  extractModuleSpecifierAtPosition,
   normalizeMonacoLineChanges,
   useMonacoCodeReviewInteractions,
   useMonacoEditorPaneBounds,
   useMonacoPlaceholderZones,
-  type CodeReviewSymbolJumpTrigger,
   type MonacoBoundsEditorLike,
   type MonacoInteractionsEditorLike,
   type MonacoMouseEventLike,
@@ -143,7 +140,6 @@ function renderOverlayScenario(sideBySide: boolean, editorLeft: number, contentL
         onRemoveCommentDraft={vi.fn<() => void>()}
         onAcceptHunk={vi.fn<() => void>()}
         onRejectHunk={vi.fn<() => void>()}
-        onSymbolJump={vi.fn<() => void>()}
       />
     </LocaleProvider>,
     { container: host },
@@ -318,18 +314,6 @@ describe('CodeReviewWorkbench helpers & UI', () => {
     expect(hunks[2]?.origLineCount).toBe(0)
     expect(hunks[2]?.modStartLine).toBe(6)
     expect(hunks[2]?.modLineCount).toBe(1)
-
-    // Verify JS/TS relative imports keep leading dots while Python dotted imports convert to slashes.
-    const hints = extractImportHintsFromText(
-      [
-        "import { foo } from './utils/math'",
-        "import bar from '../shared/bar.ts'",
-        'from pkg.sub.mod import helper',
-      ].join('\n'),
-    )
-    expect(hints).toContain('./utils/math')
-    expect(hints).toContain('../shared/bar.ts')
-    expect(hints).toContain('pkg/sub/mod')
   })
 
   it('renders file-centric progress, mixed comment disclosure, and sends decoupled feedback without pre-filling note', async () => {
@@ -1151,7 +1135,7 @@ describe('CodeReviewWorkbench helpers & UI', () => {
                 contentHash: '0'.repeat(64),
                 lineCount: 0,
                 updatedAt: new Date().toISOString(),
-                binaryFallback: { byteLength: 2048, extension: '.png' },
+                binaryFallback: { byteLength: 2048, extension: '.bin' },
               },
             })
             return
@@ -1287,7 +1271,7 @@ describe('CodeReviewWorkbench helpers & UI', () => {
 
     // Binary file renders ProjectBinaryFallback instead of empty Monaco editor.
     returnBinary = true
-    rerender(renderView('assets/logo.png'))
+    rerender(renderView('assets/archive.bin'))
     await waitFor(() => {
       expect(document.querySelector('[data-pact-binary-fallback]')).not.toBeNull()
     })
@@ -1761,7 +1745,7 @@ describe('CodeReviewWorkbench helpers & UI', () => {
     const sessionId = '11111111-1111-4111-8111-111111111111'
     let resolvePendingC: (() => void) | undefined
     const readProjectFile = vi.fn<typeof window.pact.readProjectFile>(async (input) => {
-      if (input.path === 'assets/logo.png') {
+      if (input.path === 'assets/archive.bin') {
         return {
           ok: true as const,
           value: {
@@ -1771,7 +1755,7 @@ describe('CodeReviewWorkbench helpers & UI', () => {
             contentHash: '0'.repeat(64),
             lineCount: 0,
             updatedAt: new Date().toISOString(),
-            binaryFallback: { byteLength: 1024, extension: '.png' },
+            binaryFallback: { byteLength: 1024, extension: '.bin' },
           },
         }
       }
@@ -1873,7 +1857,7 @@ describe('CodeReviewWorkbench helpers & UI', () => {
     })
 
     // Switch to binary file: clears retainedFileState.
-    rerender(renderFileView('assets/logo.png'))
+    rerender(renderFileView('assets/archive.bin'))
     await waitFor(() => {
       expect(document.querySelector('[data-pact-binary-fallback]')).not.toBeNull()
     })
@@ -2082,7 +2066,6 @@ describe('CodeReviewWorkbench helpers & UI', () => {
           onRemoveCommentDraft={noop}
           onAcceptHunk={noop}
           onRejectHunk={noop}
-          onSymbolJump={noop}
         />
       </LocaleProvider>
     )
@@ -2152,7 +2135,6 @@ describe('CodeReviewWorkbench helpers & UI', () => {
           onRemoveCommentDraft={noop}
           onAcceptHunk={noop}
           onRejectHunk={noop}
-          onSymbolJump={noop}
         />
       </LocaleProvider>,
     )
@@ -2222,10 +2204,22 @@ describe('CodeReviewWorkbench helpers & UI', () => {
           sessionId="11111111-1111-4111-8111-111111111111"
           projectId="55555555-5555-4555-8555-555555555555"
           scopeRootLabel="demo-app"
-          changedFiles={[]}
+          changedFiles={[
+            {
+              path: 'src/app.ts',
+              previousPath: null,
+              kind: 'modified',
+              before: { hash: 'a'.repeat(64), bytes: 10, mode: 0o644 },
+              after: { hash: 'b'.repeat(64), bytes: 12, mode: 0o644 },
+              additions: 1,
+              deletions: 0,
+              hidden: false,
+              reason: null,
+            },
+          ]}
           changedLoading={false}
           reviewedFilePaths={new Set()}
-          activePath={undefined}
+          activePath="src/app.ts"
           commentCountByPath={new Map()}
           onSelectChangedFile={noop}
           onSelectProjectFile={noop}
@@ -2502,35 +2496,11 @@ describe('CodeReviewWorkbench helpers & UI', () => {
     expect(mixedHunks[0]?.modStartLine).toBe(3)
   })
 
-  it('R02/R03/R05: extracts relative module specifiers, toggles Cmd/Ctrl hover underline, jumps from split secondaryEditor, and omits redundant reject toasts', async () => {
-    expect(
-      extractModuleSpecifierAtPosition("import { calc } from './utils/math.js'", 28),
-    ).toMatchObject({ specifier: './utils/math.js' })
-    expect(extractModuleSpecifierAtPosition('#include "engine/core.h"', 15)).toMatchObject({
-      specifier: './engine/core.h',
-    })
-    expect(extractModuleSpecifierAtPosition('from ..shared.auth import verify', 12)).toMatchObject({
-      specifier: '../shared/auth',
-    })
-    expect(extractImportHintsFromText('from ..shared.auth import verify\n')).toContain(
-      '../shared/auth',
-    )
-    expect(extractModuleSpecifierAtPosition("import React from 'react'", 22)).toBeUndefined()
-
+  it('R05: tracks gutter hover for inline comments and omits redundant reject toasts', async () => {
     const primaryDom = document.createElement('div')
-    const secondaryDom = document.createElement('div')
-    const createdDecorations: Array<{
-      clear: ReturnType<typeof vi.fn>
-      set: ReturnType<typeof vi.fn>
-      initial: unknown
-    }> = []
     let primaryMouseMove: ((e: MonacoMouseEventLike) => void) | undefined
-    let secondaryMouseDown: ((e: MonacoMouseEventLike) => void) | undefined
-    const makeInteractiveEditor = (
-      dom: HTMLElement,
-      isPrimary: boolean,
-    ): MonacoInteractionsEditorLike => ({
-      getDomNode: () => dom,
+    const primaryEditor: MonacoInteractionsEditorLike = {
+      getDomNode: () => primaryDom,
       getModel: () => ({
         getLineContent: (line: number) =>
           line === 1
@@ -2539,79 +2509,39 @@ describe('CodeReviewWorkbench helpers & UI', () => {
         getLineCount: () => 2,
         getValue: () =>
           "import { calculateScore } from './utils/math'\nconst total = calculateScore(10)\n",
-        getWordAtPosition: () => ({
-          word: 'calculateScore',
-          startColumn: 15,
-          endColumn: 29,
-        }),
+        getWordAtPosition: () => null,
       }),
-      createDecorationsCollection: (initial) => {
-        const entry = { clear: vi.fn<() => void>(), set: vi.fn<() => void>(), initial }
-        createdDecorations.push(entry)
-        return entry
-      },
       getTopForLineNumber: () => 20,
       getScrollTop: () => 0,
       getTargetAtClientPoint: () => null,
       onMouseMove: (listener) => {
-        if (isPrimary) primaryMouseMove = listener
+        primaryMouseMove = listener
         return { dispose: vi.fn<() => void>() }
       },
       onMouseLeave: () => ({ dispose: vi.fn<() => void>() }),
-      onMouseDown: (listener) => {
-        if (!isPrimary) secondaryMouseDown = listener
-        return { dispose: vi.fn<() => void>() }
-      },
+      onMouseDown: () => ({ dispose: vi.fn<() => void>() }),
       onDidScrollChange: () => ({ dispose: vi.fn<() => void>() }),
-    })
+    }
 
-    const onSymbolJump = vi.fn<(trigger: CodeReviewSymbolJumpTrigger) => void>()
-    const primaryEditor = makeInteractiveEditor(primaryDom, true)
-    const secondaryEditor = makeInteractiveEditor(secondaryDom, false)
     const hook = renderHook(() =>
       useMonacoCodeReviewInteractions({
         editor: primaryEditor,
-        secondaryEditor,
         filePath: 'src/service.ts',
         canComment: true,
-        onSymbolJump,
       }),
     )
 
-    // Hover with Meta pressed -> adds underline link decoration; keyup Meta clears it.
     act(() => {
       primaryMouseMove?.({
-        target: { type: 6, position: { lineNumber: 2, column: 18 } },
+        target: { type: 2, position: { lineNumber: 2, column: 1 } },
         event: {
-          browserEvent: { metaKey: true, ctrlKey: false, button: 0, clientX: 0, clientY: 0 },
+          browserEvent: { metaKey: false, ctrlKey: false, button: 0, clientX: 0, clientY: 0 },
           preventDefault: vi.fn<() => void>(),
           stopPropagation: vi.fn<() => void>(),
         },
       })
     })
-    expect(createdDecorations).toHaveLength(1)
-    act(() => {
-      window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Meta' }))
-    })
-    expect(createdDecorations[0]?.clear).toHaveBeenCalledTimes(1)
-
-    // Cmd+Click on Split-Diff secondary (original) editor triggers symbol jump on import specifier.
-    const preventDefault = vi.fn<() => void>()
-    const stopPropagation = vi.fn<() => void>()
-    act(() => {
-      secondaryMouseDown?.({
-        target: { type: 6, position: { lineNumber: 1, column: 36 } },
-        event: {
-          browserEvent: { metaKey: true, ctrlKey: false, button: 0, clientX: 120, clientY: 60 },
-          preventDefault,
-          stopPropagation,
-        },
-      })
-    })
-    expect(onSymbolJump).toHaveBeenCalledWith(
-      expect.objectContaining({ moduleSpecifier: './utils/math' }),
-    )
-    expect(preventDefault).toHaveBeenCalledTimes(1)
+    expect(hook.result.current.hoveredGutterLine?.lineNumber).toBe(2)
     hook.unmount()
 
     // R05: Rejecting a file invokes rejectChange without emitting a redundant info toast.

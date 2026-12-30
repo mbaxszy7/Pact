@@ -247,8 +247,9 @@ import {
   type WorktreeUndoMergeResult,
 } from '@pact/contracts'
 
+import { CodeIntelligenceClientMethods } from './code-intelligence-client-methods'
 import {
-  CodeReviewClientMethods,
+  type CodeReviewClientMethods,
   WORKSPACE_IPC_READ_TIMEOUT_MS,
   WORKSPACE_IPC_RESTORE_TIMEOUT_MS,
 } from './code-review-client-methods'
@@ -303,7 +304,7 @@ type SkillRpc<I, O> = (
   remoteRestricted?: boolean,
   callerKey?: string,
 ) => Promise<RpcResult<O>>
-export interface UtilityProcessClient extends Partial<CodeReviewClientMethods> {
+export interface UtilityProcessClient extends Partial<CodeIntelligenceClientMethods> {
   listSessionChangeSteps: CodeReviewClientMethods['listSessionChangeSteps']
   readSessionLineOrigins: CodeReviewClientMethods['readSessionLineOrigins']
   readWorkspaceChanges(input: WorkspaceChangesReadInput): Promise<RpcResult<WorkspaceChangesPage>>
@@ -690,7 +691,10 @@ export interface UtilityProcessClient extends Partial<CodeReviewClientMethods> {
   settlement(): Promise<void>
 }
 
-class ElectronUtilityProcessClient extends CodeReviewClientMethods implements UtilityProcessClient {
+class ElectronUtilityProcessClient
+  extends CodeIntelligenceClientMethods
+  implements UtilityProcessClient
+{
   private readonly utilityScriptPath = join(__dirname, 'utility/index.js')
   private readonly reverseChannels = new HostReverseChannels(this.utilityScriptPath, app.isPackaged)
   private readonly terminalMirror = new TrackedTerminalMirror()

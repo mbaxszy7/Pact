@@ -24,8 +24,6 @@ import {
   type WorkingTreeDiffReadInput,
   type WorkspaceHunkRejectInput,
   type WorkspaceHunkRejectResult,
-  type WorkspaceSymbolDefinitionsInput,
-  type WorkspaceSymbolDefinitionsResult,
   type WorkspaceChangeFilePreview,
 } from '@pact/contracts'
 
@@ -200,23 +198,6 @@ export abstract class CodeReviewClientMethods {
       WORKSPACE_IPC_RESTORE_TIMEOUT_MS,
       'Unexpected hunk reject response.',
       'Hunk reject timed out or disconnected before confirmation. Refresh the diff and inspect your workspace files before retrying.',
-    )
-  }
-  findWorkspaceSymbolDefinitions(
-    input: WorkspaceSymbolDefinitionsInput,
-    remoteRestricted?: boolean,
-    callerKey?: string,
-  ): Promise<RpcResult<WorkspaceSymbolDefinitionsResult>> {
-    return this.transport.callResult(
-      {
-        type: 'workspace-symbol.definitions.request',
-        input,
-        ...(callerKey ? { callerKey } : {}),
-        ...(remoteRestricted ? { remoteRestricted } : {}),
-      },
-      'workspace-symbol.definitions.response',
-      WORKSPACE_IPC_READ_TIMEOUT_MS,
-      'Unexpected symbol definition response.',
     )
   }
 }

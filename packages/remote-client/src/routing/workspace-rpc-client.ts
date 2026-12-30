@@ -1,5 +1,8 @@
 import type {
   DesktopBridge,
+  CodeIntelligenceBridge,
+  CodeIntelligenceOwner,
+  CodeIntelligenceChanged,
   CollaborationActionInput,
   CommentDraftRemoveInput,
   CommentDraftSaveInput,
@@ -181,24 +184,37 @@ import type {
   WorktreeUndoMergeResult,
 } from '@pact/contracts'
 
-export interface WorkspaceRpcClient extends Pick<
-  DesktopBridge,
-  | 'listSessionChangeSteps'
-  | 'readSessionLineOrigins'
-  | 'listProjectDirectory'
-  | 'readCodeTrail'
-  | 'listCodeReviewDecisions'
-  | 'setCodeReviewDecision'
-  | 'clearCodeReviewDecisions'
-  | 'rejectWorkspaceHunk'
-  | 'findWorkspaceSymbolDefinitions'
-  | 'inspectMainForWorktreePromotion'
-  | 'inspectWorktreeForExit'
-  | 'listUniversalSkills'
-  | 'readUniversalSkillPreview'
-  | 'readSkillChangeProposal'
-  | 'resolveSkillChangeProposal'
-> {
+type RoutedCodeMethods = {
+  [
+    K in Exclude<
+      keyof CodeIntelligenceBridge,
+      'onCodeIntelligenceChanged' | 'selectCodeIntelligenceExecutable'
+    >
+  ]?: (
+    input: Parameters<CodeIntelligenceBridge[K]>[0],
+    owner: CodeIntelligenceOwner,
+  ) => ReturnType<CodeIntelligenceBridge[K]>
+}
+export interface WorkspaceRpcClient
+  extends
+    RoutedCodeMethods,
+    Pick<
+      DesktopBridge,
+      | 'listSessionChangeSteps'
+      | 'readSessionLineOrigins'
+      | 'listProjectDirectory'
+      | 'readCodeTrail'
+      | 'listCodeReviewDecisions'
+      | 'setCodeReviewDecision'
+      | 'clearCodeReviewDecisions'
+      | 'rejectWorkspaceHunk'
+      | 'inspectMainForWorktreePromotion'
+      | 'inspectWorktreeForExit'
+      | 'listUniversalSkills'
+      | 'readUniversalSkillPreview'
+      | 'readSkillChangeProposal'
+      | 'resolveSkillChangeProposal'
+    > {
   readWorkspaceChanges(input: WorkspaceChangesReadInput): Promise<RpcResult<WorkspaceChangesPage>>
   readWorkspaceChangeFile(
     input: WorkspaceChangeFileReadInput,
@@ -427,6 +443,8 @@ export interface WorkspaceRpcClient extends Pick<
   ): Promise<RpcResult<SideChatSyncMainReceipt | null>>
   subscribeConversation(listener: (patch: ConversationPatch, progress: boolean) => void): () => void
   subscribeSessionCatalogPush?(listener: (event: SessionCatalogPushEvent) => void): () => void
+  selectCodeIntelligenceExecutable?: CodeIntelligenceBridge['selectCodeIntelligenceExecutable']
+  subscribeCodeIntelligenceChanged?(listener: (event: CodeIntelligenceChanged) => void): () => void
   subscribeRuntimePreparationInvalidated?(
     listener: (event: RuntimePreparationInvalidatedEvent) => void,
   ): () => void

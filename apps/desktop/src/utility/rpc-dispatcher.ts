@@ -1,7 +1,13 @@
-import { utilityResponseSchema, type UtilityRequest, type UtilityResponse } from '@pact/contracts'
+import {
+  utilityResponseSchema,
+  type UtilityRequest,
+  type RpcResult,
+  type UtilityResponse,
+} from '@pact/contracts'
 import { readLocalTelemetrySessionState, type PactDatabase } from '@pact/persistence'
 
 import type { AppUpdates } from './app-updates/app-updates'
+import type { CodeIntelligenceService } from './code-intelligence/code-intelligence-service'
 import type { Conversation } from './conversation/conversation'
 import type { DefaultSessionSettings } from './default-session-settings/default-session-settings'
 import type { ProjectCatalog } from './project-catalog/project-catalog'
@@ -27,6 +33,7 @@ export type DispatchedUtilityRequest = Exclude<
 >
 
 export interface UtilityRpcDispatcherContext {
+  readonly codeIntelligence?: CodeIntelligenceService
   readonly openedDatabase: PactDatabase
   readonly conversation: Conversation
   readonly appUpdates: AppUpdates
@@ -135,6 +142,19 @@ export function dispatchUtilityRpcRequest(
         replyInternalError(type, requestId, fallbackMessage)
       }
     })
+  }
+
+  const codeResult = async <T>(
+    work: (service: CodeIntelligenceService) => Promise<T | null>,
+    localOnly = false,
+  ): Promise<RpcResult<T>> => {
+    if (localOnly && 'remoteRestricted' in request && request.remoteRestricted)
+      return { ok: false, error: { code: 'PERMISSION_DENIED', message: 'Local operation only.' } }
+    if (!ctx.codeIntelligence) throw new Error('Code intelligence unavailable')
+    const value = await work(ctx.codeIntelligence)
+    if (value === null)
+      return { ok: false, error: { code: 'CONFLICT', message: 'Settings changed.' } }
+    return { ok: true, value }
   }
 
   const replyWithCallback = <TType extends ResultUtilityResponse['type']>(
@@ -1029,13 +1049,75 @@ export function dispatchUtilityRpcRequest(
         return result
       })
       return
-    case 'workspace-symbol.definitions.request':
-      replyAsync('workspace-symbol.definitions.response', request.requestId, () =>
-        workspaceSearch.findSymbolDefinitions(
-          request.input,
-          request.remoteRestricted,
-          request.callerKey,
+    case 'code-intelligence.attach.request':
+      replyAsync('code-intelligence.attach.response', request.requestId, () =>
+        codeResult((service) => service.attachCodeIntelligence(request.input, request)),
+      )
+      return
+    case 'code-intelligence.release.request':
+      replyAsync('code-intelligence.release.response', request.requestId, () =>
+        codeResult((service) => service.releaseCodeIntelligence(request.input, request)),
+      )
+      return
+    case 'code-intelligence.status.request':
+      replyAsync('code-intelligence.status.response', request.requestId, () =>
+        codeResult((service) => service.getCodeIntelligenceStatus(request.input, request)),
+      )
+      return
+    case 'code-intelligence.reprobe.request':
+      replyAsync('code-intelligence.reprobe.response', request.requestId, () =>
+        codeResult(
+          (service) => service.reprobeCodeIntelligenceServer(request.input, request),
+          !!(request.input.testHandshake || request.input.restart || request.input.refreshPath),
         ),
+      )
+      return
+    case 'code-intelligence.configure.request':
+      replyAsync('code-intelligence.configure.response', request.requestId, () =>
+        codeResult(
+          (service) => service.configureCodeIntelligenceServer(request.input, request),
+          true,
+        ),
+      )
+      return
+    case 'code-intelligence.sync.request':
+      replyAsync('code-intelligence.sync.response', request.requestId, () =>
+        codeResult((service) => service.syncCodeIntelligenceDocuments(request.input, request)),
+      )
+      return
+    case 'code-intelligence.locations.request':
+      replyAsync('code-intelligence.locations.response', request.requestId, () =>
+        codeResult((service) => service.queryCodeLocations(request.input, request)),
+      )
+      return
+    case 'code-intelligence.hover.request':
+      replyAsync('code-intelligence.hover.response', request.requestId, () =>
+        codeResult((service) => service.readCodeHover(request.input, request)),
+      )
+      return
+    case 'code-intelligence.symbols.request':
+      replyAsync('code-intelligence.symbols.response', request.requestId, () =>
+        codeResult((service) => service.readCodeSymbols(request.input, request)),
+      )
+      return
+    case 'code-intelligence.search.request':
+      replyAsync('code-intelligence.search.response', request.requestId, () =>
+        codeResult((service) => service.searchWorkspaceText(request.input, request)),
+      )
+      return
+    case 'code-intelligence.target.request':
+      replyAsync('code-intelligence.target.response', request.requestId, () =>
+        codeResult((service) => service.readCodeTarget(request.input, request)),
+      )
+      return
+    case 'code-intelligence.cancel.request':
+      replyAsync('code-intelligence.cancel.response', request.requestId, () =>
+        codeResult((service) => service.cancelCodeIntelligenceRequest(request.input, request)),
+      )
+      return
+    case 'code-intelligence.release-owner.request':
+      replyAsync('code-intelligence.release-owner.response', request.requestId, () =>
+        codeResult((service) => service.releaseOwnerLeases(request)),
       )
       return
     case 'preferred-editor.get.request':

@@ -37,6 +37,7 @@ import {
   type UpdateState,
   type UpdatePreferencesInput,
 } from './app-updates.js'
+import { codeIntelligenceChangedSchema } from './code-intelligence.js'
 import { collaborationActionInputSchema } from './collaboration.js'
 import {
   moveSessionGroupInputSchema,
@@ -518,6 +519,11 @@ import {
   type TerminalWriteInput,
   type TerminalWriteResult,
 } from './terminal.js'
+import {
+  codeIntelligenceRequests,
+  codeIntelligenceResponses,
+  type CodeIntelligenceBridge,
+} from './utility-code-intelligence-protocol.js'
 import {
   codeReviewRequests,
   codeReviewResponses,
@@ -1101,6 +1107,7 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
   }),
   ...workspaceChangeRequests,
   ...codeReviewRequests,
+  ...codeIntelligenceRequests,
   z.strictObject({
     type: z.literal('preferred-editor.get.request'),
     requestId: z.string().uuid(),
@@ -1639,6 +1646,7 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
   }),
   ...workspaceChangeResponses,
   ...codeReviewResponses,
+  ...codeIntelligenceResponses,
   z.strictObject({
     type: z.literal('preferred-editor.response'),
     requestId: z.string().uuid(),
@@ -1904,6 +1912,7 @@ export const sessionCatalogPushEventSchema = z.discriminatedUnion('kind', [
 export type SessionCatalogPushEvent = z.infer<typeof sessionCatalogPushEventSchema>
 
 export const utilityEventSchema = z.discriminatedUnion('type', [
+  codeIntelligenceChangedSchema,
   z.strictObject({ type: z.literal('runtime.ready.event') }),
   z.strictObject({
     type: z.literal('native-presence.quit-recent.event'),
@@ -1939,7 +1948,7 @@ export const utilityEventSchema = z.discriminatedUnion('type', [
 ])
 export type UtilityEvent = z.infer<typeof utilityEventSchema>
 
-export interface DesktopBridge extends CodeReviewBridge {
+export interface DesktopBridge extends CodeReviewBridge, CodeIntelligenceBridge {
   getUpdateState(): Promise<RpcResult<UpdateState>>
   checkForUpdates(): Promise<RpcResult<UpdateState>>
   setUpdatePreferences(input: UpdatePreferencesInput): Promise<RpcResult<UpdateState>>

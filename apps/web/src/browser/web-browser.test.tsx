@@ -835,11 +835,15 @@ describe('@pact/web WorkerTransportClient & WebBridge', () => {
         }),
       },
       {
-        method: 'findWorkspaceSymbolDefinitions',
-        promise: bridge.findWorkspaceSymbolDefinitions!({
+        method: 'attachCodeIntelligence',
+        promise: bridge.attachCodeIntelligence({ sessionId }),
+      },
+      {
+        method: 'searchWorkspaceText',
+        promise: bridge.searchWorkspaceText({
           sessionId,
-          symbol: 'App',
-          fromPath: 'src/app.ts',
+          operationId: 'op-web-1',
+          query: 'App',
         }),
       },
     ]

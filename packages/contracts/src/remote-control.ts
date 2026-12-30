@@ -1,5 +1,6 @@
 import { z } from 'zod'
 
+import * as code from './code-intelligence.js'
 import { conversationPatchSchema } from './conversation-contracts.js'
 import { PROJECT_IMAGE_STREAM_BYTES } from './directory-file-operations.js'
 import {
@@ -29,7 +30,7 @@ export {
 export const REMOTE_RELAY_WIRE_VERSION = 3 as const
 export const RELAY_BROWSER_AUTH_SUBPROTOCOL = 'pact-relay.v2.auth' as const
 /** End-to-end peer protocol version (`pair.*`, `session.*`, AEAD framing, and RPC/push contracts). */
-export const REMOTE_PROTOCOL_VERSION = 6 as const
+export const REMOTE_PROTOCOL_VERSION = 7 as const
 
 /** Only classify a failed Relay control-plane handshake (`relay.challenge`). */
 export function remoteRelayVersionMismatch(value: unknown): boolean {
@@ -78,6 +79,7 @@ export const REMOTE_DEFAULT_MONTHLY_LIMIT_BYTES = 20 * 1024 * 1024 * 1024
 
 export const REMOTE_RPC_TIMEOUT_MS = {
   read: 18_000,
+  codeIntelligence: 35_000,
   media: 35_000,
   send: 65_000,
 } as const
@@ -673,6 +675,71 @@ export const remoteRelayServerMessageSchema = z.discriminatedUnion('type', [
 ])
 export type RemoteRelayServerMessage = z.infer<typeof remoteRelayServerMessageSchema>
 
+export const REMOTE_CODE_INTELLIGENCE_METHODS = [
+  'code-intelligence.attach',
+  'code-intelligence.release',
+  'code-intelligence.status',
+  'code-intelligence.reprobe',
+  'code-intelligence.sync-documents',
+  'code-intelligence.query-locations',
+  'code-intelligence.read-hover',
+  'code-intelligence.read-symbols',
+  'code-intelligence.search-text',
+  'code-intelligence.read-target',
+  'code-intelligence.cancel',
+] as const
+export const remoteCodeIntelligenceRpcSchema = z.discriminatedUnion('method', [
+  z.strictObject({
+    method: z.literal('code-intelligence.attach'),
+    input: code.attachCodeIntelligenceInputSchema,
+  }),
+  z.strictObject({
+    method: z.literal('code-intelligence.release'),
+    input: code.releaseCodeIntelligenceInputSchema,
+  }),
+  z.strictObject({
+    method: z.literal('code-intelligence.status'),
+    input: code.getCodeIntelligenceStatusInputSchema,
+  }),
+  z.strictObject({
+    method: z.literal('code-intelligence.reprobe'),
+    input: code.reprobeCodeIntelligenceServerInputSchema,
+  }),
+  z.strictObject({
+    method: z.literal('code-intelligence.sync-documents'),
+    input: code.syncCodeIntelligenceDocumentsInputSchema,
+  }),
+  z.strictObject({
+    method: z.literal('code-intelligence.query-locations'),
+    input: code.queryCodeLocationsInputSchema,
+  }),
+  z.strictObject({
+    method: z.literal('code-intelligence.read-hover'),
+    input: code.readCodeHoverInputSchema,
+  }),
+  z.strictObject({
+    method: z.literal('code-intelligence.read-symbols'),
+    input: code.readCodeSymbolsInputSchema,
+  }),
+  z.strictObject({
+    method: z.literal('code-intelligence.search-text'),
+    input: code.searchWorkspaceTextInputSchema,
+  }),
+  z.strictObject({
+    method: z.literal('code-intelligence.read-target'),
+    input: code.readCodeTargetInputSchema,
+  }),
+  z.strictObject({
+    method: z.literal('code-intelligence.cancel'),
+    input: code.cancelCodeIntelligenceRequestInputSchema,
+  }),
+])
+export const remoteCodeIntelligenceChangedSchema = code.codeIntelligenceChangedSchema.refine(
+  (event) =>
+    !event.statuses?.some(
+      (s) => s.executablePath !== undefined || s.nodeExecutablePath !== undefined,
+    ),
+)
 /** Encrypted application-layer messages exchanged inside AES-256-GCM AEAD frames. */
 export const remoteEncryptedAppMessageSchema = z.discriminatedUnion('kind', [
   z.strictObject({
@@ -717,6 +784,10 @@ export const remoteEncryptedAppMessageSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('push.session_catalog'),
     event: sessionCatalogPushEventSchema,
+  }),
+  z.strictObject({
+    kind: z.literal('push.code-intelligence.changed'),
+    event: remoteCodeIntelligenceChangedSchema,
   }),
   z.strictObject({
     kind: z.literal('push.runtime_preparation_invalidated'),
@@ -867,7 +938,7 @@ export const REMOTE_ALLOWED_RPC_METHOD_LIST = [
   'code-review-decisions.set.request',
   'code-review-decisions.clear.request',
   'workspace-hunk.reject.request',
-  'workspace-symbol.definitions.request',
+  ...REMOTE_CODE_INTELLIGENCE_METHODS,
   'session-worktree.bind.request',
   'session-worktree.recreate.request',
   'worktree-delivery.inspect.request',
@@ -945,7 +1016,6 @@ const REMOTE_WORKSPACE_PATH_FIELDS = new Map<string, string>([
   ['workspace-changes.undo.request', 'path'],
   ['code-review-decisions.set.request', 'filePath'],
   ['code-review-decisions.clear.request', 'filePath'],
-  ['workspace-symbol.definitions.request', 'fromPath'],
   ['project-directory.list.request', 'relativePath'],
   ['working-tree-diff.read.request', 'lookupPath'],
   ['session-diff.read.request', 'lookupPath'],
@@ -1045,6 +1115,11 @@ export function auditRemoteRpcRequest(
   }
   const basePayload: Record<string, unknown> = rawPayload ? { ...rawPayload } : {}
 
+  if (method === 'code-intelligence.reprobe') {
+    const input = unwrapInputRecord(basePayload)
+    if (input.refreshPath || input.restart || input.testHandshake)
+      return { ok: false, code: 'FORBIDDEN', message: 'Server controls require the local host.' }
+  }
   // Guard 1a: Read-only same-Project preview paths (relative or controlled absolute/file:/// verified on Host)
   if (REMOTE_PROJECT_PREVIEW_PATH_METHODS.has(method)) {
     const input = unwrapInputRecord(basePayload)
@@ -1074,7 +1149,7 @@ export function auditRemoteRpcRequest(
   if (field) {
     const input = unwrapInputRecord(basePayload)
     const path = input[field]
-    const required = method === 'code-review-decisions.set.request' || field === 'fromPath'
+    const required = method === 'code-review-decisions.set.request'
     const root = field === 'relativePath' && path === ''
     if (required || (path !== undefined && !root)) {
       const checked = validateRemoteWorkspaceRelativePath(path)

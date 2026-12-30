@@ -26,6 +26,7 @@ import {
   type RpcResult,
   type RuntimeHealth,
   type RuntimeStartupFailure,
+  type CodeIntelligenceChanged,
   type RuntimePreparationInvalidatedEvent,
   type SessionCatalogPushEvent,
   type SessionNotificationEvent,
@@ -185,6 +186,7 @@ export class UtilityTransportCore {
     (event: SessionNotificationEvent) => void
   >()
   private readonly sessionCatalogPushListeners = new Set<(event: SessionCatalogPushEvent) => void>()
+  private readonly codeListeners = new Set<(event: CodeIntelligenceChanged) => void>()
   private readonly runtimePreparationInvalidatedListeners = new Set<
     (event: RuntimePreparationInvalidatedEvent) => void
   >()
@@ -724,6 +726,12 @@ export class UtilityTransportCore {
     this.sessionCatalogPushListeners.add(listener)
     return () => this.sessionCatalogPushListeners.delete(listener)
   }
+  subscribeCodeIntelligenceChanged(listener: (event: CodeIntelligenceChanged) => void) {
+    this.codeListeners.add(listener)
+    return () => {
+      this.codeListeners.delete(listener)
+    }
+  }
   subscribeRuntimePreparationInvalidated(
     listener: (event: RuntimePreparationInvalidatedEvent) => void,
   ): () => void {
@@ -912,6 +920,7 @@ export class UtilityTransportCore {
     this.conversationListeners.clear()
     this.sessionNotificationListeners.clear()
     this.sessionCatalogPushListeners.clear()
+    this.codeListeners.clear()
     this.runtimePreparationInvalidatedListeners.clear()
     this.nativePresenceListeners.clear()
     this.nativeQuitRecentListeners.clear()
@@ -1153,6 +1162,9 @@ export class UtilityTransportCore {
       }
       if (event.data.type === 'session-catalog.push.event') {
         for (const listener of this.sessionCatalogPushListeners) listener(event.data.event)
+      }
+      if (event.data.type === 'code-intelligence.changed') {
+        for (const listener of this.codeListeners) listener(event.data)
       }
       if (event.data.type === 'runtime-preparation.invalidated.event') {
         for (const listener of this.runtimePreparationInvalidatedListeners) {

@@ -1,13 +1,13 @@
 import * as monaco from 'monaco-editor/editor/editor.api.js'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
-import type {
-  CodeTrail,
-  CodeTrailStep,
-  ProjectFile,
-  WorkspaceChangeFilePreview,
-  WorkspaceFileChange,
-  WorkspaceSymbolDefinitionCandidate,
+import {
+  isLocalRasterImagePath,
+  type CodeTrail,
+  type CodeTrailStep,
+  type ProjectFile,
+  type WorkspaceChangeFilePreview,
+  type WorkspaceFileChange,
 } from '@pact/contracts'
 
 import {
@@ -42,19 +42,6 @@ export interface OverlayZoneLayout {
   readonly top: number
   readonly height: number
   readonly visible: boolean
-}
-
-export interface CodeReviewSymbolJumpTrigger {
-  readonly symbol: string
-  readonly moduleSpecifier?: string | undefined
-  readonly sourceSide?: 'primary' | 'secondary' | undefined
-  readonly sourcePath?: string | undefined
-  readonly line: number
-  readonly column: number
-  readonly clientX: number
-  readonly clientY: number
-  readonly localCandidates: WorkspaceSymbolDefinitionCandidate[]
-  readonly importHints: string[]
 }
 
 const utf8Encoder = new TextEncoder()
@@ -216,309 +203,6 @@ export async function normalizeMonacoLineChanges(
     })
   }
   return normalized
-}
-
-const SYMBOL_IDENTIFIER_RE = /^[A-Za-z_$][A-Za-z0-9_$]{1,127}$/u
-const NON_SYMBOL_KEYWORDS = new Set([
-  'as',
-  'async',
-  'await',
-  'break',
-  'case',
-  'catch',
-  'class',
-  'const',
-  'continue',
-  'default',
-  'delete',
-  'do',
-  'else',
-  'enum',
-  'export',
-  'extends',
-  'false',
-  'finally',
-  'for',
-  'from',
-  'function',
-  'if',
-  'implements',
-  'import',
-  'in',
-  'instanceof',
-  'interface',
-  'let',
-  'new',
-  'null',
-  'of',
-  'private',
-  'protected',
-  'public',
-  'readonly',
-  'return',
-  'static',
-  'super',
-  'switch',
-  'this',
-  'throw',
-  'true',
-  'try',
-  'type',
-  'typeof',
-  'undefined',
-  'var',
-  'void',
-  'while',
-  'yield',
-])
-
-const LOCAL_CALL_KEYWORD_RE =
-  /^(?:if|for|while|switch|catch|return|await|throw|new|delete|typeof|sizeof|yield|super|this|import|require|assert|else|case)\b/u
-const LOCAL_METHOD_MODIFIERS = new Set([
-  'abstract',
-  'async',
-  'final',
-  'get',
-  'override',
-  'private',
-  'protected',
-  'public',
-  'readonly',
-  'set',
-  'static',
-  'virtual',
-])
-
-export interface ExtractedModuleSpecifier {
-  readonly specifier: string
-  readonly startColumn: number
-  readonly endColumn: number
-}
-
-export function normalizePythonImportPath(raw: string): string {
-  const trimmed = raw.trim()
-  if (!trimmed.startsWith('.')) return trimmed.replaceAll('.', '/')
-  const leadingDots = /^(\.+)/u.exec(trimmed)?.[1]?.length ?? 1
-  const rest = trimmed.slice(leadingDots).replaceAll('.', '/')
-  const prefix = leadingDots <= 1 ? './' : '../'.repeat(leadingDots - 1)
-  return `${prefix}${rest}`
-}
-
-/**
- * Extracts a relative module / include path when 1-based `column` rests inside it on `lineContent`.
- * Supports JS/TS `import`/`export`/`require`, CSS `@import`, C/C++ `#include "..."`, and Python `from .mod import`.
- */
-export function extractModuleSpecifierAtPosition(
-  lineContent: string,
-  column: number,
-): ExtractedModuleSpecifier | undefined {
-  if (!lineContent || lineContent.length > 1024 || column < 1) return undefined
-
-  const quotedPatterns = [
-    /\b(?:from|import|export)\s+(?:type\s+)?['"]([^'"]+)['"]/gu,
-    /\b(?:import|require)\s*\(\s*['"]([^'"]+)['"]\s*\)/gu,
-    /@import\s+(?:url\(\s*)?['"]([^'"]+)['"]/gu,
-  ]
-  for (const regex of quotedPatterns) {
-    for (const match of lineContent.matchAll(regex)) {
-      const raw = match[1]?.trim()
-      if (!raw || (!raw.startsWith('./') && !raw.startsWith('../'))) continue
-      const innerStart = match.index + match[0].indexOf(match[1]!)
-      const startColumn = innerStart + 1
-      const endColumn = innerStart + match[1]!.length + 1
-      if (column >= startColumn && column <= endColumn) {
-        return { specifier: raw, startColumn, endColumn }
-      }
-    }
-  }
-
-  const includeMatch = /^\s*#\s*include\s*"([^"]+)"/u.exec(lineContent)
-  if (includeMatch?.[1]) {
-    const raw = includeMatch[1].trim()
-    if (raw && !raw.startsWith('/')) {
-      const innerStart = includeMatch[0].indexOf(includeMatch[1])
-      const startColumn = innerStart + 1
-      const endColumn = innerStart + includeMatch[1].length + 1
-      if (column >= startColumn && column <= endColumn) {
-        const specifier = raw.startsWith('./') || raw.startsWith('../') ? raw : `./${raw}`
-        return { specifier, startColumn, endColumn }
-      }
-    }
-  }
-
-  const pyMatch = /^\s*from\s+(\.+[A-Za-z0-9_.]*)\s+import\b/u.exec(lineContent)
-  if (pyMatch?.[1]) {
-    const raw = pyMatch[1]
-    const innerStart = pyMatch[0].indexOf(raw)
-    const startColumn = innerStart + 1
-    const endColumn = innerStart + raw.length + 1
-    if (column >= startColumn && column <= endColumn) {
-      const specifier = normalizePythonImportPath(raw)
-      if (specifier.length > 2) {
-        return { specifier, startColumn, endColumn }
-      }
-    }
-  }
-
-  return undefined
-}
-
-function classifyLocalDeclaration(
-  lineText: string,
-  symbol: string,
-  hasFollowingMethodSignature?: () => boolean,
-): { kind: WorkspaceSymbolDefinitionCandidate['kind']; column: number } | null {
-  if (!symbol || LOCAL_CALL_KEYWORD_RE.test(symbol) || !lineText.includes(symbol)) return null
-  const code = lineText
-    .slice(0, 4096)
-    .replace(
-      /(?:\/\/|#|--).*|\/\*.*?(?:\*\/|$)|"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|`(?:\\.|[^`\\])*`?/gu,
-      (text) => ' '.repeat(text.length),
-    )
-  if (/^\s*\*\s/u.test(code)) return null
-  const memberIndent = /^(?:\t| {2}| {4})\S/u.test(code)
-  for (const match of code.matchAll(/[A-Za-z_$][\w$]*/gu)) {
-    if (match[0] !== symbol) continue
-    const prefix = code.slice(0, match.index).trim()
-    const tail = code.slice(match.index + symbol.length).trim()
-    let kind: WorkspaceSymbolDefinitionCandidate['kind'] | null = null
-    if (/^export\s+(?:type\s+)?\{[^}]*$/u.test(prefix)) {
-      kind = 'export'
-    } else if (/^case\s+object$/u.test(prefix)) {
-      kind = 'class'
-    } else if ((!prefix || /[{,]$/u.test(prefix)) && /^\??\s*:\s*(?:async\s*)?\(/u.test(tail)) {
-      kind = 'method'
-    } else if (!/[=;{}]/u.test(prefix) && !LOCAL_CALL_KEYWORD_RE.test(prefix)) {
-      if (
-        /(?:^|\s)(?:defp?|def\s+self\.|fn|macro_rules!|function(?:\s*[*&])?|function\s+[\w$]+[.:])$/u.test(
-          prefix,
-        ) ||
-        /(?:^|\s)func(?:\s*\([^)]*\))?$/u.test(prefix) ||
-        /(?:^|\s)fun(?:\s*<[^>]*>)?(?:\s+[\w$.<>?]+\.)?$/u.test(prefix)
-      ) {
-        kind = 'function'
-      } else if (/(?:^|\s)(?:class|struct|actor|object|defmodule|message)$/u.test(prefix)) {
-        kind = 'class'
-      } else if (/(?:^|\s)(?:interface|trait|protocol|service)$/u.test(prefix)) {
-        kind = 'interface'
-      } else if (/(?:^|\s)(?:type|enum|mod)$/u.test(prefix)) {
-        kind = 'type'
-      } else if (/(?:^|\s)rpc$/u.test(prefix)) {
-        kind = 'method'
-      } else if (
-        /(?:^|\s)(?:const|let|var|val|static(?:\s+mut)?)$/u.test(prefix) &&
-        /^(?:$|[=:;,])/u.test(tail)
-      ) {
-        const rhs = /^(?::[^=]*)?=\s*(.*)$/u.exec(tail)?.[1] ?? ''
-        kind =
-          /^(?:async\s+)?function\b/u.test(rhs) ||
-          /^(?:async\s*)?(?:<[^>]*>\s*)?(?:[\w$]+|\([^)]*\)(?:\s*:[^=]*)?)\s*=>/u.test(rhs)
-            ? 'function'
-            : 'const'
-      } else if (!prefix && /^\?\s*\(/u.test(tail)) {
-        kind = 'interface'
-      } else if (/^(?:<[^>]*>\s*)?\(/u.test(tail)) {
-        if (!prefix) {
-          if (
-            /^(?:<[^>]*>\s*)?\([^()]*\)\s*(?:\{|:)/u.test(tail) ||
-            (memberIndent && /^(?:<[^>]*>\s*)?\($/u.test(tail) && hasFollowingMethodSignature?.())
-          ) {
-            kind = 'method'
-          }
-        } else if (
-          !prefix.endsWith('.') &&
-          !/(?:->|&&|\s\?)$/u.test(prefix) &&
-          /^[\w$][\w$.\s<>,?[\]*&:]*$/u.test(prefix)
-        ) {
-          const words = prefix.split(/\s+/u)
-          if (!words.some((w) => LOCAL_CALL_KEYWORD_RE.test(w))) {
-            if (words.every((w) => LOCAL_METHOD_MODIFIERS.has(w))) {
-              kind = 'method'
-            } else if (prefix.endsWith('::')) {
-              if (words.length > 1) kind = 'method'
-            } else if (
-              !/[:,]$/u.test(prefix) &&
-              !(
-                /^(?:const|let|val|var|function|class|export|type|def|fn|func|fun)\b/u.test(
-                  prefix,
-                ) && words.length === 1
-              )
-            ) {
-              kind = LOCAL_METHOD_MODIFIERS.has(words[0]!) ? 'method' : 'function'
-            }
-          }
-        }
-      }
-    }
-    if (kind) return { kind, column: match.index + 1 }
-  }
-  return null
-}
-
-/**
- * Extracts static import specifiers from an open Monaco model to rank cross-file definitions.
- */
-export function extractImportHintsFromText(content: string): string[] {
-  const hints = new Set<string>()
-  const verbatimPatterns = [
-    /\b(?:import|export)[ \t]+(?:type[ \t]+)?[^\n]{0,160}?\bfrom[ \t]+['"]([^'"]+)['"]/gu,
-    /\brequire\([ \t]*['"]([^'"]+)['"][ \t]*\)/gu,
-    /^[ \t]*#[ \t]*include[ \t]+"([^"]+)"/gmu,
-  ]
-  for (const regex of verbatimPatterns) {
-    for (const match of content.matchAll(regex)) {
-      const spec = match[1]?.trim()
-      if (!spec || spec.length > 256) continue
-      hints.add(spec)
-      if (hints.size >= 64) return [...hints]
-    }
-  }
-  const pythonPattern = /^[ \t]*from[ \t]+([A-Za-z0-9_.]+)[ \t]+import\b/gmu
-  for (const match of content.matchAll(pythonPattern)) {
-    const spec = match[1]?.trim()
-    if (!spec || spec.length > 256) continue
-    hints.add(normalizePythonImportPath(spec))
-    if (hints.size >= 64) return [...hints]
-  }
-  return [...hints]
-}
-
-/**
- * Tier 1 symbol lookup: scans the active open `ITextModel` for local declarations of `symbol`.
- */
-export function scanLocalModelSymbolDefinitions(
-  model: MonacoInteractionsModelLike,
-  filePath: string,
-  symbol: string,
-): WorkspaceSymbolDefinitionCandidate[] {
-  if (!SYMBOL_IDENTIFIER_RE.test(symbol) || NON_SYMBOL_KEYWORDS.has(symbol)) return []
-  const lineCount = model.getLineCount()
-  const results: WorkspaceSymbolDefinitionCandidate[] = []
-  for (let lineNumber = 1; lineNumber <= lineCount; lineNumber += 1) {
-    const lineContent = model.getLineContent(lineNumber)
-    if (!lineContent.includes(symbol)) continue
-    const match = classifyLocalDeclaration(lineContent, symbol, () => {
-      const limit = Math.min(lineCount, lineNumber + 6)
-      for (let look = lineNumber + 1; look <= limit; look += 1) {
-        const nextLine = model.getLineContent(look).trim()
-        if (/\)\s*(?:\{|:)/u.test(nextLine)) return true
-        if (/\)\s*[;.,]/u.test(nextLine)) return false
-      }
-      return false
-    })
-    if (!match) continue
-    results.push({
-      path: filePath,
-      line: lineNumber,
-      column: match.column,
-      kind: match.kind,
-      preview: lineContent.trim().slice(0, 240),
-      sameFile: true,
-      importMatch: false,
-    })
-    if (results.length >= 12) break
-  }
-  return results
 }
 
 export interface PlaceholderZoneSpec {
@@ -806,32 +490,6 @@ export interface MonacoInteractionsEditorLike {
   onDidScrollChange(listener: () => void): { dispose(): void }
 }
 
-function resolveHoverLinkRange(
-  model: MonacoInteractionsModelLike,
-  position: monaco.IPosition,
-): monaco.IRange | undefined {
-  const lineContent = model.getLineContent(position.lineNumber)
-  const modSpec = extractModuleSpecifierAtPosition(lineContent, position.column)
-  if (modSpec) {
-    return {
-      startLineNumber: position.lineNumber,
-      startColumn: modSpec.startColumn,
-      endLineNumber: position.lineNumber,
-      endColumn: modSpec.endColumn,
-    }
-  }
-  const word = model.getWordAtPosition(position)
-  if (!word || !SYMBOL_IDENTIFIER_RE.test(word.word) || NON_SYMBOL_KEYWORDS.has(word.word)) {
-    return undefined
-  }
-  return {
-    startLineNumber: position.lineNumber,
-    startColumn: word.startColumn,
-    endLineNumber: position.lineNumber,
-    endColumn: word.endColumn,
-  }
-}
-
 export function useMonacoCodeReviewInteractions(input: {
   editor: MonacoInteractionsEditorLike | undefined
   secondaryEditor?: MonacoInteractionsEditorLike | undefined
@@ -839,291 +497,84 @@ export function useMonacoCodeReviewInteractions(input: {
   secondaryFilePath?: string | undefined
   canComment: boolean
   onGutterCommentLine?: ((lineNumber: number) => void) | undefined
-  onSymbolJump?: ((trigger: CodeReviewSymbolJumpTrigger) => void) | undefined
 }): { hoveredGutterLine: { lineNumber: number; top: number } | undefined } {
-  const {
-    editor,
-    secondaryEditor,
-    filePath,
-    secondaryFilePath,
-    canComment,
-    onGutterCommentLine,
-    onSymbolJump,
-  } = input
+  const { editor, filePath, canComment, onGutterCommentLine } = input
   const [hoveredState, setHoveredState] = useState<
     { filePath: string; lineNumber: number; top: number } | undefined
   >(undefined)
   const onGutterRef = useRef(onGutterCommentLine)
-  const onSymbolRef = useRef(onSymbolJump)
 
   useEffect(() => {
     onGutterRef.current = onGutterCommentLine
-    onSymbolRef.current = onSymbolJump
-  }, [onGutterCommentLine, onSymbolJump])
+  }, [onGutterCommentLine])
 
   useEffect(() => {
     if (!editor || !filePath) {
       return undefined
     }
 
-    const attachEditor = (
-      targetEditor: MonacoInteractionsEditorLike,
-      allowGutterComment: boolean,
-      targetFilePath: string,
-    ): (() => void) => {
-      let linkDecorations: MonacoDecorationsCollectionLike | undefined
-      let linkRangeKey = ''
-      let lastContentHoverPos: monaco.IPosition | undefined
-
-      const clearHoverLink = (): void => {
-        if (linkRangeKey === '') return
-        linkRangeKey = ''
-        linkDecorations?.clear()
-        linkDecorations = undefined
+    const mouseMove = editor.onMouseMove((event) => {
+      const targetType = event.target.type
+      if (
+        !canComment ||
+        targetType === monaco.editor.MouseTargetType.CONTENT_VIEW_ZONE ||
+        targetType === monaco.editor.MouseTargetType.GUTTER_VIEW_ZONE
+      ) {
+        setHoveredState(undefined)
+        return
       }
-
-      const syncHoverLink = (
-        position: monaco.IPosition | undefined,
-        modifierActive: boolean,
-      ): void => {
-        if (!modifierActive || !position || !targetEditor.createDecorationsCollection) {
-          clearHoverLink()
-          return
-        }
-        const model = targetEditor.getModel()
-        if (!model) {
-          clearHoverLink()
-          return
-        }
-        const range = resolveHoverLinkRange(model, position)
-        if (!range) {
-          clearHoverLink()
-          return
-        }
-        const nextKey = `${range.startLineNumber}:${range.startColumn}:${range.endColumn}`
-        if (nextKey === linkRangeKey) return
-        linkRangeKey = nextKey
-        const decoration: monaco.editor.IModelDeltaDecoration = {
-          range,
-          options: { inlineClassName: 'pact-cr-symbol-link' },
-        }
-        if (linkDecorations) {
-          linkDecorations.set([decoration])
-        } else {
-          linkDecorations = targetEditor.createDecorationsCollection([decoration])
-        }
-      }
-
-      const triggerSymbolAtPosition = (
-        position: monaco.IPosition | null | undefined,
-        clientX: number,
-        clientY: number,
-      ): boolean => {
-        const model = targetEditor.getModel()
-        if (!model || !position || !onSymbolRef.current) return false
-        const sourceSide: 'primary' | 'secondary' = allowGutterComment ? 'primary' : 'secondary'
-        const lineContent = model.getLineContent(position.lineNumber)
-        const modSpec = extractModuleSpecifierAtPosition(lineContent, position.column)
-        if (modSpec) {
-          onSymbolRef.current({
-            symbol: modSpec.specifier,
-            moduleSpecifier: modSpec.specifier,
-            sourceSide,
-            sourcePath: targetFilePath,
-            line: position.lineNumber,
-            column: position.column,
-            clientX,
-            clientY,
-            localCandidates: [],
-            importHints: [],
-          })
-          return true
-        }
-        const word = model.getWordAtPosition(position)
-        if (!word || !SYMBOL_IDENTIFIER_RE.test(word.word) || NON_SYMBOL_KEYWORDS.has(word.word)) {
-          return false
-        }
-        // Only scan local declarations on the primary (live/modified) editor so Before-side line
-        // numbers from Split Diff are never applied directly onto Modified-side models.
-        const localCandidates = allowGutterComment
-          ? scanLocalModelSymbolDefinitions(model, targetFilePath, word.word)
-          : []
-        const importHints = extractImportHintsFromText(model.getValue())
-        onSymbolRef.current({
-          symbol: word.word,
-          sourceSide,
-          sourcePath: targetFilePath,
-          line: position.lineNumber,
-          column: position.column,
-          clientX,
-          clientY,
-          localCandidates,
-          importHints,
-        })
-        return true
-      }
-
-      const mouseMove = targetEditor.onMouseMove((event) => {
-        const targetType = event.target.type
-        const browserEvent = event.event.browserEvent
-        if (targetType === monaco.editor.MouseTargetType.CONTENT_TEXT && event.target.position) {
-          lastContentHoverPos = event.target.position
-          syncHoverLink(event.target.position, browserEvent.metaKey || browserEvent.ctrlKey)
-        } else {
-          lastContentHoverPos = undefined
-          clearHoverLink()
-        }
-
-        if (!allowGutterComment) return
-        if (
-          !canComment ||
-          targetType === monaco.editor.MouseTargetType.CONTENT_VIEW_ZONE ||
-          targetType === monaco.editor.MouseTargetType.GUTTER_VIEW_ZONE
-        ) {
-          setHoveredState(undefined)
-          return
-        }
-        const isGutter =
-          targetType === monaco.editor.MouseTargetType.GUTTER_LINE_NUMBERS ||
-          targetType === monaco.editor.MouseTargetType.GUTTER_GLYPH_MARGIN ||
-          targetType === monaco.editor.MouseTargetType.GUTTER_LINE_DECORATIONS
-        const lineNumber = event.target.position?.lineNumber
-        if (isGutter && lineNumber && lineNumber >= 1) {
-          const top = targetEditor.getTopForLineNumber(lineNumber) - targetEditor.getScrollTop()
-          setHoveredState((prev) =>
-            prev?.filePath === filePath &&
-            prev.lineNumber === lineNumber &&
-            Math.abs(prev.top - top) < 1
-              ? prev
-              : { filePath, lineNumber, top },
-          )
-        } else {
-          setHoveredState(undefined)
-        }
-      })
-
-      const mouseLeave = targetEditor.onMouseLeave(() => {
-        lastContentHoverPos = undefined
-        clearHoverLink()
-        if (allowGutterComment) setHoveredState(undefined)
-      })
-
-      const scrollChange = targetEditor.onDidScrollChange(() => {
-        lastContentHoverPos = undefined
-        clearHoverLink()
-        if (allowGutterComment) setHoveredState(undefined)
-      })
-
-      const mouseDown = targetEditor.onMouseDown((event) => {
-        const targetType = event.target.type
-        if (
-          targetType === monaco.editor.MouseTargetType.CONTENT_VIEW_ZONE ||
-          targetType === monaco.editor.MouseTargetType.GUTTER_VIEW_ZONE
-        ) {
-          return
-        }
-        if (
-          allowGutterComment &&
-          canComment &&
-          (targetType === monaco.editor.MouseTargetType.GUTTER_LINE_NUMBERS ||
-            targetType === monaco.editor.MouseTargetType.GUTTER_GLYPH_MARGIN) &&
-          event.target.position?.lineNumber
-        ) {
-          onGutterRef.current?.(event.target.position.lineNumber)
-          return
-        }
-        const browserEvent = event.event.browserEvent
-        if (
-          targetType === monaco.editor.MouseTargetType.CONTENT_TEXT &&
-          (browserEvent.metaKey || browserEvent.ctrlKey) &&
-          browserEvent.button === 0
-        ) {
-          if (
-            triggerSymbolAtPosition(
-              event.target.position,
-              browserEvent.clientX,
-              browserEvent.clientY,
-            )
-          ) {
-            clearHoverLink()
-            event.event.preventDefault()
-            event.event.stopPropagation()
-          }
-        }
-      })
-
-      // macOS Ctrl+Click fires `contextmenu` instead of left-click; intercept on code text.
-      const domNode = targetEditor.getDomNode()
-      const onContextMenu = (browserEvent: MouseEvent): void => {
-        if (!browserEvent.ctrlKey) return
-        const target = targetEditor.getTargetAtClientPoint(
-          browserEvent.clientX,
-          browserEvent.clientY,
+      const isGutter =
+        targetType === monaco.editor.MouseTargetType.GUTTER_LINE_NUMBERS ||
+        targetType === monaco.editor.MouseTargetType.GUTTER_GLYPH_MARGIN ||
+        targetType === monaco.editor.MouseTargetType.GUTTER_LINE_DECORATIONS
+      const lineNumber = event.target.position?.lineNumber
+      if (isGutter && lineNumber && lineNumber >= 1) {
+        const top = editor.getTopForLineNumber(lineNumber) - editor.getScrollTop()
+        setHoveredState((prev) =>
+          prev?.filePath === filePath &&
+          prev.lineNumber === lineNumber &&
+          Math.abs(prev.top - top) < 1
+            ? prev
+            : { filePath, lineNumber, top },
         )
-        if (target?.type !== monaco.editor.MouseTargetType.CONTENT_TEXT) return
-        if (triggerSymbolAtPosition(target.position, browserEvent.clientX, browserEvent.clientY)) {
-          clearHoverLink()
-          browserEvent.preventDefault()
-          browserEvent.stopPropagation()
-        }
+      } else {
+        setHoveredState(undefined)
       }
-      domNode?.addEventListener('contextmenu', onContextMenu, true)
+    })
 
-      // Keyboard equivalent (F12) for symbol jump from the active caret position.
-      const onEditorKeyDown = (browserEvent: KeyboardEvent): void => {
-        if (browserEvent.key !== 'F12' || browserEvent.metaKey || browserEvent.ctrlKey) return
-        const pos = targetEditor.getPosition?.()
-        if (!pos) return
-        const rect = domNode?.getBoundingClientRect()
-        const visible = targetEditor.getScrolledVisiblePosition?.(pos)
-        const clientX = (rect?.left ?? 160) + (visible?.left ?? 80)
-        const clientY = (rect?.top ?? 120) + (visible?.top ?? 40) + (visible?.height ?? 20)
-        if (triggerSymbolAtPosition(pos, clientX, clientY)) {
-          browserEvent.preventDefault()
-          browserEvent.stopPropagation()
-        }
-      }
-      domNode?.addEventListener('keydown', onEditorKeyDown, true)
+    const mouseLeave = editor.onMouseLeave(() => {
+      setHoveredState(undefined)
+    })
 
-      const onWindowKeyDown = (browserEvent: KeyboardEvent): void => {
-        if (
-          (browserEvent.key === 'Meta' || browserEvent.key === 'Control') &&
-          lastContentHoverPos
-        ) {
-          syncHoverLink(lastContentHoverPos, true)
-        }
-      }
-      const onWindowKeyUp = (browserEvent: KeyboardEvent): void => {
-        if (browserEvent.key === 'Meta' || browserEvent.key === 'Control') {
-          clearHoverLink()
-        }
-      }
-      window.addEventListener('keydown', onWindowKeyDown)
-      window.addEventListener('keyup', onWindowKeyUp)
-      window.addEventListener('blur', clearHoverLink)
+    const scrollChange = editor.onDidScrollChange(() => {
+      setHoveredState(undefined)
+    })
 
-      return () => {
-        clearHoverLink()
-        mouseMove.dispose()
-        mouseLeave.dispose()
-        scrollChange.dispose()
-        mouseDown.dispose()
-        domNode?.removeEventListener('contextmenu', onContextMenu, true)
-        domNode?.removeEventListener('keydown', onEditorKeyDown, true)
-        window.removeEventListener('keydown', onWindowKeyDown)
-        window.removeEventListener('keyup', onWindowKeyUp)
-        window.removeEventListener('blur', clearHoverLink)
+    const mouseDown = editor.onMouseDown((event) => {
+      const targetType = event.target.type
+      if (
+        targetType === monaco.editor.MouseTargetType.CONTENT_VIEW_ZONE ||
+        targetType === monaco.editor.MouseTargetType.GUTTER_VIEW_ZONE
+      ) {
+        return
       }
-    }
+      if (
+        canComment &&
+        (targetType === monaco.editor.MouseTargetType.GUTTER_LINE_NUMBERS ||
+          targetType === monaco.editor.MouseTargetType.GUTTER_GLYPH_MARGIN) &&
+        event.target.position?.lineNumber
+      ) {
+        onGutterRef.current?.(event.target.position.lineNumber)
+      }
+    })
 
-    const cleanups: Array<() => void> = [attachEditor(editor, true, filePath)]
-    if (secondaryEditor && secondaryEditor !== editor) {
-      cleanups.push(attachEditor(secondaryEditor, false, secondaryFilePath ?? filePath))
-    }
     return () => {
-      for (const cleanup of cleanups) cleanup()
+      mouseMove.dispose()
+      mouseLeave.dispose()
+      scrollChange.dispose()
+      mouseDown.dispose()
     }
-  }, [canComment, editor, filePath, secondaryEditor, secondaryFilePath])
+  }, [canComment, editor, filePath])
 
   const hoveredGutterLine =
     editor && filePath && canComment && hoveredState?.filePath === filePath
@@ -1330,21 +781,26 @@ export function useCodeReviewFileContent(input: {
       previewCache,
     ],
   )
+  const isRasterImageTarget = Boolean(
+    activePath && isLocalRasterImagePath(activePath, { literalPath: true }),
+  )
   const resolvedFileState = useMemo<ActiveFileContentState | undefined>(
     () =>
-      fileState.key === contentKey
-        ? fileState
-        : cachedPreview && activePath
-          ? {
-              key: contentKey,
-              path: activePath,
-              mode: cachedPreview.mode,
-              beforePreview: cachedPreview.beforePreview,
-              afterPreview: cachedPreview.afterPreview,
-              fullFile: cachedPreview.fullFile,
-            }
-          : undefined,
-    [activePath, cachedPreview, contentKey, fileState],
+      isRasterImageTarget && activePath
+        ? { key: contentKey, path: activePath, mode: effectiveMode }
+        : fileState.key === contentKey
+          ? fileState
+          : cachedPreview && activePath
+            ? {
+                key: contentKey,
+                path: activePath,
+                mode: cachedPreview.mode,
+                beforePreview: cachedPreview.beforePreview,
+                afterPreview: cachedPreview.afterPreview,
+                fullFile: cachedPreview.fullFile,
+              }
+            : undefined,
+    [activePath, cachedPreview, contentKey, effectiveMode, fileState, isRasterImageTarget],
   )
   const settledFileKeyRef = useRef('')
   useLayoutEffect(() => {
@@ -1369,15 +825,17 @@ export function useCodeReviewFileContent(input: {
 
   const canRetainResolved = Boolean(
     activePath &&
+    !isRasterImageTarget &&
     resolvedFileState &&
     resolvedFileState.key === contentKey &&
     !resolvedFileState.error &&
     !resolvedFileState.fullFile?.binaryFallback &&
-    (resolvedFileState.mode !== 'diff' ||
-      (resolvedFileState.beforePreview?.status === 'available' &&
+    (resolvedFileState.mode === 'diff'
+      ? resolvedFileState.beforePreview?.status === 'available' &&
         resolvedFileState.afterPreview?.status === 'available' &&
         !resolvedFileState.beforePreview.file.binaryFallback &&
-        !resolvedFileState.afterPreview.file.binaryFallback)),
+        !resolvedFileState.afterPreview.file.binaryFallback
+      : Boolean(resolvedFileState.fullFile)),
   )
 
   if (
@@ -1403,7 +861,13 @@ export function useCodeReviewFileContent(input: {
 
   const hasCacheHit = Boolean(cachedPreview)
   useEffect(() => {
-    if (!activePath || offlineBlocked || settledFileKeyRef.current === contentKey || hasCacheHit) {
+    if (
+      !activePath ||
+      isRasterImageTarget ||
+      offlineBlocked ||
+      settledFileKeyRef.current === contentKey ||
+      hasCacheHit
+    ) {
       return undefined
     }
     let cancelled = false
@@ -1431,12 +895,34 @@ export function useCodeReviewFileContent(input: {
             setFileState({ key: contentKey, path: activePath, mode: 'diff', error: msg })
             return
           }
+          let binaryFullFile: ProjectFile | undefined
+          if (
+            activeChangedFile.kind !== 'deleted' &&
+            afterRes.value.status === 'unavailable' &&
+            (afterRes.value.reason === 'unsupported_encoding' ||
+              afterRes.value.reason === 'too_large')
+          ) {
+            const binRes = await readProjectFileSerialized(
+              hostKey,
+              sessionId,
+              activePath,
+              () => cancelled,
+              (release) => {
+                releaseActiveRead = release
+              },
+            )
+            if (cancelled) return
+            if (binRes?.ok && binRes.value.binaryFallback) {
+              binaryFullFile = binRes.value
+            }
+          }
           const settled: ActiveFileContentState = {
             key: contentKey,
             path: activePath,
             mode: 'diff',
             beforePreview: beforeRes.value,
             afterPreview: afterRes.value,
+            ...(binaryFullFile ? { fullFile: binaryFullFile } : {}),
           }
           setFileState(settled)
           if (beforeRes.value.status === 'available' && afterRes.value.status === 'available') {
@@ -1552,6 +1038,7 @@ export function useCodeReviewFileContent(input: {
     fileRetryNonce,
     hasCacheHit,
     hostKey,
+    isRasterImageTarget,
     offlineBlocked,
     refreshNonce,
     scope,

@@ -24,6 +24,7 @@ import { readActiveCodeFontMetrics } from '../../app/useAppearanceSettings'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { resolveFileLocation, type FileLocation } from './file-location'
 import {
+  getActiveJsonWorkerLease,
   loadProjectFileLanguage,
   type ProjectFileLanguageSupport,
 } from './project-file-language-loader'
@@ -71,8 +72,10 @@ interface ProjectCodeViewerProps {
   openRequest?: unknown
   suppressAutoScroll?: boolean | undefined
   wordWrap?: boolean | undefined
+  enableCodeIntelligence?: boolean | undefined
   activeCommentRange?: CodeCommentRange | undefined
   onCreateComment?: ((selection: CodeCommentSelection) => void) | undefined
+  onCursorPositionChange?: ((position: { line: number; column: number }) => void) | undefined
   onRenderedTargetChange?: ((mounted: RenderedViewerTarget | undefined) => void) | undefined
   onEditorReady?: ((editor: monaco.editor.IStandaloneCodeEditor | undefined) => void) | undefined
   overlay?: ReactNode | undefined
@@ -91,12 +94,14 @@ interface ProjectDiffViewerProps {
   refreshToken?: number | undefined
   renderSideBySide?: boolean | undefined
   wordWrap?: boolean | undefined
+  enableCodeIntelligence?: boolean | undefined
   ignoreWhitespace?: boolean | undefined
   hideUnchangedRegions?: boolean | undefined
   viewerRef?: React.RefObject<ProjectDiffViewerHandle | null> | undefined
   onHunkStateChange?: ((state: DiffHunkState) => void) | undefined
   onLineChanges?: ((changes: readonly monaco.editor.ILineChange[]) => void) | undefined
   onCreateComment?: ((selection: CodeCommentSelection) => void) | undefined
+  onCursorPositionChange?: ((position: { line: number; column: number }) => void) | undefined
   onRenderedTargetChange?: ((mounted: RenderedViewerTarget | undefined) => void) | undefined
   onDiffEditorReady?:
     | ((diffEditor: monaco.editor.IStandaloneDiffEditor | undefined) => void)
@@ -149,7 +154,6 @@ interface PooledDiffEntry {
 }
 
 const loadedBasicLanguages = new Set<string>(['plaintext'])
-const jsonWorkerLeases = new Set<{ createWorker: () => Worker }>()
 const activeWorkers = new Set<Worker>()
 
 interface CodeTargetProps {
@@ -348,8 +352,10 @@ export function ProjectCodeViewer({
   openRequest,
   suppressAutoScroll = false,
   wordWrap = false,
+  enableCodeIntelligence = false,
   activeCommentRange,
   onCreateComment,
+  onCursorPositionChange,
   onRenderedTargetChange,
   onEditorReady,
   overlay,
@@ -373,6 +379,8 @@ export function ProjectCodeViewer({
   })
   const onRenderedTargetChangeRef = useRef(onRenderedTargetChange)
   const onEditorReadyRef = useRef(onEditorReady)
+  const onCursorPositionChangeRef = useRef(onCursorPositionChange)
+  const enableCodeIntelligenceRef = useRef(enableCodeIntelligence)
   const poolRef = useRef(new Map<string, PooledCodeEntry>())
   const activeKeyRef = useRef<string | undefined>(undefined)
   const modelVersionRef = useRef(0)
@@ -403,12 +411,16 @@ export function ProjectCodeViewer({
     }
     onRenderedTargetChangeRef.current = onRenderedTargetChange
     onEditorReadyRef.current = onEditorReady
+    onCursorPositionChangeRef.current = onCursorPositionChange
+    enableCodeIntelligenceRef.current = enableCodeIntelligence
   }, [
     content,
+    enableCodeIntelligence,
     language,
     normalizedHash,
     normalizedPath,
     onCreateComment,
+    onCursorPositionChange,
     onEditorReady,
     onRenderedTargetChange,
     suppressAutoScroll,
@@ -526,7 +538,25 @@ export function ProjectCodeViewer({
         roundedSelection: false,
         scrollBeyondLastLine: false,
         smoothScrolling: true,
-        stickyScroll: { enabled: false },
+        stickyScroll: enableCodeIntelligenceRef.current
+          ? { enabled: true, maxLineCount: 4 }
+          : { enabled: false },
+        hover: enableCodeIntelligenceRef.current
+          ? { enabled: 'on', delay: 220, sticky: true }
+          : { enabled: 'off' },
+        ...(enableCodeIntelligenceRef.current
+          ? {
+              gotoLocation: {
+                multiple: 'peek' as const,
+                multipleDefinitions: 'peek' as const,
+                multipleTypeDefinitions: 'peek' as const,
+                multipleImplementations: 'peek' as const,
+                multipleReferences: 'peek' as const,
+              },
+            }
+          : {}),
+        links: false,
+        occurrencesHighlight: enableCodeIntelligenceRef.current ? 'singleFile' : 'off',
         wordWrap: 'on',
         wrappingIndent: 'indent',
         fontFamily:
@@ -574,7 +604,13 @@ export function ProjectCodeViewer({
           computeSelectionAction(host, currentEditor, mounted.model, target.targetKey),
         )
       }
-      selectionListener = currentEditor.onDidChangeCursorSelection(() => syncSelectionAction(true))
+      selectionListener = currentEditor.onDidChangeCursorSelection(() => {
+        const pos = currentEditor.getPosition()
+        if (pos) {
+          onCursorPositionChangeRef.current?.({ line: pos.lineNumber, column: pos.column })
+        }
+        syncSelectionAction(true)
+      })
       scrollListener = currentEditor.onDidScrollChange(() => syncSelectionAction(false))
       layoutListener = currentEditor.onDidLayoutChange(() => syncSelectionAction(false))
       commentAction = currentEditor.addAction({
@@ -902,12 +938,14 @@ export function ProjectDiffViewer({
   refreshToken,
   renderSideBySide = true,
   wordWrap = false,
+  enableCodeIntelligence = false,
   ignoreWhitespace = false,
   hideUnchangedRegions = false,
   viewerRef,
   onHunkStateChange,
   onLineChanges,
   onCreateComment,
+  onCursorPositionChange,
   onRenderedTargetChange,
   onDiffEditorReady,
   overlay,
@@ -957,6 +995,8 @@ export function ProjectDiffViewer({
   const onHunkStateChangeRef = useRef(onHunkStateChange)
   const onLineChangesRef = useRef(onLineChanges)
   const onDiffEditorReadyRef = useRef(onDiffEditorReady)
+  const onCursorPositionChangeRef = useRef(onCursorPositionChange)
+  const enableCodeIntelligenceRef = useRef(enableCodeIntelligence)
   const goToHunkRef = useRef<((direction: -1 | 1) => void) | undefined>(undefined)
   const poolRef = useRef(new Map<string, PooledDiffEntry>())
   const activeKeyRef = useRef<string | undefined>(undefined)
@@ -1020,9 +1060,12 @@ export function ProjectDiffViewer({
     onHunkStateChangeRef.current = onHunkStateChange
     onLineChangesRef.current = onLineChanges
     onDiffEditorReadyRef.current = onDiffEditorReady
+    onCursorPositionChangeRef.current = onCursorPositionChange
+    enableCodeIntelligenceRef.current = enableCodeIntelligence
   }, [
     after,
     before,
+    enableCodeIntelligence,
     hideUnchangedRegions,
     ignoreWhitespace,
     language,
@@ -1030,6 +1073,7 @@ export function ProjectDiffViewer({
     normalizedHash,
     normalizedPath,
     onCreateComment,
+    onCursorPositionChange,
     onDiffEditorReady,
     onHunkStateChange,
     onLineChanges,
@@ -1168,7 +1212,25 @@ export function ProjectDiffViewer({
         glyphMargin: false,
         scrollBeyondLastLine: false,
         smoothScrolling: true,
-        stickyScroll: { enabled: false },
+        stickyScroll: enableCodeIntelligenceRef.current
+          ? { enabled: true, maxLineCount: 4 }
+          : { enabled: false },
+        hover: enableCodeIntelligenceRef.current
+          ? { enabled: 'on', delay: 220, sticky: true }
+          : { enabled: 'off' },
+        ...(enableCodeIntelligenceRef.current
+          ? {
+              gotoLocation: {
+                multiple: 'peek' as const,
+                multipleDefinitions: 'peek' as const,
+                multipleTypeDefinitions: 'peek' as const,
+                multipleImplementations: 'peek' as const,
+                multipleReferences: 'peek' as const,
+              },
+            }
+          : {}),
+        links: false,
+        occurrencesHighlight: enableCodeIntelligenceRef.current ? 'singleFile' : 'off',
         wordWrap: initialOptions.wordWrap ? 'on' : 'off',
         diffWordWrap: initialOptions.wordWrap ? 'on' : 'off',
         fontFamily:
@@ -1305,7 +1367,13 @@ export function ProjectDiffViewer({
           computeSelectionAction(host, modifiedEditor, mounted.modified, target.targetKey),
         )
       }
-      selectionListener = modifiedEditor.onDidChangeCursorSelection(() => syncSelectionAction(true))
+      selectionListener = modifiedEditor.onDidChangeCursorSelection(() => {
+        const pos = modifiedEditor.getPosition()
+        if (pos) {
+          onCursorPositionChangeRef.current?.({ line: pos.lineNumber, column: pos.column })
+        }
+        syncSelectionAction(true)
+      })
       scrollListener = modifiedEditor.onDidScrollChange(() => syncSelectionAction(false))
       layoutListener = modifiedEditor.onDidLayoutChange(() => syncSelectionAction(false))
       commentAction = modifiedEditor.addAction({
@@ -1793,19 +1861,7 @@ function emitSelectionComment(
 }
 
 async function acquireJsonLanguageSupport(): Promise<ProjectFileLanguageSupport | undefined> {
-  let lease: { createWorker: () => Worker } | undefined
-  return loadProjectFileLanguage('json', {
-    beforeEnableJson: (createWorker) => {
-      lease = { createWorker }
-      jsonWorkerLeases.add(lease)
-    },
-    afterDisableJson: () => {
-      if (lease) {
-        jsonWorkerLeases.delete(lease)
-        lease = undefined
-      }
-    },
-  })
+  return loadProjectFileLanguage('json')
 }
 
 function releaseJsonSupport(ref: { current: ProjectFileLanguageSupport | undefined }): void {
@@ -1822,7 +1878,7 @@ function acquireWorkerEnvironment(): { release: () => void } {
       getWorker(_moduleId: string, label: string): Worker {
         let worker: Worker
         if (label === 'json') {
-          const jsonWorkerLease = jsonWorkerLeases.values().next().value
+          const jsonWorkerLease = getActiveJsonWorkerLease()
           if (!jsonWorkerLease) {
             throw new Error('JSON language support closed.')
           }
@@ -1972,6 +2028,20 @@ function definePactThemes(): void {
       'scrollbarSlider.background': '#64748B42',
       'scrollbarSlider.hoverBackground': '#47556970',
       'scrollbarSlider.activeBackground': '#33415594',
+      'peekView.border': '#C5D3E6',
+      'peekViewTitle.background': '#F5F8FD',
+      'peekViewTitleLabel.foreground': '#0A0D12',
+      'peekViewTitleDescription.foreground': '#64748B',
+      'peekViewEditor.background': '#FFFFFF',
+      'peekViewEditorGutter.background': '#FAFBFD',
+      'peekViewEditor.matchHighlightBackground': '#0069E01C',
+      'peekViewEditor.matchHighlightBorder': '#0069E04D',
+      'peekViewResult.background': '#F3F7FC',
+      'peekViewResult.fileForeground': '#0A0D12',
+      'peekViewResult.lineForeground': '#475569',
+      'peekViewResult.matchHighlightBackground': '#0069E020',
+      'peekViewResult.selectionBackground': '#0069E018',
+      'peekViewResult.selectionForeground': '#0A0D12',
     },
   })
   monaco.editor.defineTheme('pact-dark', {
@@ -1997,6 +2067,20 @@ function definePactThemes(): void {
       'scrollbarSlider.background': '#94A3B83D',
       'scrollbarSlider.hoverBackground': '#BACADE66',
       'scrollbarSlider.activeBackground': '#CBD5E18A',
+      'peekView.border': '#2F4256',
+      'peekViewTitle.background': '#182330',
+      'peekViewTitleLabel.foreground': '#F2F7FB',
+      'peekViewTitleDescription.foreground': '#8FA0B5',
+      'peekViewEditor.background': '#141D26',
+      'peekViewEditorGutter.background': '#141D26',
+      'peekViewEditor.matchHighlightBackground': '#67B1FF26',
+      'peekViewEditor.matchHighlightBorder': '#67B1FF59',
+      'peekViewResult.background': '#17222E',
+      'peekViewResult.fileForeground': '#F2F7FB',
+      'peekViewResult.lineForeground': '#A1ADBF',
+      'peekViewResult.matchHighlightBackground': '#67B1FF2E',
+      'peekViewResult.selectionBackground': '#67B1FF22',
+      'peekViewResult.selectionForeground': '#F2F7FB',
     },
   })
 }

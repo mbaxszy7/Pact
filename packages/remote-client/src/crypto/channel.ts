@@ -1,6 +1,6 @@
 import { concat, hkdf } from './bytes.js'
 // Shared protocol bounds (kept in parity with @pact/contracts/remote-control)
-export const CRYPTO_PROTOCOL_VERSION = 6 as const
+export const CRYPTO_PROTOCOL_VERSION = 7 as const
 export const CRYPTO_MAX_FRAME_BYTES = 512 * 1024
 export const CRYPTO_CHUNK_PAYLOAD_BYTES = 380 * 1024
 export const CRYPTO_MAX_MESSAGE_BYTES = 8 * 1024 * 1024

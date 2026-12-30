@@ -1,6 +1,7 @@
 import {
   BookOpen,
   Check,
+  Code2,
   FileDiff,
   FileText,
   FolderClosed,
@@ -24,6 +25,7 @@ import type {
 import type { I18nRuntime } from '@pact/i18n'
 
 import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
+import { useCodeReviewEntry } from '../code-review/CodeReviewEntryContext'
 import { hidePopoverSafely } from '../conversation/conversation-view-helpers'
 import { ProjectScriptsMenuPopover } from '../terminal/ProjectScriptsControl'
 
@@ -179,6 +181,9 @@ export function SessionHeader({
   onOpenManageScripts,
 }: SessionHeaderProps): React.JSX.Element {
   const { t } = useI18n()
+  const codeReviewEntry = useCodeReviewEntry()
+  const showCodeLensEntry =
+    codeReviewEntry.canOpenCodeReview && codeReviewEntry.sessionId === session.id
   const quickMenuRef = useRef<HTMLDivElement>(null)
   const rawQuickMenuId = useId()
   const quickMenuId = `header-terminal-scripts-${rawQuickMenuId.replace(/[^a-zA-Z0-9_-]/gu, '')}`
@@ -364,6 +369,23 @@ export function SessionHeader({
             onClick={onTogglePlan}
           >
             <BookOpen aria-hidden="true" className="size-4" strokeWidth={1.75} />
+          </button>
+        ) : null}
+        {showCodeLensEntry ? (
+          <button
+            className={`${headerButtonClass(false)} w-8`}
+            type="button"
+            data-pact-session-header-code-lens
+            aria-label={t('code_review.entry.code_lens')}
+            title={t('code_review.entry.code_lens_shortcut', {
+              shortcut:
+                typeof navigator !== 'undefined' && /Mac/iu.test(navigator.userAgent)
+                  ? '⌘⇧E'
+                  : 'Ctrl+Shift+E',
+            })}
+            onClick={() => codeReviewEntry.openCodeReview()}
+          >
+            <Code2 aria-hidden="true" className="size-4" strokeWidth={1.75} />
           </button>
         ) : null}
         {changesAvailable && onToggleChanges ? (

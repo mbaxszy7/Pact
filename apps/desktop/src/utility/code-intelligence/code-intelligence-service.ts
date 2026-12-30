@@ -1,0 +1,700 @@
+import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+import type {
+  AttachCodeIntelligenceInput,
+  CancelCodeIntelligenceRequestInput,
+  CodeIntelligenceChanged,
+  CodeIntelligenceOwner as Caller,
+  CodeIntelligenceSettings,
+  CodeServerStatus,
+  CodeUnsupportedReason,
+  ConfigureCodeIntelligenceServerInput,
+  GetCodeIntelligenceStatusInput,
+  QueryCodeLocationsInput,
+  ReadCodeHoverInput,
+  ReadCodeSymbolsInput,
+  ReadCodeTargetInput,
+  ReleaseCodeIntelligenceInput,
+  ReprobeCodeIntelligenceServerInput,
+  SearchWorkspaceTextInput,
+  SyncCodeIntelligenceDocumentsInput,
+  SyncCodeIntelligenceDocumentsResult,
+  QueryCodeLocationsResult,
+  ReadCodeHoverResult,
+  ReadCodeSymbolsResult,
+} from '@pact/contracts'
+import type { PactDatabase } from '@pact/persistence'
+
+import type { RuntimePreparation } from '../runtime-preparation/runtime-preparation'
+import type { SessionWorktreeManager } from '../session-worktree/session-worktree-manager'
+import type { LanguageServerInstance } from './language-server-instance'
+
+import { isPathInsideRoot } from '../workspace-changes/workspace-git'
+import { CodeResults, hover, supported, type Query } from './code-queries'
+import { ExternalTargetGrants } from './external-target-grants'
+import { until, deadline } from './limits'
+import { RipgrepTextSearch } from './ripgrep-text-search'
+import { descriptors, languageFor, type Descriptor } from './server-descriptors'
+import { angularWorkspace, ServerDiscovery } from './server-discovery'
+import { ServerPool } from './server-pool'
+import { configure, publicServers } from './server-settings'
+import { workspaceScope, readWorkspaceDocument, type WorkspaceScope } from './workspace-scope'
+
+interface Lease extends Caller {
+  leaseId: string
+  scope: WorkspaceScope
+  cancel: AbortController
+  documents: Map<string, string>
+  tail: Promise<void>
+}
+type Operation = CancelCodeIntelligenceRequestInput
+function sameOwner(a: Caller, b: Caller) {
+  return (
+    a.ownerKey === b.ownerKey &&
+    a.connectionId === b.connectionId &&
+    !!a.remoteRestricted === !!b.remoteRestricted
+  )
+}
+function grantOwner(lease: Lease) {
+  return {
+    leaseId: lease.leaseId,
+    sessionId: lease.scope.sessionId,
+    ownerKey: lease.ownerKey,
+    connectionId: lease.connectionId,
+    workspaceGeneration: lease.scope.workspaceGeneration,
+  }
+}
+function opKey(input: Operation, caller: Caller) {
+  return JSON.stringify([
+    caller.ownerKey,
+    caller.connectionId,
+    !!caller.remoteRestricted,
+    input.sessionId,
+    input.leaseId,
+    input.operationId,
+  ])
+}
+function historical(kind: string | undefined) {
+  return kind !== undefined && kind !== 'file' && kind !== 'diff_modified'
+}
+
+export class CodeIntelligenceService {
+  private readonly pendingOwners = new Map<AbortController, Caller>()
+  private readonly leases = new Map<string, Lease>()
+  private readonly operations = new Map<string, AbortController>()
+  private readonly grants = new ExternalTargetGrants()
+  private readonly discovery: ServerDiscovery
+  private readonly probes = new Map<string, Promise<CodeServerStatus[]>>()
+  private readonly pool: ServerPool
+  private readonly search = new RipgrepTextSearch()
+  private readonly latestSearch = new Map<string, AbortController>()
+  private searchTail: Promise<void> = Promise.resolve()
+  private readonly life = new AbortController()
+  private readonly active = new Set<Promise<unknown>>()
+  constructor(
+    private readonly db: PactDatabase,
+    private readonly manager: SessionWorktreeManager,
+    runtime: RuntimePreparation,
+    private readonly notify: (event: CodeIntelligenceChanged) => void,
+  ) {
+    this.discovery = new ServerDiscovery(
+      runtime,
+      (file) =>
+        manager.isManagedWorktreePath(file) ||
+        [...this.leases.values()].some((lease) => isPathInsideRoot(file, lease.scope.repoRoot)),
+    )
+    this.pool = new ServerPool(
+      this.discovery,
+      () => this.settings(),
+      notify,
+      (server, d, signal) => this.replay(server, d, signal),
+      (generation) => this.grants.revoke((g) => g.serverGeneration === generation),
+    )
+  }
+  private settings() {
+    return this.db.codeIntelligenceSettingsRepository.get()
+  }
+  private async run<T>(ms: number, work: (signal: AbortSignal) => Promise<T>, extra?: AbortSignal) {
+    if (this.active.size >= 24) throw new Error('Code intelligence busy')
+    const signal = AbortSignal.any([
+      this.life.signal,
+      AbortSignal.timeout(ms),
+      ...(extra ? [extra] : []),
+    ])
+    signal.throwIfAborted()
+    const task = work(signal)
+    this.active.add(task)
+    void task.finally(() => this.active.delete(task)).catch(() => undefined)
+    return until(task, signal)
+  }
+  private lease(id: string, caller: Caller) {
+    const value = this.leases.get(id)
+    if (!value || !sameOwner(value, caller)) throw new Error('Invalid lease')
+    return value
+  }
+  private async scope(input: GetCodeIntelligenceStatusInput, caller: Caller, signal: AbortSignal) {
+    const lease = input.leaseId ? this.lease(input.leaseId, caller) : undefined
+    if (lease && lease.scope.sessionId !== input.sessionId) throw new Error('Invalid session')
+    const scope = await workspaceScope(this.db, this.manager, input.sessionId, signal).catch(
+      async (error) => {
+        const busy =
+          (error instanceof Error && /WORKSPACE_BUSY|busy/iu.test(error.message)) ||
+          (typeof error === 'object' &&
+            error !== null &&
+            'code' in error &&
+            error.code === 'WORKSPACE_BUSY')
+        if (lease && !signal.aborted && !busy)
+          await this.releaseCodeIntelligence({ leaseId: lease.leaseId }, caller)
+        throw error
+      },
+    )
+    if (lease && lease.scope.workspaceGeneration !== scope.workspaceGeneration) {
+      await this.releaseCodeIntelligence({ leaseId: lease.leaseId }, caller)
+      throw new Error('Workspace changed')
+    }
+    lease?.cancel.signal.throwIfAborted()
+    return scope
+  }
+  private async statuses(scope: WorkspaceScope, remote: boolean, signal: AbortSignal) {
+    const settings = this.settings()
+    const key = JSON.stringify([scope.workspaceGeneration, settings.revision, remote])
+    const current = this.probes.get(key)
+    if (current) return until(current, signal)
+    if (this.probes.size >= 2) throw new Error('Discovery busy')
+    const task = this.probeServers(scope, remote, signal, settings)
+    this.probes.set(key, task)
+    try {
+      return await task
+    } finally {
+      this.probes.delete(key)
+    }
+  }
+  private async probeServers(
+    scope: WorkspaceScope,
+    remote: boolean,
+    signal: AbortSignal,
+    settings: CodeIntelligenceSettings,
+  ) {
+    const statuses: CodeServerStatus[] = []
+    for (const descriptor of descriptors(settings, scope.projectId)) {
+      signal.throwIfAborted()
+      // oxlint-disable-next-line no-await-in-loop -- Keep only one executable verification in memory per probe.
+      const { status } = await this.discovery.discover(descriptor, scope, settings, signal)
+      const running = [...this.pool.servers].find(
+        (server) =>
+          server.scope.workspaceGeneration === scope.workspaceGeneration &&
+          server.launch.serverId === descriptor.id,
+      )
+      if (running && status.availability === 'approval_invalidated')
+        void running.close().catch(() => undefined)
+      if (running) {
+        status.phase = running.phase
+        status.serverGeneration = running.generation
+      }
+      if (remote) {
+        delete status.executablePath
+        delete status.nodeExecutablePath
+        if (descriptor.custom) status.displayName = descriptor.id
+      }
+      statuses.push(status)
+    }
+    return statuses
+  }
+  async releaseOwnerLeases(caller: Caller) {
+    for (const [controller, owner] of this.pendingOwners)
+      if (sameOwner(owner, caller)) controller.abort()
+    const leases = [...this.leases.values()].filter((l) => sameOwner(l, caller))
+    await Promise.all(leases.map((l) => this.releaseCodeIntelligence(l, caller)))
+    return { released: leases.length > 0 }
+  }
+  async attachCodeIntelligence(input: AttachCodeIntelligenceInput, caller: Caller) {
+    const controller = new AbortController()
+    this.pendingOwners.set(controller, caller)
+    try {
+      return await this.run(
+        10000,
+        async (signal) => {
+          const scope = await this.scope(input, caller, signal)
+          const statuses = await this.statuses(scope, !!caller.remoteRestricted, signal)
+          signal.throwIfAborted()
+          if (this.leases.size >= 64) throw new Error('Too many leases')
+          const leaseId = randomUUID()
+          this.leases.set(leaseId, {
+            ownerKey: caller.ownerKey,
+            connectionId: caller.connectionId,
+            remoteRestricted: caller.remoteRestricted,
+            leaseId,
+            scope,
+            cancel: new AbortController(),
+            documents: new Map(),
+            tail: Promise.resolve(),
+          })
+          return {
+            leaseId,
+            sessionId: scope.sessionId,
+            projectId: scope.projectId,
+            workspaceGeneration: scope.workspaceGeneration,
+            statuses,
+          }
+        },
+        controller.signal,
+      )
+    } finally {
+      this.pendingOwners.delete(controller)
+    }
+  }
+  async releaseCodeIntelligence({ leaseId }: ReleaseCodeIntelligenceInput, caller: Caller) {
+    const lease = this.leases.get(leaseId)
+    if (!lease || !sameOwner(lease, caller)) return { released: false }
+    this.leases.delete(leaseId)
+    lease.cancel.abort()
+    this.grants.revoke((g) => g.leaseId === leaseId)
+    await Promise.all([...this.pool.servers].map((s) => s.release(leaseId)))
+    return { released: true }
+  }
+  getCodeIntelligenceStatus(input: GetCodeIntelligenceStatusInput, caller: Caller) {
+    return this.run(10000, async (signal) => {
+      const scope = await this.scope(input, caller, signal)
+      const settings = this.settings()
+      return {
+        sessionId: scope.sessionId,
+        projectId: scope.projectId,
+        workspaceGeneration: scope.workspaceGeneration,
+        statuses: await this.statuses(scope, !!caller.remoteRestricted, signal),
+        settingsRevision: settings.revision,
+        customServers: caller.remoteRestricted ? [] : publicServers(settings, scope.projectId),
+      }
+    })
+  }
+  configureCodeIntelligenceServer(input: ConfigureCodeIntelligenceServerInput, caller: Caller) {
+    if (caller.remoteRestricted) throw new Error('Local only')
+    return this.run(15000, async (signal) => {
+      const result = await configure(this.db, this.manager, this.discovery, input, signal)
+      if (!result) return null
+      const { saved, scope } = result
+      const id = input.action === 'upsert_custom_server' ? input.server.id : input.serverId
+      this.notify({ type: 'code-intelligence.changed', settingsRevision: saved.revision })
+      await this.pool.stop(
+        (s) =>
+          s.launch.serverId === id &&
+          (input.action !== 'set_project_override' || s.scope.projectId === input.projectId),
+      )
+      const context = scope ?? this.leases.values().next().value?.scope
+      return {
+        revision: saved.revision,
+        statuses: context ? await this.statuses(context, false, signal) : [],
+        customServers: publicServers(saved, context?.projectId),
+      }
+    })
+  }
+  reprobeCodeIntelligenceServer(input: ReprobeCodeIntelligenceServerInput, caller: Caller) {
+    if (caller.remoteRestricted) {
+      if (input.testHandshake || input.restart || input.refreshPath) throw new Error('Local only')
+      return this.getCodeIntelligenceStatus({ sessionId: input.sessionId }, caller).then(
+        ({ statuses }) => ({ statuses, handshake: undefined }),
+      )
+    }
+    return this.run(20000, async (signal) => {
+      const scope = await this.scope(input, caller, signal)
+      if (input.refreshPath) await this.discovery.refresh(signal)
+      const selected = descriptors(this.settings(), scope.projectId).filter(
+        (d) => !input.serverId || d.id === input.serverId,
+      )
+      const restart = selected.filter((d) => input.restart && this.pool.find(scope, d.id))
+      if (input.restart)
+        await this.pool.stop(
+          (server) =>
+            server.scope.workspaceGeneration === scope.workspaceGeneration &&
+            restart.some((d) => d.id === server.launch.serverId),
+        )
+      const probe = selected.find((d) => d.id === input.serverId)
+      const handshake =
+        input.testHandshake && probe
+          ? { serverId: probe.id, ok: !!(await this.pool.acquire(scope, probe, signal, true)) }
+          : undefined
+      for (const d of restart) {
+        const lease = [...this.leases.values()].find(
+          (l) =>
+            l.scope.workspaceGeneration === scope.workspaceGeneration &&
+            [...l.documents.keys()].some((path) => languageFor(d, path)),
+        )
+        if (lease)
+          // oxlint-disable-next-line no-await-in-loop -- Restore only previously active servers through the single startup slot.
+          await this.pool.acquire(lease.scope, d, AbortSignal.any([signal, lease.cancel.signal]))
+      }
+      return { statuses: await this.statuses(scope, false, signal), handshake }
+    })
+  }
+  private route(scope: WorkspaceScope, path: string, settings = this.settings()) {
+    return descriptors(settings, scope.projectId).find((d) => {
+      const override = settings.projectOverrides.find(
+        (v) => v.serverId === d.id && v.projectId === scope.projectId,
+      )
+      return (
+        (override?.enabled ??
+          d.custom?.enabled ??
+          settings.servers.find((v) => v.serverId === d.id)?.enabled) !== false &&
+        !!languageFor(d, path)
+      )
+    })
+  }
+  private async replay(server: LanguageServerInstance, d: Descriptor, signal: AbortSignal) {
+    const settings = this.settings()
+    for (const lease of this.leases.values()) {
+      if (lease.scope.workspaceGeneration !== server.scope.workspaceGeneration) continue
+      for (const [path, hash] of lease.documents) {
+        if (
+          !languageFor(d, path) ||
+          (d.id !== 'angular' && this.route(lease.scope, path, settings)?.id !== d.id)
+        )
+          continue
+        const uri = pathToFileURL(join(lease.scope.cwd, path)).href
+        if (
+          server.documents.get(uri)?.owners.has(lease.leaseId) &&
+          server.documents.get(uri)?.hash === hash
+        )
+          continue
+        if (server.documents.size >= 16 && !server.documents.has(uri)) return
+        signal.throwIfAborted()
+        // oxlint-disable-next-line no-await-in-loop -- Replay a single verified document at a time.
+        const data = await readWorkspaceDocument(lease.scope, path).catch(() => undefined)
+        if (
+          data?.contentHash !== hash ||
+          lease.cancel.signal.aborted ||
+          lease.documents.get(path) !== hash
+        )
+          continue
+        // oxlint-disable-next-line no-await-in-loop -- Preserve document ownership and version order on replay.
+        await server.sync(lease.leaseId, uri, languageFor(d, path)!, data.content, hash, signal)
+      }
+    }
+  }
+  private serialize<T>(lease: Lease, signal: AbortSignal, work: () => Promise<T>) {
+    const next = lease.tail.then(() => {
+      signal.throwIfAborted()
+      return work()
+    })
+    lease.tail = next.then(
+      () => undefined,
+      () => undefined,
+    )
+    return next
+  }
+  syncCodeIntelligenceDocuments(input: SyncCodeIntelligenceDocumentsInput, caller: Caller) {
+    const lease = this.lease(input.leaseId, caller)
+    return this.run(
+      25000,
+      (signal) =>
+        this.serialize(lease, signal, async () => {
+          const scope = await this.scope(input, caller, signal)
+          const result: SyncCodeIntelligenceDocumentsResult = { synced: [], unsupported: [] }
+          try {
+            const keep = new Set(
+              input.documents
+                .filter((d) => !historical(d.sourceKind))
+                .map((d) => pathToFileURL(join(scope.cwd, d.relativePath)).href),
+            )
+            for (const path of lease.documents.keys())
+              if (!keep.has(pathToFileURL(join(scope.cwd, path)).href)) lease.documents.delete(path)
+            await Promise.all([...this.pool.servers].map((s) => s.release(lease.leaseId, keep)))
+            for (const doc of input.documents) {
+              signal.throwIfAborted()
+              const { relativePath, sourceKind, expectedContentHash } = doc
+              const reject = (reason: CodeUnsupportedReason) =>
+                result.unsupported.push({ relativePath, reason })
+              if (historical(sourceKind)) {
+                reject('historical_snapshot_unsupported')
+                continue
+              }
+              // oxlint-disable-next-line no-await-in-loop -- Keep at most one disk document resident per sync.
+              const data = await readWorkspaceDocument(scope, relativePath).catch(() => undefined)
+              if (
+                !data ||
+                (sourceKind === 'diff_modified' && !expectedContentHash) ||
+                (expectedContentHash && data.contentHash !== expectedContentHash)
+              ) {
+                reject('content_stale')
+                continue
+              }
+              const d = this.route(scope, relativePath)
+              // oxlint-disable-next-line no-await-in-loop -- Server eviction and startup depend on the preceding document.
+              const server = d && (await this.pool.acquire(lease.scope, d, signal))
+              if (!server || !d) {
+                reject('server_unavailable')
+                continue
+              }
+              const uri = pathToFileURL(data.file).href
+              const sync = (s: LanguageServerInstance) =>
+                this.pool.use(s, () =>
+                  s.sync(
+                    lease.leaseId,
+                    uri,
+                    languageFor(d, relativePath)!,
+                    data.content,
+                    data.contentHash,
+                    signal,
+                  ),
+                )
+              // oxlint-disable-next-line no-await-in-loop -- Write versions in the order admitted for this lease.
+              if (!(await sync(server))) {
+                reject('server_unavailable')
+                continue
+              }
+              lease.documents.set(relativePath, data.contentHash)
+              const angular = this.pool.find(scope, 'angular')
+              if (angular && d.id === 'typescript' && /\.ts$/iu.test(relativePath))
+                // oxlint-disable-next-line no-await-in-loop -- Send the supplemental copy after the primary accepts this version.
+                await sync(angular).catch(() => false)
+              result.synced.push(relativePath)
+            }
+            return result
+          } finally {
+            // Stale and unsupported documents must not keep a previous overlay open.
+            const synced = new Set(result.synced)
+            for (const path of lease.documents.keys())
+              if (!synced.has(path)) lease.documents.delete(path)
+            const retained = new Set(
+              result.synced.map((path) => pathToFileURL(join(scope.cwd, path)).href),
+            )
+            await Promise.all([...this.pool.servers].map((s) => s.release(lease.leaseId, retained)))
+          }
+        }),
+      lease.cancel.signal,
+    )
+  }
+  private async operation<T>(
+    input: Operation,
+    caller: Caller,
+    ms: number,
+    work: (scope: WorkspaceScope, signal: AbortSignal) => Promise<T>,
+    search = false,
+  ) {
+    const key = opKey(input, caller)
+    if (this.operations.has(key)) throw new Error('Duplicate operation')
+    const lease = input.leaseId ? this.lease(input.leaseId, caller) : undefined
+    const cancel = new AbortController()
+    const searchKey = JSON.stringify([caller.ownerKey, caller.connectionId])
+    if (search) {
+      this.latestSearch.get(searchKey)?.abort()
+      this.latestSearch.set(searchKey, cancel)
+    }
+    this.operations.set(key, cancel)
+    this.pendingOwners.set(cancel, caller)
+    try {
+      const signal = lease ? AbortSignal.any([cancel.signal, lease.cancel.signal]) : cancel.signal
+      return await this.run(
+        ms,
+        (stop) => {
+          const execute = async () => work(await this.scope(input, caller, stop), stop)
+          return lease && !search ? this.serialize(lease, stop, execute) : execute()
+        },
+        signal,
+      )
+    } finally {
+      if (search && this.latestSearch.get(searchKey) === cancel) this.latestSearch.delete(searchKey)
+      this.pendingOwners.delete(cancel)
+      this.operations.delete(key)
+    }
+  }
+  async cancelCodeIntelligenceRequest(input: CancelCodeIntelligenceRequestInput, caller: Caller) {
+    const operation = this.operations.get(opKey(input, caller))
+    operation?.abort()
+    return { cancelled: !!operation }
+  }
+  searchWorkspaceText(input: SearchWorkspaceTextInput, caller: Caller) {
+    const at = Date.now() + 8000
+    return this.operation(
+      input,
+      caller,
+      8000,
+      (scope, signal) => {
+        // The shared rg owner replaces concurrent calls. Queue within the original deadline.
+        const task = this.searchTail.then(() => {
+          signal.throwIfAborted()
+          return this.search.search(scope, input, signal, at)
+        })
+        this.searchTail = task.then(
+          () => undefined,
+          () => undefined,
+        )
+        return task
+      },
+      true,
+    )
+  }
+  readCodeTarget(input: ReadCodeTargetInput, caller: Caller) {
+    const lease = this.lease(input.leaseId, caller)
+    return this.run(
+      2000,
+      async (signal) => {
+        await this.scope(input, caller, signal)
+        return this.grants.read(grantOwner(lease), input.targetId, (generation) =>
+          [...this.pool.servers].some((server) => server.generation === generation && server.ready),
+        )
+      },
+      lease.cancel.signal,
+    )
+  }
+
+  private async query(input: Query, caller: Caller) {
+    const lease = this.lease(input.leaseId, caller)
+    const results = new CodeResults(this.grants, grantOwner(lease), !!caller.remoteRestricted)
+    const kind = 'kind' in input ? input.kind : 'hover'
+    const ms = kind === 'hover' ? 800 : kind === 'references' || kind === 'workspace' ? 5000 : 2000
+    const list = kind === 'workspace' || kind === 'document' ? results.symbols : results.locations
+    let value: ReadCodeHoverResult['hover'] = null
+    let serverId: string | undefined
+    let unsupportedReason: CodeUnsupportedReason | undefined
+    const reject = (reason: CodeUnsupportedReason) => {
+      unsupportedReason = reason
+    }
+    let admitted = false
+    let supplement = false
+    try {
+      await this.operation(input, caller, ms, async (scope, signal) => {
+        admitted = true
+        if (historical(input.sourceKind)) return reject('historical_snapshot_unsupported')
+        const path = input.relativePath
+        let server: LanguageServerInstance | undefined
+        if (kind === 'workspace') {
+          // Keep workspace symbol queries on servers with live, caller-owned documents.
+          const active = [...this.pool.servers].filter(
+            (s) =>
+              s.ready &&
+              s.scope.workspaceGeneration === scope.workspaceGeneration &&
+              [...s.documents.values()].some((doc) => doc.owners.has(lease.leaseId)),
+          )
+          if (!active.length) return reject('server_unavailable')
+          const providers = active.filter((s) => supported(s, input))
+          if (!providers.length) return reject('capability_unsupported')
+          for (const provider of providers) {
+            supplement = serverId !== undefined
+            serverId ??= provider.launch.serverId
+            // oxlint-disable-next-line no-await-in-loop -- Both providers share one ordered result and byte cap.
+            await this.pool.use(provider, () => results.collect(provider, input, signal))
+            if (list.partialReason) break
+          }
+          return
+        } else {
+          if (!path || !input.contentHash) return reject('content_stale')
+          const data = await readWorkspaceDocument(scope, path).catch(() => undefined)
+          if (!data || data.contentHash !== input.contentHash) return reject('content_stale')
+          const d = this.route(scope, path)
+          if (!d) return reject('server_unavailable')
+          server = await this.pool.acquire(lease.scope, d, signal)
+          if (server) {
+            if (!lease.documents.has(path) && lease.documents.size >= 16)
+              return reject('server_unavailable')
+            const active = server
+            if (
+              !(await this.pool.use(active, () =>
+                active.sync(
+                  lease.leaseId,
+                  pathToFileURL(data.file).href,
+                  languageFor(d, path)!,
+                  data.content,
+                  data.contentHash,
+                  signal,
+                ),
+              ))
+            )
+              return reject('server_unavailable')
+            lease.documents.set(path, data.contentHash)
+          }
+        }
+        if (!server) return reject('server_unavailable')
+        if (
+          path &&
+          server.documents.get(pathToFileURL(join(scope.cwd, path)).href)?.hash !==
+            input.contentHash
+        )
+          return reject('content_stale')
+        serverId = server.launch.serverId
+        if (!supported(server, input)) return reject('capability_unsupported')
+        const primary = server
+        await this.pool.use(primary, async () => {
+          if (!('kind' in input))
+            value = await hover(primary, input, !!caller.remoteRestricted, signal)
+          else await results.collect(primary, input, signal)
+          if (
+            list.partialReason ||
+            serverId !== 'typescript' ||
+            !path ||
+            !/\.ts$/iu.test(path) ||
+            (kind !== 'references' && kind !== 'definition') ||
+            !(await angularWorkspace(scope))
+          )
+            return
+          supplement = true
+          const angular = descriptors(this.settings(), scope.projectId).find(
+            (d) => d.id === 'angular',
+          )!
+          const extra = await this.pool.acquire(lease.scope, angular, signal)
+          if (!extra || !supported(extra, input)) throw new Error('Supplement unavailable')
+          await this.pool.use(extra, async () => {
+            await this.replay(extra, angular, signal)
+            if (
+              !extra.documents
+                .get(pathToFileURL(join(scope.cwd, path)).href)
+                ?.owners.has(lease.leaseId)
+            )
+              throw new Error('Supplement unavailable')
+            await results.collect(extra, input, signal)
+          })
+        })
+      })
+    } catch (error) {
+      const timeout = error instanceof Error && error.name === 'TimeoutError'
+      if ((!admitted && !timeout) || (error instanceof Error && error.name === 'AbortError'))
+        throw error
+      if (supplement) list.partialReason = 'supplemental_unavailable'
+      else if (timeout && kind !== 'hover') list.partialReason = 'deadline'
+      else reject('server_unavailable')
+    }
+    return { results, value, serverId, unsupportedReason }
+  }
+  async queryCodeLocations(
+    input: QueryCodeLocationsInput,
+    caller: Caller,
+  ): Promise<QueryCodeLocationsResult> {
+    const { results, serverId, unsupportedReason } = await this.query(input, caller)
+    return {
+      targets: results.locations.items,
+      ...results.locations.summary,
+      serverId,
+      unsupportedReason,
+    }
+  }
+  async readCodeSymbols(
+    input: ReadCodeSymbolsInput,
+    caller: Caller,
+  ): Promise<ReadCodeSymbolsResult> {
+    const { results, serverId, unsupportedReason } = await this.query(input, caller)
+    return {
+      symbols: results.symbols.items,
+      ...results.symbols.summary,
+      serverId,
+      unsupportedReason,
+    }
+  }
+  async readCodeHover(input: ReadCodeHoverInput, caller: Caller): Promise<ReadCodeHoverResult> {
+    const { value, serverId, unsupportedReason } = await this.query(input, caller)
+    return { hover: value, serverId, unsupportedReason }
+  }
+  async dispose(deadlineAt = Date.now() + 4000) {
+    const at = Math.min(Date.now() + 4000, deadlineAt)
+    this.life.abort()
+    this.leases.clear()
+    this.grants.revoke(() => true)
+    await until(
+      Promise.all([
+        this.pool.dispose(at),
+        this.search.dispose(at),
+        Promise.allSettled(this.active),
+      ]),
+      deadline(at),
+    )
+  }
+}

@@ -4,6 +4,7 @@ import type {
   RemoteControlStatus,
   RemoteHostCatalogEvent,
   RpcResult,
+  CodeIntelligenceChanged,
   RuntimePreparationInvalidatedEvent,
   SessionCatalogPushEvent,
 } from '@pact/contracts'
@@ -67,6 +68,7 @@ export class WorkerTransportClient {
   private readonly remoteHostCatalogListeners = new Set<(event: RemoteHostCatalogEvent) => void>()
   private readonly conversationListeners = new Set<(patch: ConversationPatch) => void>()
   private readonly sessionCatalogListeners = new Set<(event: SessionCatalogPushEvent) => void>()
+  private readonly codeListeners = new Set<(event: CodeIntelligenceChanged) => void>()
   private readonly prepInvalidatedListeners = new Set<
     (event: RuntimePreparationInvalidatedEvent) => void
   >()
@@ -175,6 +177,10 @@ export class WorkerTransportClient {
     }
     if (msg.type === 'session-catalog-changed') {
       for (const listener of this.sessionCatalogListeners) listener(msg.event)
+      return
+    }
+    if (msg.type === 'code-intelligence.changed') {
+      for (const listener of this.codeListeners) listener(msg.event)
       return
     }
     if (msg.type === 'runtime-preparation-invalidated') {
@@ -352,6 +358,12 @@ export class WorkerTransportClient {
     }
   }
 
+  onCodeIntelligenceChanged(listener: (event: CodeIntelligenceChanged) => void) {
+    this.codeListeners.add(listener)
+    return () => {
+      this.codeListeners.delete(listener)
+    }
+  }
   onRuntimePreparationInvalidated(
     listener: (event: RuntimePreparationInvalidatedEvent) => void,
   ): () => void {
@@ -374,6 +386,7 @@ export class WorkerTransportClient {
     this.remoteHostCatalogListeners.clear()
     this.conversationListeners.clear()
     this.sessionCatalogListeners.clear()
+    this.codeListeners.clear()
     this.prepInvalidatedListeners.clear()
   }
 
@@ -410,6 +423,7 @@ export class WorkerTransportClient {
     this.remoteHostCatalogListeners.clear()
     this.conversationListeners.clear()
     this.sessionCatalogListeners.clear()
+    this.codeListeners.clear()
     this.prepInvalidatedListeners.clear()
   }
 }

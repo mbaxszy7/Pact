@@ -6,7 +6,6 @@ import {
   readCodeTrailInputSchema,
   validateRemoteWorkspaceRelativePath,
   workspaceHunkRejectInputSchema,
-  workspaceSymbolDefinitionsInputSchema,
   type ReadCodeTrailInput,
   type ReadCodeTrailResult,
   type RpcResult,
@@ -106,7 +105,6 @@ export function dispatchRemoteCodeReviewRpc(
   client: UtilityProcessClient,
   method: string,
   input: unknown,
-  callerKey: string,
 ): Promise<RpcResult<unknown>> | RpcResult<never> | undefined {
   switch (method) {
     case 'project-directory.list.request': {
@@ -138,11 +136,6 @@ export function dispatchRemoteCodeReviewRpc(
       const parsed = workspaceHunkRejectInputSchema.safeParse(input)
       if (!parsed.success) return invalid
       return client.rejectWorkspaceHunk?.(parsed.data, true) ?? unavailable
-    }
-    case 'workspace-symbol.definitions.request': {
-      const parsed = workspaceSymbolDefinitionsInputSchema.safeParse(input)
-      if (!parsed.success) return invalid
-      return client.findWorkspaceSymbolDefinitions?.(parsed.data, true, callerKey) ?? unavailable
     }
     default:
       return undefined

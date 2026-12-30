@@ -34,6 +34,7 @@ import type { SessionWorkspaceRootResolver } from './session-workspace/session-w
 
 import { closeDiagnostics, receiveDiagnostic, recordDiagnostic } from '../diagnostics/utility-log'
 import { AppUpdates } from './app-updates/app-updates'
+import { CodeIntelligenceService } from './code-intelligence/code-intelligence-service'
 import {
   configureDefaultAgyStorageTransport,
   ElectronParentPortAgyStorageTransport,
@@ -97,6 +98,7 @@ let workspaceChanges: WorkspaceChanges | undefined
 let directoryFiles: UtilityDirectoryFileClient | undefined
 let diagnosticLogsClient: UtilityDiagnosticLogClient | undefined
 let agyStorageTransportOwner: ElectronParentPortAgyStorageTransport | undefined
+let codeIntelligenceOwner: CodeIntelligenceService | undefined
 let runtimePreparationOwner: RuntimePreparation | undefined
 let providerUsageOwner: ProviderUsage | undefined
 let terminalManagerOwner: TerminalManager | undefined
@@ -330,6 +332,15 @@ async function bootstrap(
     discoverShellPath: true,
   })
   runtimePreparationOwner = runtimePreparation
+  const codeIntelligence = new CodeIntelligenceService(
+    openedDatabase,
+    sessionWorktrees,
+    runtimePreparation,
+    (event) => {
+      parentPort.postMessage(utilityEventSchema.parse(event))
+    },
+  )
+  codeIntelligenceOwner = codeIntelligence
   void runtimePreparation.prepareEnvironment().catch(() => undefined)
   const providerUsage = new ProviderUsage(runtimePreparation, runtimeWorkspaceStorageRoot)
   providerUsageOwner = providerUsage
@@ -709,6 +720,7 @@ async function bootstrap(
         // Await every request before closing its database, even if one owner's
         // cleanup fails. A failed owner never produces a successful flush ACK.
         const [
+          codeIntelligenceResult,
           runtimePrepResult,
           providerUsageResult,
           conversationResult,
@@ -717,6 +729,7 @@ async function bootstrap(
           terminalDisposeResult,
           drainResult,
         ] = await Promise.allSettled([
+          codeIntelligence.dispose(flushDeadlineAt),
           runtimePreparation.dispose(flushDeadlineAt),
           providerUsage.dispose(flushDeadlineAt),
           flushDeadlineAt === undefined
@@ -740,6 +753,7 @@ async function bootstrap(
         }
         const nonConversationFailed =
           workspaceError !== undefined ||
+          codeIntelligenceResult.status === 'rejected' ||
           runtimePrepResult.status === 'rejected' ||
           providerUsageResult.status === 'rejected' ||
           defaultSettingsResult.status === 'rejected' ||
@@ -880,6 +894,7 @@ async function bootstrap(
 
   const dispatcherContext = {
     openedDatabase,
+    codeIntelligence,
     conversation: conversationOwner,
     appUpdates,
     runtimePreparation,
@@ -951,6 +966,7 @@ process.once('exit', () => {
   searchBackfillOwner?.dispose()
   workspaceFileSearchOwner?.dispose()
   worktreeDeliveryOwner?.dispose()
+  void codeIntelligenceOwner?.dispose().catch(() => undefined)
   void sessionWorktreesOwner?.dispose().catch(() => undefined)
   void terminalManagerOwner?.dispose().catch(() => undefined)
   void conversation?.dispose()
@@ -988,6 +1004,7 @@ void bootstrap(databaseFile, migrationsFolder, workspaceStorageRoot, worktreeRoo
         : {}),
     })
     recordDiagnostic({ operation: 'utility', phase: 'failed', level: 'error', code: failure.code })
+    await codeIntelligenceOwner?.dispose().catch(() => undefined)
     await terminalManagerOwner?.dispose().catch(() => undefined)
     await conversation?.dispose()
     await providerUsageOwner?.dispose().catch(() => undefined)

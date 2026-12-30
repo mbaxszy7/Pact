@@ -8,7 +8,6 @@ import {
   isLocalImagePath,
   isLocalSvgImagePath,
   normalizeLocalMediaPath,
-  type CollaborationSession,
   type ProjectPreviewRootScope,
 } from '@pact/contracts'
 
@@ -1533,7 +1532,12 @@ export function RichPreviewProvider({
   suspended,
   children,
 }: {
-  session: Pick<CollaborationSession, 'id' | 'worktree'>
+  session: {
+    readonly id: string
+    readonly worktree?:
+      | { readonly id?: string | undefined; readonly canonicalPath?: string | undefined }
+      | undefined
+  }
   cacheVersion?: number | undefined
   onExpandPreview?: ((payload: RichPreviewPayload) => void) | undefined
   onOpenProjectFile?: ((path: string) => void) | undefined

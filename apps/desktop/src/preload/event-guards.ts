@@ -1,4 +1,6 @@
 import type {
+  CodeIntelligenceChanged,
+  CodeServerStatus,
   NativeQuitState,
   ComposerEditCommand,
   ConversationPatch,
@@ -184,6 +186,48 @@ export const sessionReminderState = fields<SessionReminderState>({
   revision: count,
   pending: integer(0, 32),
   current: nullable((v) => record(v) && typeof v.id === 'string' && uuid(v.sessionId)),
+})
+const codeText: Check = (value) =>
+  typeof value === 'string' && value.length > 0 && value.length <= 256
+const codeStatus = fields<CodeServerStatus>({
+  serverId: codeText,
+  displayName: codeText,
+  phase: oneOf(
+    'idle',
+    'probing',
+    'starting',
+    'initializing',
+    'ready',
+    'degraded',
+    'stopping',
+    'failed',
+  ),
+  availability: oneOf(
+    'builtin',
+    'available',
+    'missing',
+    'disabled',
+    'untrusted_workspace',
+    'dependencies_missing',
+    'incompatible_version',
+    'invalid_executable',
+    'approval_invalidated',
+    'blocked_by_policy',
+  ),
+  trustedWorkspace: optional(booleanValue),
+  serverGeneration: optional(codeText),
+  executablePath: (v) => v === undefined,
+  nodeExecutablePath: (v) => v === undefined,
+})
+export const codeIntelligenceChanged = fields<CodeIntelligenceChanged>({
+  type: oneOf('code-intelligence.changed'),
+  sessionId: optional(codeText),
+  projectId: optional(codeText),
+  workspaceGeneration: optional(codeText),
+  settingsRevision: optional(count),
+  statuses: optional(
+    (value) => Array.isArray(value) && value.length <= 23 && value.every(codeStatus),
+  ),
 })
 export const runtimePreparationInvalidatedEvent = fields<RuntimePreparationInvalidatedEvent>({
   agentId: optional(oneOf('claude', 'codex', 'agy')),

@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import { REMOTE_PROTOCOL_VERSION, validateRemoteWorkspaceRelativePath } from '@pact/contracts'
+import {
+  REMOTE_PROTOCOL_VERSION,
+  REMOTE_RPC_TIMEOUT_MS,
+  validateRemoteWorkspaceRelativePath,
+} from '@pact/contracts'
 
 import { fromBase64, toBase64 } from './crypto/bytes.js'
 import {
@@ -321,10 +325,10 @@ describe('@pact/remote-client pure WebCrypto primitives', () => {
       'universal-skills.list.request',
       'universal-skill-preview.read.request',
       'project-directory.list.request',
-      'workspace-symbol.definitions.request',
     ] as const) {
       expect(REMOTE_MEDIA_TIMEOUT_METHODS.has(method)).toBe(true)
     }
+    expect(REMOTE_RPC_TIMEOUT_MS.codeIntelligence).toBe(35_000)
     expect(REMOTE_MEDIA_TIMEOUT_METHODS.has('code-trail.read.request')).toBe(false)
     for (const method of [
       'session-worktree.bind.request',
@@ -342,7 +346,7 @@ describe('@pact/remote-client pure WebCrypto primitives', () => {
     }
     expect(REMOTE_MUTATION_METHODS.has('project-directory.list.request')).toBe(false)
     expect(REMOTE_MUTATION_METHODS.has('code-trail.read.request')).toBe(false)
-    expect(REMOTE_MUTATION_METHODS.has('workspace-symbol.definitions.request')).toBe(false)
+    expect(REMOTE_MUTATION_METHODS.has('code-intelligence.query-locations')).toBe(false)
   })
 
   it('routes cross-host cancelSkillDocument(requestId) to standby Host B without cancelling active Host A', async () => {
@@ -947,7 +951,7 @@ describe('@pact/remote-client pure WebCrypto primitives', () => {
   })
 
   it('enforces v6 protocol, proposal mutation UNCERTAIN registration, active-host targetHostKey CONFLICT, and Global skill responses (R02, R04, R08)', async () => {
-    expect(REMOTE_PROTOCOL_VERSION).toBe(6)
+    expect(REMOTE_PROTOCOL_VERSION).toBe(7)
     expect(REMOTE_MUTATION_METHODS.has('universal-skill-proposal.resolve.request')).toBe(true)
     expect(REMOTE_SEND_TIMEOUT_METHODS.has('universal-skill-proposal.resolve.request')).toBe(true)
     expect(REMOTE_MUTATION_METHODS.has('universal-skill-proposal.read.request')).toBe(false)

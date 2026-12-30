@@ -10,6 +10,7 @@ import type {
   RemoteRelayErrorCode,
   RemoteFailure,
   RpcResult,
+  CodeIntelligenceChanged,
   RuntimePreparationInvalidatedEvent,
   SessionCatalogPushEvent,
 } from '@pact/contracts'
@@ -118,7 +119,6 @@ const REMOTE_NO_WAIT_TERMINAL_MUTATIONS: ReadonlySet<RemoteAllowedRpcMethod> = n
 
 export const REMOTE_MEDIA_TIMEOUT_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new Set([
   'project-directory.list.request',
-  'workspace-symbol.definitions.request',
   'session-worktree.inspect-main.request',
   'session-worktree.inspect-exit.request',
   'worktree-delivery.inspect.request',
@@ -233,6 +233,7 @@ export const REMOTE_MUTATION_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new 
 )
 
 function timeoutForRemoteMethod(method: RemoteAllowedRpcMethod): number {
+  if (method.startsWith('code-intelligence.')) return REMOTE_RPC_TIMEOUT_MS.codeIntelligence
   if (REMOTE_SEND_TIMEOUT_METHODS.has(method)) return REMOTE_RPC_TIMEOUT_MS.send
   if (REMOTE_MEDIA_TIMEOUT_METHODS.has(method)) return REMOTE_RPC_TIMEOUT_MS.media
   return REMOTE_RPC_TIMEOUT_MS.read
@@ -270,6 +271,7 @@ export interface RemoteClientTransportOptions extends RelayConnectionOptions {
   readonly onConnected?: (() => void) | undefined
   readonly onConversationPatch: (patch: ConversationPatch, progress: boolean) => void
   readonly onSessionCatalogPush: (event: SessionCatalogPushEvent) => void
+  readonly onCodeIntelligenceChanged?: ((event: CodeIntelligenceChanged) => void) | undefined
   readonly onRuntimePreparationInvalidated?:
     | ((event: RuntimePreparationInvalidatedEvent) => void)
     | undefined
@@ -294,6 +296,7 @@ export class RemoteClientTransport {
   private readonly onConnected: (() => void) | undefined
   private readonly onConversationPatch: (patch: ConversationPatch, progress: boolean) => void
   private readonly onSessionCatalogPush: (event: SessionCatalogPushEvent) => void
+  private readonly onCodeIntelligenceChanged: RemoteClientTransportOptions['onCodeIntelligenceChanged']
   private readonly onRuntimePreparationInvalidated:
     | ((event: RuntimePreparationInvalidatedEvent) => void)
     | undefined
@@ -360,6 +363,7 @@ export class RemoteClientTransport {
     this.onConnected = options.onConnected
     this.onConversationPatch = options.onConversationPatch
     this.onSessionCatalogPush = options.onSessionCatalogPush
+    this.onCodeIntelligenceChanged = options.onCodeIntelligenceChanged
     this.onRuntimePreparationInvalidated = options.onRuntimePreparationInvalidated
     this.onRelayControlError = options.onRelayControlError
     this.recordDiagnostic = options.recordDiagnostic
@@ -1291,6 +1295,10 @@ export class RemoteClientTransport {
       return
     }
 
+    if (msg.kind === 'push.code-intelligence.changed') {
+      this.onCodeIntelligenceChanged?.(msg.event)
+      return
+    }
     if (msg.kind === 'push.runtime_preparation_invalidated') {
       this.onRuntimePreparationInvalidated?.(msg.event)
       return

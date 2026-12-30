@@ -75,7 +75,6 @@ import {
   codeReviewDecisionSetInputSchema,
   codeReviewDecisionsClearInputSchema,
   workspaceHunkRejectInputSchema,
-  workspaceSymbolDefinitionsInputSchema,
   workspaceChangeFileReadInputSchema,
   workspaceChangesReadInputSchema,
   workspaceChangesUndoInputSchema,
@@ -1338,27 +1337,6 @@ export function registerWorkspaceIpcHandlers(
       })
     }
     return utilityClient.rejectWorkspaceHunk(input.data)
-  })
-
-  handle(IPC_CHANNELS.workspaceSymbolDefinitions, (event, rawInput: unknown) => {
-    trust.assertTrustedMainFrame(event)
-    const input = workspaceSymbolDefinitionsInputSchema.safeParse(rawInput)
-    if (!input.success) {
-      return Promise.resolve({
-        ok: false as const,
-        error: { code: 'VALIDATION' as const, message: 'Invalid symbol definition query.' },
-      })
-    }
-    if (!utilityClient.findWorkspaceSymbolDefinitions) {
-      return Promise.resolve({
-        ok: false as const,
-        error: {
-          code: 'RUNTIME_UNAVAILABLE' as const,
-          message: 'Workspace symbol lookup is unavailable.',
-        },
-      })
-    }
-    return utilityClient.findWorkspaceSymbolDefinitions(input.data)
   })
 
   handle(IPC_CHANNELS.externalEditorsList, (event, rawInput: unknown) => {

@@ -549,7 +549,9 @@
 
 @layer components {
   .monaco-editor .pact-monaco-linked-range {
-    background-color: var(--pact-status-info-muted);
+    background-color: color-mix(in srgb, var(--pact-focus) 16%, transparent);
+    border-radius: 3px;
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--pact-focus) 32%, transparent);
   }
 
   .monaco-diff-editor .margin-view-overlays .line-numbers {
@@ -1048,6 +1050,210 @@
     border-color: var(--pact-text-tertiary);
     cursor: not-allowed;
   }
+}
+
+/* Unlayered overrides so Pact's Warm Porcelain / Midnight Slate tokens cleanly beat Monaco's unlayered Peek CSS. */
+.monaco-editor .zone-widget .zone-widget-container.peekview-widget,
+.monaco-editor .zone-widget .zone-widget-container.reference-zone-widget {
+  border-top-width: 1px;
+  border-bottom-width: 1px;
+  border-color: var(--pact-border-strong) !important;
+  box-shadow: var(--pact-shadow-popover);
+}
+
+.monaco-editor .zone-widget .zone-widget-arrow {
+  border-bottom-color: var(--pact-border-strong) !important;
+}
+
+.monaco-editor .peekview-widget .head {
+  display: flex;
+  align-items: center;
+  padding-right: 6px;
+  font-family: var(--pact-font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+.monaco-editor .peekview-widget .head .peekview-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 12px;
+  font-family: var(--pact-font-sans);
+  font-size: 12.5px;
+  line-height: 1.35;
+}
+
+.monaco-editor .peekview-widget .head .peekview-title .filename {
+  font-weight: 600;
+  letter-spacing: -0.005em;
+  color: var(--pact-text-primary);
+}
+
+.monaco-editor .peekview-widget .head .peekview-title .dirname:not(:empty) {
+  margin-left: 0;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--pact-surface-muted);
+  color: var(--pact-text-tertiary);
+  font-family: var(--pact-font-mono);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.monaco-editor .peekview-widget .head .peekview-title .meta {
+  color: var(--pact-text-secondary);
+  font-family: var(--pact-font-sans);
+  font-size: 11.5px;
+  font-weight: 400;
+}
+
+.monaco-editor .peekview-widget .head .peekview-title .meta:not(:empty)::before {
+  content: '·' !important;
+  padding: 0 4px 0 0 !important;
+  color: var(--pact-text-tertiary);
+}
+
+.monaco-editor .reference-zone-widget .preview {
+  width: 100%;
+  height: 100%;
+}
+
+.monaco-editor .peekview-widget > .body {
+  border-top-color: var(--pact-border) !important;
+}
+
+.monaco-editor .monaco-tl-twistie,
+.monaco-editor .monaco-icon-label::before {
+  box-sizing: content-box;
+}
+
+.monaco-editor .reference-zone-widget .ref-tree {
+  border-left: 1px solid var(--pact-border);
+  font-family: var(--pact-font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+.monaco-editor .reference-zone-widget .ref-tree .monaco-tl-twistie {
+  padding-right: 4px;
+  display: flex !important;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+  transform: none;
+  color: var(--pact-text-secondary);
+}
+
+.monaco-editor .reference-zone-widget .ref-tree .monaco-tl-twistie.codicon::before {
+  display: block;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.monaco-editor .reference-zone-widget .ref-tree .monaco-tl-contents {
+  display: flex;
+  align-items: center;
+  height: 100%;
+}
+
+.monaco-editor .reference-zone-widget .ref-tree .monaco-list-row {
+  outline: none !important;
+}
+
+.monaco-editor .reference-zone-widget .ref-tree .monaco-list:focus .monaco-list-row.focused {
+  outline: none !important;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--pact-focus) 36%, transparent);
+}
+
+.monaco-editor .reference-zone-widget .ref-tree .monaco-tl-contents .reference-file {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 100%;
+  gap: 5px;
+  line-height: 1;
+  font-family: var(--pact-font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--pact-text-primary);
+}
+
+.monaco-editor .reference-zone-widget .ref-tree .reference-file .monaco-icon-label {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  height: 100%;
+  min-width: 0;
+}
+
+.monaco-editor .reference-zone-widget .ref-tree .reference-file .monaco-icon-label-container {
+  display: block;
+  line-height: 1.25;
+}
+
+.monaco-editor
+  .reference-zone-widget
+  .ref-tree
+  .reference-file
+  .monaco-icon-label
+  .label-description {
+  opacity: 1;
+  margin-left: 0;
+  font-family: var(--pact-font-mono);
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--pact-text-tertiary);
+}
+
+.monaco-editor
+  .reference-zone-widget
+  .ref-tree
+  .reference-file
+  .monaco-icon-label
+  .label-description:not(:empty) {
+  margin-left: 6px;
+}
+
+.monaco-editor .reference-zone-widget .ref-tree .reference-file .count {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.monaco-editor .reference-zone-widget .ref-tree .reference-file .monaco-count-badge {
+  min-width: 18px;
+  min-height: 16px;
+  padding: 1px 6px;
+  border-radius: 9999px;
+  background: var(--pact-surface-muted) !important;
+  color: var(--pact-text-secondary) !important;
+  font-family: var(--pact-font-mono);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 14px;
+}
+
+.monaco-editor .reference-zone-widget .ref-tree .reference,
+.monaco-editor .reference-zone-widget .ref-tree .referenceMatch,
+.monaco-editor .reference-zone-widget .ref-tree .monaco-tl-contents > .monaco-highlighted-label {
+  font-family: var(--pact-font-mono) !important;
+  font-size: 11.5px;
+  font-weight: 400;
+  letter-spacing: 0;
+  color: var(--pact-text-secondary);
+}
+
+.monaco-editor .reference-zone-widget .ref-tree .referenceMatch .highlight {
+  border-radius: 3px;
+  padding: 0.5px 3px;
+  font-weight: 600;
+  color: var(--pact-text-primary) !important;
+  background-color: color-mix(in srgb, var(--pact-focus) 15%, transparent) !important;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--pact-focus) 32%, transparent);
+}
+
+.monaco-editor .reference-zone-widget .preview .reference-decoration {
+  border-width: 1px !important;
+  border-radius: 3px;
 }
 
 @media (forced-colors: active) {

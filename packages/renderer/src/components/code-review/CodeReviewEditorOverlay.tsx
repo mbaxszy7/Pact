@@ -30,7 +30,6 @@ import {
   useMonacoCodeReviewInteractions,
   useMonacoEditorPaneBounds,
   useMonacoPlaceholderZones,
-  type CodeReviewSymbolJumpTrigger,
   type MonacoBoundsEditorLike,
   type MonacoInteractionsEditorLike,
   type MonacoPlaceholderZonesEditorLike,
@@ -183,7 +182,6 @@ export interface CodeReviewEditorOverlayProps {
   readonly onRemoveCommentDraft: (commentId: string) => void
   readonly onAcceptHunk: (hunk: NormalizedDiffHunk) => void
   readonly onRejectHunk: (hunk: NormalizedDiffHunk) => void
-  readonly onSymbolJump: (trigger: CodeReviewSymbolJumpTrigger) => void
 }
 
 /**
@@ -217,7 +215,6 @@ export function CodeReviewEditorOverlay({
   onRemoveCommentDraft,
   onAcceptHunk,
   onRejectHunk,
-  onSymbolJump,
 }: CodeReviewEditorOverlayProps): React.JSX.Element {
   const { t } = useI18n()
   const overlayRef = useRef<HTMLDivElement>(null)
@@ -229,7 +226,6 @@ export function CodeReviewEditorOverlay({
     secondaryFilePath: isRetainedLoading ? undefined : (secondaryFilePath ?? activePath),
     canComment: canComment && !isRetainedLoading,
     onGutterCommentLine: (line) => onOpenLineComposer(line),
-    onSymbolJump,
   })
 
   const editorPaneBounds = useMonacoEditorPaneBounds(editor, overlayRef)

@@ -4,6 +4,9 @@ import { join, relative, resolve } from 'node:path'
 const ROOT = resolve(import.meta.dirname, '..')
 const WEB_DIR = join(ROOT, 'apps', 'web')
 const FORBIDDEN_PACKAGES = [
+  'vscode-languageserver-protocol',
+  'vscode-jsonrpc',
+  '@vscode/ripgrep',
   'electron',
   'better-sqlite3',
   'node-pty',

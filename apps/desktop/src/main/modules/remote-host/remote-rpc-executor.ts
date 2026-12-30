@@ -88,6 +88,7 @@ import {
 
 import type { UtilityProcessClient } from '../../utility-process/client'
 
+import { dispatchRemoteCodeIntelligenceRpc, remoteCodeOwner } from './remote-code-intelligence-rpc'
 import { dispatchRemoteCodeReviewRpc, withoutSensitiveCodeTrails } from './remote-code-review-rpc'
 import { RemoteProjectImageStreamHost } from './remote-project-image-streams'
 import { dispatchSimpleRemoteRpc } from './remote-simple-rpc'
@@ -145,7 +146,6 @@ const REMOTE_WORKSPACE_LEASE_OR_TRANSIENT_RPC_METHODS = new Set<string>([
   'project-directory.list.request',
   'code-trail.read.request',
   'code-review-decisions.list.request',
-  'workspace-symbol.definitions.request',
   'conversation.interests.request',
   'conversation.image.write.request',
   'conversation.input.request',
@@ -162,7 +162,9 @@ const REMOTE_WORKSPACE_LEASE_OR_TRANSIENT_RPC_METHODS = new Set<string>([
 
 export function isRemoteWorkspaceLeaseOrTransientRpc(method: string): boolean {
   return (
-    method.startsWith('terminal.') || REMOTE_WORKSPACE_LEASE_OR_TRANSIENT_RPC_METHODS.has(method)
+    method.startsWith('code-intelligence.') ||
+    method.startsWith('terminal.') ||
+    REMOTE_WORKSPACE_LEASE_OR_TRANSIENT_RPC_METHODS.has(method)
   )
 }
 
@@ -853,12 +855,27 @@ export class RemoteRpcExecutor {
     }
     const payload = audited.payload
     const inputRaw = extractInputPayload(payload)
-    const review = dispatchRemoteCodeReviewRpc(
-      this.utilityClient,
-      method,
-      inputRaw,
-      'remote:' + quota.connOwnerKey,
-    )
+    if (method.startsWith('code-intelligence.')) {
+      const epoch = quota.resetEpoch
+      const owner = remoteCodeOwner(quota.connOwnerKey, epoch)
+      const result = await dispatchRemoteCodeIntelligenceRpc(
+        this.utilityClient,
+        method,
+        inputRaw,
+        owner,
+      )
+      if (epoch !== quota.resetEpoch) {
+        void this.utilityClient.releaseCodeIntelligenceOwner?.(owner).catch(() => undefined)
+        return { ok: false, error: { code: 'CONFLICT', message: 'Remote workspace changed.' } }
+      }
+      if (!result.ok)
+        return {
+          ok: false,
+          error: { code: result.error.code, message: 'Code intelligence request failed.' },
+        }
+      return result
+    }
+    const review = dispatchRemoteCodeReviewRpc(this.utilityClient, method, inputRaw)
     if (review) {
       const result = await review
       if (!result.ok && /[/\\]/u.test(result.error.message)) {

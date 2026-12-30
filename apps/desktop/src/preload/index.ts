@@ -550,7 +550,29 @@ const bridge: DesktopBridge = {
   setCodeReviewDecision: (input) => invoke(IPC_CHANNELS.codeReviewDecisionSet, input),
   clearCodeReviewDecisions: (input) => invoke(IPC_CHANNELS.codeReviewDecisionsClear, input),
   rejectWorkspaceHunk: (input) => invoke(IPC_CHANNELS.workspaceHunkReject, input),
-  findWorkspaceSymbolDefinitions: (input) => invoke(IPC_CHANNELS.workspaceSymbolDefinitions, input),
+  attachCodeIntelligence: (input) => invoke(IPC_CHANNELS.attachCodeIntelligence, input),
+  releaseCodeIntelligence: (input) => invoke(IPC_CHANNELS.releaseCodeIntelligence, input),
+  getCodeIntelligenceStatus: (input) => invoke(IPC_CHANNELS.getCodeIntelligenceStatus, input),
+  reprobeCodeIntelligenceServer: (input) =>
+    invoke(IPC_CHANNELS.reprobeCodeIntelligenceServer, input),
+  configureCodeIntelligenceServer: (input) =>
+    invoke(IPC_CHANNELS.configureCodeIntelligenceServer, input),
+  syncCodeIntelligenceDocuments: (input) =>
+    invoke(IPC_CHANNELS.syncCodeIntelligenceDocuments, input),
+  queryCodeLocations: (input) => invoke(IPC_CHANNELS.queryCodeLocations, input),
+  readCodeHover: (input) => invoke(IPC_CHANNELS.readCodeHover, input),
+  readCodeSymbols: (input) => invoke(IPC_CHANNELS.readCodeSymbols, input),
+  searchWorkspaceText: (input) => invoke(IPC_CHANNELS.searchWorkspaceText, input),
+  readCodeTarget: (input) => invoke(IPC_CHANNELS.readCodeTarget, input),
+  cancelCodeIntelligenceRequest: (input) =>
+    invoke(IPC_CHANNELS.cancelCodeIntelligenceRequest, input),
+  selectCodeIntelligenceExecutable: (input) =>
+    invoke(IPC_CHANNELS.selectCodeIntelligenceExecutable, input),
+  onCodeIntelligenceChanged: eventSubscription(
+    IPC_CHANNELS.codeIntelligenceChanged,
+    guards.codeIntelligenceChanged,
+    'business',
+  ),
   listInstalledEditors: (input) =>
     invoke(IPC_CHANNELS.externalEditorsList, input === undefined ? {} : input),
   openInEditor: (input) => invoke(IPC_CHANNELS.externalEditorOpen, input),

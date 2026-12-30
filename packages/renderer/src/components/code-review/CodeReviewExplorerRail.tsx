@@ -20,6 +20,7 @@ import {
   type ProjectDirectoryEntry,
   type WorkspaceFileChange,
   type WorkspaceFileSearchHit,
+  type WorkspaceTextSearchHit,
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
@@ -28,6 +29,7 @@ import { ScrollArea } from '../ui/ScrollArea'
 
 export interface CodeReviewExplorerRailProps {
   readonly sessionId: string
+  readonly leaseId?: string | undefined
   readonly projectId: string
   readonly scopeRootLabel: string | undefined
   readonly changedFiles: readonly WorkspaceFileChange[]
@@ -42,9 +44,18 @@ export interface CodeReviewExplorerRailProps {
   readonly activePath: string | undefined
   readonly commentCountByPath: ReadonlyMap<string, number>
   readonly exploreOnly?: boolean | undefined
+  readonly searchFocusNonce?: number | undefined
   readonly trailStepNumbersByPath?: ReadonlyMap<string, readonly number[]> | undefined
   readonly onSelectChangedFile: (path: string) => void
-  readonly onSelectProjectFile: (path: string, pin: boolean) => void
+  readonly onSelectProjectFile: (
+    path: string,
+    pin: boolean,
+    location?: {
+      readonly line?: number | undefined
+      readonly column?: number | undefined
+      readonly endColumn?: number | undefined
+    },
+  ) => void
   readonly onLoadMoreChanged?: (() => void) | undefined
   readonly onRetryChanged?: (() => void) | undefined
 }
@@ -54,6 +65,66 @@ interface DirNodeState {
   readonly loading: boolean
   readonly nextCursor: string | null
   readonly error?: string | undefined
+}
+
+export interface HighlightedSearchPreview {
+  readonly before: string
+  readonly match: string
+  readonly after: string
+}
+
+const SEARCH_PREVIEW_PREFIX_LIMIT = 14
+const SEARCH_PREVIEW_PREFIX_KEEP = 12
+const RIPGREP_PREVIEW_BACKTRACK = 160
+
+/**
+ * Slices a `WorkspaceTextSearchHit.previewLine` into `[before, match, after]` segments using the
+ * ripgrep 160-char slice window offset, trimming leading indentation and windowing long prefixes
+ * so the highlighted match remains visible inside a narrow Explorer rail.
+ */
+export function buildHighlightedSearchPreview(
+  previewLine: string,
+  startCharacter: number,
+  endCharacter: number,
+  query: string,
+  caseSensitive = false,
+): HighlightedSearchPreview {
+  const line = previewLine.replace(/[\r\n]+$/u, '')
+  const matchLen = Math.max(0, endCharacter - startCharacter)
+  let matchStart = Math.min(Math.max(0, startCharacter), RIPGREP_PREVIEW_BACKTRACK)
+  let matchEnd = matchStart + matchLen
+
+  const hasValidRange = matchLen > 0 && matchStart >= 0 && matchEnd <= line.length
+  const sliceMatchesQuery =
+    hasValidRange &&
+    (!query ||
+      (caseSensitive
+        ? line.slice(matchStart, matchEnd) === query
+        : line.slice(matchStart, matchEnd).toLowerCase() === query.toLowerCase()))
+
+  if (!sliceMatchesQuery) {
+    if (query) {
+      const idx = caseSensitive
+        ? line.indexOf(query)
+        : line.toLowerCase().indexOf(query.toLowerCase())
+      if (idx >= 0) {
+        matchStart = idx
+        matchEnd = idx + query.length
+      } else if (!hasValidRange) {
+        return { before: line.trim(), match: '', after: '' }
+      }
+    } else if (!hasValidRange) {
+      return { before: line.trim(), match: '', after: '' }
+    }
+  }
+
+  let before = line.slice(0, matchStart).replace(/^\s+/u, '')
+  const match = line.slice(matchStart, matchEnd)
+  const after = line.slice(matchEnd).trimEnd()
+  if (before.length > SEARCH_PREVIEW_PREFIX_LIMIT) {
+    before = `…${before.slice(-SEARCH_PREVIEW_PREFIX_KEEP).trimStart()}`
+  }
+  return { before, match, after }
 }
 
 const MAX_CACHED_DIR_ENTRIES = 4_000
@@ -100,6 +171,7 @@ function compactDirectoryLabel(directory: string): string {
 
 export function CodeReviewExplorerRail({
   sessionId,
+  leaseId,
   projectId,
   scopeRootLabel,
   changedFiles,
@@ -114,6 +186,7 @@ export function CodeReviewExplorerRail({
   activePath,
   commentCountByPath,
   exploreOnly = false,
+  searchFocusNonce = 0,
   trailStepNumbersByPath,
   onSelectChangedFile,
   onSelectProjectFile,
@@ -121,13 +194,128 @@ export function CodeReviewExplorerRail({
   onRetryChanged,
 }: CodeReviewExplorerRailProps): React.JSX.Element {
   const { t } = useI18n()
-  const [railTab, setRailTab] = useState<'changed' | 'files'>(() =>
-    exploreOnly ? 'files' : 'changed',
+  const hasAnyChanged = Math.max(totalChangedCount ?? changedFiles.length, changedFiles.length) > 0
+  const [railTab, setRailTab] = useState<'changed' | 'files' | 'search'>(() =>
+    exploreOnly || (!changedLoading && !changedError && !hasAnyChanged) ? 'files' : 'changed',
   )
-  const [filesEverOpened, setFilesEverOpened] = useState(() => exploreOnly)
-  const effectiveRailTab: 'changed' | 'files' = exploreOnly ? 'files' : railTab
+  const [userChoseTab, setUserChoseTab] = useState(false)
+  const [selectedSearchHitKey, setSelectedSearchHitKey] = useState<string | undefined>(undefined)
+  const [filesEverOpened, setFilesEverOpened] = useState(
+    () => exploreOnly || (!changedLoading && !changedError && !hasAnyChanged),
+  )
+  const [handledSearchFocusNonce, setHandledSearchFocusNonce] = useState(searchFocusNonce)
+  if (searchFocusNonce > 0 && searchFocusNonce !== handledSearchFocusNonce) {
+    setHandledSearchFocusNonce(searchFocusNonce)
+    setUserChoseTab(true)
+    setRailTab('search')
+  }
+  const autoFilesTab =
+    !userChoseTab && !changedLoading && !changedError && !hasAnyChanged && railTab === 'changed'
+  const effectiveRailTab: 'changed' | 'files' | 'search' =
+    (exploreOnly && railTab === 'changed') || autoFilesTab ? 'files' : railTab
   const effectiveFilesEverOpened = filesEverOpened || effectiveRailTab === 'files'
   const [filterQuery, setFilterQuery] = useState('')
+  const [textQuery, setTextQuery] = useState('')
+  const [textCaseSensitive, setTextCaseSensitive] = useState(false)
+  const [textWholeWord, setTextWholeWord] = useState(false)
+  const [textSearchState, setTextSearchState] = useState<
+    | {
+        readonly key: string
+        readonly hits: readonly WorkspaceTextSearchHit[]
+        readonly truncated: boolean
+        readonly error: boolean
+      }
+    | undefined
+  >(undefined)
+  const textSearchInputRef = useRef<HTMLInputElement>(null)
+  const textSearchSeqRef = useRef(0)
+  const textSearchOpRef = useRef<string | undefined>(undefined)
+
+  // Cmd/Ctrl+Shift+F focuses the Explorer Search input
+  useEffect(() => {
+    if (searchFocusNonce <= 0) return undefined
+    const frameId = window.requestAnimationFrame(() => {
+      textSearchInputRef.current?.focus()
+      textSearchInputRef.current?.select()
+    })
+    return () => window.cancelAnimationFrame(frameId)
+  }, [searchFocusNonce])
+
+  const trimmedTextQuery = textQuery.trim()
+  const textSearchKey = `${sessionId}:${trimmedTextQuery}:${textCaseSensitive ? '1' : '0'}:${textWholeWord ? '1' : '0'}`
+  useEffect(() => {
+    if (effectiveRailTab !== 'search' || !trimmedTextQuery) return undefined
+    const seq = ++textSearchSeqRef.current
+    const prevOp = textSearchOpRef.current
+    if (prevOp) {
+      void window.pact
+        .cancelCodeIntelligenceRequest?.({ sessionId, leaseId, operationId: prevOp })
+        .catch(() => undefined)
+      textSearchOpRef.current = undefined
+    }
+    const timer = window.setTimeout(() => {
+      const operationId = `rg-${Date.now().toString(36)}-${seq}`
+      textSearchOpRef.current = operationId
+      void (async () => {
+        try {
+          const res = await window.pact.searchWorkspaceText?.({
+            sessionId,
+            ...(leaseId ? { leaseId } : {}),
+            operationId,
+            query: trimmedTextQuery,
+            caseSensitive: textCaseSensitive,
+            wholeWord: textWholeWord,
+          })
+          if (seq !== textSearchSeqRef.current) return
+          if (res?.ok) {
+            setTextSearchState({
+              key: textSearchKey,
+              hits: res.value.hits,
+              truncated: res.value.truncated,
+              error: false,
+            })
+          } else {
+            setTextSearchState({ key: textSearchKey, hits: [], truncated: false, error: true })
+          }
+        } catch {
+          if (seq === textSearchSeqRef.current) {
+            setTextSearchState({ key: textSearchKey, hits: [], truncated: false, error: true })
+          }
+        } finally {
+          if (textSearchOpRef.current === operationId) textSearchOpRef.current = undefined
+        }
+      })()
+    }, 180)
+    return () => {
+      window.clearTimeout(timer)
+      const inFlight = textSearchOpRef.current
+      if (inFlight) {
+        void window.pact
+          .cancelCodeIntelligenceRequest?.({ sessionId, leaseId, operationId: inFlight })
+          .catch(() => undefined)
+        textSearchOpRef.current = undefined
+      }
+    }
+  }, [
+    effectiveRailTab,
+    leaseId,
+    sessionId,
+    textCaseSensitive,
+    textSearchKey,
+    textWholeWord,
+    trimmedTextQuery,
+  ])
+
+  const groupedTextHits = useMemo(() => {
+    if (textSearchState?.key !== textSearchKey) return []
+    const groups = new Map<string, WorkspaceTextSearchHit[]>()
+    for (const hit of textSearchState.hits) {
+      const bucket = groups.get(hit.relativePath)
+      if (bucket) bucket.push(hit)
+      else groups.set(hit.relativePath, [hit])
+    }
+    return [...groups.entries()]
+  }, [textSearchKey, textSearchState])
   const [includeIgnored, setIncludeIgnored] = useState(false)
   const [expandedDirs, setExpandedDirs] = useState<ReadonlySet<string>>(() => new Set(['']))
   const [revealedTreeKey, setRevealedTreeKey] = useState<string | undefined>(undefined)
@@ -778,8 +966,8 @@ export function CodeReviewExplorerRail({
     >
       {/* Frameless Warm Porcelain Atelier rail header: calm segmented switch + quiet search pill */}
       <div className="flex shrink-0 flex-col gap-2 px-2.5 pt-1 pb-2">
-        {!exploreOnly ? (
-          <div className="flex items-center gap-0.5 rounded-xl bg-surface-muted/75 p-0.5">
+        <div className="flex items-center gap-0.5 rounded-xl bg-surface-muted/75 p-0.5">
+          {!exploreOnly ? (
             <button
               type="button"
               data-pact-cr-rail-tab="changed"
@@ -789,6 +977,7 @@ export function CodeReviewExplorerRail({
                   : 'text-secondary hover:text-primary'
               }`}
               onClick={() => {
+                setUserChoseTab(true)
                 lastScrolledTargetRef.current = undefined
                 setRailTab('changed')
               }}
@@ -797,88 +986,264 @@ export function CodeReviewExplorerRail({
                 count: Math.max(totalChangedCount ?? changedFiles.length, changedFiles.length),
               })}
             </button>
-            <button
-              type="button"
-              data-pact-cr-rail-tab="files"
-              className={`h-7 flex-1 cursor-pointer rounded-[10px] text-[11.5px] font-medium transition-colors ${
-                effectiveRailTab === 'files'
-                  ? 'bg-surface-raised text-primary shadow-xs'
-                  : 'text-secondary hover:text-primary'
-              }`}
-              onClick={() => {
-                lastScrolledTargetRef.current = undefined
-                setRailTab('files')
-                setFilesEverOpened(true)
-              }}
-            >
-              {t('code_review.explorer.tab_files')}
-            </button>
-          </div>
-        ) : null}
-
-        <div className="flex h-8 items-center gap-1.5 rounded-xl border border-border/75 bg-surface/80 px-2.5 transition-colors focus-within:border-focus focus-within:bg-surface-raised">
-          <Search
-            aria-hidden="true"
-            className="size-3.5 shrink-0 text-tertiary"
-            strokeWidth={1.75}
-          />
-          <input
-            type="text"
-            value={filterQuery}
-            placeholder={t('code_review.explorer.filter_placeholder')}
-            data-pact-cr-explorer-filter
-            className="min-w-0 flex-1 bg-transparent text-[12px] text-primary outline-none placeholder:text-tertiary"
-            onChange={(event) => {
-              if (!event.target.value.trim()) lastScrolledTargetRef.current = undefined
-              setFilterQuery(event.target.value)
-            }}
-          />
-          {filterQuery ? (
-            <button
-              type="button"
-              aria-label={t('code_review.explorer.filter_clear')}
-              className="grid size-5 cursor-pointer place-items-center rounded text-tertiary hover:bg-row-hover hover:text-primary"
-              onClick={() => {
-                lastScrolledTargetRef.current = undefined
-                setFilterQuery('')
-              }}
-            >
-              <X aria-hidden="true" className="size-3" strokeWidth={2} />
-            </button>
           ) : null}
-          {effectiveRailTab === 'files' ? (
+          <button
+            type="button"
+            data-pact-cr-rail-tab="files"
+            className={`h-7 flex-1 cursor-pointer rounded-[10px] text-[11.5px] font-medium transition-colors ${
+              effectiveRailTab === 'files'
+                ? 'bg-surface-raised text-primary shadow-xs'
+                : 'text-secondary hover:text-primary'
+            }`}
+            onClick={() => {
+              setUserChoseTab(true)
+              lastScrolledTargetRef.current = undefined
+              setRailTab('files')
+              setFilesEverOpened(true)
+            }}
+          >
+            {t('code_review.explorer.tab_files')}
+          </button>
+          <button
+            type="button"
+            data-pact-cr-rail-tab="search"
+            className={`h-7 flex-1 cursor-pointer rounded-[10px] text-[11.5px] font-medium transition-colors ${
+              effectiveRailTab === 'search'
+                ? 'bg-surface-raised text-primary shadow-xs'
+                : 'text-secondary hover:text-primary'
+            }`}
+            onClick={() => {
+              setUserChoseTab(true)
+              lastScrolledTargetRef.current = undefined
+              setRailTab('search')
+              window.requestAnimationFrame(() => textSearchInputRef.current?.focus())
+            }}
+          >
+            {t('code_review.explorer.tab_search')}
+          </button>
+        </div>
+
+        {effectiveRailTab === 'search' ? (
+          <div className="flex h-8 items-center gap-1 rounded-xl border border-border/75 bg-surface/80 px-2 transition-colors focus-within:border-focus focus-within:bg-surface-raised">
+            <Search
+              aria-hidden="true"
+              className="size-3.5 shrink-0 text-tertiary"
+              strokeWidth={1.75}
+            />
+            <input
+              ref={textSearchInputRef}
+              type="text"
+              value={textQuery}
+              placeholder={t('code_review.explorer.search_placeholder')}
+              data-pact-cr-text-search-input
+              className="min-w-0 flex-1 bg-transparent text-[12px] text-primary outline-none placeholder:text-tertiary"
+              onChange={(event) => setTextQuery(event.target.value)}
+            />
+            {textQuery ? (
+              <button
+                type="button"
+                aria-label={t('code_review.explorer.filter_clear')}
+                className="grid size-5 cursor-pointer place-items-center rounded text-tertiary hover:bg-row-hover hover:text-primary"
+                onClick={() => setTextQuery('')}
+              >
+                <X aria-hidden="true" className="size-3" strokeWidth={2} />
+              </button>
+            ) : null}
             <button
               type="button"
-              title={t('code_review.explorer.show_ignored')}
-              aria-label={t('code_review.explorer.show_ignored')}
-              aria-pressed={includeIgnored}
-              className={`grid size-5 cursor-pointer place-items-center rounded transition-colors ${
-                includeIgnored
+              data-pact-cr-search-case
+              aria-pressed={textCaseSensitive}
+              title={t('code_review.explorer.search_case_sensitive')}
+              aria-label={t('code_review.explorer.search_case_sensitive')}
+              className={`grid h-5 min-w-5 cursor-pointer place-items-center rounded px-1 font-mono text-[10px] font-semibold transition-colors ${
+                textCaseSensitive
                   ? 'bg-accent-soft text-primary'
                   : 'text-tertiary hover:bg-row-hover hover:text-primary'
               }`}
-              onClick={() => {
-                dirEpochRef.current += 1
-                failedAutoRevealDirsRef.current.clear()
-                lastScrolledTargetRef.current = undefined
-                setIncludeIgnored((prev) => !prev)
-                setDirNodes(new Map())
-                setExpandedDirs(new Set(['']))
-              }}
+              onClick={() => setTextCaseSensitive((v) => !v)}
             >
-              {includeIgnored ? (
-                <Eye aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-              ) : (
-                <EyeOff aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-              )}
+              Aa
             </button>
-          ) : null}
-        </div>
+            <button
+              type="button"
+              data-pact-cr-search-word
+              aria-pressed={textWholeWord}
+              title={t('code_review.explorer.search_whole_word')}
+              aria-label={t('code_review.explorer.search_whole_word')}
+              className={`grid h-5 min-w-5 cursor-pointer place-items-center rounded px-1 font-mono text-[10px] font-semibold transition-colors ${
+                textWholeWord
+                  ? 'bg-accent-soft text-primary'
+                  : 'text-tertiary hover:bg-row-hover hover:text-primary'
+              }`}
+              onClick={() => setTextWholeWord((v) => !v)}
+            >
+              ab
+            </button>
+          </div>
+        ) : (
+          <div className="flex h-8 items-center gap-1.5 rounded-xl border border-border/75 bg-surface/80 px-2.5 transition-colors focus-within:border-focus focus-within:bg-surface-raised">
+            <Search
+              aria-hidden="true"
+              className="size-3.5 shrink-0 text-tertiary"
+              strokeWidth={1.75}
+            />
+            <input
+              type="text"
+              value={filterQuery}
+              placeholder={t('code_review.explorer.filter_placeholder')}
+              data-pact-cr-explorer-filter
+              className="min-w-0 flex-1 bg-transparent text-[12px] text-primary outline-none placeholder:text-tertiary"
+              onChange={(event) => {
+                if (!event.target.value.trim()) lastScrolledTargetRef.current = undefined
+                setFilterQuery(event.target.value)
+              }}
+            />
+            {filterQuery ? (
+              <button
+                type="button"
+                aria-label={t('code_review.explorer.filter_clear')}
+                className="grid size-5 cursor-pointer place-items-center rounded text-tertiary hover:bg-row-hover hover:text-primary"
+                onClick={() => {
+                  lastScrolledTargetRef.current = undefined
+                  setFilterQuery('')
+                }}
+              >
+                <X aria-hidden="true" className="size-3" strokeWidth={2} />
+              </button>
+            ) : null}
+            {effectiveRailTab === 'files' ? (
+              <button
+                type="button"
+                title={t('code_review.explorer.show_ignored')}
+                aria-label={t('code_review.explorer.show_ignored')}
+                aria-pressed={includeIgnored}
+                className={`grid size-5 cursor-pointer place-items-center rounded transition-colors ${
+                  includeIgnored
+                    ? 'bg-accent-soft text-primary'
+                    : 'text-tertiary hover:bg-row-hover hover:text-primary'
+                }`}
+                onClick={() => {
+                  dirEpochRef.current += 1
+                  failedAutoRevealDirsRef.current.clear()
+                  lastScrolledTargetRef.current = undefined
+                  setIncludeIgnored((prev) => !prev)
+                  setDirNodes(new Map())
+                  setExpandedDirs(new Set(['']))
+                }}
+              >
+                {includeIgnored ? (
+                  <Eye aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                ) : (
+                  <EyeOff aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                )}
+              </button>
+            ) : null}
+          </div>
+        )}
       </div>
 
       <ScrollArea className="min-h-0 flex-1" viewportClassName="px-2 pb-2">
         <div ref={listViewportRef}>
-          {effectiveRailTab === 'changed' ? (
+          {effectiveRailTab === 'search' ? (
+            !trimmedTextQuery ? (
+              <p className="px-3 py-6 text-center text-caption text-tertiary">
+                {t('code_review.explorer.search_empty')}
+              </p>
+            ) : textSearchState?.key !== textSearchKey ? (
+              <p className="px-3 py-6 text-center text-caption text-tertiary">
+                {t('code_review.explorer.search_loading')}
+              </p>
+            ) : textSearchState.error ? (
+              <p className="px-3 py-6 text-center text-caption text-status-danger-foreground">
+                {t('code_review.explorer.search_failed')}
+              </p>
+            ) : groupedTextHits.length === 0 ? (
+              <p className="px-3 py-6 text-center text-caption text-tertiary">
+                {t('code_review.explorer.search_no_results')}
+              </p>
+            ) : (
+              <div className="space-y-2 py-1" data-pact-cr-text-search-results>
+                {textSearchState.truncated ? (
+                  <p className="rounded-lg bg-surface-muted px-2.5 py-1 text-[11px] text-secondary">
+                    {t('code_review.explorer.search_truncated', {
+                      count: textSearchState.hits.length,
+                    })}
+                  </p>
+                ) : null}
+                {groupedTextHits.map(([relPath, fileHits]) => {
+                  const { name, directory } = splitFilePath(relPath)
+                  return (
+                    <div key={relPath} className="space-y-0.5">
+                      <div className="flex items-center gap-1.5 px-2 py-0.5 text-[11px] font-medium text-secondary">
+                        <FileCode2
+                          aria-hidden="true"
+                          className="size-3 shrink-0"
+                          strokeWidth={1.8}
+                        />
+                        <span className="truncate text-primary">{name}</span>
+                        {directory ? (
+                          <span className="truncate font-mono text-[10px] text-tertiary">
+                            {compactDirectoryLabel(directory)}
+                          </span>
+                        ) : null}
+                        <span className="ml-auto shrink-0 rounded-pill bg-surface-muted px-1.5 font-mono text-[10px] text-tertiary">
+                          {fileHits.length}
+                        </span>
+                      </div>
+                      {fileHits.map((hit) => {
+                        const line = hit.range.start.line + 1
+                        const column = hit.range.start.character + 1
+                        const endColumn = hit.range.end.character + 1
+                        const hitKey = `${relPath}:${line}:${column}:${endColumn}`
+                        const isActiveHit =
+                          activePath === relPath && selectedSearchHitKey === hitKey
+                        const seg = buildHighlightedSearchPreview(
+                          hit.previewLine,
+                          hit.range.start.character,
+                          hit.range.end.character,
+                          trimmedTextQuery,
+                          textCaseSensitive,
+                        )
+                        return (
+                          <button
+                            key={hitKey}
+                            type="button"
+                            data-pact-cr-search-hit={`${relPath}:${line}`}
+                            aria-current={isActiveHit ? 'location' : undefined}
+                            onClick={() => {
+                              setSelectedSearchHitKey(hitKey)
+                              onSelectProjectFile(relPath, false, { line, column, endColumn })
+                            }}
+                            className={`flex w-full cursor-pointer items-baseline gap-2 rounded-lg px-2 py-1 text-left font-mono text-[11px] transition-colors ${
+                              isActiveHit
+                                ? 'bg-row-selected text-primary'
+                                : 'text-secondary hover:bg-row-hover hover:text-primary'
+                            }`}
+                          >
+                            <span className="w-7 shrink-0 text-right text-[10.5px] tabular-nums text-tertiary">
+                              {line}
+                            </span>
+                            <span className="min-w-0 flex-1 truncate">
+                              {seg.before}
+                              {seg.match ? (
+                                <mark
+                                  data-pact-cr-search-highlight
+                                  className="rounded-[3px] bg-focus/15 px-1 py-px font-semibold text-primary ring-1 ring-inset ring-focus/30 dark:bg-focus/25 dark:ring-focus/40"
+                                >
+                                  {seg.match}
+                                </mark>
+                              ) : null}
+                              {seg.after}
+                            </span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )
+                })}
+              </div>
+            )
+          ) : effectiveRailTab === 'changed' ? (
             changedLoading && changedFiles.length === 0 ? (
               <p className="px-3 py-6 text-center text-caption text-tertiary">
                 {t('code_review.explorer.loading')}

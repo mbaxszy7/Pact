@@ -14,6 +14,7 @@ import type {
   RemoteProjectImageChunkResult,
   RpcResult,
   RuntimeAgentId,
+  CodeIntelligenceChanged,
   RuntimePreparationInvalidatedEvent,
   SessionCatalogPushEvent,
   SessionGroup,
@@ -206,6 +207,8 @@ const UNSUPPORTED_REMOTELY_METHODS = new Set<string>([
   'discardSkillImportReview',
   'pickAndInspectLocalSkillDirectory',
   'openGlobalSkillsFolder',
+  'configureCodeIntelligenceServer',
+  'selectCodeIntelligenceExecutable',
   'addProjectDirectory',
   'updateRuntimeExecutablePath',
   'setRuntimeAgentEnabled',
@@ -234,7 +237,17 @@ const WORKSPACE_TRANSIENT_RPC_KEYS = new Set<string>([
   'readSkillDocument',
   'readUniversalSkillPreview',
   'readSkillChangeProposal',
-  'findWorkspaceSymbolDefinitions',
+  'attachCodeIntelligence',
+  'releaseCodeIntelligence',
+  'getCodeIntelligenceStatus',
+  'reprobeCodeIntelligenceServer',
+  'syncCodeIntelligenceDocuments',
+  'queryCodeLocations',
+  'readCodeHover',
+  'readCodeSymbols',
+  'searchWorkspaceText',
+  'readCodeTarget',
+  'cancelCodeIntelligenceRequest',
   'refreshProviderUsage',
 ])
 
@@ -399,6 +412,8 @@ export class ActiveHostRouter implements RemoteClientController {
   private readonly remoteImageSessions = new Map<string, RemoteImageSession>()
   private readonly skillReads = new Map<string, SkillReadOwner>()
   private readonly activeRemotePreviewAborts = new Map<string, AbortController>()
+  private readonly codeListeners = new Set<(event: CodeIntelligenceChanged) => void>()
+  private readonly unsubscribeCode: (() => void) | undefined
   private readonly runtimePreparationInvalidatedListeners = new Set<
     (event: RuntimePreparationInvalidatedEvent) => void
   >()
@@ -433,6 +448,10 @@ export class ActiveHostRouter implements RemoteClientController {
     })
     this.unsubscribeLocalCatalogPush =
       typeof rawCatalogUnsub === 'function' ? rawCatalogUnsub : () => undefined
+    const rawCodeUnsub = this.localWorkspace?.subscribeCodeIntelligenceChanged?.((event) => {
+      if (this.activeHostId === null) for (const listener of this.codeListeners) listener(event)
+    })
+    this.unsubscribeCode = typeof rawCodeUnsub === 'function' ? rawCodeUnsub : undefined
     const rawPrepUnsub = this.localWorkspace?.subscribeRuntimePreparationInvalidated?.((event) => {
       if (this.activeHostId !== null) {
         this.pendingLocalReadinessInvalidation = true
@@ -1290,6 +1309,14 @@ export class ActiveHostRouter implements RemoteClientController {
           }
         }
       }
+      if (prop === 'subscribeCodeIntelligenceChanged') {
+        return (listener: (event: CodeIntelligenceChanged) => void) => {
+          this.codeListeners.add(listener)
+          return () => {
+            this.codeListeners.delete(listener)
+          }
+        }
+      }
       if (prop === 'subscribeRuntimePreparationInvalidated') {
         return (listener: (event: RuntimePreparationInvalidatedEvent) => void) => {
           this.runtimePreparationInvalidatedListeners.add(listener)
@@ -1706,6 +1733,7 @@ export class ActiveHostRouter implements RemoteClientController {
           prop === 'cancelSkillDocument' ||
           prop === 'subscribeConversation' ||
           prop === 'subscribeSessionCatalogPush' ||
+          prop === 'subscribeCodeIntelligenceChanged' ||
           prop === 'subscribeRuntimePreparationInvalidated'
         if (
           !known &&
@@ -1740,6 +1768,8 @@ export class ActiveHostRouter implements RemoteClientController {
     this.skillReads.clear()
     this.unsubscribeLocalConversation()
     this.unsubscribeLocalCatalogPush()
+    this.unsubscribeCode?.()
+    this.codeListeners.clear()
     this.unsubscribeLocalRuntimePreparationInvalidated()
     this.conversationListeners.clear()
     this.catalogPushListeners.clear()
@@ -1901,6 +1931,10 @@ export class ActiveHostRouter implements RemoteClientController {
           event,
         }
         for (const listener of this.remoteHostCatalogListeners) listener(catalogEvent)
+      },
+      onCodeIntelligenceChanged: (event) => {
+        if (!isCurrent() || this.activeTransport !== transport) return
+        for (const listener of this.codeListeners) listener(event)
       },
       onRuntimePreparationInvalidated: (event) => {
         if (!isCurrent()) return

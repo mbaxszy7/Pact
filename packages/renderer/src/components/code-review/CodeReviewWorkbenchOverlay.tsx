@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useMemo } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo } from 'react'
 
 import {
   MESSAGE_ANCHOR_TEXT_BASIS,
@@ -237,6 +237,27 @@ export function useCodeReviewEntry(input: {
     },
     [closeWorkbenchAndTrail, navigateMainMessageTarget, sessionId],
   )
+  useEffect(() => {
+    if (!canOpenCodeReview || workbench.open) return undefined
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.isComposing || event.keyCode === 229) return
+      if ((event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey) {
+        if (event.key.toLowerCase() !== 'e') return
+        const target = event.target instanceof HTMLElement ? event.target : null
+        if (
+          target &&
+          (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+        ) {
+          return
+        }
+        event.preventDefault()
+        openNormalReview()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [canOpenCodeReview, openNormalReview, workbench.open])
+
   const entryValue = useMemo<CodeReviewEntryContextValue>(
     () =>
       canOpenCodeReview
@@ -254,6 +275,7 @@ export function useCodeReviewEntry(input: {
     open: workbench.open,
     shellProps: {
       activeHostKey,
+      recoveryGeneration,
       entryValue,
       workbench: workbenchWithTrailClose,
       codeTrail: codeTrailWithLiveThreads,
@@ -275,6 +297,7 @@ export function useCodeReviewEntry(input: {
 
 export function CodeReviewShell(props: {
   readonly activeHostKey?: string | undefined
+  readonly recoveryGeneration?: number | undefined
   readonly entryValue: CodeReviewEntryContextValue
   readonly workbench: CodeReviewWorkbenchState
   readonly codeTrail?: CodeTrailState | undefined
@@ -336,6 +359,8 @@ export function CodeReviewShell(props: {
                   projectId={props.project.id}
                   projectName={props.project.name}
                   worktreeId={props.session.worktree?.id}
+                  workspaceGeneration={props.session.workspaceGeneration}
+                  recoveryGeneration={props.recoveryGeneration}
                   platform={props.platform}
                   draftComments={props.snapshot?.draftComments ?? []}
                   nativeInputBlocked={nativeInputBlocked}

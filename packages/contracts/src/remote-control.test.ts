@@ -109,7 +109,8 @@ describe('pairing code formatting & parsing', () => {
 describe('remote protocol version separation & error codes', () => {
   it('separates relay wire version checks from peer E2EE protocol version checks', () => {
     expect(REMOTE_RELAY_WIRE_VERSION).toBe(3)
-    expect(REMOTE_PROTOCOL_VERSION).toBe(6)
+    expect(REMOTE_PROTOCOL_VERSION).toBe(7)
+    expect(remoteVersionMismatch({ version: 6 })).toBe(true)
     expect(remoteVersionMismatch({ version: 5 })).toBe(true)
     expect(remoteVersionMismatch({ version: 4 })).toBe(true)
     expect(remoteVersionMismatch({ version: 3 })).toBe(true)
@@ -743,7 +744,7 @@ describe('auditRemoteRpcRequest & path security guards', () => {
     ).toBe(true)
   })
 
-  it('allows the 7 Code Lens & Code Trail RPCs and strictly audits every relative path field', () => {
+  it('allows the Code Lens, Code Trail, and Code Intelligence RPCs and strictly audits every relative path field', () => {
     const allowedMethods = [
       'project-directory.list.request',
       'code-trail.read.request',
@@ -751,7 +752,10 @@ describe('auditRemoteRpcRequest & path security guards', () => {
       'code-review-decisions.set.request',
       'code-review-decisions.clear.request',
       'workspace-hunk.reject.request',
-      'workspace-symbol.definitions.request',
+      'code-intelligence.attach',
+      'code-intelligence.query-locations',
+      'code-intelligence.read-hover',
+      'code-intelligence.search-text',
     ] as const
     for (const method of allowedMethods) {
       expect(REMOTE_ALLOWED_RPC_METHODS.has(method)).toBe(true)
@@ -815,24 +819,10 @@ describe('auditRemoteRpcRequest & path security guards', () => {
           connOwnerKey,
         ),
       ).toMatchObject({ ok: false, code: 'FORBIDDEN' })
-      expect(
-        auditRemoteRpcRequest(
-          'workspace-symbol.definitions.request',
-          { input: { sessionId: crSessionId, fromPath: badPath } },
-          connOwnerKey,
-        ),
-      ).toMatchObject({ ok: false, code: 'FORBIDDEN' })
     }
     expect(
       auditRemoteRpcRequest(
         'code-review-decisions.set.request',
-        { input: { sessionId: crSessionId } },
-        connOwnerKey,
-      ),
-    ).toMatchObject({ ok: false, code: 'FORBIDDEN' })
-    expect(
-      auditRemoteRpcRequest(
-        'workspace-symbol.definitions.request',
         { input: { sessionId: crSessionId } },
         connOwnerKey,
       ),

@@ -42,11 +42,50 @@ async function seedMonorepoReviewFixture(fixture: RuntimeFixture): Promise<{
   const appRoot = join(monoRoot, 'packages/app')
   const siblingRoot = join(monoRoot, 'packages/sibling')
   await mkdir(join(appRoot, 'src/utils'), { recursive: true })
+  await mkdir(join(appRoot, 'node_modules/@demo/sdk'), { recursive: true })
   await mkdir(join(siblingRoot, 'src'), { recursive: true })
 
+  await writeFile(
+    join(appRoot, 'tsconfig.json'),
+    JSON.stringify(
+      {
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'ESNext',
+          moduleResolution: 'bundler',
+          strict: true,
+          noEmit: true,
+        },
+        include: ['src/**/*'],
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  )
+  await writeFile(
+    join(appRoot, 'node_modules/@demo/sdk/package.json'),
+    JSON.stringify({ name: '@demo/sdk', version: '1.0.0', types: './index.d.ts' }),
+    'utf8',
+  )
+  await writeFile(
+    join(appRoot, 'node_modules/@demo/sdk/index.d.ts'),
+    [
+      '/** External dependency configuration contract. */',
+      'export interface ScoreConfig {',
+      '  readonly multiplier: number',
+      '}',
+      '',
+    ].join('\n'),
+    'utf8',
+  )
+
   const mathSource = [
-    'export function calculateScore(value: number): number {',
-    '  return value * 2',
+    "import type { ScoreConfig } from '@demo/sdk'",
+    '',
+    '/** Doubles an input score value. */',
+    'export function calculateScore(value: number, config?: ScoreConfig): number {',
+    '  return value * (config?.multiplier ?? 2)',
     '}',
     '',
   ].join('\n')
@@ -820,6 +859,331 @@ test('Uncommitted Git Diff & Code Lens handle 270+ clean Git LFS binaries + CRLF
     )
     expect(lfsRejectRes.ok).toBe(false)
     expect(await readFile(join(canonicalAppRoot, 'docs/edited.png'))).toEqual(editedPngAfter)
+  } finally {
+    if (app) await quitPact(app)
+    await fixture.dispose()
+  }
+})
+
+test('Code Lens 0-diff full-project IDE: SessionHeader entry, untouched TS Hover, F12 jump, Shift+F12 Inline Peek, external .d.ts tab, single-input Cmd+P (@/#), and Explorer Search', async () => {
+  const fixture = await createRuntimeFixture({ mode: 'ui' })
+  let app: ElectronApplication | undefined
+
+  try {
+    const projectRoot = await fixture.createProjectDirectory('code-lens-zero-diff-ide')
+    await mkdir(join(projectRoot, 'src/utils'), { recursive: true })
+    await mkdir(join(projectRoot, 'docs'), { recursive: true })
+    await mkdir(join(projectRoot, 'node_modules/@demo/sdk'), { recursive: true })
+
+    await writeFile(
+      join(projectRoot, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'ESNext',
+          moduleResolution: 'bundler',
+          strict: true,
+          noEmit: true,
+        },
+        include: ['src/**/*'],
+      }),
+      'utf8',
+    )
+    await writeFile(
+      join(projectRoot, 'node_modules/@demo/sdk/package.json'),
+      JSON.stringify({ name: '@demo/sdk', version: '1.0.0', types: './index.d.ts' }),
+      'utf8',
+    )
+    await writeFile(
+      join(projectRoot, 'node_modules/@demo/sdk/index.d.ts'),
+      [
+        '/** External score contract from @demo/sdk. */',
+        'export interface ScoreConfig {',
+        '  readonly multiplier: number',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    await writeFile(
+      join(projectRoot, 'src/utils/math.ts'),
+      [
+        "import type { ScoreConfig } from '@demo/sdk'",
+        '',
+        '/** Doubles a numeric score using optional config. */',
+        'export function calculateScore(value: number, config?: ScoreConfig): number {',
+        '  return value * (config?.multiplier ?? 2)',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    await writeFile(
+      join(projectRoot, 'src/service.ts'),
+      [
+        "import { calculateScore } from './utils/math'",
+        '',
+        'export function runService(input: number): number {',
+        '  return calculateScore(input) + 1',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+
+    await writeFile(
+      join(projectRoot, 'docs/guide.md'),
+      '# Architecture Guide\n\nRendered natively inside Code Lens.\n',
+      'utf8',
+    )
+    await writeFile(
+      join(projectRoot, 'docs/logo.png'),
+      Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+        'base64',
+      ),
+    )
+
+    await writeFile(join(projectRoot, '.gitignore'), 'node_modules/\n', 'utf8')
+    git(projectRoot, ['init', '-b', 'main', '--quiet'])
+    git(projectRoot, ['add', '.gitignore', 'tsconfig.json', 'src', 'docs'])
+    git(projectRoot, ['commit', '--quiet', '-m', 'clean 0-diff commit'])
+
+    const canonicalRoot = await realpath(projectRoot)
+    const database = await PactDatabase.open({
+      filePath: fixture.databaseFile,
+      migrationsFolder,
+    })
+    const projectId = randomUUID()
+    const sessionId = randomUUID()
+    const sessionTitle = 'Zero Diff IDE Session'
+    const createdAt = new Date().toISOString()
+    try {
+      database.projectCatalogRepository.add({
+        id: projectId,
+        name: 'zero-diff-ide',
+        directoryPath: canonicalRoot,
+        kind: 'git',
+        createdAt,
+      })
+      database.sessionRepository.create(
+        { id: sessionId, projectId, title: sessionTitle, createdAt },
+        {
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('claude')],
+        },
+      )
+    } finally {
+      database.close()
+    }
+
+    app = await fixture.launch()
+    const page = await app.firstWindow()
+    await page.setViewportSize({ width: 1440, height: 900 })
+
+    // 1. Direct 0-diff entry via SessionHeader </> button -> Explorer auto-defaults to Files tab!
+    await page.getByRole('button', { name: sessionTitle, exact: true }).click()
+    const headerCodeBtn = page.locator('[data-pact-session-header-code-lens]')
+    await expect(headerCodeBtn).toBeVisible()
+    await headerCodeBtn.click()
+
+    const workbench = page.locator('[data-pact-code-review-workbench]')
+    await expect(workbench).toBeVisible()
+    await expect(page.locator('[data-pact-cr-tree-item="src"]')).toBeVisible({ timeout: 10_000 })
+
+    // 2. Open untouched src/service.ts -> verify 24px bottom status bar + bundled tsc@7.0.2 Hover!
+    await page.locator('[data-pact-cr-tree-item="src"]').click()
+    await page.locator('[data-pact-cr-tree-item="src/service.ts"]').click()
+    await expect(page.locator('[data-pact-cr-active-path]')).toHaveText('src/service.ts')
+    await expect(page.locator('[data-pact-code-review-status-bar]')).toBeVisible()
+    await expect(page.locator('[data-pact-code-status-language]')).toContainText('TypeScript')
+
+    const callToken = page
+      .locator('.monaco-editor .view-lines span', { hasText: 'calculateScore' })
+      .last()
+    await expect(callToken).toBeVisible({ timeout: 15_000 })
+
+    // Wait for bundled tsc@7.0.2 LSP to respond to Hover on untouched file!
+    await expect
+      .poll(
+        async () => {
+          await callToken.hover()
+          const hover = page.locator('.monaco-hover:not(.hidden)')
+          if ((await hover.count()) === 0) return ''
+          return (await hover.first().textContent()) ?? ''
+        },
+        { timeout: 20_000, intervals: [400, 600, 800] },
+      )
+      .toContain('calculateScore')
+
+    // 3. F12 Go to Definition across untouched files (`src/service.ts` -> `src/utils/math.ts`)!
+    await callToken.click()
+    await page.keyboard.press('F12')
+    await expect(page.locator('[data-pact-cr-active-path]')).toHaveText('src/utils/math.ts', {
+      timeout: 15_000,
+    })
+
+    // 4. Shift+F12 Inline Peek on `calculateScore` in `src/utils/math.ts` -> authentic `.peekview-widget`!
+    const findTokenCenter = async (token: string, occurrence = 0) =>
+      page.evaluate(
+        ({ tok, occ }) => {
+          const walker = document.createTreeWalker(
+            document.querySelector('.monaco-editor .view-lines')!,
+            NodeFilter.SHOW_TEXT,
+          )
+          let seen = 0
+          for (;;) {
+            const node = walker.nextNode()
+            if (!node) break
+            const text = node.textContent ?? ''
+            let from = 0
+            for (;;) {
+              const idx = text.indexOf(tok, from)
+              if (idx < 0) break
+              if (seen === occ) {
+                const range = document.createRange()
+                range.setStart(node, idx)
+                range.setEnd(node, idx + tok.length)
+                const rect = range.getBoundingClientRect()
+                return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+              }
+              seen += 1
+              from = idx + tok.length
+            }
+          }
+          return null
+        },
+        { tok: token, occ: occurrence },
+      )
+
+    await expect(page.locator('.monaco-editor .view-lines')).toContainText(
+      'Doubles a numeric score',
+      { timeout: 10_000 },
+    )
+    const mathFnPoint = await findTokenCenter('calculateScore', 0)
+    expect(mathFnPoint).not.toBeNull()
+    await page.mouse.click(mathFnPoint!.x, mathFnPoint!.y)
+    await expect(page.locator('[data-pact-code-status-cursor]')).toContainText('Ln 4', {
+      timeout: 5_000,
+    })
+    await page.keyboard.press('Shift+F12')
+    const peekWidget = page.locator('.peekview-widget')
+    await expect(peekWidget).toBeVisible({ timeout: 15_000 })
+    await expect(peekWidget).toContainText('service.ts')
+    await expect(peekWidget.locator('.ref-tree .reference-file .label-name').first()).toBeVisible({
+      timeout: 5_000,
+    })
+    await expect(peekWidget.locator('.ref-tree .referenceMatch').first()).toBeVisible({
+      timeout: 5_000,
+    })
+
+    const peekTreeGeometry = await page.evaluate(() => {
+      const refTree = document.querySelector<HTMLElement>('.reference-zone-widget .ref-tree')
+      const fileRow = refTree?.querySelector('.reference-file')?.closest('.monaco-tl-row')
+      const twistie = fileRow?.querySelector<HTMLElement>('.monaco-tl-twistie.collapsible')
+      const labelContainer = fileRow?.querySelector<HTMLElement>(
+        '.reference-file .monaco-icon-label-container',
+      )
+      const label = fileRow?.querySelector<HTMLElement>('.reference-file .label-name')
+      const badge = fileRow?.querySelector<HTMLElement>('.reference-file .monaco-count-badge')
+      const matchRow = refTree?.querySelector('.referenceMatch')?.closest('.monaco-tl-row')
+      const matchContents = matchRow?.querySelector<HTMLElement>('.monaco-tl-contents')
+      if (!refTree || !twistie || !labelContainer || !label || !badge || !matchContents) {
+        return null
+      }
+      const treeRect = refTree.getBoundingClientRect()
+      const twistieRect = twistie.getBoundingClientRect()
+      const labelRect = label.getBoundingClientRect()
+      const badgeRect = badge.getBoundingClientRect()
+      const matchRect = matchContents.getBoundingClientRect()
+      const containerStyle = window.getComputedStyle(labelContainer)
+      return {
+        twistieWidth: twistieRect.width,
+        twistieRight: twistieRect.right,
+        twistieCenterY: twistieRect.top + twistieRect.height / 2,
+        labelLeft: labelRect.left,
+        labelCenterY: labelRect.top + labelRect.height / 2,
+        matchLeft: matchRect.left,
+        badgeRight: badgeRect.right,
+        treeRight: treeRect.right,
+        containerDisplay: containerStyle.display,
+        containerTextOverflow: containerStyle.textOverflow,
+      }
+    })
+    expect(peekTreeGeometry).not.toBeNull()
+    expect(peekTreeGeometry!.twistieWidth).toBeGreaterThanOrEqual(26)
+    expect(peekTreeGeometry!.twistieRight).toBeLessThanOrEqual(peekTreeGeometry!.labelLeft + 0.5)
+    expect(
+      Math.abs(peekTreeGeometry!.twistieCenterY - peekTreeGeometry!.labelCenterY),
+    ).toBeLessThanOrEqual(1.5)
+    expect(peekTreeGeometry!.matchLeft).toBeGreaterThanOrEqual(peekTreeGeometry!.labelLeft + 7)
+    expect(peekTreeGeometry!.badgeRight).toBeLessThanOrEqual(peekTreeGeometry!.treeRight + 0.5)
+    expect(peekTreeGeometry!.containerDisplay).toBe('block')
+    expect(peekTreeGeometry!.containerTextOverflow).toBe('ellipsis')
+    await page.keyboard.press('Escape')
+
+    // 5. F12 on `ScoreConfig` opens read-only external `.d.ts` dependency tab from `node_modules/@demo/sdk`!
+    const configPoint = await findTokenCenter('ScoreConfig', 1)
+    expect(configPoint).not.toBeNull()
+    await page.mouse.click(configPoint!.x, configPoint!.y)
+    await page.keyboard.press('F12')
+    await expect(page.locator('[data-pact-code-review-status-bar]')).toContainText('@demo/sdk', {
+      timeout: 15_000,
+    })
+    await expect(page.locator('.monaco-editor .view-lines')).toContainText('multiplier')
+
+    // Return to workspace file via Back history button.
+    await page.locator('[data-pact-cr-history-back]').click()
+    await expect(page.locator('[data-pact-cr-active-path]')).toHaveText('src/utils/math.ts')
+
+    // 6. Single-input Cmd+P: `@` document outline + `#` workspace symbols (zero segmented tablist)!
+    await page.locator('[data-pact-cr-quick-open-btn]').click()
+    const quickOpenDialog = page.locator('[data-pact-code-review-quick-open]')
+    await expect(quickOpenDialog).toBeVisible()
+    await expect(quickOpenDialog.getByRole('tablist')).toHaveCount(0)
+    const quickInput = page.locator('[data-pact-code-review-quick-open-input]')
+    await quickInput.fill('@calculate')
+    await expect(quickOpenDialog).toContainText('calculateScore', { timeout: 10_000 })
+    await quickInput.fill('#runService')
+    await expect(quickOpenDialog).toContainText('runService', { timeout: 10_000 })
+    await page.keyboard.press('Enter')
+    await expect(page.locator('[data-pact-cr-active-path]')).toHaveText('src/service.ts', {
+      timeout: 10_000,
+    })
+
+    // 7. Explorer 3rd tab `Search` (bundled ripgrep): search `multiplier` -> verify highlighted match pill -> click hit -> navigates to `src/utils/math.ts`!
+    await page.locator('[data-pact-cr-rail-tab="search"]').click()
+    const textSearchInput = page.locator('[data-pact-cr-text-search-input]')
+    await expect(textSearchInput).toBeVisible()
+    await textSearchInput.fill('multiplier')
+    const hitBtn = page.locator('[data-pact-cr-search-hit="src/utils/math.ts:5"]')
+    await expect(hitBtn).toBeVisible({ timeout: 10_000 })
+    await expect(hitBtn.locator('mark[data-pact-cr-search-highlight]')).toHaveText('multiplier')
+    await hitBtn.click()
+    await expect(page.locator('[data-pact-cr-active-path]')).toHaveText('src/utils/math.ts', {
+      timeout: 10_000,
+    })
+
+    // 8. Rich non-code previews inside Code Lens: Markdown (`docs/guide.md`) & Raster Image (`docs/logo.png`)!
+    await page.locator('[data-pact-cr-rail-tab="files"]').click()
+    const docsNode = page.locator('[data-pact-cr-tree-item="docs"]')
+    await expect(docsNode).toBeVisible({ timeout: 10_000 })
+    await docsNode.click()
+    await page.locator('[data-pact-cr-tree-item="docs/guide.md"]').click()
+    await expect(page.locator('[data-pact-cr-markdown-stage]')).toContainText(
+      'Architecture Guide',
+      {
+        timeout: 10_000,
+      },
+    )
+    await page.locator('[data-pact-cr-mode-file]').click()
+    await expect(page.locator('.monaco-editor .view-lines')).toContainText('# Architecture Guide', {
+      timeout: 10_000,
+    })
+
+    await page.locator('[data-pact-cr-tree-item="docs/logo.png"]').click()
+    await expect(page.locator('[data-pact-cr-image-stage]')).toBeVisible({ timeout: 10_000 })
+    await expect(page.locator('[data-pact-image-zoom-pill]')).toBeVisible()
   } finally {
     if (app) await quitPact(app)
     await fixture.dispose()
