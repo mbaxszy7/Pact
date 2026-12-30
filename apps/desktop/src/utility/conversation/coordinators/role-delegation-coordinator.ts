@@ -2139,11 +2139,7 @@ export class RoleDelegationCoordinator {
       if (
         queued.some((entry) => {
           const full = this.core.conversations.getRoleDelegation(entry.id)
-          return Boolean(
-            full &&
-            isConcurrentReadDelegation(full) &&
-            !full.nativeCallId?.startsWith('claude:wake:'),
-          )
+          return Boolean(full && isConcurrentReadDelegation(full))
         })
       ) {
         return 'wait'

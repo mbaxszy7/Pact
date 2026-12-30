@@ -258,6 +258,7 @@ function WorkspaceContent({
                 composerReturnedInputOperationId={
                   props.conversationComposerReturnedInputOperationId
                 }
+                composerQueueReturnOperationId={props.conversationComposerQueueReturnOperationId}
                 composerRevision={props.conversationComposerRevision}
                 onClearSubmittedDraft={props.onClearSubmittedConversationDraft}
                 onOpenBtwSideChat={props.onOpenBtwSideChat}

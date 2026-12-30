@@ -425,6 +425,14 @@ export function useConversationActions(host: ConversationActionsHost) {
         : preserved
           ? preserved.queueReturnOperationId
           : sourceDocument.queueReturnOperationId
+    const observedQueueReturnOperationId =
+      decision || standalone || queueReturnOperationId
+        ? undefined
+        : preserved
+          ? preserved.observedQueueReturnOperationId
+          : projection.getWindow()?.view.sessionId === sessionId
+            ? projection.getWindow()?.view.queue?.returnedInput?.operationId
+            : undefined
     const routeIntent = preserved
       ? (preserved.routeIntent ?? 'explicit')
       : decision ||
@@ -465,6 +473,7 @@ export function useConversationActions(host: ConversationActionsHost) {
       routeIntent,
       returnedInputOperationId,
       queueReturnOperationId,
+      ...(observedQueueReturnOperationId ? { observedQueueReturnOperationId } : {}),
       operationId,
       content,
       composerSnapshot,
@@ -499,6 +508,9 @@ export function useConversationActions(host: ConversationActionsHost) {
         : {}),
       ...(frozen.queueReturnOperationId
         ? { queueReturnOperationId: frozen.queueReturnOperationId }
+        : {}),
+      ...(frozen.observedQueueReturnOperationId
+        ? { observedQueueReturnOperationId: frozen.observedQueueReturnOperationId }
         : {}),
       ...(frozen.leadHandoffRunId ? { leadHandoffRunId: frozen.leadHandoffRunId } : {}),
       expectedCommentsRevision,
@@ -2004,6 +2016,68 @@ export function useConversationActions(host: ConversationActionsHost) {
     }
   }, [sessionId, composerStore])
 
+  const discardQueuedReturn = async (): Promise<boolean> => {
+    const current = projection.getWindow()
+    const returned =
+      current && current.view.sessionId === sessionId ? current.view.queue?.returnedInput : null
+    if (
+      !sessionId ||
+      !returned ||
+      composerStore.getReturnOperation() ||
+      queueOperation.current ||
+      composerStore.hasPendingSubmission(sessionId)
+    )
+      return false
+    const originScopeKey = composerStore.getActiveScopeKey()
+    const controller = new AbortController()
+    const opId = crypto.randomUUID()
+    queueOperation.current = { sessionId, operationId: opId, controller }
+    composerStore.updateSessionOperations(sessionId, (existing) => ({
+      ...existing,
+      queueOperationId: opId,
+      error: undefined,
+    }))
+    try {
+      const patch = unwrapRpcResult(
+        await window.pact.returnQueuedConversationMessage({
+          sessionId,
+          inputId: returned.inputId,
+          operationId: returned.operationId,
+          expectedRevision: returned.expectedRevision,
+          phase: 'discard',
+          ...(returned.claimId ? { claimId: returned.claimId } : {}),
+        }),
+      )
+      if (!controller.signal.aborted && composerStore.getActiveScopeKey() === originScopeKey) {
+        projection.cachePatch(patch)
+      }
+      return true
+    } catch (error) {
+      if (!controller.signal.aborted && composerStore.getActiveScopeKey() === originScopeKey) {
+        if (isRemoteConnectionFailure(error)) {
+          onRemoteConnectionBlocked?.()
+        }
+        onNotice(
+          formatLocalizedError(
+            error,
+            tKeyRef.current,
+            t('conversation.actions.recovery_still_available'),
+          ),
+        )
+      }
+      return false
+    } finally {
+      if (queueOperation.current?.controller === controller) queueOperation.current = undefined
+      composerStore.runInScope(originScopeKey, () => {
+        composerStore.updateSessionOperations(sessionId, (existing) =>
+          existing.queueOperationId === opId
+            ? { ...existing, queueOperationId: undefined }
+            : existing,
+        )
+      })
+    }
+  }
+
   const discardReturnedInput = async (): Promise<boolean> => {
     if (!sessionId || !recovery || composerStore.getReturnOperation()) return false
     const originScopeKey = composerStore.getActiveScopeKey()
@@ -2128,6 +2202,7 @@ export function useConversationActions(host: ConversationActionsHost) {
     revokeDelegationPolicy,
     performQueueAction,
     returnQueuedInputToComposer,
+    discardQueuedReturn,
     restoreReturnedInput,
     discardReturnedInput,
     stop,

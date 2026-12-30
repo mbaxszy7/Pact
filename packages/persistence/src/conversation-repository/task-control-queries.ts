@@ -90,8 +90,10 @@ const managed = sql`d.session_id=caller.session_id AND p.session_id=d.session_id
   AND p.fork_source_run_id IS NULL AND p.control_disposition='retained'
   AND p.collaboration_task_id IS NULL AND p.collaboration_stage IS NULL
   AND p.agent_id=caller.agent_id AND p.binding_generation=caller.binding_generation
-  AND p.id<>caller.id AND p.status='completed'
+  AND p.status='completed'
   AND NOT EXISTS(SELECT 1 FROM workflow_turns w WHERE w.run_id=p.id)`
+const nonReader = sql`(d.capability IS NOT 'read_only' OR d.turn_write_access IS NOT 'read_only' OR d.role_persistence IS NOT 'ephemeral_cold')`
+const blockingWake = sql`d.specialist_run_id IS NULL AND d.native_call_id LIKE 'claude:wake:%' AND ${nonReader}`
 const active = sql`d.status IN ('queued_on_turn','approved','awaiting_approval','running')`
 const latestResult = sql`rd.task_id=d.id AND rd.session_id=d.session_id AND rd.origin_run_id=d.parent_run_id
   AND rd.result_revision=(SELECT max(v.result_revision) FROM result_deliveries v WHERE v.task_id=d.id)`
@@ -131,15 +133,24 @@ function version(row: TaskRow) {
 export class TaskControlQueries {
   private readonly checkpoints: AnswerCheckpoints = new Map()
   constructor(private readonly host: ConversationRepositoryHost) {}
-  private checkCaller(db: DB, caller: string, sessionId: string) {
-    if (
-      !db.get(sql`SELECT 1 FROM agent_runs r JOIN sessions s ON s.id=r.session_id
+  private checkCaller(db: DB, caller: string, sessionId: string, allowCompletedBackground = false) {
+    const row = db.get<{
+      status: string
+    }>(sql`SELECT r.status FROM agent_runs r JOIN sessions s ON s.id=r.session_id
       WHERE r.id=${caller} AND r.session_id=${sessionId} AND s.parent_session_id IS NULL AND s.archived_at IS NULL
       AND r.role_id='lead' AND r.role_persistence='persistent' AND r.run_purpose='ordinary'
       AND r.delegation_id IS NULL AND r.fork_source_run_id IS NULL AND r.collaboration_task_id IS NULL
-      AND r.collaboration_stage IS NULL AND r.status='running' AND r.dispatch_phase='accepted'
-      AND r.control_disposition='retained' AND NOT EXISTS(SELECT 1 FROM workflow_turns w WHERE w.run_id=r.id)`) ||
-      !this.host.ownsNativeControl(caller) ||
+      AND r.collaboration_stage IS NULL AND (
+        (r.status='running' AND r.dispatch_phase='accepted') OR
+        (${allowCompletedBackground ? 1 : 0}=1 AND r.agent_id='claude' AND r.status='completed'
+          AND r.dispatch_phase='ended' AND r.native_outcome='completed' AND r.native_effects_state='pending')
+      )
+      AND r.control_disposition='retained' AND NOT EXISTS(SELECT 1 FROM workflow_turns w WHERE w.run_id=r.id)`)
+    if (
+      !row ||
+      !(row.status === 'completed'
+        ? this.host.ownsBackgroundControl(caller)
+        : this.host.ownsNativeControl(caller)) ||
       this.host.hasCommittedUserStop(caller)
     )
       throw new RunOperationConflictError('Task control requires the active main Lead turn.')
@@ -148,17 +159,16 @@ export class TaskControlQueries {
     return !!this.host.database
       .get(sql`SELECT 1 FROM role_delegations d JOIN agent_runs p ON p.id=d.parent_run_id
         WHERE d.session_id=${sessionId} AND ${active} AND d.capability='read_only'
-        ${scope === 'started' ? sql`AND d.specialist_run_id IS NOT NULL` : sql`AND (d.specialist_run_id IS NOT NULL OR d.native_call_id NOT LIKE 'claude:wake:%')`}
+        ${scope === 'started' ? sql`AND d.specialist_run_id IS NOT NULL` : sql``}
         AND d.turn_write_access='read_only' AND d.role_persistence='ephemeral_cold' AND p.collaboration_task_id IS NULL
         AND p.status='completed' AND p.control_disposition='retained' LIMIT 1`)
   }
-  hasUnstartedWake(sessionId: string) {
+  hasBlockingUnstartedWake(sessionId: string) {
     return !!this.host.database.get(sql`SELECT 1 FROM role_delegations d
       WHERE d.session_id=${sessionId} AND ${active}
-        AND d.specialist_run_id IS NULL AND d.native_call_id LIKE 'claude:wake:%' LIMIT 1`)
+        AND ${blockingWake} LIMIT 1`)
   }
   hasNonReaderPending(sessionId: string, includeUnstartedWrites: boolean) {
-    const nonReader = sql`(d.capability<>'read_only' OR d.turn_write_access<>'read_only' OR d.role_persistence<>'ephemeral_cold')`
     return !!this.host.database.get(sql`SELECT 1 FROM role_delegations d
       WHERE d.session_id=${sessionId} AND ${nonReader} AND (
         (d.status IN ('completed','declined','failed') AND d.resume_claimed_at IS NULL AND d.resume_failed_at IS NULL)
@@ -180,14 +190,14 @@ export class TaskControlQueries {
     return !!this.host.database.get(sql`SELECT 1 FROM role_delegations d
       WHERE d.session_id=${sessionId} AND ${active} AND (
         json_extract(d.clarification_json,'$.status') IN ('pending_lead','pending_user')
-        OR (d.specialist_run_id IS NULL AND d.native_call_id LIKE 'claude:wake:%')
+        OR (${blockingWake})
         OR ((d.status='running' OR d.specialist_run_id IS NOT NULL)
-          AND (d.capability<>'read_only' OR d.turn_write_access<>'read_only' OR d.role_persistence<>'ephemeral_cold'))
+          AND ${nonReader})
       ) LIMIT 1`)
   }
   listResults(caller: string, sessionId: string, cursor?: TaskCursor): ListTaskResultsResult {
     const db = this.host.database
-    this.checkCaller(db, caller, sessionId)
+    this.checkCaller(db, caller, sessionId, true)
     // Let SQLite merge four ordered (session, status, created_at) index ranges.
     const branches = taskResultStatusSchema.options.map(
       (status) => sql`
@@ -248,7 +258,7 @@ export class TaskControlQueries {
   }
   resultHead(caller: string, sessionId: string, id: string) {
     const db = this.host.database
-    this.checkCaller(db, caller, sessionId)
+    this.checkCaller(db, caller, sessionId, true)
     return db.get<{
       taskId: string
       targetRoleSlug: string
@@ -337,7 +347,7 @@ export class TaskControlQueries {
       signal,
       () => {
         assertActive?.()
-        this.checkCaller(this.host.database, caller, sessionId)
+        this.checkCaller(this.host.database, caller, sessionId, true)
       },
     )
     signal?.throwIfAborted()
@@ -356,7 +366,7 @@ export class TaskControlQueries {
   }
   list(caller: string, sessionId: string, cursor?: TaskCursor) {
     const db = this.host.database
-    this.checkCaller(db, caller, sessionId)
+    this.checkCaller(db, caller, sessionId, true)
     const rows =
       db.all<TaskRow>(sql`${selection} WHERE caller.id=${caller} AND ${managed} AND ${active}
       ${cursor ? sql`AND (d.created_at,d.id)>(${cursor.createdAt},${cursor.id})` : sql``}

@@ -93,6 +93,7 @@ interface ControlledLiveHarness {
   readonly push: (message: SDKMessage) => void
   readonly closeStream: () => void
   readonly interrupt: ReturnType<typeof vi.fn<() => Promise<void>>>
+  readonly cancelAsyncMessage: ReturnType<typeof vi.fn<(uuid: string) => Promise<boolean>>>
   readonly stopTask: ReturnType<typeof vi.fn<(taskId: string) => Promise<void>>>
   readonly setModel: ReturnType<typeof vi.fn<(model?: string) => Promise<void>>>
   readonly close: ReturnType<typeof vi.fn<() => void>>
@@ -118,6 +119,7 @@ function createControlledLiveHarness(): ControlledLiveHarness {
   let spawns = 0
   let child = new FakeChild()
   const interrupt = vi.fn(async () => undefined)
+  const cancelAsyncMessage = vi.fn(async (_uuid: string) => true)
   const stopTask = vi.fn(async () => undefined)
   const setModel = vi.fn(async (_model?: string) => undefined)
   const close = vi.fn(() => {
@@ -206,6 +208,7 @@ function createControlledLiveHarness(): ControlledLiveHarness {
 
     return Object.assign(gen, {
       interrupt,
+      cancelAsyncMessage,
       stopTask,
       setModel,
       close,
@@ -229,6 +232,7 @@ function createControlledLiveHarness(): ControlledLiveHarness {
     push,
     closeStream,
     interrupt,
+    cancelAsyncMessage,
     stopTask,
     setModel,
     close,
@@ -938,7 +942,24 @@ describe('Claude persistent live session & slim wake lease', () => {
       { id: sessionId, projectId, title: 'Live Integration Session', createdAt: now },
       {
         lead: { agentId: 'claude', model: 'claude-sonnet-5-5', effort: null },
-        roles: [defaultBuiltInAdvisorRole(ordinaryAdvisors ? 'claude' : 'codex')],
+        roles: [
+          defaultBuiltInAdvisorRole(ordinaryAdvisors ? 'claude' : 'codex'),
+          {
+            id: randomUUID(),
+            slug: 'implementer',
+            isBuiltin: false,
+            displayName: 'Implementer',
+            specialty: 'Implement edits',
+            capability: 'write',
+            writeScope: null,
+            agentId: 'codex',
+            model: null,
+            effort: null,
+            speed: 'native',
+            instructions: '',
+            position: 1,
+          },
+        ],
       },
     )
     const preparation = new RuntimePreparation(db.runtimePreparationRepository)
@@ -1198,6 +1219,18 @@ describe('Claude persistent live session & slim wake lease', () => {
       })
       expect(result).toMatchObject({ ok: true, status: 'queued_on_turn' })
     }
+    const stageBlockingDelegation = () => {
+      const result = repo.enqueueWakeRoleDelegation({
+        sessionId,
+        rootUserMessageId: run2.userMessageId,
+        parentRunId: run2.id,
+        nativeCallId: 'claude:wake:implement',
+        roleSlug: 'implementer',
+        goal: 'Apply follow-up edits',
+        doneCriteria: 'Update target files',
+      })
+      expect(result).toMatchObject({ ok: true, status: 'queued_on_turn' })
+    }
     return {
       db,
       repo,
@@ -1211,6 +1244,7 @@ describe('Claude persistent live session & slim wake lease', () => {
       run2,
       sendMsg,
       stageDelegation,
+      stageBlockingDelegation,
       children,
     }
   }
@@ -1586,10 +1620,11 @@ describe('Claude persistent live session & slim wake lease', () => {
     expect(pageAfterT3.value.header.session.activity.state).toBe('idle')
   })
 
-  it('384f0aa3 queues Send behind a queued_on_turn wake delegation and projects the same decision', async () => {
-    const { core, repo, sessionId, stageDelegation, sendMsg, harness } = await startLiveBackground()
+  it('384f0aa3 queues Send behind a queued_on_turn writable wake delegation and projects the same decision', async () => {
+    const { core, repo, sessionId, stageBlockingDelegation, sendMsg, harness } =
+      await startLiveBackground()
     expect(core.gate.canProjectImmediateSendWithLiveBackground(sessionId)).toBe(true)
-    stageDelegation()
+    stageBlockingDelegation()
     expect(core.gate.hasSessionOperation(sessionId, { allowUnresolvedArchive: true })).toBe(true)
     expect(core.gate.hasSessionOperation(sessionId, { delegationScope: 'in_flight_only' })).toBe(
       false,
@@ -1601,13 +1636,13 @@ describe('Claude persistent live session & slim wake lease', () => {
     expect(harness.receivedPrompts).toHaveLength(2)
   })
 
-  it('falls back before reserving preparation when a delegation arrives at enqueue', async () => {
-    const { core, repo, sessionId, stageDelegation, sendMsg } = await startLiveBackground()
+  it('falls back before reserving preparation when a blocking delegation arrives at enqueue', async () => {
+    const { core, repo, sessionId, stageBlockingDelegation, sendMsg } = await startLiveBackground()
     const enqueue = core.sendAndSteer.enqueueSend.bind(core.sendAndSteer)
     const prepare = vi.spyOn(core, 'prepareSession')
     vi.spyOn(core.sendAndSteer, 'enqueueSend').mockImplementationOnce((...args) => {
       expect(args[1].expectedBackgroundHandoff).toBeDefined()
-      stageDelegation()
+      stageBlockingDelegation()
       return enqueue(...args)
     })
     const result = await sendMsg('Queue at admission')
@@ -1619,14 +1654,14 @@ describe('Claude persistent live session & slim wake lease', () => {
   it.each(['delegation', 'replacement'] as const)(
     'queues the original body and attachment once if a %s appears during preparation',
     async (race) => {
-      const { core, flow, repo, sessionId, stageDelegation, run1, run2, harness } =
+      const { core, flow, repo, sessionId, stageBlockingDelegation, run1, run2, harness } =
         await startLiveBackground()
       const collect = core.collectHandoff.bind(core)
       const preparation = vi
         .spyOn(core, 'collectHandoff')
         .mockImplementationOnce(async (...args) => {
           const context = await collect(...args)
-          if (race === 'delegation') stageDelegation()
+          if (race === 'delegation') stageBlockingDelegation()
           else {
             // Same adapter, executor, native session and generation, different Run.
             const owner = core.gate.activeBackgroundOwner(sessionId)!
@@ -1818,24 +1853,28 @@ describe('Claude persistent live session & slim wake lease', () => {
   })
 
   it('publishes only the final visible handoff change when delegation advances drain', async () => {
-    const { core, flow, repo, sessionId, stageDelegation, run2, adapter } =
+    const { core, flow, repo, sessionId, stageBlockingDelegation, run2, adapter } =
       await startLiveBackground()
     // The wake still owns the Query during staging. Its release and cancellation coalesce.
     const wake = vi.spyOn(adapter, 'isBackgroundWakeRunning').mockReturnValue(true)
     const listener = vi.fn<Parameters<Conversation['subscribe']>[0]>()
     const unsubscribe = flow.subscribe(listener)
     try {
-      stageDelegation()
+      stageBlockingDelegation()
       core.publish(repo.metadataPatch(sessionId))
       expect(
         listener.mock.calls[0]?.[0].sessionIssues?.agents.find((item) => item.runId === run2.id)
           ?.reasonKey,
-      ).toBe('conversation.background.strip_hint_queued')
+      ).toBe('conversation.background.strip_hint_waiting_write_queued')
+      listener.mockClear()
+      core.delegations.onRunSettled(run2)
+      await Promise.all(core.delegations.preparationCompletionsForSession(sessionId))
+      expect(repo.listDelegationsForParentRun(run2.id)[0]?.status).toBe('queued_on_turn')
+      // Once waitingForWriteLease is marked, further wake-blocked advances emit no redundant patch.
       listener.mockClear()
       core.delegations.onRunSettled(run2)
       await Promise.all(core.delegations.preparationCompletionsForSession(sessionId))
       expect(listener).not.toHaveBeenCalled()
-      expect(repo.listDelegationsForParentRun(run2.id)[0]?.status).toBe('queued_on_turn')
       wake.mockRestore()
       core.delegations.onRunSettled(run2)
       core.delegations.onRunSettled(run2)
@@ -1956,10 +1995,10 @@ describe('Claude persistent live session & slim wake lease', () => {
   })
 
   it('returns a bounded conflict reason when an internal send cannot queue', async () => {
-    const { core, repo, sessionId, stageDelegation, run2 } = await startLiveBackground()
+    const { core, repo, sessionId, stageBlockingDelegation, run2 } = await startLiveBackground()
     const diagnostic = vi.spyOn(utilityLog, 'recordDiagnostic')
     try {
-      stageDelegation()
+      stageBlockingDelegation()
       const result = await core.sendAndSteer.enqueueSend(
         {
           sessionId,
@@ -6828,4 +6867,753 @@ describe('Claude persistent live session & slim wake lease', () => {
       }
     }
   }, 30_000)
+
+  it('M2: preserves run_id across foreground task_updated promotion, retains >64 observedRunIds with pinning across handoff, and fails closed above 256 pinned IDs', () => {
+    const work = new ClaudeNativeWork()
+    // Foreground task_started with run_id -> promoted to background via task_updated without run_id -> completed via task_notification without run_id
+    work.observe({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'fg-promoted-1',
+      run_id: 'run-fg-promoted-1',
+      is_backgrounded: false,
+      session_id: 'sess-m2',
+    } as unknown as SDKMessage)
+    work.observe({
+      type: 'system',
+      subtype: 'task_updated',
+      task_id: 'fg-promoted-1',
+      patch: { is_backgrounded: true, status: 'running' },
+      session_id: 'sess-m2',
+    } as unknown as SDKMessage)
+    expect(work.activeTaskCount).toBe(1)
+    expect(work.hasObservedRunId('run-fg-promoted-1')).toBe(true)
+
+    // Add 80 additional background tasks (> old 64 cap), completing & consuming their wake candidates so LRU retains >64 entries without tripping the 64-candidate cap
+    for (let i = 0; i < 80; i += 1) {
+      const taskId = `bg-lru-${i}`
+      const runId = `run-lru-${i}`
+      work.observe({
+        type: 'system',
+        subtype: 'task_started',
+        task_id: taskId,
+        run_id: runId,
+        session_id: 'sess-m2',
+      } as unknown as SDKMessage)
+      work.observe({
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: taskId,
+        run_id: runId,
+        status: 'completed',
+        session_id: 'sess-m2',
+      } as unknown as SDKMessage)
+      work.consumeAbsorbedWake(runId)
+    }
+    expect(work.isUnconfirmed).toBe(false)
+    // Pinned active task run_id AND recent 80 completed runIds must all remain retained across handoff export/import.
+    const exported = work.exportHandoffState()
+    const imported = new ClaudeNativeWork()
+    imported.importHandoffState(exported)
+    expect(imported.hasObservedRunId('run-fg-promoted-1')).toBe(true)
+    expect(imported.hasObservedRunId('run-lru-0')).toBe(true)
+    expect(imported.hasObservedRunId('run-lru-79')).toBe(true)
+
+    // Completing the promoted task without run_id on task_notification still preserves attribution and arms wake candidate.
+    const notifObs = imported.observe({
+      type: 'system',
+      subtype: 'task_notification',
+      task_id: 'fg-promoted-1',
+      status: 'completed',
+      session_id: 'sess-m2',
+    } as unknown as SDKMessage)
+    expect(notifObs.wakeNotification).toBe('eligible')
+    expect(imported.hasWakeCandidate).toBe(true)
+    expect(imported.hasObservedRunId('run-fg-promoted-1')).toBe(true)
+
+    // Exceeding 256 simultaneously pinned live task runIds fails closed to unconfirmed.
+    const overflowWork = new ClaudeNativeWork()
+    for (let i = 0; i < 257; i += 1) {
+      overflowWork.observe({
+        type: 'system',
+        subtype: 'task_started',
+        task_id: `pin-task-${i}`,
+        run_id: `pin-run-${i}`,
+        session_id: 'sess-m2-overflow',
+      } as unknown as SDKMessage)
+    }
+    expect(overflowWork.isUnconfirmed).toBe(true)
+  })
+
+  it('M3: launches isolated @advisor wake delegations concurrently during wake_running and admits post-terminal read-only TaskControl with live write-lease freshness while denying cancel_task', async () => {
+    const { db, core, repo, sessionId, run2, adapter, stageDelegation } =
+      await startLiveBackground(0)
+    // Isolated ephemeral_cold + read_only @advisor wake delegation must NOT block Lead handoff projection.
+    stageDelegation()
+    expect(core.gate.canProjectImmediateSendWithLiveBackground(sessionId)).toBe(true)
+    // Simulate post-terminal wake_running while run2 retains its live background write lease.
+    const wakeSpy = vi.spyOn(adapter, 'isBackgroundWakeRunning').mockReturnValue(true)
+    try {
+      const staged = repo.listDelegationsForParentRun(run2.id)[0]!
+      const stagedRow = repo.getRoleDelegation(staged.id)!
+      expect(staged.status).toBe('queued_on_turn')
+      expect(core.gate.delegationBackgroundAdmission(stagedRow, 'read')).toMatchObject({
+        kind: 'concurrent_read',
+        parentRunId: run2.id,
+      })
+      expect(core.gate.delegationBackgroundAdmission(stagedRow, 'resume_prep')).toEqual({
+        kind: 'deferred',
+        reason: 'background_work_active',
+      })
+
+      // Post-terminal Lead TaskControl admits read-only list_active_tasks / list_task_results / read_task_result
+      // while rejecting cancel_task, and FreshnessEvidenceCoordinator reports writerActive=true, verified=false.
+      const { buildTaskControl } = await import('../task-control-tools')
+      const ownerObs = core.nativeObservations.get(run2.id)!
+      expect(ownerObs.foregroundExited).toBe(true)
+      const taskControl = buildTaskControl(core, run2, ownerObs, () => false)!
+      expect(taskControl).toBeDefined()
+
+      const activeList = taskControl.listActiveTasks({})
+      expect(activeList.tasks.some((t) => t.taskId === staged.id)).toBe(true)
+
+      const resultsBefore = taskControl.listTaskResults({})
+      expect(resultsBefore.results).toEqual([])
+
+      expect(() =>
+        taskControl.cancelTask(
+          { taskId: staged.id, reason: 'Cancel from wake' },
+          { nativeCallId: 'wake-cancel-1', signal: new AbortController().signal },
+        ),
+      ).toThrow(/Lead turn has ended/u)
+
+      // Mark the wake @advisor delegation completed with an answer so readTaskResult exercises freshness.inspect.
+      const completedAdvisorRunId = randomUUID()
+      const advisorMsgId = randomUUID()
+      const now = new Date().toISOString()
+      db.drizzle.run(sql`
+        INSERT INTO agent_runs (
+          id, session_id, user_message_id, agent_id, role_id, role_persistence, turn_write_access,
+          context_mode, delegation_id, status, attempt_count, settings_revision,
+          dispatch_phase, native_effects_state, control_disposition, created_at, updated_at
+        ) VALUES (
+          ${completedAdvisorRunId}, ${sessionId}, ${run2.userMessageId}, 'codex', ${staged.targetRoleId},
+          'ephemeral_cold', 'read_only', 'clean_brief', ${staged.id}, 'completed', 1, 1,
+          'ended', 'settled', 'retained', ${now}, ${now}
+        )
+      `)
+      db.drizzle.run(sql`
+        INSERT INTO conversation_messages (
+          id, session_id, run_id, role, content, content_revision, state, is_visible, sequence, created_at, updated_at
+        ) VALUES (
+          ${advisorMsgId}, ${sessionId}, ${completedAdvisorRunId}, 'assistant', 'Advisor findings ready.', 1, 'complete', 1, 99, ${now}, ${now}
+        )
+      `)
+      db.drizzle.run(sql`
+        UPDATE role_delegations
+        SET status = 'completed',
+            specialist_run_id = ${completedAdvisorRunId},
+            result_summary = 'Advisor findings ready.'
+        WHERE id = ${staged.id}
+      `)
+
+      const resultsAfter = taskControl.listTaskResults({})
+      expect(resultsAfter.results.some((r) => r.taskId === staged.id)).toBe(true)
+
+      const readResult = await taskControl.readTaskResult(
+        { taskId: staged.id, section: 'full' },
+        new AbortController().signal,
+      )
+      expect(readResult).toMatchObject({
+        ok: true,
+        taskId: staged.id,
+        excerpt: expect.stringContaining('Advisor findings ready.'),
+        freshness: {
+          writerActive: true,
+        },
+      })
+      expect(readResult.ok ? readResult.freshness : undefined).not.toHaveProperty('verified', true)
+
+      // Review Finding #2 guard: during archiverForRun.drain() (owner.foregroundExited === false and stale
+      // closure run.status === 'starting'), buildTaskControl must still use live SQLite status so
+      // FreshnessEvidenceCoordinator never self-excludes the completed Lead's own live write lease.
+      ownerObs.foregroundExited = false
+      try {
+        const drainingTaskControl = buildTaskControl(
+          core,
+          { ...run2, status: 'starting' },
+          ownerObs,
+          () => true,
+        )!
+        const drainingRead = await drainingTaskControl.readTaskResult(
+          { taskId: staged.id, section: 'full' },
+          new AbortController().signal,
+        )
+        expect(drainingRead).toMatchObject({
+          ok: true,
+          taskId: staged.id,
+          freshness: {
+            writerActive: true,
+          },
+        })
+        expect(drainingRead.ok ? drainingRead.freshness : undefined).not.toHaveProperty(
+          'verified',
+          true,
+        )
+      } finally {
+        ownerObs.foregroundExited = true
+      }
+
+      // Review Finding #3 guard: a 2nd parallel read-only wake delegation after the 1st has already
+      // launched/advanced must succeed without turn_superseded and without mutating the 1st row's fanoutBatchId.
+      const firstRowBeforeSecond = repo.getRoleDelegation(staged.id)!
+      expect(firstRowBeforeSecond.fanoutBatchId).toBeUndefined()
+      const secondWake = repo.enqueueWakeRoleDelegation({
+        sessionId,
+        rootUserMessageId: run2.userMessageId,
+        parentRunId: run2.id,
+        nativeCallId: 'claude:wake:review-second',
+        roleSlug: 'advisor',
+        goal: 'Review second aspect',
+        doneCriteria: 'Return second findings',
+      })
+      expect(secondWake).toMatchObject({ ok: true, status: 'queued_on_turn' })
+      expect(repo.getRoleDelegation(staged.id)?.fanoutBatchId).toBeUndefined()
+
+      // Review Finding #1 guard: projectLeadDelivery must report 'blocked' for inputGate='read_only'
+      // and 'queue' when a blocking unstarted writable wake delegation exists.
+      expect(
+        core.gate.projectLeadDelivery(sessionId, {
+          inputGate: 'read_only',
+          agents: [],
+        }),
+      ).toBe('blocked')
+    } finally {
+      wakeSpy.mockRestore()
+    }
+  })
+
+  it('M5: auto-dispatches a queued Lead message on a live Claude background_active gap and supports manual Resume queue on a live background anchor', async () => {
+    // (a) Automatic dispatch when queue is re-enabled while background_active is live
+    {
+      const { core, flow, repo, sessionId, run2, harness, nativeSessionId, sendMsg } =
+        await startLiveBackground(0)
+      // Stage a blocking implementer delegation so sendMsg queues cleanly while background_active is live.
+      const staged = repo.enqueueWakeRoleDelegation({
+        sessionId,
+        rootUserMessageId: run2.userMessageId,
+        parentRunId: run2.id,
+        nativeCallId: 'claude:wake:m5a-block',
+        roleSlug: 'implementer',
+        goal: 'Hold queue temporarily',
+        doneCriteria: 'Done',
+      })
+      expect(staged).toMatchObject({ ok: true })
+      const qSend = await sendMsg('Auto-dispatch over background_active')
+      expect(qSend.ok).toBe(true)
+      expect(repo.readReceivedInput(sessionId)?.content).toBe(
+        'Auto-dispatch over background_active',
+      )
+      expect(harness.receivedPrompts).toHaveLength(2)
+
+      // Disable queue, clear the blocking delegation -> stays queued while disabled.
+      const disableRes = flow.setConversationQueueEnabled({
+        sessionId,
+        enabled: false,
+        expectedRevision: repo.queueState(sessionId).revision,
+        operationId: randomUUID(),
+      })
+      expect(disableRes.ok).toBe(true)
+      repo.cancelUnstartedDelegationsForParentRun(run2.id, 'user_skipped_queued')
+      await new Promise((r) => setTimeout(r, 25))
+      expect(harness.receivedPrompts).toHaveLength(2)
+
+      // Re-enabling queue immediately auto-dispatches over the live background_active gap!
+      const enableRes = flow.setConversationQueueEnabled({
+        sessionId,
+        enabled: true,
+        expectedRevision: repo.queueState(sessionId).revision,
+        operationId: randomUUID(),
+      })
+      expect(enableRes.ok).toBe(true)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(3))
+      expect(harness.spawnCount()).toBe(1)
+      const run3 = repo.latestAgentRun(sessionId, 'claude', undefined, LEAD_ROLE_ID)!
+      expect(run3.id).not.toBe(run2.id)
+      expect(repo.findRun(run2.id)?.nativeEffectsState).toBe('settled')
+      expect(repo.findRun(run2.id)?.nativeEffectsReason).toBe('background_handed_off')
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run3.id,
+        result: 'Dispatched cleanly over live background.',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(core.activeExecutions.size).toBe(0))
+    }
+
+    // (b) Manual Resume queue on a paused item anchored to a live pending Claude background owner
+    {
+      const { core, flow, repo, sessionId, run2, harness, nativeSessionId, sendMsg } =
+        await startLiveBackground(0)
+      const staged = repo.enqueueWakeRoleDelegation({
+        sessionId,
+        rootUserMessageId: run2.userMessageId,
+        parentRunId: run2.id,
+        nativeCallId: 'claude:wake:m5b-block',
+        roleSlug: 'implementer',
+        goal: 'Hold queue temporarily',
+        doneCriteria: 'Done',
+      })
+      expect(staged).toMatchObject({ ok: true })
+      const qSend = await sendMsg('Manually resumed over live background')
+      expect(qSend.ok).toBe(true)
+      expect(harness.receivedPrompts).toHaveLength(2)
+      repo.pauseConversationQueue(sessionId, 'Paused by test')
+      repo.cancelUnstartedDelegationsForParentRun(run2.id, 'user_skipped_queued')
+      const pausedQueue = repo.queueState(sessionId)
+      expect(pausedQueue.input?.state).toBe('paused')
+      const resumeRes = flow.resumeConversationQueue({
+        sessionId,
+        inputId: pausedQueue.input!.id,
+        expectedRevision: pausedQueue.revision,
+        operationId: randomUUID(),
+      })
+      expect(resumeRes.ok).toBe(true)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(3))
+      expect(harness.spawnCount()).toBe(1)
+      const run3 = repo.latestAgentRun(sessionId, 'claude', undefined, LEAD_ROLE_ID)!
+      expect(run3.id).not.toBe(run2.id)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run3.id,
+        result: 'Resumed cleanly over live background.',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(core.activeExecutions.size).toBe(0))
+    }
+  })
+
+  it('M6B: delivers a user message seamlessly during continuous wake_running without interrupt, preserves chronological Background updates, holds PreToolUse across handoff, and supports awaiting_wake rollover', async () => {
+    // (a) Continuous wake_running absorption: R6 stays sole run until echo:R7, pre-R7 Background update seals first, PreToolUse waits for handoff
+    {
+      const { core, repo, sessionId, run2, harness, nativeSessionId, sendMsg } =
+        await startLiveBackground(0)
+      harness.push({
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'bg-live-1',
+        status: 'completed',
+        session_id: nativeSessionId,
+        user_message_uuid: run2.id,
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'assistant',
+        uuid: randomUUID(),
+        session_id: nativeSessionId,
+        parent_tool_use_id: null,
+        message: {
+          id: 'wake-tool-msg-1',
+          model: 'claude-sonnet-5-5',
+          content: [
+            { type: 'text', text: 'Pre-successor wake update.' },
+            { type: 'tool_use', id: 'wake-tool-1', name: 'Read', input: { file_path: 'a.ts' } },
+          ],
+        },
+      } as SDKMessage)
+      await vi.waitFor(() =>
+        expect(
+          repo
+            .read(sessionId)
+            .messages.some((m) => m.content.includes('Pre-successor wake update.')),
+        ).toBe(true),
+      )
+
+      const sendRes = await sendMsg('Interrupt-free follow-up during wake')
+      expect(sendRes.ok).toBe(true)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(3))
+      expect(harness.interrupt).not.toHaveBeenCalled()
+      expect(harness.spawnCount()).toBe(1)
+      const r7Id = harness.receivedPrompts[2]!.uuid!
+      expect(r7Id).toBeDefined()
+      expect(repo.findRun(r7Id)).toBeUndefined()
+      expect(repo.queueState(sessionId).input?.state).toBe('dispatching')
+
+      const handoffGate = Promise.withResolvers<void>()
+      const origPrepare = core.writes.prepareHandoff.bind(core.writes)
+      const prepareSpy = vi
+        .spyOn(core.writes, 'prepareHandoff')
+        .mockImplementationOnce(async (...args) => {
+          const prepared = await origPrepare(...args)
+          await handoffGate.promise
+          return prepared
+        })
+
+      harness.push({
+        type: 'assistant',
+        uuid: randomUUID(),
+        session_id: nativeSessionId,
+        parent_tool_use_id: null,
+        user_message_uuids: [r7Id],
+        message: {
+          id: 'r7-msg-1',
+          model: 'claude-sonnet-5-5',
+          content: [{ type: 'text', text: 'R7 absorbed and responding.' }],
+        },
+      } as unknown as SDKMessage)
+      await vi.waitFor(() => expect(prepareSpy).toHaveBeenCalledOnce())
+      const preToolHook = harness.getPreToolUseHook()!
+      let hookResolved = false
+      const hookPromise = preToolHook(
+        { hook_event_name: 'PreToolUse', tool_name: 'Read', tool_input: { file_path: 'b.ts' } },
+        'r7-tool-1',
+        { signal: new AbortController().signal },
+      ).then((res) => {
+        hookResolved = true
+        return res
+      })
+      await new Promise((r) => setTimeout(r, 25))
+      expect(hookResolved).toBe(false)
+
+      handoffGate.resolve()
+      await hookPromise
+      expect(hookResolved).toBe(true)
+      await vi.waitFor(() => expect(repo.findRun(r7Id)?.status).toBe('running'))
+      expect(repo.findRun(run2.id)?.nativeEffectsState).toBe('settled')
+      expect(repo.findRun(run2.id)?.nativeEffectsReason).toBe('background_handed_off')
+      expect(repo.queueState(sessionId).input).toBeNull()
+
+      const msgs = repo.read(sessionId).messages
+      const bgUpdateIdx = msgs.findIndex((m) => m.content.includes('Pre-successor wake update.'))
+      const r7UserIdx = msgs.findIndex((m) => m.content.includes('Interrupt-free follow-up'))
+      expect(bgUpdateIdx).toBeGreaterThanOrEqual(0)
+      expect(r7UserIdx).toBeGreaterThan(bgUpdateIdx)
+
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: r7Id,
+        user_message_uuids: [r7Id],
+        result: 'R7 absorbed and responding.',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(repo.findRun(r7Id)?.status).toBe('completed'))
+      await vi.waitFor(() => expect(core.activeExecutions.size).toBe(0))
+    }
+
+    // (b) awaiting_wake rollover cleanly starts R7 on the same persistent Query
+    {
+      const { repo, run2, harness, nativeSessionId, sendMsg } = await startLiveBackground(0)
+      harness.push({
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'bg-live-1',
+        status: 'completed',
+        session_id: nativeSessionId,
+        user_message_uuid: run2.id,
+      } as unknown as SDKMessage)
+      await new Promise((r) => setTimeout(r, 20))
+      const sendRes = await sendMsg('Follow-up during awaiting_wake')
+      expect(sendRes.ok).toBe(true)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(3))
+      const r7Id = harness.receivedPrompts[2]!.uuid!
+      harness.push({
+        type: 'system',
+        subtype: 'init',
+        session_id: nativeSessionId,
+        user_message_uuids: [r7Id],
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'assistant',
+        uuid: randomUUID(),
+        session_id: nativeSessionId,
+        parent_tool_use_id: null,
+        user_message_uuid: r7Id,
+        message: {
+          id: 'r7-await-msg',
+          model: 'claude-sonnet-5-5',
+          content: [{ type: 'text', text: 'Awaiting wake rollover ok.' }],
+        },
+      } as SDKMessage)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: r7Id,
+        result: 'Awaiting wake rollover ok.',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(repo.findRun(r7Id)?.status).toBe('completed'))
+      expect(repo.findRun(run2.id)?.nativeEffectsReason).toBe('background_handed_off')
+    }
+
+    // (c) Pre-echo Stop recalls unconsumed R7 via cancelAsyncMessage back to paused with zero ghost Run
+    {
+      const { flow, repo, sessionId, run2, harness, nativeSessionId, sendMsg } =
+        await startLiveBackground(0)
+      harness.push({
+        type: 'system',
+        subtype: 'init',
+        session_id: nativeSessionId,
+        capabilities: ['interrupt_cancel_queued_v1'],
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'bg-live-1',
+        status: 'completed',
+        session_id: nativeSessionId,
+        user_message_uuid: run2.id,
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'assistant',
+        uuid: randomUUID(),
+        session_id: nativeSessionId,
+        parent_tool_use_id: null,
+        message: {
+          id: 'wake-cancel-msg',
+          model: 'claude-sonnet-5-5',
+          content: [{ type: 'tool_use', id: 'wake-cancel-tool', name: 'Read', input: {} }],
+        },
+      } as SDKMessage)
+      await new Promise((r) => setTimeout(r, 20))
+      const sendRes = await sendMsg('Cancel me before echo')
+      expect(sendRes.ok).toBe(true)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(3))
+      const r7Id = harness.receivedPrompts[2]!.uuid!
+      expect(repo.findRun(r7Id)).toBeUndefined()
+
+      // Stop background work before Claude echoes R7 -> cancelAsyncMessage(R7) recalls R7 back to paused!
+      const stopTarget = {
+        runId: run2.id,
+        nativeSessionId: nativeSessionId!,
+        bindingGeneration: run2.bindingGeneration ?? 1,
+        executorId: run2.executorId!,
+      }
+      const stopRes = flow.stop({ sessionId, background: stopTarget })
+      expect(stopRes.ok).toBe(true)
+      await vi.waitFor(() => expect(harness.cancelAsyncMessage).toHaveBeenCalledWith(r7Id))
+      harness.push({
+        type: 'result',
+        subtype: 'error_during_execution',
+        is_error: true,
+        session_id: nativeSessionId,
+        result: 'Interrupted',
+      } as unknown as SDKMessage)
+      await vi.waitFor(() => expect(repo.queueState(sessionId).input?.state).toBe('paused'))
+      expect(repo.findRun(r7Id)).toBeUndefined()
+    }
+  })
+
+  it('M5/M6B Stage 2 Review Findings 1-4 guards: fail-closes consumed pre-attach errors without leaking leases, dispatches zero-text live background queue, and closes post-attach Stop & root-output fences', async () => {
+    // Finding 3 guard: zero-foreground-text persistent Claude Lead run in live background_active
+    // auto-dispatches a queued Lead message instead of pausing as paused_execution_incomplete.
+    {
+      const {
+        db,
+        coreObj: core,
+        sessionId,
+        run1,
+        harness,
+        nativeSessionId,
+        sendMsg,
+      } = await startParkedSession(0)
+      const repo = db.conversationRepository
+      const send2 = await sendMsg('Start silent background job')
+      expect(send2.ok).toBe(true)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(2))
+      const run2 = repo.latestAgentRun(sessionId, 'claude', undefined, LEAD_ROLE_ID)!
+      expect(run2.id).not.toBe(run1.id)
+
+      // Queue a follow-up while run2 is still foreground running.
+      const queuedSend = await sendMsg('Follow-up after silent background launch')
+      expect(queuedSend.ok).toBe(true)
+      expect(repo.readReceivedInput(sessionId)?.content).toBe(
+        'Follow-up after silent background launch',
+      )
+
+      // Complete run2 with ONLY a background task and empty foreground text (zero complete assistant response).
+      harness.push({
+        type: 'system',
+        subtype: 'task_started',
+        task_id: 'bg-silent-1',
+        session_id: nativeSessionId,
+        user_message_uuid: run2.id,
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run2.id,
+        result: '',
+      } as SDKMessage)
+
+      // Queued message must auto-dispatch over live background_active (NOT pause as paused_execution_incomplete).
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(3))
+      expect(harness.spawnCount()).toBe(1)
+      const run3 = repo.latestAgentRun(sessionId, 'claude', undefined, LEAD_ROLE_ID)!
+      expect(run3.id).not.toBe(run2.id)
+      expect(repo.queueState(sessionId).input).toBeNull()
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run3.id,
+        result: 'Answered after silent background launch.',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(core.activeExecutions.size).toBe(0))
+    }
+
+    // Finding 1 guard: consumed post-terminal successor failing before adapter.run() closes
+    // unattached successor, records nativeEffectsState='unknown' (never 'not_dispatched' or 'pending'),
+    // and leaves zero leaked workspace write leases.
+    {
+      const { core, adapter, repo, run2, harness, nativeSessionId, sendMsg } =
+        await startLiveBackground(0)
+      harness.push({
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'bg-live-1',
+        status: 'completed',
+        session_id: nativeSessionId,
+        user_message_uuid: run2.id,
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'assistant',
+        uuid: randomUUID(),
+        session_id: nativeSessionId,
+        parent_tool_use_id: null,
+        message: {
+          id: 'wake-preattach-msg',
+          model: 'claude-sonnet-5-5',
+          content: [{ type: 'tool_use', id: 'wake-preattach-tool', name: 'Read', input: {} }],
+        },
+      } as SDKMessage)
+      await new Promise((r) => setTimeout(r, 20))
+
+      const closeSpy = vi.spyOn(adapter, 'closeUnattachedSuccessor')
+      const freshnessSpy = vi
+        .spyOn(core.freshness, 'prepare')
+        .mockRejectedValueOnce(new Error('Injected pre-attach freshness failure'))
+      try {
+        const sendRes = await sendMsg('Trigger pre-attach failure after echo')
+        expect(sendRes.ok).toBe(true)
+        await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(3))
+        const r7Id = harness.receivedPrompts[2]!.uuid!
+
+        harness.push({
+          type: 'assistant',
+          uuid: randomUUID(),
+          session_id: nativeSessionId,
+          parent_tool_use_id: null,
+          user_message_uuids: [r7Id],
+          message: {
+            id: 'r7-preattach-echo',
+            model: 'claude-sonnet-5-5',
+            content: [{ type: 'text', text: 'Consumed before attach failure.' }],
+          },
+        } as unknown as SDKMessage)
+
+        await vi.waitFor(() => expect(repo.findRun(r7Id)?.nativeEffectsState).toBe('unknown'))
+        expect(closeSpy).toHaveBeenCalledWith(r7Id)
+        expect(repo.findRun(r7Id)?.nativeEffectsReason).toBe('successor_attach_failed')
+        await vi.waitFor(() => expect(core.activeExecutions.size).toBe(0))
+      } finally {
+        freshnessSpy.mockRestore()
+        closeSpy.mockRestore()
+      }
+    }
+
+    // Finding 4 guard: when cancelAsyncMessage returns false (CLI won the race), Stop triggers
+    // before live.successor clears & startEvent yields: a PreToolUse waiting on the handoff fence
+    // is denied via ready.resolve(false), and R7 is immediately interrupted via stopAfterAttach().
+    {
+      const { core, flow, repo, sessionId, run2, harness, nativeSessionId, sendMsg } =
+        await startLiveBackground(0)
+      harness.cancelAsyncMessage.mockResolvedValueOnce(false)
+      harness.push({
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'bg-live-1',
+        status: 'completed',
+        session_id: nativeSessionId,
+        user_message_uuid: run2.id,
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'assistant',
+        uuid: randomUUID(),
+        session_id: nativeSessionId,
+        parent_tool_use_id: null,
+        message: {
+          id: 'wake-race-msg',
+          model: 'claude-sonnet-5-5',
+          content: [{ type: 'tool_use', id: 'wake-race-tool', name: 'Read', input: {} }],
+        },
+      } as SDKMessage)
+      await new Promise((r) => setTimeout(r, 20))
+      const sendRes = await sendMsg('Race with CLI consumption')
+      expect(sendRes.ok).toBe(true)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(3))
+      const r7Id = harness.receivedPrompts[2]!.uuid!
+
+      const handoffGate = Promise.withResolvers<void>()
+      const origPrepare = core.writes.prepareHandoff.bind(core.writes)
+      const prepareSpy = vi
+        .spyOn(core.writes, 'prepareHandoff')
+        .mockImplementationOnce(async (...args) => {
+          const prepared = await origPrepare(...args)
+          await handoffGate.promise
+          return prepared
+        })
+      try {
+        const stopTarget = {
+          runId: run2.id,
+          nativeSessionId: nativeSessionId!,
+          bindingGeneration: run2.bindingGeneration ?? 1,
+          executorId: run2.executorId!,
+        }
+        expect(flow.stop({ sessionId, background: stopTarget }).ok).toBe(true)
+        await vi.waitFor(() => expect(harness.cancelAsyncMessage).toHaveBeenCalledWith(r7Id))
+
+        // CLI echoes R7 after cancelAsyncMessage returned false.
+        harness.push({
+          type: 'assistant',
+          uuid: randomUUID(),
+          session_id: nativeSessionId,
+          parent_tool_use_id: null,
+          user_message_uuids: [r7Id],
+          message: {
+            id: 'r7-race-echo',
+            model: 'claude-sonnet-5-5',
+            content: [{ type: 'text', text: 'CLI won the race.' }],
+          },
+        } as unknown as SDKMessage)
+        await vi.waitFor(() => expect(prepareSpy).toHaveBeenCalledOnce())
+
+        // PreToolUse arrives while handoff is in flight under stopRequested -> must be denied when fence resolves false.
+        const preToolHook = harness.getPreToolUseHook()!
+        const hookPromise = preToolHook(
+          { hook_event_name: 'PreToolUse', tool_name: 'Read', tool_input: { file_path: 'c.ts' } },
+          'r7-race-tool',
+          { signal: new AbortController().signal },
+        )
+        handoffGate.resolve()
+        const hookResult = await hookPromise
+        expect(hookResult).toMatchObject({
+          hookSpecificOutput: { permissionDecision: 'deny' },
+        })
+        await vi.waitFor(() => expect(repo.findRun(r7Id)?.status).toBe('interrupted'))
+        expect(harness.interrupt).toHaveBeenCalled()
+      } finally {
+        handoffGate.resolve()
+        prepareSpy.mockRestore()
+      }
+    }
+  })
 })

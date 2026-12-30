@@ -39,7 +39,11 @@ import {
   resolveRoleById,
   resolveRoleBySlug,
 } from '@pact/contracts'
-import { RunOperationConflictError } from '@pact/persistence'
+import {
+  RunOperationConflictError,
+  type BeginRunInput,
+  type BeginRunResult,
+} from '@pact/persistence'
 
 import type { SendAdmission } from '../conversation-admission-gate'
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
@@ -47,6 +51,7 @@ import type {
   ActiveExecution,
   AdapterSlotReservation,
   DirectFanoutOwner,
+  ConsumedClaudeDelivery,
   PreparedSession,
   PreparingSend,
   ResolvedSessionRoleConfig,
@@ -82,6 +87,7 @@ import {
 } from '../local-telemetry-tracker'
 import { loadCollaborationBasis } from './collaboration-and-handoff-coordinator'
 import { resolveConversationAttachments } from './conversation-attachment-resolver'
+import { failConsumedSuccessor, submitClaudeSuccessor } from './post-terminal-successor-runner'
 import {
   canLiveSteerSession as canLiveSteerSessionImpl,
   steerCrossSessionQueuedTarget as steerCrossSessionQueuedTargetImpl,
@@ -638,6 +644,7 @@ export class SendAndSteerCoordinator {
                 latestInitialAnchor ??
                 initialFinalizingWorkspaceRun,
               task?.runId,
+              allowDelegatedReaders && !observedNormalStop && !queuedExplicitRole,
             )
         if (!anchor && !leaseWait)
           throw new RunOperationConflictError(
@@ -791,7 +798,7 @@ export class SendAndSteerCoordinator {
     try {
       const patch = mutation()
       const published = this.core.publish(patch)
-      this.core.collaboration.schedulePendingRoutedContinuations()
+      this.core.collaboration.schedulePendingRoutedContinuations(sessionId)
       return patchReply(published)
     } catch (error) {
       return this.core.sendFailure(error)
@@ -803,10 +810,25 @@ export class SendAndSteerCoordinator {
     )
   }
   resumeConversationQueue(input: ConversationQueueActionInput): RpcResult<ConversationPatch> {
-    if (this.core.conversations.nativeRecoveryBlocksInput(input.sessionId, 'interactive_send'))
+    const { sessionId } = input
+    const owner = this.core.gate.pendingClaudeLeadBackground(sessionId)
+    const queued = owner && this.core.conversations.receivedCollaborationInput(sessionId)
+    // Resume unlocks the slot only. SQLite still verifies any Stop dependency before mutation.
+    const allowPendingBackgroundAnchorRunId =
+      owner &&
+      queued?.id === input.inputId &&
+      (queued.anchorRunId === owner.id || queued.anchorRunId === queued.id)
+        ? owner.id
+        : undefined
+    if (
+      this.core.conversations.nativeRecoveryBlocksInput(
+        sessionId,
+        allowPendingBackgroundAnchorRunId ? 'live_background_queue' : 'interactive_send',
+      )
+    )
       return this.core.nativeRecoveryRequired()
-    return this.mutateQueue(input.sessionId, () =>
-      this.core.conversations.resumeConversationQueue(input),
+    return this.mutateQueue(sessionId, () =>
+      this.core.conversations.resumeConversationQueue(input, { allowPendingBackgroundAnchorRunId }),
     )
   }
   removeQueuedConversationMessage(
@@ -1622,6 +1644,13 @@ export class SendAndSteerCoordinator {
         if (!liveSession || liveSession.status === 'archived') {
           throw new RunOperationConflictError('Session is unavailable.')
         }
+        if (
+          options.expectedBackgroundHandoff &&
+          options.expectedSettingsRevision !== undefined &&
+          liveSession.settingsRevision !== options.expectedSettingsRevision
+        ) {
+          return { kind: 'queue_required', admission: { kind: 'queue', reason: 'live_background' } }
+        }
         if (liveSession.settingsRevision !== reconciledRevision) {
           throw new RunOperationConflictError(
             'Session settings changed repeatedly while preparing this queued message. Resume or edit it to retry.',
@@ -1743,6 +1772,7 @@ export class SendAndSteerCoordinator {
       const admission = this.core.gate.resolveSendAdmission(input.sessionId, {
         allowDelegatedReaders: options.allowDelegatedReaders && !options.collaboration,
         expectedBackgroundHandoff: options.expectedBackgroundHandoff,
+        allowSuccessor: !!options.receivedInputId,
         observedStop:
           options.baselineStopEpoch !== undefined &&
           this.core.stopEpoch(input.sessionId) !== options.baselineStopEpoch,
@@ -1804,7 +1834,7 @@ export class SendAndSteerCoordinator {
           controller.signal,
         )
       this.core.writes.verifyDirectWriter(options.writerTarget, roleConfig.roleId, agentId)
-      const started = this.core.conversations.beginRun({
+      const begin: BeginRunInput = {
         includeReadyResults: options.allowDelegatedReaders,
         assertReadyResultsFit: (run, batch, superseded, reports) => {
           prompt.inputBatchRef = batch
@@ -1850,6 +1880,7 @@ export class SendAndSteerCoordinator {
         ...(input.queueReturnOperationId
           ? { queueReturnOperationId: input.queueReturnOperationId }
           : {}),
+        observedQueueReturnOperationId: input.observedQueueReturnOperationId,
         ...(input.leadHandoffRunId ? { leadHandoffRunId: input.leadHandoffRunId } : {}),
         ...(options.resendFreshFromRunId
           ? { resendFreshFromRunId: options.resendFreshFromRunId }
@@ -1891,10 +1922,30 @@ export class SendAndSteerCoordinator {
               ),
             }
           : {}),
-      })
-      if (started.created && !context.value.session.parentSessionId) {
-        this.core.liveProjection.publishSessionPromptCatalogRefresh(input.sessionId)
       }
+      const successor = admission.kind === 'handoff' ? admission.successorTurn : undefined
+      let started: BeginRunResult
+      let consumedDelivery: ConsumedClaudeDelivery | undefined
+      if (successor) {
+        if (!adapter || !options.receivedInputId)
+          throw new RunOperationConflictError('Claude successor requires a queued input.')
+        clearTimeout(timeout)
+        begin.includeReadyResults = false
+        const consumed = await submitClaudeSuccessor(
+          this.core,
+          begin,
+          prompt,
+          successor,
+          adapter,
+          controller.signal,
+          inheritedWrite,
+          ticket?.bind,
+        )
+        started = consumed.started
+        consumedDelivery = consumed.delivery
+        // Native encoding froze the envelope. Execution updates only its top-level fields.
+        prompt = { ...prompt }
+      } else started = this.core.conversations.beginRun(begin)
       let published: ConversationPatch | undefined
       let firstFailure: unknown
       let handoffFirstSlot: AdapterSlotReservation | undefined
@@ -1923,6 +1974,9 @@ export class SendAndSteerCoordinator {
         sessionOwners.add(fanoutOwner)
       }
       try {
+        if (started.created && !context.value.session.parentSessionId) {
+          this.core.liveProjection.publishSessionPromptCatalogRefresh(input.sessionId)
+        }
         if (started.supersededDelegations && effectiveRoleConfig.roleId === LEAD_ROLE_ID)
           prompt.supersededDelegations = started.supersededDelegations
         prompt.inputBatchRef = this.core.conversations.inputBatchForRun(started.run.id) ?? undefined
@@ -1955,7 +2009,7 @@ export class SendAndSteerCoordinator {
                 input.sessionId,
                 started.run.settingsRevision,
               ) ?? effectiveSessionSettings
-            ticket?.bind(started.run)
+            if (!successor) ticket?.bind(started.run)
             if (preparing?.controller === controller) preparing.transferredToRun = true
             handoffFirstSlot = firstFanoutSlot
             firstFanoutSlot = undefined
@@ -1969,6 +2023,7 @@ export class SendAndSteerCoordinator {
               adapter,
               admission.kind === 'handoff' ? admission.target : undefined,
               inheritedWrite,
+              consumedDelivery,
             )
             premarkedPreparing = false
             handoffFirstSlot = undefined
@@ -1984,6 +2039,10 @@ export class SendAndSteerCoordinator {
         }
       } catch (execError) {
         handoffFirstSlot?.release()
+        if (consumedDelivery && adapter) {
+          failConsumedSuccessor(this.core, adapter, started.run.id)
+          throw execError
+        }
         try {
           if (started.created) {
             failUnstartedRunBestEffort(

@@ -98,7 +98,23 @@ export interface LiveBackgroundTurn extends ExpectedBackgroundHandoff {
 
 export type LiveBackgroundHandoffProjectionState = 'available' | 'unavailable' | 'unconfirmed'
 
+/** One queued root on an already running Claude Query. Consumption precedes materialization. */
+export interface PostTerminalSuccessor {
+  turn: LiveBackgroundTurn
+  runId: string
+  promptEnvelope: AgentPromptEnvelope
+  sourceReader?: AgentCollaborationSourceReader | undefined
+  signal: AbortSignal
+  recalled(): void
+  beforeYield(): void
+  materialize(signal: AbortSignal): Promise<void>
+  stopAfterAttach(): void
+}
+
 export interface AgentAdapter {
+  closeUnattachedSuccessor?(runId: string): void
+  canAcceptPostTerminalSuccessor?(turn: LiveBackgroundTurn): boolean
+  submitPostTerminalSuccessor?(request: PostTerminalSuccessor): Promise<void>
   readonly id: AgentId
   readonly executorId?: string
   hasActiveBackgroundWork?(runId?: string, executorId?: string): boolean
@@ -617,6 +633,7 @@ export interface AgentRunInput {
    * persistent executor: native execution must acquire this exact live session (handoff or
    * confirmed-idle transition) and must never spawn a second concurrent Query for the session.
    */
+  consumedSuccessor?: boolean
   expectedBackgroundHandoff?: ExpectedBackgroundHandoff | undefined
   /** Frozen Pact role identity for this Run (defaults to `'lead'` when omitted). */
   roleId?: string | undefined

@@ -6,6 +6,7 @@ import {
   decodeDelegationResumeFailure,
   DELEGATION_WRITE_MAX_LIMIT,
   isCollaborationOpenMode,
+  isConcurrentReadDelegation,
   isEffectiveFullDelegationPermission,
   LEAD_ROLE_ID,
   MAX_DELEGATION_REPO_MODIFIED_PATH_CHARS,
@@ -1227,6 +1228,7 @@ export function isLeadRunSupersededTx(
   },
   options?: {
     readonly existingTask?: boolean
+    readonly allowPriorIsolatedReaders?: boolean
     readonly retryDeliveryFor?: string
   },
 ): boolean {
@@ -1296,7 +1298,9 @@ export function isLeadRunSupersededTx(
           SELECT 1 FROM role_delegations d
           WHERE d.parent_run_id = ${parentRun.id}
             AND d.status IN ('queued_on_turn', 'awaiting_approval', 'approved', 'running')
-            AND (d.capability = 'write' OR d.native_call_id LIKE 'claude:wake:%')
+            AND (d.capability = 'write' OR (d.native_call_id LIKE 'claude:wake:%'
+              AND (d.capability IS NOT 'read_only' OR d.turn_write_access IS NOT 'read_only'
+                OR d.role_persistence IS NOT 'ephemeral_cold')))
           LIMIT 1
         `)))
   ) {
@@ -1312,6 +1316,23 @@ export function isLeadRunSupersededTx(
         eq(agentRuns.sessionId, parentRun.sessionId),
         ne(agentRuns.id, parentRun.id),
         ne(agentRuns.runPurpose, 'incremental_triage'),
+        options?.allowPriorIsolatedReaders &&
+          parentRowid !== undefined &&
+          !parentMeta?.workflow &&
+          !parentMeta?.fork
+          ? sql`NOT EXISTS (SELECT 1 FROM role_delegations d
+            JOIN agent_runs prior ON prior.id=d.parent_run_id
+            WHERE d.id="agent_runs".delegation_id AND d.session_id="agent_runs".session_id
+              AND d.specialist_run_id="agent_runs".id AND prior.fork_source_run_id IS NULL
+              AND prior.session_id=d.session_id AND prior.rowid < ${parentRowid}
+              AND prior.role_id='lead' AND prior.collaboration_task_id IS NULL
+              AND d.capability='read_only' AND d.turn_write_access='read_only' AND d.role_persistence='ephemeral_cold'
+              AND "agent_runs".role_id<>'lead' AND "agent_runs".run_purpose='delegated_specialist'
+              AND "agent_runs".collaboration_task_id IS NULL AND "agent_runs".fork_source_run_id IS NULL
+              AND "agent_runs".role_capability='read_only' AND "agent_runs".turn_write_access='read_only'
+              AND "agent_runs".role_persistence='ephemeral_cold' AND ("agent_runs".status IN ('starting','running')
+                OR ("agent_runs".status='completed' AND "agent_runs".native_effects_state IN ('settled','not_dispatched'))))`
+          : undefined,
         options?.existingTask === false && !parentMeta?.workflow
           ? sql`NOT (role_id<>'lead' AND collaboration_task_id IS NULL AND
           (run_purpose='delegated_specialist' OR (role_capability IS 'write' AND rowid<${parentRowid ?? 0})))
@@ -1431,7 +1452,9 @@ function validateRoleDelegationCandidateTx(
       }
     }
     if (
-      isLeadRunSupersededTx(host, transaction, parentRun) ||
+      isLeadRunSupersededTx(host, transaction, parentRun, {
+        allowPriorIsolatedReaders: activeRole?.capability === 'read_only',
+      }) ||
       hasSupersedingUserInputTx(transaction, input.sessionId, input.parentRunId)
     ) {
       return {
@@ -1491,7 +1514,8 @@ function validateRoleDelegationCandidateTx(
       id: roleDelegations.id,
       status: roleDelegations.status,
       capability: roleDelegations.capability,
-      fanoutBatchId: roleDelegations.fanoutBatchId,
+      turnWriteAccess: roleDelegations.turnWriteAccess,
+      rolePersistence: roleDelegations.rolePersistence,
     })
     .from(roleDelegations)
     .where(eq(roleDelegations.parentRunId, input.parentRunId))
@@ -1499,7 +1523,9 @@ function validateRoleDelegationCandidateTx(
   if (
     allowCompletedWake &&
     existingOnParent.some(
-      (row) => row.status !== 'queued_on_turn' || !row.nativeCallId.startsWith('claude:wake:'),
+      (row) =>
+        !row.nativeCallId.startsWith('claude:wake:') ||
+        (row.status !== 'queued_on_turn' && !isConcurrentReadDelegation(row)),
     )
   ) {
     return {
@@ -2155,35 +2181,27 @@ export function enqueueRoleDelegation(
     const effectiveContextMode: ContextMode = executionPolicy.contextMode
     const rolePersistence = executionPolicy.rolePersistence
 
-    const existingReadOnlySiblings =
-      activeRole.capability === 'read_only'
-        ? transaction
-            .select({
-              id: roleDelegations.id,
-              fanoutBatchId: roleDelegations.fanoutBatchId,
-            })
-            .from(roleDelegations)
-            .where(
-              and(
-                eq(roleDelegations.parentRunId, input.parentRunId),
-                eq(roleDelegations.capability, 'read_only'),
-              ),
-            )
-            .all()
-        : []
     let fanoutBatchId: string | null = null
-    if (existingReadOnlySiblings.length > 0) {
-      fanoutBatchId = existingReadOnlySiblings[0]!.fanoutBatchId ?? randomUUID()
-      transaction
-        .update(roleDelegations)
-        .set({ fanoutBatchId, updatedAt: timestamp })
-        .where(
-          and(
-            eq(roleDelegations.parentRunId, input.parentRunId),
-            isNull(roleDelegations.fanoutBatchId),
-          ),
-        )
-        .run()
+    if (activeRole.capability === 'read_only') {
+      const joinable = and(
+        eq(roleDelegations.parentRunId, input.parentRunId),
+        eq(roleDelegations.capability, 'read_only'),
+        eq(roleDelegations.status, 'queued_on_turn'),
+        isNull(roleDelegations.specialistRunId),
+      )
+      const sibling = transaction
+        .select({ fanoutBatchId: roleDelegations.fanoutBatchId })
+        .from(roleDelegations)
+        .where(joinable)
+        .get()
+      if (sibling) {
+        fanoutBatchId = sibling.fanoutBatchId ?? randomUUID()
+        transaction
+          .update(roleDelegations)
+          .set({ fanoutBatchId, updatedAt: timestamp })
+          .where(and(joinable, isNull(roleDelegations.fanoutBatchId)))
+          .run()
+      }
     }
 
     transaction
@@ -2438,9 +2456,18 @@ export function reconcileLeadTurnDelegations(
       return { supersededDelegationId: queued.id }
     if (
       parentRun &&
-      isLeadRunSupersededTx(host, transaction, parentRun, {
-        existingTask: queued.capability === 'read_only',
-      })
+      isLeadRunSupersededTx(
+        host,
+        transaction,
+        parentRun,
+        // Recheck a displaced, still-pending wake without the settled handoff exemption.
+        queued.nativeCallId.startsWith('claude:wake:') &&
+          isConcurrentReadDelegation(queued) &&
+          parentRun.nativeEffectsState === 'pending' &&
+          !host.ownsBackgroundControl(parentRunId)
+          ? { allowPriorIsolatedReaders: true }
+          : { existingTask: queued.capability === 'read_only' },
+      )
     ) {
       const currentTask = collaboration(host, queued.sessionId)
       const cleared = supersedeUnstartedDelegationsForParentRun(

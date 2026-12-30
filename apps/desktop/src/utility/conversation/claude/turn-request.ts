@@ -8,6 +8,7 @@ import type { ChildProcess } from 'node:child_process'
 
 import type {
   AgentRunInput,
+  PostTerminalSuccessor,
   AgentSteerInput,
   AgentSteerResult,
   RunLifecycleKernel,
@@ -28,6 +29,7 @@ import {
   type ClaudeLiveSession,
   wrapClaudeLiveSessionHooks,
   type ClaudeLiveSessionOwner,
+  type ClaudePendingSuccessor,
 } from './live-session'
 import {
   bindClaudeSteeringReservation,
@@ -69,7 +71,7 @@ interface ClaudeRequestOwner {
   readonly queryMemory: NativeWorkingMemory
   readonly planCapture: ClaudePlanCaptureCoordinator
   readonly permissionWait: NativePermissionWait
-  readonly backgroundPermissionSignal: AbortSignal
+  readonly backgroundControlSignal: AbortSignal
   readonly sessionControlSignal: AbortSignal
   readonly startupDeadline: number
   readonly resolvedSessionId: string
@@ -88,7 +90,11 @@ interface ClaudeRequestOwner {
   isTurnStarted(): boolean
   reportUnknown(): void
   onAbort(): void
+  isControlRevoked(): boolean
+  canSubmitSuccessor(pending?: ClaudePendingSuccessor): boolean
+  submitSuccessor(request: PostTerminalSuccessor): Promise<void>
   isPostTerminalWakeDelegationAllowed(): boolean
+  isPostTerminalWakeTaskControlAllowed(): boolean
 }
 
 // One turn owns its input gates, steering reservations and tool authorization.
@@ -282,9 +288,86 @@ export class ClaudeTurnRequest {
     }
   }
 
-  private async *steeringMessages(): AsyncIterable<SDKUserMessage> {
+  private successorInput?: ClaudePendingSuccessor | undefined
+
+  offerSuccessor(pending: ClaudePendingSuccessor) {
+    this.successorInput = pending
+    this.wakeInput?.()
+    this.wakeInput = undefined
+  }
+
+  withdrawSuccessor(pending: ClaudePendingSuccessor) {
+    if (this.successorInput === pending) this.successorInput = undefined
+  }
+
+  private async *successorMessages(pending: ClaudePendingSuccessor): AsyncIterable<SDKUserMessage> {
+    const { request, controller } = pending
+    const { promptEnvelope, turn } = request
+    const live = this.owner.currentLiveSession()
+    if (!live || live.successor !== pending) return
+    const version = live.skillCatalogVersion
+    const signal = controller.signal
+    try {
+      if (promptEnvelope.skillInvocation)
+        await verifyClaudeSteeringSkills({
+          skillCatalogChangedDuringRun: false,
+          session: live.query,
+          cwd: turn.cwd,
+          executablePath: this.owner.runtime.executablePath,
+          bindings: promptEnvelope.skillInvocation.bindings,
+          signal,
+        })
+      const input: AgentRunInput = {
+        ...this.owner.input,
+        runId: request.runId,
+        promptEnvelope,
+        expectedBackgroundHandoff: turn,
+        turnWriteAccess: turn.turnWriteAccess,
+        strictFrozenReadOnly: !!turn.requireBlockingReadOnlyHook,
+        host: { workflow: { sourceReader: request.sourceReader } },
+      }
+      yield* promptMessages(
+        input,
+        turn.nativeSessionId,
+        () => {
+          if (
+            !this.inputOpen ||
+            !this.owner.canSubmitSuccessor(pending) ||
+            signal.aborted ||
+            (promptEnvelope.skillInvocation && version !== live.skillCatalogVersion)
+          )
+            throw new Error('Claude successor preparation was revoked.')
+          request.beforeYield()
+          pending.yielded = true
+          return true
+        },
+        undefined,
+        signal,
+        undefined,
+        this.owner.queryMemory,
+        (reservation) => {
+          void pending.ready.promise.then(() => reservation.release())
+        },
+        undefined,
+        {
+          omitCompactRoster: () => !this.owner.policy.delegateRoleAllowed || live.canOmitRoster,
+          onRosterSent: () => live.markRosterSent(request.runId),
+        },
+      )
+    } catch (error) {
+      pending.result.reject(error)
+    }
+  }
+
+  async *steeringMessages(): AsyncIterable<SDKUserMessage> {
     while (true) {
       if (!this.inputOpen) return
+      if (this.successorInput) {
+        const pending = this.successorInput
+        this.successorInput = undefined
+        yield* this.successorMessages(pending)
+        continue
+      }
       const entry = this.pendingInput
       if (!entry || entry.started) {
         // Exactly one parked producer waiter, woken by admission or close.
@@ -494,7 +577,7 @@ export class ClaudeTurnRequest {
         requestPermission: this.owner.input.host?.interactions?.requestPermission,
         requestUserInput: this.owner.input.host?.interactions?.requestUserInput,
       },
-      AbortSignal.any([this.owner.signal, this.owner.backgroundPermissionSignal]),
+      AbortSignal.any([this.owner.signal, this.owner.backgroundControlSignal]),
       this.owner.permissionWait,
       this.owner.policy.nativePlanning
         ? (id, toolInput) => this.owner.planCapture.handlePlanSubmissionPermission(id, toolInput)
@@ -509,7 +592,7 @@ export class ClaudeTurnRequest {
         allowElicitation:
           !this.owner.policy.effectiveReadOnly || this.owner.policy.allowLeadInteractiveQuestions,
       },
-      AbortSignal.any([this.owner.signal, this.owner.backgroundPermissionSignal]),
+      AbortSignal.any([this.owner.signal, this.owner.backgroundControlSignal]),
       this.owner.permissionWait,
     )
   }
@@ -519,7 +602,11 @@ export class ClaudeTurnRequest {
     const onElicitation = this.buildOnElicitation()
     return {
       input: this.owner.input,
+      isControlRevoked: () => this.owner.isControlRevoked(),
+      canSubmitSuccessor: () => this.owner.canSubmitSuccessor(),
+      submitSuccessor: (request) => this.owner.submitSuccessor(request),
       sessionControlSignal: this.owner.sessionControlSignal,
+      backgroundControlSignal: this.owner.backgroundControlSignal,
       sourceReader: this.owner.sourceReader,
       sourceGrant: this.owner.sourceGrant,
       canUseTool,
@@ -537,6 +624,7 @@ export class ClaudeTurnRequest {
         this.owner.signal.aborted,
       isPermissionWaiting: () => this.owner.permissionWait.waiting,
       isPostTerminalWakeDelegationAllowed: () => this.owner.isPostTerminalWakeDelegationAllowed(),
+      isPostTerminalWakeTaskControlAllowed: () => this.owner.isPostTerminalWakeTaskControlAllowed(),
       consumeAdmittedSessionControlCall: (toolUseId, toolName, rawInput) =>
         this.owner.planCapture.consumeAdmittedSessionControlCall(toolUseId, toolName, rawInput),
       consumeAdmittedWakeDelegationCall: (toolUseId, args) =>
@@ -553,6 +641,15 @@ export class ClaudeTurnRequest {
   createPeerServer(createServer: typeof createClaudeTurnMcpServer, live?: ClaudeLiveSession) {
     return createServer({
       serverName: this.owner.policy.mcpServerName,
+      ...(live
+        ? {
+            successorBarrier: async (signal?: AbortSignal) => {
+              if (live.successor) await live.awaitSuccessorMaterializationIfConsumed(signal)
+              if (!live.owner || live.owner.isControlRevoked())
+                throw new Error('Claude tool control was revoked.')
+            },
+          }
+        : {}),
       input: this.owner.input,
       ...this.owner.policy,
       ...(live ? { getInput: () => live.owner?.input ?? this.owner.input } : {}),
@@ -573,6 +670,12 @@ export class ClaudeTurnRequest {
           : this.owner.planCapture.consumeAdmittedSessionControlCall(toolUseId, toolName, rawInput),
       sessionControlSignal: this.owner.sessionControlSignal,
       ...(live ? { getSessionControlSignal: () => live.owner?.sessionControlSignal } : {}),
+      getWakeTaskControlSignal: () => {
+        const owner = live ? live.owner : this.owner
+        return owner?.isPostTerminalWakeTaskControlAllowed()
+          ? owner.backgroundControlSignal
+          : undefined
+      },
       openPlanPublish: this.owner.planCapture.openPlanPublish,
       permissionWait: this.owner.permissionWait,
       ...(live ? { isPermissionWaiting: () => live.owner?.isPermissionWaiting() ?? false } : {}),
@@ -839,7 +942,15 @@ export class ClaudeTurnRequest {
     return {
       canUseTool: live
         ? async (toolName, toolInput, options) => {
-            if (!live.owner) {
+            try {
+              if (live.successor) await live.awaitSuccessorMaterializationIfConsumed(options.signal)
+            } catch {
+              return {
+                behavior: 'deny' as const,
+                message: 'Claude turn handoff was not confirmed.',
+              }
+            }
+            if (!live.owner || live.owner.isControlRevoked()) {
               return {
                 behavior: 'deny' as const,
                 message: 'No active Pact turn owns this Claude session.',
@@ -873,7 +984,12 @@ export class ClaudeTurnRequest {
           }),
       onElicitation: live
         ? async (request, options) => {
-            if (!live.owner) return { action: 'cancel' as const }
+            try {
+              if (live.successor) await live.awaitSuccessorMaterializationIfConsumed(options.signal)
+            } catch {
+              return { action: 'cancel' as const }
+            }
+            if (!live.owner || live.owner.isControlRevoked()) return { action: 'cancel' as const }
             return live.owner.onElicitation(request, options)
           }
         : this.buildOnElicitation(),

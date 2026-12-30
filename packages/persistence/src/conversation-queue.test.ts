@@ -22,6 +22,7 @@ import {
   conversationInputBatchMembers,
   conversationMessages,
   conversationQueueOperations,
+  nativeRebuildOperations,
 } from './schema/index.js'
 
 const fixtures: QueueFixture[] = [],
@@ -635,5 +636,109 @@ describe('segmented steer projection and permanent pre-steer visibility', () => 
       activeSegmentOrdinal: 2,
       hasActiveSegmentBody: true,
     })
+  })
+
+  it('M4: discards queue returnedInput idempotently with stale claimId guard and zero comment mutation, blocks return while rebuild recovery is active, and consumes on fresh Send', async () => {
+    const value = await fixture(),
+      root = value.root()
+    value.comment(root, 'Keep this draft comment')
+    const request = value.queue(root, 'Queued message to edit')
+    value.repo.returnQueuedConversationMessage({ ...request, phase: 'return' })
+    const claimId = randomUUID()
+    value.repo.returnQueuedConversationMessage({
+      ...request,
+      phase: 'claim',
+      claimId,
+      expectedCommentsRevision: value.drafts().commentsRevision,
+    })
+    const installedReceipt = value.repo.queueState(value.sessionId).returnedInput!
+    expect(installedReceipt.state).toBe('installed')
+    expect(installedReceipt.claimId).toBe(claimId)
+
+    // Stale claimId on discard is rejected without mutating receipt or comments.
+    const commentsBefore = value.drafts().comments
+    expect(() =>
+      value.repo.returnQueuedConversationMessage({
+        ...request,
+        phase: 'discard',
+        claimId: randomUUID(),
+      }),
+    ).toThrow(/Refresh before dismissing/u)
+    expect(value.repo.queueState(value.sessionId).returnedInput).toEqual(installedReceipt)
+    expect(value.drafts().comments).toEqual(commentsBefore)
+
+    // Matching claimId discards cleanly, leaves anchored_comments untouched, and is idempotent.
+    value.repo.returnQueuedConversationMessage({
+      ...request,
+      phase: 'discard',
+      claimId,
+    })
+    expect(value.repo.queueState(value.sessionId).returnedInput).toBeNull()
+    expect(value.drafts().comments).toEqual(commentsBefore)
+    value.repo.returnQueuedConversationMessage({
+      ...request,
+      phase: 'discard',
+      claimId,
+    })
+    expect(value.repo.queueState(value.sessionId).returnedInput).toBeNull()
+
+    // Active rebuild recovery blocks queue Edit return with a conflict error instead of silently consuming rebuild recovery.
+    const secondQueue = value.queue(root, 'Another queued message')
+    const rebuildOpId = randomUUID()
+    const now = new Date().toISOString()
+    value.db.drizzle
+      .insert(nativeRebuildOperations)
+      .values({
+        id: rebuildOpId,
+        sessionId: value.sessionId,
+        roleId: 'builtin:lead',
+        agentId: 'codex',
+        oldGeneration: 1,
+        abandon: false,
+        stage: 'completed',
+        returnedInputJson: JSON.stringify({
+          state: 'pending',
+          messageId: root.userMessageId,
+        }),
+        createdAt: now,
+        updatedAt: now,
+      })
+      .run()
+    expect(() =>
+      value.repo.returnQueuedConversationMessage({ ...secondQueue, phase: 'return' }),
+    ).toThrow(/previous unsent message/u)
+    expect(value.repo.queueState(value.sessionId).input?.id).toBe(secondQueue.inputId)
+
+    // Clearing rebuild recovery lets queue Edit succeed, and fresh Send with observedQueueReturnOperationId consumes it.
+    value.db.drizzle
+      .delete(nativeRebuildOperations)
+      .where(eq(nativeRebuildOperations.id, rebuildOpId))
+      .run()
+    value.repo.returnQueuedConversationMessage({ ...secondQueue, phase: 'return' })
+    const claimId2 = randomUUID()
+    value.repo.returnQueuedConversationMessage({
+      ...secondQueue,
+      phase: 'claim',
+      claimId: claimId2,
+      expectedCommentsRevision: value.drafts().commentsRevision,
+    })
+    expect(value.repo.queueState(value.sessionId).returnedInput?.operationId).toBe(
+      secondQueue.operationId,
+    )
+    value.finish(root)
+    value.repo.recordNativeEffects(root.id, 'settled')
+    value.repo.beginRun({
+      sessionId: value.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Brand new prompt consuming old queue return receipt',
+      expectedCommentsRevision: value.drafts().commentsRevision,
+      commentIds: [],
+      agentId: 'codex',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      observedQueueReturnOperationId: secondQueue.operationId,
+    })
+    expect(value.repo.queueState(value.sessionId).returnedInput).toBeNull()
   })
 })

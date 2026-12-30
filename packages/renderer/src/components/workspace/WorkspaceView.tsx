@@ -278,6 +278,7 @@ export interface WorkspaceViewProps {
   conversationComposerMention?: ConversationComposerMention | undefined
   conversationComposerRoute?: ComposerDocument['route']
   conversationComposerReturnedInputOperationId?: string | undefined
+  conversationComposerQueueReturnOperationId?: string | undefined
   conversationComposerRevision?: number | undefined
   onClearSubmittedConversationDraft?: ((expectedRevision: number) => void) | undefined
   conversationLoading: boolean

@@ -210,6 +210,35 @@ test('active foreground turn queues a follow-up durably, while active background
     await expect(queueBar).toBeVisible()
     await expect(queueBar).toContainText('Queued follow-up message')
 
+    // M4 E2E regression: Edit returned queued message -> replace with /btw opens Side Chat with
+    // zero deadlock -> returning shows [Restore returned message] + [Dismiss] -> Dismiss clears cleanly.
+    await queueBar.locator('button[aria-haspopup="menu"]').click()
+    await page.getByRole('menuitem', { name: 'Edit message', exact: true }).click()
+    await expect(queueBar).toHaveCount(0)
+    await expect
+      .poll(async () => (await composer.textContent())?.trim())
+      .toBe('Queued follow-up message')
+    await composer.click()
+    await page.keyboard.press('Meta+A')
+    await page.keyboard.press('Backspace')
+    await composer.fill('/btw Quick side check')
+    await composer.press('Enter')
+    await expect(page.getByText('Quick side check').first()).toBeVisible({ timeout: 15_000 })
+    await page.locator(`[data-session-menu="${queueSessionId}"] button[data-nav-primary]`).click()
+    const restoreBtn = page.getByRole('button', { name: 'Restore returned message', exact: true })
+    const dismissBtn = page.getByRole('button', { name: 'Dismiss', exact: true })
+    await expect(restoreBtn).toBeVisible({ timeout: 10_000 })
+    await expect(dismissBtn).toBeVisible({ timeout: 10_000 })
+    await dismissBtn.click()
+    await expect(restoreBtn).toHaveCount(0)
+    await expect(dismissBtn).toHaveCount(0)
+
+    // Re-queue and verify Stop active foreground turn pauses follow-up cleanly.
+    await composer.fill('Queued follow-up message')
+    await composer.press('Enter')
+    await expect(queueBar).toBeVisible()
+    await expect(queueBar).toContainText('Queued follow-up message')
+
     // Stop the active foreground turn -> queued follow-up stays paused rather than firing blindly.
     await page.getByRole('button', { name: 'Stop Lead response', exact: true }).click()
     await expect(page.locator('[data-pact-queue-bar="paused"]')).toBeVisible({ timeout: 20_000 })

@@ -6,6 +6,7 @@ import type {
   AgentAdapter,
   LiveBackgroundHandoffProjectionState,
   LiveBackgroundTurn,
+  PostTerminalSuccessor,
   AgentNativeCheckContext,
   AgentNativeCheckOperation,
   AgentNativeForkBoundary,
@@ -252,6 +253,30 @@ export class ClaudeAgentAdapter implements AgentAdapter {
       }
     }
     return sawUnconfirmed ? 'unconfirmed' : 'unavailable'
+  }
+
+  closeUnattachedSuccessor(runId: string) {
+    for (const live of this.runtime.liveSessions.values())
+      if (live.successor?.request.runId === runId) void live.close()
+  }
+
+  private successorOwner(turn: LiveBackgroundTurn) {
+    const chromeEnabled = peekCachedClaudeInChromeEnabled({ allowChrome: true, cwd: turn.cwd })
+    for (const live of this.runtime.liveSessions.values()) {
+      if (live.projectHandOffBackground({ ...turn, chromeEnabled }, true) === 'available')
+        return live.owner
+    }
+    return undefined
+  }
+
+  canAcceptPostTerminalSuccessor(turn: LiveBackgroundTurn): boolean {
+    return Boolean(this.successorOwner(turn))
+  }
+
+  async submitPostTerminalSuccessor(request: PostTerminalSuccessor): Promise<void> {
+    const owner = this.successorOwner(request.turn)
+    if (!owner) throw new Error('The post-terminal Claude owner changed.')
+    await owner.submitSuccessor(request)
   }
 
   canAcceptTurnWithLiveBackground(input: LiveBackgroundTurn): boolean {

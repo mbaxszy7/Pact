@@ -7,6 +7,7 @@ import type {
   RuntimeAgentId,
   SessionActivity,
   SessionCatalogPushEvent,
+  SessionIssue,
   SessionIssues,
   SessionStatus,
 } from '@pact/contracts'
@@ -22,6 +23,7 @@ import {
 import { projectSessionIssues, takePromptChange } from '@pact/persistence'
 
 import type { ConversationRuntimeCore } from './conversation-runtime-core'
+import type { NativeObservation } from './conversation-types'
 
 import { isCodexArchivedSessionRejection } from './agent-execution-error'
 import {
@@ -290,7 +292,9 @@ export class ConversationLiveProjection {
     const lastQueuedHint = this.projectedLiveBackgroundQueuedHint.get(sessionId)
     if (lastQueuedHint === undefined || !this.core.gate.activeBackgroundOwner(sessionId))
       return false
-    return lastQueuedHint !== !this.core.gate.canProjectImmediateSendWithLiveBackground(sessionId)
+    return (
+      lastQueuedHint !== (this.core.gate.projectBackgroundSend(sessionId).state === 'unavailable')
+    )
   }
 
   publishIfLiveBackgroundProjectionChanged(sessionId: string): void {
@@ -404,7 +408,7 @@ export class ConversationLiveProjection {
   ): SessionIssues {
     if (this.core.conversations.forkOperation(sessionId)?.ready === false) {
       if (recordProjection) this.projectedLiveBackgroundQueuedHint.delete(sessionId)
-      return { sessionId, inputGate: 'read_only', agents: [] }
+      return { sessionId, inputGate: 'read_only', leadDelivery: 'blocked', agents: [] }
     }
     if (
       [...this.core.nativeForks.values()].some(
@@ -412,7 +416,7 @@ export class ConversationLiveProjection {
       )
     ) {
       if (recordProjection) this.projectedLiveBackgroundQueuedHint.delete(sessionId)
-      return { sessionId, inputGate: 'send_blocked', agents: [] }
+      return { sessionId, inputGate: 'send_blocked', leadDelivery: 'blocked', agents: [] }
     }
     const session = this.core.sessions.find(sessionId)
     const activeRoles = session ? resolveActiveRoles(session.settings.roles) : []
@@ -554,22 +558,76 @@ export class ConversationLiveProjection {
             ...(priorityRunIds.size > 0 ? { priorityRunIds } : {}),
           },
         )
-    let projectedQueuedHint: boolean | undefined
+    // The strip and Lead delivery share one handoff decision per projection.
+    let backgroundSend: ReturnType<typeof this.core.gate.projectBackgroundSend> | undefined
+    let backgroundRoles:
+      | ReturnType<typeof this.core.conversations.listLiveBackgroundDelegationRoles>
+      | undefined
+    const decorateBackgroundIssue = (
+      issue: SessionIssue,
+      run: AgentRun,
+      owner: NativeObservation,
+      work: ReturnType<typeof projectedBackgroundWork>,
+    ) => {
+      issue.backgroundStartedAt = resolveBackgroundStartedAt(owner.adapter, run)
+      issue.action = 'none'
+      issue.reason = ''
+      delete issue.reasonKey
+      if (owner.backgroundStop) {
+        issue.phase = 'background_stopping'
+        issue.title = 'Stopping…'
+        issue.titleKey = 'conversation.issue.background_stopping.title'
+        return
+      }
+      issue.phase = 'background_working'
+      const isIncomplete = issue.resultDisposition === 'incomplete'
+      issue.title = isIncomplete
+        ? 'Response incomplete. Background work continues.'
+        : 'Working in background…'
+      issue.titleKey = isIncomplete
+        ? 'conversation.issue.background_working_incomplete.title'
+        : 'conversation.issue.background_working.title'
+      if (work !== 'stoppable') {
+        issue.reason = 'The provider has not exposed a Stop target for this work.'
+        issue.reasonKey = 'conversation.issue.background_working_unstoppable.reason'
+        return
+      }
+      if (owner.adapter.stopBackgroundWork && run.executorId && run.nativeSessionId) {
+        issue.backgroundStop = {
+          runId: run.id,
+          executorId: run.executorId,
+          nativeSessionId: run.nativeSessionId,
+          bindingGeneration: run.bindingGeneration ?? 1,
+        }
+      }
+      backgroundSend ??= this.core.gate.projectBackgroundSend(sessionId)
+      const queuedHint = backgroundSend.state === 'unavailable'
+      backgroundRoles ??= this.core.conversations.listLiveBackgroundDelegationRoles(sessionId)
+      const { waitingWriteRoleSlugs, runningReadOnlyRoleSlugs } = backgroundRoles
+      if (waitingWriteRoleSlugs.length) {
+        issue.waitingWriteRoleSlugs = waitingWriteRoleSlugs
+        const roles = waitingWriteRoleSlugs.map((slug) => '@' + slug).join(', ')
+        issue.reason = queuedHint
+          ? `Waiting to start ${roles}; new messages will queue until it finishes.`
+          : `Waiting to start ${roles}; a new message cancels the waiting ${roles}.`
+        issue.reasonKey = queuedHint
+          ? 'conversation.background.strip_hint_waiting_write_queued'
+          : 'conversation.background.strip_hint_waiting_write'
+        issue.reasonParams = { roles }
+      } else if (queuedHint) {
+        issue.reason =
+          'Results will summarize when done; new messages will queue until it finishes.'
+        issue.reasonKey = 'conversation.background.strip_hint_queued'
+      }
+      if (runningReadOnlyRoleSlugs.length) issue.runningReadOnlyRoleSlugs = runningReadOnlyRoleSlugs
+    }
     for (const issue of projection.agents) {
       const run = [...runs, ...cursors].find((candidate) => candidate?.id === issue.runId)
       const currentBackground = run && this.core.gate.isCurrentBackground(run)
       const owner = currentBackground ? this.core.gate.ownedBackground(run) : undefined
       if (issue.phase === 'background_check' && owner && run?.executorId && run.nativeSessionId) {
         const work = projectedBackgroundWork(owner.adapter, run)
-        if (owner.backgroundStop) {
-          issue.phase = 'background_stopping'
-          issue.backgroundStartedAt = resolveBackgroundStartedAt(owner.adapter, run)
-          issue.title = 'Stopping…'
-          issue.titleKey = 'conversation.issue.background_stopping.title'
-          issue.reason = ''
-          delete issue.reasonKey
-          issue.action = 'none'
-        } else if (owner.backgroundStopUnconfirmed) {
+        if (!owner.backgroundStop && owner.backgroundStopUnconfirmed) {
           issue.backgroundStartedAt = resolveBackgroundStartedAt(owner.adapter, run)
           issue.title = 'Stop not confirmed'
           issue.titleKey = 'conversation.issue.background_stop_unconfirmed.title'
@@ -580,53 +638,13 @@ export class ConversationLiveProjection {
             ? 'conversation.issue.background_stop_unconfirmed_active.reason'
             : 'conversation.issue.background_stop_unconfirmed.reason'
           issue.action = 'none'
-        } else if (run.nativeEffectsState === 'pending' && work) {
-          issue.phase = 'background_working'
-          issue.backgroundStartedAt = resolveBackgroundStartedAt(owner.adapter, run)
-          issue.title =
-            issue.resultDisposition === 'incomplete'
-              ? 'Response incomplete. Background work continues.'
-              : 'Working in background…'
-          issue.titleKey =
-            issue.resultDisposition === 'incomplete'
-              ? 'conversation.issue.background_working_incomplete.title'
-              : 'conversation.issue.background_working.title'
-          issue.reason = ''
-          delete issue.reasonKey
-          issue.action = 'none'
-          if (work === 'stoppable' && owner.adapter.stopBackgroundWork) {
-            issue.backgroundStop = {
-              runId: run.id,
-              executorId: run.executorId,
-              nativeSessionId: run.nativeSessionId,
-              bindingGeneration: run.bindingGeneration ?? 1,
-            }
-            const queuedHint = !this.core.gate.canProjectImmediateSendWithLiveBackground(sessionId)
-            projectedQueuedHint = queuedHint
-            const bgRoles = this.core.conversations.listLiveBackgroundDelegationRoles(sessionId)
-            if (bgRoles.waitingWriteRoleSlugs.length > 0) {
-              issue.waitingWriteRoleSlugs = bgRoles.waitingWriteRoleSlugs
-              const rolesLabel = bgRoles.waitingWriteRoleSlugs.map((slug) => `@${slug}`).join(', ')
-              issue.reason = queuedHint
-                ? `Waiting to start ${rolesLabel}; new messages will queue until it finishes.`
-                : `Waiting to start ${rolesLabel}; a new message cancels the waiting ${rolesLabel}.`
-              issue.reasonKey = queuedHint
-                ? 'conversation.background.strip_hint_waiting_write_queued'
-                : 'conversation.background.strip_hint_waiting_write'
-              issue.reasonParams = { roles: rolesLabel }
-            } else if (queuedHint) {
-              issue.reason =
-                'Results will summarize when done; new messages will queue until it finishes.'
-              issue.reasonKey = 'conversation.background.strip_hint_queued'
-            }
-            if (bgRoles.runningReadOnlyRoleSlugs.length > 0) {
-              issue.runningReadOnlyRoleSlugs = bgRoles.runningReadOnlyRoleSlugs
-            }
-          } else {
-            issue.reason = 'The provider has not exposed a Stop target for this work.'
-            issue.reasonKey = 'conversation.issue.background_working_unstoppable.reason'
-            issue.action = 'none'
-          }
+        } else if (owner.backgroundStop || (run.nativeEffectsState === 'pending' && work)) {
+          decorateBackgroundIssue(
+            issue,
+            run,
+            owner,
+            owner.adapter.stopBackgroundWork ? work : 'working',
+          )
         }
       }
       if (
@@ -636,10 +654,7 @@ export class ConversationLiveProjection {
         issue.action = 'none'
       }
     }
-    const overlayCandidates: Array<{
-      readonly run: AgentRun
-      readonly owner: (typeof liveBackgroundOwners)[number]['owner']
-    }> = []
+    const overlayCandidates: Array<{ run: AgentRun; owner: NativeObservation }> = []
     for (const activeEntry of activeSessionExecutions) {
       const activeRun = this.core.conversations.findRun(activeEntry.run.id)
       const activeOwner = activeRun ? this.core.nativeObservations.get(activeRun.id) : undefined
@@ -678,77 +693,22 @@ export class ConversationLiveProjection {
       if (!work && !activeOwner.backgroundStop) continue
       const roleId = activeRun.roleId ?? LEAD_ROLE_ID
       const roleDisplayName = roleId !== LEAD_ROLE_ID ? roleDisplayNames?.get(roleId) : undefined
-      const activeQueuedHint =
-        work === 'stoppable' &&
-        !activeOwner.backgroundStop &&
-        !this.core.gate.canProjectImmediateSendWithLiveBackground(sessionId)
-      if (work === 'stoppable' && !activeOwner.backgroundStop) {
-        projectedQueuedHint = activeQueuedHint
-      }
-      const activeBgRoles =
-        work === 'stoppable' && !activeOwner.backgroundStop
-          ? this.core.conversations.listLiveBackgroundDelegationRoles(sessionId)
-          : { waitingWriteRoleSlugs: [], runningReadOnlyRoleSlugs: [] }
-      const activeRolesLabel = activeBgRoles.waitingWriteRoleSlugs
-        .map((slug) => `@${slug}`)
-        .join(', ')
-      projection.agents.push({
+      const issue: SessionIssue = {
         agentId: activeRun.agentId,
         ...(roleId !== LEAD_ROLE_ID ? { roleId } : {}),
         ...(roleDisplayName ? { roleDisplayName } : {}),
         generation: activeRun.bindingGeneration ?? 1,
         nativeSessionId: activeRun.nativeSessionId,
         runId: activeRun.id,
-        phase: activeOwner.backgroundStop ? 'background_stopping' : 'background_working',
-        backgroundStartedAt: resolveBackgroundStartedAt(activeOwner.adapter, activeRun),
-        title: activeOwner.backgroundStop ? 'Stopping…' : 'Working in background…',
-        titleKey: activeOwner.backgroundStop
-          ? 'conversation.issue.background_stopping.title'
-          : 'conversation.issue.background_working.title',
-        reason:
-          work !== 'stoppable' && !activeOwner.backgroundStop
-            ? 'The provider has not exposed a Stop target for this work.'
-            : activeBgRoles.waitingWriteRoleSlugs.length > 0
-              ? activeQueuedHint
-                ? `Waiting to start ${activeRolesLabel}; new messages will queue until it finishes.`
-                : `Waiting to start ${activeRolesLabel}; a new message cancels the waiting ${activeRolesLabel}.`
-              : activeQueuedHint
-                ? 'Results will summarize when done; new messages will queue until it finishes.'
-                : '',
-        ...(work !== 'stoppable' && !activeOwner.backgroundStop
-          ? { reasonKey: 'conversation.issue.background_working_unstoppable.reason' }
-          : activeBgRoles.waitingWriteRoleSlugs.length > 0
-            ? {
-                reasonKey: activeQueuedHint
-                  ? 'conversation.background.strip_hint_waiting_write_queued'
-                  : 'conversation.background.strip_hint_waiting_write',
-                reasonParams: { roles: activeRolesLabel },
-              }
-            : activeQueuedHint
-              ? { reasonKey: 'conversation.background.strip_hint_queued' }
-              : {}),
-        ...(activeBgRoles.waitingWriteRoleSlugs.length > 0
-          ? { waitingWriteRoleSlugs: activeBgRoles.waitingWriteRoleSlugs }
-          : {}),
-        ...(activeBgRoles.runningReadOnlyRoleSlugs.length > 0
-          ? { runningReadOnlyRoleSlugs: activeBgRoles.runningReadOnlyRoleSlugs }
-          : {}),
+        phase: 'background_working',
+        title: '',
+        reason: '',
         inputDisposition: 'submitted',
         resultDisposition: 'pending',
         action: 'none',
-        ...(work === 'stoppable' &&
-        !activeOwner.backgroundStop &&
-        activeOwner.adapter.stopBackgroundWork
-          ? {
-              backgroundStop: {
-                runId: activeRun.id,
-                executorId: activeRun.executorId,
-                nativeSessionId: activeRun.nativeSessionId,
-                bindingGeneration: activeRun.bindingGeneration ?? 1,
-              },
-            }
-          : {}),
-      })
+      }
+      decorateBackgroundIssue(issue, activeRun, activeOwner, work)
+      projection.agents.push(issue)
     }
     if (stoppingExecution) {
       if (projection.inputGate === 'open') projection.inputGate = 'send_blocked'
@@ -765,9 +725,17 @@ export class ConversationLiveProjection {
         projection.inputGate = 'open'
       }
     }
+    projection.leadDelivery = this.core.gate.projectLeadDelivery?.(
+      sessionId,
+      projection,
+      backgroundSend,
+    )
     if (recordProjection) {
-      if (projectedQueuedHint !== undefined) {
-        this.recordProjectedLiveBackgroundQueuedHint(sessionId, projectedQueuedHint)
+      if (backgroundSend) {
+        this.recordProjectedLiveBackgroundQueuedHint(
+          sessionId,
+          backgroundSend.state === 'unavailable',
+        )
       } else {
         this.projectedLiveBackgroundQueuedHint.delete(sessionId)
       }

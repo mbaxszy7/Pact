@@ -891,8 +891,11 @@ export class ConversationRepository extends ConversationReviewQueries {
     return queueAndSteerQueries.setConversationQueueEnabled(this.host, input)
   }
 
-  resumeConversationQueue(input: ConversationQueueActionInput): ConversationPatch {
-    return queueAndSteerQueries.resumeConversationQueue(this.host, input)
+  resumeConversationQueue(
+    input: ConversationQueueActionInput,
+    options?: { allowPendingBackgroundAnchorRunId?: string | undefined },
+  ): ConversationPatch {
+    return queueAndSteerQueries.resumeConversationQueue(this.host, input, options)
   }
 
   pauseConversationQueue(
@@ -1285,6 +1288,28 @@ export class ConversationRepository extends ConversationReviewQueries {
 
   cancelPreparedCollaborationAction(id: string): void {
     return collaborationQueries.cancelPreparedCollaborationAction(this.host, id)
+  }
+
+  transitionClaudeSuccessor(
+    ...args: [
+      sessionId: string,
+      id: string,
+      revision: number,
+      receipt: NonNullable<
+        import('@pact/contracts').CollaborationReceivedMetadata['claudeSuccessor']
+      >,
+      disposition?: 'paused' | 'unknown',
+    ]
+  ) {
+    return queueAndSteerQueries.transitionClaudeSuccessor(this.host, ...args)
+  }
+
+  materializeClaudeSuccessor(
+    input: BeginRunInput,
+    reservedRunId: string,
+    inherit: (run: AgentRun) => void,
+  ): BeginRunResult {
+    return runLifecycleQueries.materializeClaudeSuccessor(this.host, input, reservedRunId, inherit)
   }
 
   beginRun(input: BeginRunInput): BeginRunResult {

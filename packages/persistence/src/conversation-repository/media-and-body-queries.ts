@@ -1920,6 +1920,7 @@ export function readFrozenBatchInlineComments(
       sessionId: conversationInputBatches.sessionId,
       runId: conversationInputBatches.runId,
       messageId: conversationInputBatches.messageId,
+      clientMessageId: conversationInputBatches.clientMessageId,
       memberCount: conversationInputBatches.memberCount,
     })
     .from(conversationInputBatches)
@@ -1966,7 +1967,14 @@ export function readFrozenBatchInlineComments(
           .limit(1)
           .get(),
       ))
-  if (!authorizedForRun) return []
+  if (
+    !authorizedForRun &&
+    !repo.database.get(sql`SELECT 1 FROM collaboration_inputs
+    WHERE id=${batch.clientMessageId} AND session_id=${input.sessionId} AND state='accepted'
+      AND queue_state='dispatching' AND json_extract(metadata_json,'$.claudeSuccessor.phase')='prepared'
+      AND json_extract(metadata_json,'$.claudeSuccessor.reservedRunId')=${input.runId}`)
+  )
+    return []
 
   const inlined: Array<Pick<AnchoredComment, 'id' | 'body' | 'anchor'>> = []
   let usedBytes = 0

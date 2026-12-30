@@ -4303,3 +4303,296 @@ it('Claude prepare and read-answer accept opaque metadata records (tools-used, a
     await rm(root, { recursive: true, force: true })
   }
 })
+
+it('M6A: resolves queued_command attachments across read-answer, prepare, fork, inspect, and 3-generation Fork (Gen 1 -> Gen 2 -> Gen 3), failing closed on collisions', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pact-claude-queued-cmd-fork-'))
+  try {
+    const profile = join(root, 'claude-config')
+    const projectDir = join(root, 'workspace')
+    await mkdir(projectDir, { recursive: true })
+    const canonicalProject = await realpath(projectDir)
+    const projectKey = canonicalProject.replace(/[^a-zA-Z0-9]/g, '-')
+    const storeDir = join(profile, 'projects', projectKey)
+    await mkdir(storeDir, { recursive: true })
+
+    const gen1SessionId = randomUUID()
+    const run6Id = randomUUID()
+    const wakeAssistantId = randomUUID()
+    const queuedAttachmentPhysicalId = randomUUID()
+    const run7LogicalSourceUuid = randomUUID()
+    const run7AnswerId = randomUUID()
+    const now = new Date().toISOString()
+
+    const gen1Transcript =
+      [
+        {
+          type: 'user',
+          uuid: run6Id,
+          parentUuid: null,
+          sessionId: gen1SessionId,
+          cwd: canonicalProject,
+          timestamp: now,
+          message: { role: 'user', content: 'Start long background check' },
+        },
+        {
+          type: 'assistant',
+          uuid: wakeAssistantId,
+          parentUuid: run6Id,
+          sessionId: gen1SessionId,
+          cwd: canonicalProject,
+          timestamp: now,
+          message: {
+            id: 'msg-run6-wake',
+            role: 'assistant',
+            content: [{ type: 'text', text: 'Background update from Run 6.' }],
+          },
+        },
+        {
+          type: 'attachment',
+          uuid: queuedAttachmentPhysicalId,
+          parentUuid: wakeAssistantId,
+          isSidechain: false,
+          sessionId: gen1SessionId,
+          cwd: canonicalProject,
+          timestamp: now,
+          attachment: {
+            type: 'queued_command',
+            prompt: 'Follow up during wake',
+            source_uuid: run7LogicalSourceUuid,
+          },
+        },
+        {
+          type: 'assistant',
+          uuid: run7AnswerId,
+          parentUuid: queuedAttachmentPhysicalId,
+          sessionId: gen1SessionId,
+          cwd: canonicalProject,
+          timestamp: now,
+          message: {
+            id: 'msg-run7-answer',
+            role: 'assistant',
+            content: [{ type: 'text', text: 'Run 7 answer after wake absorption.' }],
+          },
+        },
+      ]
+        .map((row) => JSON.stringify(row))
+        .join('\n') + '\n'
+    await writeFile(join(storeDir, `${gen1SessionId}.jsonl`), gen1Transcript)
+
+    vi.stubEnv('CLAUDE_CONFIG_DIR', profile)
+    try {
+      const signal = new AbortController().signal
+      // Gen 1 read-answer & prepare using logical source_uuid (R7)
+      const gen1Read = await files.readAnswer(
+        {
+          cwd: canonicalProject,
+          nativeSessionId: gen1SessionId,
+          nativeTurnId: run7LogicalSourceUuid,
+        },
+        signal,
+      )
+      expect(gen1Read.answer).toBe('Run 7 answer after wake absorption.')
+
+      const gen1Prepared = await files.execute(
+        {
+          provider: 'claude',
+          action: 'prepare',
+          cwd: canonicalProject,
+          nativeSessionId: gen1SessionId,
+          nativeTurnId: run7LogicalSourceUuid,
+          responseHash: hash('Run 7 answer after wake absorption.'),
+        },
+        signal,
+      )
+      expect(gen1Prepared.nativeCutId).toBe(run7AnswerId)
+      expect(gen1Prepared.queuedCommandSourceMap).toHaveLength(1)
+      expect(gen1Prepared.queuedCommandSourceMap![0]![0]).toBe(run7LogicalSourceUuid)
+
+      // Gen 1 -> Gen 2 real SDK fork + inspect
+      const gen1Source = {
+        nativeSessionId: gen1SessionId,
+        nativeTurnId: run7LogicalSourceUuid,
+        nativeCutId: gen1Prepared.nativeCutId,
+        nativeInputIds: [run7LogicalSourceUuid],
+        bindingGeneration: 1,
+        throughSequence: 2,
+        deliveryCursor: 2,
+        prefixHash: gen1Prepared.prefixHash,
+        prefixBytes: gen1Prepared.prefixBytes,
+        prefixRecords: gen1Prepared.prefixRecords,
+      }
+      const gen2Forked = await files.execute(
+        {
+          provider: 'claude',
+          action: 'fork',
+          cwd: canonicalProject,
+          sourceCwd: canonicalProject,
+          nativeSessionId: gen1SessionId,
+          nativeTurnId: run7LogicalSourceUuid,
+          source: gen1Source,
+        },
+        signal,
+        async () => {},
+      )
+      const gen2PhysicalTurnId = gen2Forked.queuedCommandSourceMap!.find(
+        ([source]) => source === run7LogicalSourceUuid,
+      )![1]
+      expect(gen2PhysicalTurnId).not.toBe(queuedAttachmentPhysicalId)
+      expect(gen2PhysicalTurnId).not.toBe(run7LogicalSourceUuid)
+
+      const gen2Inspected = await files.execute(
+        {
+          provider: 'claude',
+          action: 'inspect',
+          cwd: canonicalProject,
+          nativeSessionId: gen2Forked.nativeSessionId,
+          source: gen1Source,
+          witness: {
+            version: 'pact-native-fork-v1',
+            nativeSessionId: gen2Forked.nativeSessionId,
+            sourceNativeSessionId: gen1SessionId,
+            sourceCutId: gen1Prepared.nativeCutId,
+            sourcePrefixHash: gen1Prepared.prefixHash,
+            candidatePrefixHash: gen2Forked.prefixHash,
+            idMap: gen2Forked.idMap,
+            queuedCommandSourceMap: gen2Forked.queuedCommandSourceMap,
+            candidatePrefixRecords: gen2Forked.rawRecords,
+            model: null,
+            effort: null,
+            permissionMode: 'ask',
+          },
+        },
+        signal,
+      )
+      expect(gen2Inspected.queuedCommandSourceMap).toEqual(gen2Forked.queuedCommandSourceMap)
+
+      // Gen 2 -> Gen 3 fork using remapped physical A' (as stored by completeForkSide!)
+      const gen2Prepared = await files.execute(
+        {
+          provider: 'claude',
+          action: 'prepare',
+          cwd: canonicalProject,
+          nativeSessionId: gen2Forked.nativeSessionId,
+          nativeTurnId: gen2PhysicalTurnId,
+          responseHash: hash('Run 7 answer after wake absorption.'),
+        },
+        signal,
+      )
+      const gen2Source = {
+        nativeSessionId: gen2Forked.nativeSessionId,
+        nativeTurnId: gen2PhysicalTurnId,
+        nativeCutId: gen2Prepared.nativeCutId,
+        nativeInputIds: [gen2PhysicalTurnId],
+        bindingGeneration: 1,
+        throughSequence: 2,
+        deliveryCursor: 2,
+        prefixHash: gen2Prepared.prefixHash,
+        prefixBytes: gen2Prepared.prefixBytes,
+        prefixRecords: gen2Prepared.prefixRecords,
+      }
+      const gen3Forked = await files.execute(
+        {
+          provider: 'claude',
+          action: 'fork',
+          cwd: canonicalProject,
+          sourceCwd: canonicalProject,
+          nativeSessionId: gen2Forked.nativeSessionId,
+          nativeTurnId: gen2PhysicalTurnId,
+          source: gen2Source,
+        },
+        signal,
+        async () => {},
+      )
+      const gen3PhysicalTurnId = new Map(gen3Forked.idMap).get(gen2PhysicalTurnId)!
+      expect(gen3PhysicalTurnId).toBeDefined()
+      const gen3Read = await files.readAnswer(
+        {
+          cwd: canonicalProject,
+          nativeSessionId: gen3Forked.nativeSessionId,
+          nativeTurnId: gen3PhysicalTurnId,
+        },
+        signal,
+      )
+      expect(gen3Read.answer).toBe('Run 7 answer after wake absorption.')
+
+      // Astra XHigh Shard B #8 guard: an internal queued_command with attachment.isMeta=true folded
+      // between two assistant segments must NOT truncate readAnswer or break prepare.
+      const metaSessionId = randomUUID()
+      const metaRootId = randomUUID()
+      const metaPart1Id = randomUUID()
+      const metaNotifId = randomUUID()
+      const metaPart2Id = randomUUID()
+      const metaTranscript =
+        [
+          {
+            type: 'user',
+            uuid: metaRootId,
+            parentUuid: null,
+            isSidechain: false,
+            sessionId: metaSessionId,
+            cwd: canonicalProject,
+            timestamp: now,
+            message: { role: 'user', content: 'Check background status' },
+          },
+          {
+            type: 'assistant',
+            uuid: metaPart1Id,
+            parentUuid: metaRootId,
+            sessionId: metaSessionId,
+            cwd: canonicalProject,
+            timestamp: now,
+            message: {
+              id: 'msg-meta-1',
+              role: 'assistant',
+              content: [{ type: 'text', text: 'First half before notification.' }],
+            },
+          },
+          {
+            type: 'attachment',
+            uuid: metaNotifId,
+            parentUuid: metaPart1Id,
+            isSidechain: false,
+            sessionId: metaSessionId,
+            cwd: canonicalProject,
+            timestamp: now,
+            attachment: {
+              type: 'queued_command',
+              isMeta: true,
+              prompt: '<task-notification>background finished</task-notification>',
+            },
+          },
+          {
+            type: 'assistant',
+            uuid: metaPart2Id,
+            parentUuid: metaNotifId,
+            sessionId: metaSessionId,
+            cwd: canonicalProject,
+            timestamp: now,
+            message: {
+              id: 'msg-meta-2',
+              role: 'assistant',
+              content: [{ type: 'text', text: 'Second half after notification.' }],
+            },
+          },
+        ]
+          .map((row) => JSON.stringify(row))
+          .join('\n') + '\n'
+      await writeFile(join(storeDir, `${metaSessionId}.jsonl`), metaTranscript)
+      const metaRead = await files.readAnswer(
+        {
+          cwd: canonicalProject,
+          nativeSessionId: metaSessionId,
+          nativeTurnId: metaRootId,
+        },
+        signal,
+      )
+      expect(metaRead.answer).toBe(
+        'First half before notification.\n\nSecond half after notification.',
+      )
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})

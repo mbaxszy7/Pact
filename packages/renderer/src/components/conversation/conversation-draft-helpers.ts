@@ -103,6 +103,7 @@ export interface ConversationHistoryControls {
     remove: () => Promise<boolean>
     returnToComposer: () => Promise<boolean>
     restoreReturned: () => Promise<boolean>
+    discardReturn?: () => Promise<boolean>
     resume: () => Promise<boolean>
     setEnabled: (enabled: boolean) => Promise<boolean>
   }
@@ -1039,6 +1040,7 @@ export interface ConversationFlow {
   setComposerDocument(value: import('./composer-document').ComposerDocument): boolean
   composerRoute: import('./composer-document').ComposerDocument['route']
   composerReturnedInputOperationId: string | undefined
+  composerQueueReturnOperationId?: string | undefined
   composerSkills: ComposerSkillSelection[]
   setComposerSkills(value: ComposerSkillSelection[]): void
   composerMention: ConversationComposerMention | undefined
@@ -1197,6 +1199,7 @@ export interface PendingSubmission {
   routeIntent?: NonNullable<ConversationSendInput['routeIntent']>
   returnedInputOperationId?: string | undefined
   queueReturnOperationId?: string | undefined
+  observedQueueReturnOperationId?: string | undefined
   acknowledgementError?: string
   operationId: string
   clientMessageId: string

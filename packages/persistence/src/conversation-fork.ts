@@ -2232,9 +2232,14 @@ export function completeForkSide(
       )
     assertForkWitnessMatchesAgent(agentId, intent.source, validated, intent.nativeSessionId, true)
     const map = new Map(validated.idMap)
+    const queuedSourceMap = new Map(validated.queuedCommandSourceMap)
+    const mappedId = (id: string) =>
+      map.get(id) ?? (agentId === 'claude' ? queuedSourceMap.get(id) : undefined)
     const inherited = database
       .select({
         id: agentRuns.id,
+        status: agentRuns.status,
+        nativeOutcome: agentRuns.nativeOutcome,
         turnId: agentRuns.nativeTurnId,
         nativeInputIdsJson: agentRuns.nativeInputIdsJson,
       })
@@ -2253,7 +2258,14 @@ export function completeForkSide(
     if (inherited.length > MAX_ENTITIES)
       throw new Error('The native identity map exceeds its record bound.')
     for (const run of inherited) {
-      const turnId = run.turnId ? map.get(run.turnId) : undefined
+      const turnId = run.turnId != null ? mappedId(run.turnId) : undefined
+      if (
+        run.turnId != null &&
+        !turnId &&
+        run.status === 'completed' &&
+        run.nativeOutcome === 'completed'
+      )
+        throw new Error('The native Fork omitted a completed Run from its identity map.')
       if (turnId) {
         if (Buffer.byteLength(run.nativeInputIdsJson) > 8192)
           throw new Error('The inherited native input identities exceed their byte bound.')
@@ -2269,11 +2281,13 @@ export function completeForkSide(
         const mappedInputIds = nativeInputIds.map((id) => {
           // Codex preserves opaque Turn/client-message identities verbatim; its
           // witness maps Turn boundaries only. Claude and Antigravity remap native input/step IDs.
-          const mapped = map.get(String(id)) ?? (agentId === 'codex' ? String(id) : undefined)
+          const mapped = mappedId(String(id)) ?? (agentId === 'codex' ? String(id) : undefined)
           if (!mapped)
             throw new Error('The native Fork omitted a consumed input from its identity map.')
           return mapped
         })
+        if (agentId === 'claude' && new Set(mappedInputIds).size !== mappedInputIds.length)
+          throw new Error('The native Fork mapped distinct inputs to the same identity.')
         database
           .update(agentRuns)
           .set({

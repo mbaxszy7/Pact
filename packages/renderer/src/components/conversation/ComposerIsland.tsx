@@ -189,6 +189,7 @@ export interface ComposerIslandProps {
   choosingImages: boolean
   composerMention?: ConversationComposerMention | undefined
   composerReturnedInputOperationId?: string | undefined
+  composerQueueReturnOperationId?: string | undefined
   editorValue: ComposerDocument
   pactCommandHint?: string | undefined
   handoffArriveKey?: string | number | undefined
@@ -481,7 +482,8 @@ function InteractiveComposerIsland({
   projectTerminals = EMPTY_PROJECT_TERMINALS,
   choosingImages,
   composerMention,
-  composerReturnedInputOperationId,
+  composerReturnedInputOperationId: _composerReturnedInputOperationId,
+  composerQueueReturnOperationId,
   editorValue,
   pactCommandHint,
   handoffArriveKey,
@@ -954,7 +956,31 @@ function InteractiveComposerIsland({
               queue={queue}
               pending={queueActions.pending}
               disabled={composerDisabled || sending}
-              canResume={!continuationBlocked}
+              canResume={
+                !continuationBlocked ||
+                (!isSideChat &&
+                  !stopping &&
+                  !stoppingBackgroundInQueue &&
+                  visibleSessionIssues?.inputGate === 'open' &&
+                  visibleSessionIssues.leadDelivery !== 'blocked' &&
+                  visibleSessionIssues.leadDelivery !== 'checking' &&
+                  session.settings.lead.agentId === 'claude' &&
+                  !queuedInput?.workflowCommand &&
+                  !hasUnfinishedTask &&
+                  visibleSessionIssues.agents.some(
+                    (issue) =>
+                      issue.agentId === 'claude' &&
+                      (issue.roleId ?? 'lead') === 'lead' &&
+                      issue.phase === 'background_working' &&
+                      Boolean(issue.backgroundStop),
+                  ) &&
+                  !visibleSessionIssues.agents.some(
+                    (issue) =>
+                      issue.phase === 'background_stopping' ||
+                      issue.phase === 'background_check' ||
+                      issue.phase === 'background_checking',
+                  ))
+              }
               backgroundStatus={
                 stoppingBackgroundInQueue
                   ? 'stopping'
@@ -964,6 +990,13 @@ function InteractiveComposerIsland({
                       ? 'waiting'
                       : undefined
               }
+              liveBackgroundClear={Boolean(
+                visibleSessionIssues &&
+                !waitingBackgroundIssue &&
+                !stoppingBackgroundInQueue &&
+                (visibleSessionIssues.leadDelivery === 'immediate' ||
+                  visibleSessionIssues.leadDelivery === 'coordinate_read_only'),
+              )}
               showSteer={
                 activeRun?.status === 'running' &&
                 !activeRun.collaboration &&
@@ -1189,18 +1222,30 @@ function InteractiveComposerIsland({
 
               {queue?.returnedInput &&
               queueActions &&
-              composerReturnedInputOperationId !== queue.returnedInput.operationId ? (
-                <button
-                  type="button"
-                  className="pact-pressable min-h-7 cursor-pointer self-start rounded-control px-2 text-caption font-medium text-secondary hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
-                  disabled={composerDisabled || sending || stopping || queueActions.pending}
-                  title={t('conversation.composer.restore_returned_title')}
-                  onClick={() => void onReturnQueueMessageToComposer(true)}
-                >
-                  {history.restoringInput
-                    ? t('conversation.composer.restoring')
-                    : t('conversation.composer.restore_returned')}
-                </button>
+              composerQueueReturnOperationId !== queue.returnedInput.operationId ? (
+                <div className="flex flex-wrap items-center gap-1.5 self-start">
+                  <button
+                    type="button"
+                    className="pact-pressable min-h-7 cursor-pointer rounded-control px-2 text-caption font-medium text-secondary hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
+                    disabled={composerDisabled || sending || stopping || queueActions.pending}
+                    title={t('conversation.composer.restore_returned_title')}
+                    onClick={() => void onReturnQueueMessageToComposer(true)}
+                  >
+                    {history.restoringInput
+                      ? t('conversation.composer.restoring')
+                      : t('conversation.composer.restore_returned')}
+                  </button>
+                  {queueActions.discardReturn ? (
+                    <button
+                      type="button"
+                      className="pact-pressable min-h-7 cursor-pointer rounded-control px-2 text-caption font-medium text-tertiary hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
+                      disabled={composerDisabled || sending || stopping || queueActions.pending}
+                      onClick={() => void queueActions.discardReturn?.()}
+                    >
+                      {t('conversation.composer.dismiss_returned')}
+                    </button>
+                  ) : null}
+                </div>
               ) : null}
 
               {isSideChat && lastMainSync?.sideChatId === session.id ? (
@@ -1294,7 +1339,9 @@ function InteractiveComposerIsland({
                       visibleSessionIssues?.agents.some(
                         (issue) =>
                           (issue.phase === 'background_working' ||
-                            issue.phase === 'background_stopping') &&
+                            issue.phase === 'background_stopping' ||
+                            issue.phase === 'background_check' ||
+                            issue.phase === 'background_checking') &&
                           (activeWriteLease.roleSlug
                             ? leaseRoleId
                               ? issue.roleId === leaseRoleId

@@ -69,6 +69,7 @@ import {
   digestDelegateRoleInput,
   type StageDelegationResult,
 } from './delegation-tracker'
+import { isWakeTaskRead } from './live-session'
 import { denyUnmanagedWorktree, isRequestUuid } from './permissions-and-settings'
 
 export { digestDelegateRoleInput, type StageDelegationResult }
@@ -111,6 +112,7 @@ export interface ClaudePlanCaptureHost {
   readonly signal: AbortSignal
   readonly observationSignal: AbortSignal
   readonly isTerminalOrReleased: () => boolean
+  readonly isPostTerminalWakeTaskControlAllowed?: (() => boolean) | undefined
   readonly isPostTerminalWakeDelegationAllowed?: (() => boolean) | undefined
   readonly onPostTerminalControlCallback?: (() => void) | undefined
   readonly getProjectionFailure: () => AgentExecutionError | undefined
@@ -1466,7 +1468,11 @@ export class ClaudePlanCaptureCoordinator {
                     hook.session_id !== resolvedSessionId ||
                     this.host.signal.aborted ||
                     hookOptions.signal.aborted ||
-                    this.host.isTerminalOrReleased() ||
+                    (this.host.isTerminalOrReleased() &&
+                      !(
+                        isWakeTaskRead(matchedTool) &&
+                        this.host.isPostTerminalWakeTaskControlAllowed?.()
+                      )) ||
                     !toolUseId
                   ) {
                     return {

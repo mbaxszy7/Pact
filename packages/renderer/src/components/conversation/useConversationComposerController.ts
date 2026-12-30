@@ -84,6 +84,7 @@ export interface UseConversationComposerControllerOptions {
   composerMention?: ConversationComposerMention | undefined
   composerRoute?: ComposerDocument['route']
   composerReturnedInputOperationId?: string | undefined
+  composerQueueReturnOperationId?: string | undefined
   composerRevision: number
   composerImages: readonly DraftImage[]
   composerTerminals: readonly ComposerTerminalAttachmentDraft[]
@@ -195,6 +196,7 @@ export function useConversationComposerController({
   composerMention,
   composerRoute,
   composerReturnedInputOperationId,
+  composerQueueReturnOperationId,
   composerRevision,
   composerImages,
   composerTerminals,
@@ -263,6 +265,7 @@ export function useConversationComposerController({
   const replacementAttempt = useRef<{ taskId: string; revision: number } | undefined>(undefined)
   const replacementRestoreFocus = useRef(false)
 
+  const restoredDraftOriginId = composerReturnedInputOperationId ?? composerQueueReturnOperationId
   const replacementDraftToken = useMemo(
     () => ({}),
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- Deliberate identity token over the draft inputs.
@@ -271,7 +274,7 @@ export function useConversationComposerController({
       composerSkills,
       composerMention,
       composerRoute,
-      composerReturnedInputOperationId,
+      restoredDraftOriginId,
       composerImages,
       composerTerminals,
       composerConversations,
@@ -312,9 +315,9 @@ export function useConversationComposerController({
       skills: composerSkills,
       mention: composerMention,
       route: composerRoute,
-      returnedInputOperationId: composerReturnedInputOperationId,
+      returnedInputOperationId: restoredDraftOriginId,
     }),
-    [composer, composerSkills, composerMention, composerRoute, composerReturnedInputOperationId],
+    [composer, composerSkills, composerMention, composerRoute, restoredDraftOriginId],
   )
 
   const composerPrefix = parseComposerCommandPrefix(composer, composerSkills)
@@ -1297,11 +1300,7 @@ export function useConversationComposerController({
         onNotice(t('conversation.composer.btw_reply_first'))
         return
       }
-      if (
-        composerReturnedInputOperationId ||
-        returnedInput?.state === 'installed' ||
-        queue?.returnedInput?.operationId
-      ) {
+      if (composerReturnedInputOperationId || returnedInput?.state === 'installed') {
         onNotice(t('conversation.composer.btw_clear_saved'))
         return
       }
@@ -1309,7 +1308,8 @@ export function useConversationComposerController({
         composerImages.length > 0 ||
         composerTerminals.length > 0 ||
         composerConversations.length > 0 ||
-        draftComments.length > 0
+        draftComments.length > 0 ||
+        Boolean(history.draftPage?.hasMore || history.draftPage?.hasEarlier)
       ) {
         onNotice(t('conversation.composer.btw_remove_attachments'))
         return

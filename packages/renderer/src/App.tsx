@@ -2132,6 +2132,7 @@ function App(): React.JSX.Element {
         conversationComposerMention={conversation.composerMention}
         conversationComposerRoute={conversation.composerRoute}
         conversationComposerReturnedInputOperationId={conversation.composerReturnedInputOperationId}
+        conversationComposerQueueReturnOperationId={conversation.composerQueueReturnOperationId}
         conversationComposerRevision={conversation.composerRevision}
         onClearSubmittedConversationDraft={(expectedRevision) => {
           if (selectedSessionId) {

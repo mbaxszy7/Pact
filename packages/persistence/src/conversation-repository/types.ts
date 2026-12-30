@@ -365,6 +365,7 @@ export interface BeginRunInput {
   skillInvocation?: PersistedSkillInvocation | undefined
   returnedInputOperationId?: string | undefined
   queueReturnOperationId?: string | undefined
+  observedQueueReturnOperationId?: string | undefined
   leadHandoffRunId?: string | undefined
   content: string
   imageIds?: string[] | undefined

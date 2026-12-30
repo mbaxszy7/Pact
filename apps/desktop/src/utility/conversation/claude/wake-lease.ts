@@ -3,6 +3,8 @@ import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk'
 export const CLAUDE_WAKE_LEASE_MS = 30_000
 const MAX_TRACKED_WORK_ITEMS = 64
 const MAX_TRACKED_WORK_BYTES = 64 * 1024
+const MAX_OBSERVED_RUN_IDS = 256
+const MAX_OBSERVED_RUN_ID_BYTES = 32 * 1024
 const MAX_ID_LENGTH = 1024
 const MAX_RUN_ID_LENGTH = 256
 
@@ -13,9 +15,14 @@ export interface ClaudeTaskEntry {
 
 export interface ClaudeNativeWorkHandoffState {
   readonly backgroundStartedAt?: string | undefined
+  readonly hooks: readonly string[]
+  readonly promotions: readonly ClaudeTaskEntry[]
+  readonly observedReportableTask: boolean
   readonly tasks: readonly ClaudeTaskEntry[]
   readonly ambientTasks: readonly string[]
   readonly suppressedTaskIds: readonly string[]
+  readonly pendingWakeRunIds: readonly string[]
+  readonly disappearedTasks: readonly ClaudeTaskEntry[]
   readonly observedRunIds: readonly string[]
   readonly hasBackgroundLevel: boolean
 }
@@ -49,15 +56,21 @@ export function readBoundedRunId(value: unknown): {
  * If the active set or its identifiers exceed their bounds, report `unconfirmed`.
  */
 export class ClaudeNativeWork {
+  observedReportableTask = false
+  private inheritedWakeCount = 0
+  private readonly promotions = new Map<string, string>()
   private readonly hooks = new Set<string>()
   private readonly tasks = new Map<string, ClaudeTaskEntry>()
   private readonly ambientTasks = new Set<string>()
-  private readonly foregroundTasks = new Set<string>()
+  private readonly foregroundTasks = new Map<string, string | undefined>()
   private readonly suppressedTaskIds = new Set<string>()
   private readonly observedRunIds = new Set<string>()
   private hasBackgroundLevel = false
   private unconfirmed = false
-  private wakePendingCount = 0
+  private observedRunIdBytes = 0
+  // An empty string preserves the FIFO position of a notification without a run ID.
+  private readonly pendingWakeRunIds: string[] = []
+  private readonly disappearedTasks = new Map<string, string | undefined>()
   private wakeLeaseDeadlineMs: number | undefined
   private batchStartedAt: string | undefined
 
@@ -91,7 +104,7 @@ export class ClaudeNativeWork {
   }
 
   get hasWakeCandidate(): boolean {
-    return this.wakePendingCount > 0
+    return this.pendingWakeRunIds.length > 0
   }
 
   get wakeLeaseActive(): boolean {
@@ -107,47 +120,146 @@ export class ClaudeNativeWork {
   }
 
   hasObservedRunId(runId: string): boolean {
-    return this.observedRunIds.has(runId)
+    if (!this.observedRunIds.has(runId)) return false
+    this.rememberRunId(runId)
+    return true
   }
 
   exportHandoffState(): ClaudeNativeWorkHandoffState {
     return {
       backgroundStartedAt: this.batchStartedAt,
+      hooks: [...this.hooks],
+      promotions: [...this.promotions].map(([taskId, runId]) => ({ taskId, runId })),
+      observedReportableTask: this.observedReportableTask,
       tasks: [...this.tasks.values()],
       ambientTasks: [...this.ambientTasks],
       suppressedTaskIds: [...this.suppressedTaskIds],
+      pendingWakeRunIds: [...this.pendingWakeRunIds],
+      disappearedTasks: [...this.disappearedTasks].map(([taskId, runId]) => ({ taskId, runId })),
       observedRunIds: [...this.observedRunIds],
       hasBackgroundLevel: this.hasBackgroundLevel,
     }
   }
 
   importHandoffState(state: ClaudeNativeWorkHandoffState): void {
+    this.resetForNextTurn()
+    if (
+      state.tasks.length +
+        state.ambientTasks.length +
+        state.hooks.length +
+        state.promotions.length >
+        MAX_TRACKED_WORK_ITEMS ||
+      state.suppressedTaskIds.length > MAX_TRACKED_WORK_ITEMS ||
+      state.disappearedTasks.length > MAX_TRACKED_WORK_ITEMS ||
+      state.pendingWakeRunIds.length > MAX_TRACKED_WORK_ITEMS ||
+      state.observedRunIds.length > MAX_OBSERVED_RUN_IDS
+    ) {
+      this.unconfirmed = true
+      return
+    }
+    this.observedReportableTask = state.observedReportableTask
+    for (const id of state.hooks) {
+      if (!this.canAdmit(false, id)) {
+        this.unconfirmed = true
+        return
+      }
+      this.hooks.add(id)
+    }
+    for (const { taskId, runId } of state.promotions) {
+      if (
+        !runId ||
+        readBoundedRunId({ runId }).invalid ||
+        !this.canAdmit(false, taskId, Buffer.byteLength(runId))
+      ) {
+        this.unconfirmed = true
+        return
+      }
+      this.promotions.set(taskId, runId)
+      this.rememberRunId(runId)
+    }
     this.batchStartedAt = state.backgroundStartedAt
     this.hasBackgroundLevel = state.hasBackgroundLevel
     for (const entry of state.tasks) {
+      if (
+        readBoundedRunId(entry).invalid ||
+        !this.canAdmit(false, entry.taskId, Buffer.byteLength(entry.runId ?? ''))
+      ) {
+        this.unconfirmed = true
+        return
+      }
       this.tasks.set(entry.taskId, entry)
     }
     for (const id of state.ambientTasks) {
+      if (!this.canAdmit(false, id)) {
+        this.unconfirmed = true
+        return
+      }
       this.ambientTasks.add(id)
     }
     for (const id of state.suppressedTaskIds) {
-      this.suppressedTaskIds.add(id)
+      if (this.tasks.has(id)) this.suppressedTaskIds.add(id)
     }
-    for (const id of state.observedRunIds) {
-      this.rememberRunId(id)
+    for (const entry of state.disappearedTasks) {
+      if (!entry.taskId || entry.taskId.length > MAX_ID_LENGTH || readBoundedRunId(entry).invalid) {
+        this.unconfirmed = true
+        return
+      }
+      this.disappearedTasks.set(entry.taskId, entry.runId)
     }
+    for (const id of state.pendingWakeRunIds) this.addWakeCandidate(id)
+    this.inheritedWakeCount = this.pendingWakeRunIds.length
+    for (const task of this.tasks.values()) this.rememberRunId(task.runId)
+    // Replaying in insertion order restores recency after pinning the live identities.
+    for (const id of state.observedRunIds) this.rememberRunId(id)
   }
 
   private rememberRunId(runId: string | undefined): void {
-    if (runId && this.observedRunIds.size < MAX_TRACKED_WORK_ITEMS) {
-      this.observedRunIds.add(runId)
+    if (!runId) return
+    if (runId.length > MAX_RUN_ID_LENGTH) {
+      this.unconfirmed = true
+      return
     }
+    if (!this.observedRunIds.delete(runId)) this.observedRunIdBytes += Buffer.byteLength(runId)
+    this.observedRunIds.add(runId)
+    if (
+      this.observedRunIds.size <= MAX_OBSERVED_RUN_IDS &&
+      this.observedRunIdBytes <= MAX_OBSERVED_RUN_ID_BYTES
+    )
+      return
+
+    const pinned = new Set([...this.pendingWakeRunIds, ...this.promotions.values()])
+    for (const task of this.tasks.values()) if (task.runId) pinned.add(task.runId)
+    for (const id of this.observedRunIds) {
+      if (pinned.has(id)) continue
+      this.observedRunIds.delete(id)
+      this.observedRunIdBytes -= Buffer.byteLength(id)
+      if (
+        this.observedRunIds.size <= MAX_OBSERVED_RUN_IDS &&
+        this.observedRunIdBytes <= MAX_OBSERVED_RUN_ID_BYTES
+      )
+        return
+    }
+    // Never keep an over-budget history or claim a complete observation after losing a pin.
+    this.unconfirmed = true
+    this.observedRunIds.delete(runId)
+    this.observedRunIdBytes -= Buffer.byteLength(runId)
   }
 
-  private addWakeCandidate(): void {
-    if (this.wakePendingCount < MAX_TRACKED_WORK_ITEMS) {
-      this.wakePendingCount += 1
+  private addWakeCandidate(runId?: string): void {
+    if (runId && this.pendingWakeRunIds.includes(runId)) {
+      this.rememberRunId(runId)
+      return
     }
+    if (
+      this.pendingWakeRunIds.length >= MAX_TRACKED_WORK_ITEMS ||
+      (runId && runId.length > MAX_RUN_ID_LENGTH)
+    ) {
+      this.rememberRunId(runId)
+      this.unconfirmed = true
+      return
+    }
+    this.pendingWakeRunIds.push(runId ?? '')
+    this.rememberRunId(runId)
   }
 
   armWakeLease(durationMs = CLAUDE_WAKE_LEASE_MS): number {
@@ -158,8 +270,15 @@ export class ClaudeNativeWork {
     return deadline
   }
 
+  clearForegroundWakeCandidates(): void {
+    if (!this.inheritedWakeCount) this.clearWakeCandidate()
+    else this.pendingWakeRunIds.length = this.inheritedWakeCount
+  }
+
   clearWakeCandidate(): void {
-    this.wakePendingCount = 0
+    this.inheritedWakeCount = 0
+    this.pendingWakeRunIds.length = 0
+    this.disappearedTasks.clear()
     this.wakeLeaseDeadlineMs = undefined
   }
 
@@ -168,15 +287,23 @@ export class ClaudeNativeWork {
       this.batchStartedAt = undefined
   }
 
-  consumeWake(): void {
-    this.wakePendingCount = Math.max(0, this.wakePendingCount - 1)
-    if (this.wakePendingCount === 0) {
-      this.wakeLeaseDeadlineMs = undefined
-    }
+  consumeAbsorbedWake(originRunId: string): void {
+    this.consumeWake(originRunId)
+  }
+
+  consumeWake(originRunId?: string): void {
+    // Only an unidentified result may consume the oldest notification.
+    const remove = originRunId ? this.pendingWakeRunIds.indexOf(originRunId) : 0
+    if (remove < 0) return
+    if (remove < this.inheritedWakeCount) this.inheritedWakeCount--
+    this.pendingWakeRunIds.splice(remove, 1)
+    if (!this.hasWakeCandidate) this.wakeLeaseDeadlineMs = undefined
   }
 
   resetForNextTurn(): void {
     this.batchStartedAt = undefined
+    this.observedReportableTask = false
+    this.promotions.clear()
     this.hooks.clear()
     this.tasks.clear()
     this.ambientTasks.clear()
@@ -185,8 +312,8 @@ export class ClaudeNativeWork {
     this.observedRunIds.clear()
     this.hasBackgroundLevel = false
     this.unconfirmed = false
-    this.wakePendingCount = 0
-    this.wakeLeaseDeadlineMs = undefined
+    this.observedRunIdBytes = 0
+    this.clearWakeCandidate()
   }
 
   private budgetUsage(): { count: number; bytes: number } {
@@ -196,9 +323,16 @@ export class ClaudeNativeWork {
       bytes += Buffer.byteLength(entry.taskId) + (entry.runId ? Buffer.byteLength(entry.runId) : 0)
     }
     for (const id of this.ambientTasks) bytes += Buffer.byteLength(id)
-    for (const id of this.foregroundTasks) bytes += Buffer.byteLength(id)
+    for (const [id, runId] of this.foregroundTasks)
+      bytes += Buffer.byteLength(id) + Buffer.byteLength(runId ?? '')
+    for (const [id, runId] of this.promotions)
+      bytes += Buffer.byteLength(id) + Buffer.byteLength(runId)
     const count =
-      this.hooks.size + this.tasks.size + this.ambientTasks.size + this.foregroundTasks.size
+      this.promotions.size +
+      this.hooks.size +
+      this.tasks.size +
+      this.ambientTasks.size +
+      this.foregroundTasks.size
     return { count, bytes }
   }
 
@@ -206,7 +340,7 @@ export class ClaudeNativeWork {
     if (!value || value.length > MAX_ID_LENGTH) return false
     const usage = this.budgetUsage()
     const nextCount = alreadyPresent ? usage.count : usage.count + 1
-    const nextBytes = usage.bytes + (alreadyPresent ? 0 : Buffer.byteLength(value) + extraBytes)
+    const nextBytes = usage.bytes + (alreadyPresent ? 0 : Buffer.byteLength(value)) + extraBytes
     return nextCount <= MAX_TRACKED_WORK_ITEMS && nextBytes <= MAX_TRACKED_WORK_BYTES
   }
 
@@ -266,12 +400,14 @@ export class ClaudeNativeWork {
             return empty
           }
           if (!nextTasks.has(task.task_id)) {
+            const runId =
+              parsedRun.value ??
+              this.tasks.get(task.task_id)?.runId ??
+              this.promotions.get(task.task_id) ??
+              this.foregroundTasks.get(task.task_id)
             count += 1
-            bytes +=
-              Buffer.byteLength(task.task_id) +
-              (parsedRun.value ? Buffer.byteLength(parsedRun.value) : 0)
-            nextTasks.set(task.task_id, { taskId: task.task_id, runId: parsedRun.value })
-            this.rememberRunId(parsedRun.value)
+            bytes += Buffer.byteLength(task.task_id) + Buffer.byteLength(runId ?? '')
+            nextTasks.set(task.task_id, { taskId: task.task_id, runId })
           }
         }
         if (count > MAX_TRACKED_WORK_ITEMS || bytes > MAX_TRACKED_WORK_BYTES) {
@@ -279,21 +415,43 @@ export class ClaudeNativeWork {
           return empty
         }
       }
+      for (const [id, runId] of this.foregroundTasks) {
+        if (nextTasks.has(id) || nextAmbient.has(id)) continue
+        count++
+        bytes += Buffer.byteLength(id) + Buffer.byteLength(runId ?? '')
+      }
+      if (count > MAX_TRACKED_WORK_ITEMS || bytes > MAX_TRACKED_WORK_BYTES) {
+        this.unconfirmed = true
+        return empty
+      }
+      // A promotion supplies identity only until this authoritative level.
+      this.promotions.clear()
       for (const [taskId, entry] of nextTasks) {
         const prev = this.tasks.get(taskId)
-        if (!prev || prev.runId !== entry.runId) nonAmbientTaskStarted = true
+        if (!prev || prev.runId !== entry.runId) {
+          nonAmbientTaskStarted = true
+          this.suppressedTaskIds.delete(taskId)
+          this.disappearedTasks.delete(taskId)
+        }
         this.foregroundTasks.delete(taskId)
-        this.suppressedTaskIds.delete(taskId)
       }
       for (const id of nextAmbient) this.foregroundTasks.delete(id)
-      for (const previousId of this.tasks.keys()) {
-        if (nextAmbient.has(previousId)) reclassifiedAsAmbient = true
-        else if (!nextTasks.has(previousId) && !this.suppressedTaskIds.delete(previousId))
-          this.addWakeCandidate()
+      for (const [id, entry] of this.tasks) {
+        if (nextTasks.has(id)) continue
+        const notified = this.suppressedTaskIds.delete(id)
+        if (nextAmbient.has(id)) reclassifiedAsAmbient = true
+        else if (!notified) {
+          // The matching task_notification may arrive after this level snapshot.
+          if (this.disappearedTasks.size >= MAX_TRACKED_WORK_ITEMS)
+            this.disappearedTasks.delete(this.disappearedTasks.keys().next().value!)
+          this.disappearedTasks.set(id, entry.runId)
+          this.addWakeCandidate(entry.runId)
+        }
       }
       this.tasks.clear()
       this.ambientTasks.clear()
       for (const [id, entry] of nextTasks) this.tasks.set(id, entry)
+      for (const entry of nextTasks.values()) this.rememberRunId(entry.runId)
       for (const id of nextAmbient) this.ambientTasks.add(id)
       if (this.tasks.size > 0) reportableBackgroundObserved = true
       if (this.tasks.size === 0) this.suppressedTaskIds.clear()
@@ -309,26 +467,40 @@ export class ClaudeNativeWork {
         this.unconfirmed = true
         return empty
       }
-      this.rememberRunId(parsedRun.value)
-      if (taskId) {
+      const tracked = this.tasks.get(taskId)
+      const prior = this.disappearedTasks.get(taskId)
+      const disappeared =
+        this.disappearedTasks.has(taskId) &&
+        (!prior || !parsedRun.value || prior === parsedRun.value)
+      const runId = parsedRun.value ?? tracked?.runId ?? this.promotions.get(taskId) ?? prior
+      const current = !tracked?.runId || !runId || tracked.runId === runId
+      const notified = current && this.suppressedTaskIds.has(taskId)
+      if (disappeared) this.disappearedTasks.delete(taskId)
+      if (taskId && current) {
         this.foregroundTasks.delete(taskId)
+        this.promotions.delete(taskId)
         if (!this.hasBackgroundLevel) {
           this.tasks.delete(taskId)
           this.ambientTasks.delete(taskId)
+        } else if (tracked) {
+          // A notification seen first accounts for the eventual level disappearance.
+          this.suppressedTaskIds.add(taskId)
         }
       }
       if (isAmbientTask(message) || message.status === 'stopped') {
         wakeNotification = 'suppressed'
-        if (
-          taskId &&
-          this.tasks.has(taskId) &&
-          this.suppressedTaskIds.size < MAX_TRACKED_WORK_ITEMS
-        ) {
-          this.suppressedTaskIds.add(taskId)
-        }
       } else {
         wakeNotification = 'eligible'
-        this.addWakeCandidate()
+        if (disappeared || notified) {
+          // Level snapshots may omit the run ID supplied by a later notification.
+          if (disappeared && !prior && runId) {
+            const anonymous = this.pendingWakeRunIds.indexOf('')
+            if (anonymous >= 0) this.pendingWakeRunIds[anonymous] = runId
+          }
+          this.rememberRunId(runId)
+        } else {
+          this.addWakeCandidate(runId)
+        }
         reportableBackgroundObserved = true
       }
     } else if (message.subtype === 'task_started') {
@@ -337,13 +509,17 @@ export class ClaudeNativeWork {
         this.unconfirmed = true
         return empty
       }
+      this.promotions.delete(message.task_id)
+      this.disappearedTasks.delete(message.task_id)
       const ambient = isAmbientTask(message)
       if (Reflect.get(message, 'is_backgrounded') === false && !ambient) {
         if (!this.tasks.has(message.task_id) && !this.ambientTasks.has(message.task_id)) {
-          if (!this.canAdmit(this.foregroundTasks.has(message.task_id), message.task_id)) {
+          const previous = this.foregroundTasks.get(message.task_id)
+          const extra = Buffer.byteLength(parsedRun.value ?? '') - Buffer.byteLength(previous ?? '')
+          if (!this.canAdmit(this.foregroundTasks.has(message.task_id), message.task_id, extra)) {
             this.unconfirmed = true
           } else {
-            this.foregroundTasks.add(message.task_id)
+            this.foregroundTasks.set(message.task_id, parsedRun.value)
           }
         }
         return empty
@@ -361,11 +537,11 @@ export class ClaudeNativeWork {
           }
         }
       } else {
-        this.rememberRunId(parsedRun.value)
         if (!this.hasBackgroundLevel) {
           reportableBackgroundObserved = true
           nonAmbientTaskStarted = true
-          const extra = parsedRun.value ? Buffer.byteLength(parsedRun.value) : 0
+          const previous = this.tasks.get(message.task_id)?.runId
+          const extra = Buffer.byteLength(parsedRun.value ?? '') - Buffer.byteLength(previous ?? '')
           if (
             this.ambientTasks.has(message.task_id) ||
             !this.canAdmit(this.tasks.has(message.task_id), message.task_id, extra)
@@ -377,6 +553,7 @@ export class ClaudeNativeWork {
         } else if (this.tasks.has(message.task_id)) {
           reportableBackgroundObserved = true
         }
+        this.rememberRunId(parsedRun.value)
       }
     } else if (message.subtype === 'task_updated') {
       const status = message.patch.status ?? ''
@@ -396,32 +573,64 @@ export class ClaudeNativeWork {
         const currentRun = this.tasks.get(message.task_id)?.runId
         if (currentRun && patchRun.value && currentRun !== patchRun.value) return empty
         reclassifiedAsAmbient = this.tasks.delete(message.task_id)
-        const tracked = this.foregroundTasks.delete(message.task_id) || reclassifiedAsAmbient
+        const tracked =
+          this.promotions.delete(message.task_id) ||
+          this.foregroundTasks.delete(message.task_id) ||
+          reclassifiedAsAmbient
         if (isTerminal && !this.hasBackgroundLevel) this.ambientTasks.delete(message.task_id)
         else if (tracked) this.ambientTasks.add(message.task_id)
       } else if (this.foregroundTasks.has(message.task_id)) {
+        const effectiveRunId = patchRun.value ?? this.foregroundTasks.get(message.task_id)
         if (isTerminal || promoted) this.foregroundTasks.delete(message.task_id)
+        else if (patchRun.value) {
+          const extra =
+            Buffer.byteLength(patchRun.value) -
+            Buffer.byteLength(this.foregroundTasks.get(message.task_id) ?? '')
+          if (!this.canAdmit(true, message.task_id, extra)) this.unconfirmed = true
+          else this.foregroundTasks.set(message.task_id, patchRun.value)
+        }
         if (promoted) {
           reportableBackgroundObserved = true
           if (!isTerminal) {
             nonAmbientTaskStarted = true
-            if (!this.hasBackgroundLevel) {
-              const extra = patchRun.value ? Buffer.byteLength(patchRun.value) : 0
+            if (this.hasBackgroundLevel) {
+              if (effectiveRunId) {
+                if (!this.canAdmit(false, message.task_id, Buffer.byteLength(effectiveRunId)))
+                  this.unconfirmed = true
+                else this.promotions.set(message.task_id, effectiveRunId)
+              }
+            } else {
+              const extra = Buffer.byteLength(effectiveRunId ?? '')
               if (!this.canAdmit(this.tasks.has(message.task_id), message.task_id, extra)) {
                 this.unconfirmed = true
               } else {
-                this.tasks.set(message.task_id, { taskId: message.task_id, runId: patchRun.value })
+                this.tasks.set(message.task_id, { taskId: message.task_id, runId: effectiveRunId })
               }
             }
-          } else if (status !== 'killed') {
-            this.addWakeCandidate()
           }
+          if (isTerminal && status !== 'killed') this.addWakeCandidate(effectiveRunId)
+          else this.rememberRunId(effectiveRunId)
         }
-      } else if (isTerminal && !this.hasBackgroundLevel) {
-        const wasNonAmbient = this.tasks.delete(message.task_id)
-        this.ambientTasks.delete(message.task_id)
-        if (wasNonAmbient && status !== 'killed') {
-          this.addWakeCandidate()
+      } else {
+        const task = this.tasks.get(message.task_id)
+        if (task && patchRun.value) {
+          if (task.runId && task.runId !== patchRun.value) {
+            this.rememberRunId(patchRun.value)
+            return empty
+          }
+          if (!task.runId) {
+            if (!this.canAdmit(true, task.taskId, Buffer.byteLength(patchRun.value))) {
+              this.unconfirmed = true
+              return empty
+            }
+            this.tasks.set(task.taskId, { taskId: task.taskId, runId: patchRun.value })
+          }
+          this.rememberRunId(patchRun.value)
+        }
+        if (isTerminal && !this.hasBackgroundLevel) {
+          this.tasks.delete(message.task_id)
+          this.ambientTasks.delete(message.task_id)
+          if (task && status !== 'killed') this.addWakeCandidate(patchRun.value ?? task.runId)
         }
       }
     }

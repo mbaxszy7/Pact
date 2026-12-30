@@ -67,6 +67,7 @@ export function createRunObservation(
     promptEnvelope,
     adapter,
     priorSessionId,
+    consumedSuccessor,
     isEphemeralCold,
     peerAssistanceAllowed,
     releaseWriteCheckout,
@@ -75,6 +76,7 @@ export function createRunObservation(
     execution: ActiveExecution
     promptEnvelope: AgentPromptEnvelope
     adapter: AgentAdapter
+    consumedSuccessor?: boolean
     priorSessionId: string | undefined
     isEphemeralCold: boolean
     peerAssistanceAllowed: boolean
@@ -86,10 +88,13 @@ export function createRunObservation(
     injectedCutoffIds: [] as string[],
     workspaceSyncThroughSeq: -1,
     enteredNativeAdapter: false,
-    runDeliveryPossible: false,
+    runDeliveryPossible: !!consumedSuccessor,
     pendingPreDispatchFailure: undefined as PreDispatchFailure | undefined,
   }
-  const generation = randomUUID()
+  const generation =
+    consumedSuccessor && promptEnvelope.sourceGrant?.runId === run.id
+      ? promptEnvelope.sourceGrant.grant
+      : randomUUID()
   let cutoffsMarked = false
   let workspaceSyncMarked = false
   let dispatchAcceptedOrEnded = false
@@ -447,6 +452,7 @@ export function createRunObservation(
   const ports = (effectiveRoleId: string): Pick<RunExecutionHost, 'lifecycle' | 'effects'> => ({
     lifecycle: {
       recordExecutor: (executorId) => {
+        if (consumedSuccessor && run.executorId === executorId) return
         if (stillOwned()) {
           recordDiagnostic({
             operation: 'process',
@@ -505,7 +511,8 @@ export function createRunObservation(
           }
         }
         if (stillOwned()) {
-          core.publish(core.conversations.recordDispatch(run.id, phase, nativeId, executorId))
+          if (!(consumedSuccessor && phase === 'accepted'))
+            core.publish(core.conversations.recordDispatch(run.id, phase, nativeId, executorId))
           if (phase === 'accepted') {
             markInjectedCutoffs()
             if (!promptEnvelope.collaboration && effectiveRoleId === LEAD_ROLE_ID) {
@@ -671,7 +678,8 @@ export function createRunObservation(
       },
       backgroundWorkChanged: () => {
         if (stillOwned()) {
-          if (owner.foregroundExited) core.collaboration.schedulePendingRoutedContinuations()
+          if (owner.foregroundExited)
+            core.collaboration.schedulePendingRoutedContinuations(run.sessionId)
           core.publish(core.conversations.metadataPatch(run.sessionId))
         }
       },

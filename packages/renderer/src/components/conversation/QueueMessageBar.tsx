@@ -32,6 +32,7 @@ interface QueueMessageBarProps {
   canResume?: boolean
   showSteer?: boolean
   backgroundStatus?: 'waiting' | 'waiting_incomplete' | 'stopping' | undefined
+  liveBackgroundClear?: boolean | undefined
   steerUnavailableReason: string
   respondingAgentId?: RuntimeAgentId | undefined
   respondingRoleLabel?: string | undefined
@@ -52,6 +53,7 @@ export function QueueMessageBar({
   canResume = true,
   showSteer = true,
   backgroundStatus,
+  liveBackgroundClear = false,
   steerUnavailableReason,
   respondingAgentId,
   respondingRoleLabel,
@@ -163,7 +165,7 @@ export function QueueMessageBar({
     !isSending &&
     !isWaitingForWriteLease &&
     entry.state === 'queued' &&
-    (entry.waitingForBackground === true ||
+    ((entry.waitingForBackground === true && !liveBackgroundClear) ||
       backgroundStatus === 'waiting' ||
       backgroundStatus === 'waiting_incomplete')
   const isQueueDisabled =

@@ -8,10 +8,12 @@ import type {
   AgentRun,
   BackgroundStopTarget,
   ConversationSendInput,
+  LeadDeliveryState,
   NativeAgentContext,
   RpcResult,
   RuntimeAgentId,
   SessionActivity,
+  SessionIssues,
   SessionStatus,
 } from '@pact/contracts'
 
@@ -79,11 +81,21 @@ type SendBlockReason = 'session_unavailable' | 'native_recovery_required'
 
 export type SendAdmission =
   | { readonly kind: 'immediate' }
-  | { readonly kind: 'handoff'; readonly target: ExpectedBackgroundHandoff }
+  | {
+      readonly kind: 'handoff'
+      readonly target: ExpectedBackgroundHandoff
+      readonly successorTurn?: LiveBackgroundTurn | undefined
+    }
   | { readonly kind: 'queue'; readonly reason: SendQueueReason }
   | { readonly kind: 'blocked'; readonly reason: SendBlockReason }
 
+interface BackgroundSendProjection {
+  readonly state: LiveBackgroundHandoffProjectionState
+  readonly writableClaudeHandoff?: boolean
+}
+
 interface LiveSendTarget {
+  readonly allowSuccessor?: boolean | undefined
   readonly sessionId: string
   readonly targetAgentId: RuntimeAgentId
   readonly targetRoleId: string | undefined
@@ -734,6 +746,22 @@ export class ConversationAdmissionGate {
     )
   }
 
+  pendingClaudeLeadBackground(sessionId: string) {
+    const live = this.activeBackgroundOwner(sessionId, { includeEndingForeground: true })
+    if (
+      !live ||
+      live.run.agentId !== 'claude' ||
+      live.stopping ||
+      live.stopUnconfirmed ||
+      live.work !== 'stoppable'
+    )
+      return undefined
+    const target = handoffTarget(live.run)
+    return target && this.core.conversations.writes.liveClaudeLead(sessionId, target)
+      ? live.run
+      : undefined
+  }
+
   async resolveImmediateLiveBackgroundHandoffFresh(
     params: LiveSendTarget & {
       readonly originalRun: AgentRun
@@ -774,7 +802,7 @@ export class ConversationAdmissionGate {
     return (
       !this.delegations?.isAdvancingOrPreparing(sessionId) &&
       !tasks.hasParkedQuestion(sessionId) &&
-      !tasks.hasUnstartedWake(sessionId) &&
+      !tasks.hasBlockingUnstartedWake(sessionId) &&
       !tasks.blocksReaderOverlap(sessionId) &&
       !tasks.hasNonReaderPending(sessionId, !allowSupersedeUnstartedWrite) &&
       Boolean(this.core.conversations.triage?.ready(sessionId))
@@ -783,7 +811,7 @@ export class ConversationAdmissionGate {
 
   resolveImmediateLiveBackgroundHandoff(
     params: LiveSendTarget | PreparedSendTarget,
-  ): ExpectedBackgroundHandoff | undefined {
+  ): (ExpectedBackgroundHandoff & { successorTurn?: LiveBackgroundTurn }) | undefined {
     const prepared = 'controller' in params ? params : undefined
     const allowSupersede = Boolean(params.allowSupersedeUnstartedWrite)
     const allowDelegatedReaders =
@@ -805,7 +833,7 @@ export class ConversationAdmissionGate {
       !(
         reason === 'pending_delegation' &&
         params.allowSupersedeUnstartedWrite &&
-        !this.core.conversations.tasks.hasUnstartedWake(params.sessionId) &&
+        !this.core.conversations.tasks.hasBlockingUnstartedWake(params.sessionId) &&
         this.hasOnlySupersedeableUnstartedWrites(params.sessionId)
       )
     )
@@ -931,59 +959,153 @@ export class ConversationAdmissionGate {
   private resolveHandoffTarget(
     params: LiveSendTarget | PreparedSendTarget,
     resumeParent?: AgentRun,
-  ): ExpectedBackgroundHandoff | undefined {
+  ): (ExpectedBackgroundHandoff & { successorTurn?: LiveBackgroundTurn }) | undefined {
     const candidate = this.buildHandoffCandidate(params, resumeParent)
-    if (!candidate || !candidate.owner.adapter.canAcceptTurnWithLiveBackground?.(candidate.turn)) {
-      return undefined
-    }
-    return handoffTarget(candidate.run)
+    if (!candidate) return undefined
+    const target = handoffTarget(candidate.run)!
+    if (candidate.owner.adapter.canAcceptTurnWithLiveBackground?.(candidate.turn)) return target
+    if (
+      params.allowSuccessor &&
+      !resumeParent &&
+      this.canSubmitSuccessor(candidate.run, candidate.owner, candidate.turn)
+    )
+      return { ...target, successorTurn: candidate.turn }
+    return undefined
   }
 
-  projectImmediateSendWithLiveBackground(sessionId: string): LiveBackgroundHandoffProjectionState {
+  private canSubmitSuccessor(run: AgentRun, owner: NativeObservation, turn: LiveBackgroundTurn) {
+    return (
+      run.agentId === 'claude' &&
+      run.roleId === LEAD_ROLE_ID &&
+      (run.runPurpose ?? 'ordinary') === 'ordinary' &&
+      run.rolePersistence === 'persistent' &&
+      run.status === 'completed' &&
+      run.dispatchPhase === 'ended' &&
+      run.nativeEffectsState === 'pending' &&
+      !this.hasWorkspaceFinalizationBarrier(run.sessionId) &&
+      !this.core.conversations.tasks.hasBlockingUnstartedWake(run.sessionId) &&
+      owner.adapter.canAcceptPostTerminalSuccessor?.(turn) === true
+    )
+  }
+
+  projectBackgroundSend(
+    sessionId: string,
+    allowSupersedeUnstartedWrite = true,
+  ): BackgroundSendProjection {
     const session = this.core.sessions.find(sessionId)
     if (
       session &&
       ((session.settings.lead.agentId === 'codex' && this.core.writes.canCoordinate(sessionId)) ||
         (this.liveReaderIds(sessionId).length && this.maySendBesideReaders(sessionId)))
     ) {
-      return this.resolveSendAdmission(sessionId, { allowDelegatedReaders: true }).kind ===
-        'immediate'
-        ? 'available'
-        : 'unavailable'
+      const admission = this.resolveSendAdmission(sessionId, { allowDelegatedReaders: true })
+      if (admission.kind === 'immediate') return { state: 'available' }
+      if (
+        session.settings.lead.agentId !== 'claude' ||
+        !this.pendingClaudeLeadBackground(sessionId)
+      )
+        return { state: 'unavailable' }
     }
+    if (this.core.conversations.tasks.blocksReaderOverlap(sessionId))
+      return { state: 'unavailable' }
     const opReason = this.sessionOperationReason(sessionId, {
       allowDelegatedReaders:
         this.maySendBesideReaders(sessionId) ||
-        this.hasReadyFanoutForHandoff(sessionId, false) ||
-        (session?.settings.lead.agentId === 'claude' && !!this.liveWriterId(sessionId)),
-      allowSupersedeUnstartedWrite: false,
+        this.hasReadyFanoutForHandoff(sessionId, allowSupersedeUnstartedWrite) ||
+        (session?.settings.lead.agentId === 'claude' && !!this.liveWriterId(sessionId)) ||
+        this.liveReaderIds(sessionId).length > 0,
+      allowSupersedeUnstartedWrite,
     })
     if (
       !session ||
       (opReason &&
         !(
           opReason === 'pending_delegation' &&
-          !this.core.conversations.tasks.hasUnstartedWake(sessionId) &&
+          allowSupersedeUnstartedWrite &&
+          !this.core.conversations.tasks.hasBlockingUnstartedWake(sessionId) &&
           this.hasOnlySupersedeableUnstartedWrites(sessionId)
         )) ||
       this.sendBlock(sessionId, 'live_background_queue')
     ) {
-      return 'unavailable'
+      return { state: 'unavailable' }
     }
     const candidate = this.buildHandoffCandidate({
       sessionId,
       targetAgentId: session.settings.lead.agentId,
       targetRoleId: LEAD_ROLE_ID,
     })
-    if (!candidate) return 'unavailable'
-    if (candidate.owner.adapter.canAcceptTurnWithLiveBackground?.(candidate.turn)) {
-      return 'available'
+    if (!candidate) return { state: 'unavailable' }
+    const { owner, turn } = candidate
+    return {
+      state:
+        owner.adapter.canAcceptTurnWithLiveBackground?.(turn) ||
+        (this.canSubmitSuccessor(candidate.run, owner, turn) &&
+          this.core.conversations.queueState(sessionId).enabled)
+          ? 'available'
+          : (owner.adapter.projectTurnWithLiveBackground?.(turn) ?? 'unavailable'),
+      writableClaudeHandoff:
+        session.settings.lead.agentId === 'claude' && turn.turnWriteAccess === 'write',
     }
-    return candidate.owner.adapter.projectTurnWithLiveBackground?.(candidate.turn) ?? 'unavailable'
+  }
+
+  projectImmediateSendWithLiveBackground(sessionId: string): LiveBackgroundHandoffProjectionState {
+    // A bare handoff probe has no superseding user instruction.
+    return this.projectBackgroundSend(sessionId, false).state
   }
 
   canProjectImmediateSendWithLiveBackground(sessionId: string): boolean {
     return this.projectImmediateSendWithLiveBackground(sessionId) !== 'unavailable'
+  }
+
+  projectLeadDelivery(
+    sessionId: string,
+    projection: Pick<SessionIssues, 'inputGate' | 'agents'>,
+    backgroundSend?: BackgroundSendProjection,
+  ): LeadDeliveryState {
+    const { inputGate, agents } = projection
+    if (
+      inputGate !== 'open' ||
+      this.hasForegroundStop(sessionId) ||
+      agents.some((issue) => issue.phase === 'background_stopping') ||
+      this.listLiveBackgroundOwners(sessionId, { includeEndingForeground: true }).some(
+        (owner) => owner.stopping || owner.stopUnconfirmed,
+      )
+    )
+      return 'blocked'
+    if (
+      agents.some(
+        ({ phase }) =>
+          phase === 'checking' || phase === 'background_check' || phase === 'background_checking',
+      )
+    )
+      return 'checking'
+    const admission = this.resolveSendAdmission(sessionId, {
+      allowDelegatedReaders: true,
+      supersedesUnstartedWrite: true,
+      liveBackgroundProjection: !!this.activeBackgroundOwner(sessionId, {
+        includeEndingForeground: true,
+      }),
+    })
+    if (admission.kind === 'blocked') return 'blocked'
+    if (admission.kind === 'queue') {
+      if (
+        admission.reason !== 'live_background' &&
+        !(
+          admission.reason === 'pending_delegation' &&
+          !this.core.conversations.tasks.hasBlockingUnstartedWake(sessionId) &&
+          this.hasOnlySupersedeableUnstartedWrites(sessionId) &&
+          this.hasBlockingBackgroundWork(sessionId, {
+            allowDelegatedReaders: true,
+            liveReaderIds: this.liveReaderIds(sessionId),
+          })
+        )
+      )
+        return 'queue'
+      const send = backgroundSend ?? this.projectBackgroundSend(sessionId)
+      if (send.state === 'unavailable') return 'queue'
+      if (send.writableClaudeHandoff) return 'immediate'
+    }
+    return this.core.writes.sessionWriteBlocked(sessionId) ? 'coordinate_read_only' : 'immediate'
   }
 
   // A finished foreground turn can still own background work. Only ignore
@@ -1031,6 +1153,7 @@ export class ConversationAdmissionGate {
     return this.resolveSendAdmission(input.sessionId, {
       ...options,
       directWriter: !!options.writerTarget,
+      allowSuccessor: !!options.receivedInputId,
       supersedesUnstartedWrite: this.canSupersedeUnstartedWrite(input, options),
     })
   }
@@ -1074,9 +1197,25 @@ export class ConversationAdmissionGate {
     }
     return { id, slug: id === LEAD_ROLE_ID ? id : roles.find((r) => r.id === id)?.slug }
   }
-  queueAnchor(sessionId: string, prior: AgentRun | undefined, taskRunId?: string) {
+  queueAnchor(
+    sessionId: string,
+    prior: AgentRun | undefined,
+    taskRunId?: string,
+    ordinaryLead = false,
+  ) {
+    const active = this.core.activeExecutions.foregroundForSession(sessionId)?.run
+    if (
+      ordinaryLead &&
+      !taskRunId &&
+      active &&
+      isDelegatedReader(active) &&
+      this.core.activeExecutions.forSession(sessionId).every((e) => isDelegatedReader(e.run))
+    ) {
+      const lead = this.pendingClaudeLeadBackground(sessionId)
+      if (lead && (!prior || prior.id === lead.id)) return lead
+    }
     return (
-      this.core.activeExecutions.foregroundForSession(sessionId)?.run ??
+      active ??
       prior ??
       this.core.executor.finalizingWorkspaceRunForSession(sessionId) ??
       (taskRunId ? this.core.conversations.findRun(taskRunId) : undefined) ??
@@ -1103,7 +1242,9 @@ export class ConversationAdmissionGate {
     sessionId: string,
     options: {
       readonly directWriter?: boolean
+      readonly liveBackgroundProjection?: boolean
       readonly allowDelegatedReaders?: boolean | undefined
+      readonly allowSuccessor?: boolean | undefined
       readonly expectedBackgroundHandoff?: ExpectedBackgroundHandoff | undefined
       readonly prepared?: PreparedSendTarget
       readonly supersedesUnstartedWrite?: boolean | undefined
@@ -1132,7 +1273,9 @@ export class ConversationAdmissionGate {
         : []
     const blocked = this.sendBlock(
       sessionId,
-      expected || initial?.liveBackground ? 'live_background_queue' : 'interactive_send',
+      expected || initial?.liveBackground || options.liveBackgroundProjection
+        ? 'live_background_queue'
+        : 'interactive_send',
       liveReaderIds,
     )
     if (blocked) return blocked
@@ -1165,8 +1308,12 @@ export class ConversationAdmissionGate {
               targetRoleId: run.roleId ?? LEAD_ROLE_ID,
               allowSupersedeUnstartedWrite,
             }
-        const live = this.resolveImmediateLiveBackgroundHandoff(target)
-        if (live && matchesBackgroundRun(run, live)) return { kind: 'handoff', target: expected }
+        const live = this.resolveImmediateLiveBackgroundHandoff({
+          ...target,
+          allowSuccessor: options.allowSuccessor,
+        })
+        if (live && matchesBackgroundRun(run, live))
+          return { kind: 'handoff', target: expected, successorTurn: live.successorTurn }
         if (
           this.canStartAfterBackgroundDrain(
             run,
@@ -1464,9 +1611,15 @@ export class ConversationAdmissionGate {
     targetRoleId: string,
     expectedHandoff?: ExpectedBackgroundHandoff,
   ): boolean {
+    // A durable cursor alone cannot establish that the original executor is still live.
+    const live = expectedHandoff && this.pendingClaudeLeadBackground(sessionId)
     return (
-      this.core.conversations.bindingWriteGate(sessionId, targetRoleId, { expectedHandoff })
-        .kind !== 'clear'
+      this.core.conversations.bindingWriteGate(sessionId, targetRoleId, {
+        expectedHandoff:
+          live && expectedHandoff && matchesBackgroundRun(live, expectedHandoff)
+            ? expectedHandoff
+            : undefined,
+      }).kind !== 'clear'
     )
   }
 
@@ -1640,7 +1793,6 @@ export class ConversationAdmissionGate {
             live.work &&
             !live.stopping &&
             !live.stopUnconfirmed &&
-            !live.owner.adapter.isBackgroundWakeRunning?.(live.run.id, target.executorId) &&
             !this.backgroundBlockedExcept(sessionId, { ignoreFanoutBatchId }, live.run.id)
           ) {
             return { kind: 'concurrent_read', parentRunId, background: target }
@@ -1722,7 +1874,8 @@ export class ConversationAdmissionGate {
       !live.work ||
       live.stopping ||
       live.stopUnconfirmed ||
-      live.owner.adapter.isBackgroundWakeRunning?.(parentRunId, parent.executorId) ||
+      (phase !== 'read' &&
+        live.owner.adapter.isBackgroundWakeRunning?.(parentRunId, parent.executorId)) ||
       this.backgroundBlockedExcept(sessionId, { ignoreFanoutBatchId }, parentRunId)
     )
       return wait
@@ -1770,7 +1923,11 @@ export class ConversationAdmissionGate {
   }
   hasBlockingBackgroundWork(
     sessionId: string,
-    options?: { readonly ignoreFanoutBatchId?: string | null | undefined },
+    options?: {
+      readonly ignoreFanoutBatchId?: string | null | undefined
+      readonly allowDelegatedReaders?: boolean
+      readonly liveReaderIds?: readonly string[] | undefined
+    },
   ): boolean {
     return this.backgroundBlockedExcept(sessionId, options)
   }

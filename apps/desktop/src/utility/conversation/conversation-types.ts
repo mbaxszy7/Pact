@@ -60,6 +60,7 @@ import { RunOperationConflictError } from '@pact/persistence'
 import type { AgentStreamBuffer } from './agent-stream-buffer'
 import type { AgyAcpConnectionPool } from './agy-acp-connection'
 import type { SessionOperationOptions } from './conversation-admission-gate'
+import type { CrossAgentContextBroker } from './cross-agent-context-broker'
 import type { FrozenSourceReader } from './frozen-source-reader'
 import type { NativeMemoryReservation } from './native-working-memory'
 import type { RunOutputArchiver } from './run-output-archiver'
@@ -875,6 +876,13 @@ export interface ActiveNativeTitleSync {
   dirty: boolean
   cancelled: boolean
   promise: Promise<void>
+}
+
+/** Coverage actually encoded before the successor was materialized. */
+export interface ConsumedClaudeDelivery {
+  readonly historyAccess: ReturnType<CrossAgentContextBroker['historyAccess']>
+  injectedCutoffIds: string[]
+  workspaceSyncThroughSeq: number
 }
 
 export interface PreparingSend {

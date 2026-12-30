@@ -49,6 +49,7 @@ import {
   RETURNABLE_PRE_DISPATCH_FAILURE_KINDS,
   runAdapterSlotSuffix,
   type ActiveExecution,
+  type ConsumedClaudeDelivery,
   type AdapterSlotReservation,
 } from '../conversation-types'
 import { FrozenSourceReader } from '../frozen-source-reader'
@@ -380,6 +381,7 @@ export class RunExecutor {
     initialAdapter?: AgentAdapter,
     expectedBackgroundHandoff?: ExpectedBackgroundHandoff,
     inheritedWrite?: InheritedWrite,
+    consumedDelivery?: ConsumedClaudeDelivery,
   ): Promise<void> {
     const timing: RunDispatchTiming = { startedAt: performance.now(), stages: {}, emitted: false }
     return this.trackExecution(
@@ -400,8 +402,10 @@ export class RunExecutor {
             adapterReservation,
             expectedBackgroundHandoff,
             inheritedWrite,
+            consumedDelivery,
           )
         } finally {
+          if (consumedDelivery) initialAdapter?.closeUnattachedSuccessor?.(run.id)
           this.core.liveProjection.clearRunPreparing(run.sessionId, run.id)
           if (expectedBackgroundHandoff) {
             const previous = this.core.nativeObservations.get(expectedBackgroundHandoff.runId)
@@ -925,7 +929,8 @@ export class RunExecutor {
       this.core.disposed ||
       !execution.autoPausedByBreaker ||
       execution.stopRequested ||
-      execution.enteredNativeAdapter
+      execution.enteredNativeAdapter ||
+      execution.deliveryPossible
     ) {
       return
     }
@@ -964,6 +969,7 @@ export class RunExecutor {
     adapterReservation?: AdapterSlotReservation,
     expectedBackgroundHandoff?: ExpectedBackgroundHandoff,
     inheritedWrite?: InheritedWrite,
+    consumedDelivery?: ConsumedClaudeDelivery,
   ): Promise<void> {
     const { stages } = timing
     if (expectedBackgroundHandoff) {
@@ -971,7 +977,7 @@ export class RunExecutor {
       if (previous) previous.handoffToRunId = run.id
     }
     // Keep this Run's reserved adapter pinned across asynchronous preflight.
-    execution.deliveryPossible = false
+    execution.deliveryPossible = !!consumedDelivery
     if (promptEnvelope.delegationResolution) execution.promptEnvelope = promptEnvelope
     execution.enteredNativeAdapter = false
     if (execution.run.id !== run.id) execution.adapter = undefined
@@ -992,6 +998,15 @@ export class RunExecutor {
     const isEphemeralCold = run.rolePersistence === 'ephemeral_cold'
     const writableSynthesis =
       run.runPurpose === 'delegation_synthesis' && run.turnWriteAccess === 'write'
+    const failBeforeAttach = () => {
+      execution.adapter?.closeUnattachedSuccessor?.(run.id)
+      if (this.core.disposed) return
+      this.core.workspaceChanges?.observeUncertainEffects(run.id)
+      if (this.core.conversations.findRun(run.id)?.nativeEffectsState === 'pending')
+        this.core.publish(
+          this.core.conversations.recordNativeEffects(run.id, 'unknown', 'successor_attach_failed'),
+        )
+    }
     let adapter: AgentAdapter
     try {
       context = isEphemeralCold
@@ -1063,7 +1078,8 @@ export class RunExecutor {
         }
       }
       if (!this.ownsExecution(execution, run.id)) {
-        this.settleUnstartedAutoPausedRun(execution, run)
+        if (consumedDelivery) failBeforeAttach()
+        else this.settleUnstartedAutoPausedRun(execution, run)
         return
       }
       if (!isEphemeralCold) this.retireChangedSourceGrants(run.sessionId, run.agentId)
@@ -1072,7 +1088,9 @@ export class RunExecutor {
       }
     } catch (error) {
       if (this.core.disposed) return
+      if (consumedDelivery) failBeforeAttach()
       if (
+        !consumedDelivery &&
         execution.autoPausedByBreaker &&
         !execution.stopRequested &&
         !execution.enteredNativeAdapter
@@ -1086,7 +1104,7 @@ export class RunExecutor {
         saved?.status === 'interrupted' &&
         isStopFailure(saved.failureKind)
       ) {
-        if (saved.nativeEffectsState === 'pending') {
+        if (!consumedDelivery && saved.nativeEffectsState === 'pending') {
           this.core.publish(
             this.core.conversations.recordNativeEffects(
               run.id,
@@ -1108,7 +1126,7 @@ export class RunExecutor {
         } catch (conflict) {
           if (!(conflict instanceof RunOperationConflictError)) throw conflict
         }
-        if (error instanceof NativeCapacityError) {
+        if (!consumedDelivery && error instanceof NativeCapacityError) {
           this.core.publish(
             this.core.conversations.recordNativeEffects(
               run.id,
@@ -1128,6 +1146,7 @@ export class RunExecutor {
       priorSessionId: context?.nativeSessionId,
       isEphemeralCold,
       peerAssistanceAllowed,
+      consumedSuccessor: !!consumedDelivery,
       releaseWriteCheckout: () => this.activeWriteCheckouts.delete(run.id),
     })
     let skillTurn: import('../pact-skills/skill-mcp').PactSkillTurn | undefined
@@ -1197,7 +1216,8 @@ export class RunExecutor {
           ? []
           : broker.authorizedCutoffsForEnvelope(run, promptEnvelope, isSideChat)
       dispatch.injectedCutoffIds =
-        skipChatHandoff || delegatedWorkflow
+        consumedDelivery?.injectedCutoffIds ??
+        (skipChatHandoff || delegatedWorkflow
           ? []
           : broker.attachCutoffSupplement(
               run.sessionId,
@@ -1212,7 +1232,7 @@ export class RunExecutor {
                 isCleanBrief: skipChatHandoff,
                 delegationId: run.delegationId,
               },
-            )
+            ))
       if (promptEnvelope.collaboration && !promptEnvelope.collaborationBasis) {
         promptEnvelope.collaborationBasis = await loadCollaborationBasis(
           this.core.conversations,
@@ -1345,19 +1365,23 @@ export class RunExecutor {
           : {}),
       }
       const strictFrozenHistoryScope = historyFrozenByScope || freshnessNarrowedSynthesis
-      const access = broker.historyAccess(
-        run,
-        promptEnvelope,
-        Boolean(runSession && !isSideChat),
-        run.fanoutBatchId && run.delegationId
-          ? this.core.delegations.fanoutContextCutoff(run.sessionId, run.fanoutBatchId)
-              ?.messageThroughSequence
-          : undefined,
-        strictFrozenHistoryScope,
-      )
+      const access =
+        consumedDelivery?.historyAccess ??
+        broker.historyAccess(
+          run,
+          promptEnvelope,
+          Boolean(runSession && !isSideChat),
+          run.fanoutBatchId && run.delegationId
+            ? this.core.delegations.fanoutContextCutoff(run.sessionId, run.fanoutBatchId)
+                ?.messageThroughSequence
+            : undefined,
+          strictFrozenHistoryScope,
+        )
       const { history, allowSessionSearch, maxSearchSequence } = access
       promptEnvelope.hasSessionHistory = !!history
-      dispatch.workspaceSyncThroughSeq = broker.prepareDelivery(run, promptEnvelope, signal, access)
+      dispatch.workspaceSyncThroughSeq =
+        consumedDelivery?.workspaceSyncThroughSeq ??
+        broker.prepareDelivery(run, promptEnvelope, signal, access)
       const needsGrant = broker.needsSourceGrant(promptEnvelope, authorizedCutoffIds)
       promptEnvelope.sourceGrant = needsGrant ? { runId: run.id, grant: generation } : undefined
       if (promptEnvelope.sourceGrant) {
@@ -1698,7 +1722,7 @@ export class RunExecutor {
                       if (
                         this.core.activeExecutions
                           .forSession(run.sessionId)
-                          .some((entry) => entry.run.id !== run.id)
+                          .some((entry) => entry.run.id !== run.id && !isDelegatedReader(entry.run))
                       ) {
                         return {
                           ok: false as const,
@@ -1713,6 +1737,7 @@ export class RunExecutor {
                         nativeCallId: req.nativeCallId,
                       })
                       if (enqueued.ok) {
+                        this.core.collaboration.schedulePendingRoutedContinuations()
                         try {
                           this.core.publish(this.core.conversations.metadataPatch(run.sessionId))
                         } catch {
@@ -1752,7 +1777,7 @@ export class RunExecutor {
         })
           ? createCodeTrailPort(this.core, run, signal, () => stillOwned() && !signal.aborted)
           : undefined,
-        taskControl: buildTaskControl(this.core, run, () => stillOwned() && !signal.aborted),
+        taskControl: buildTaskControl(this.core, run, owner, () => stillOwned() && !signal.aborted),
         sessionControl: buildRunSessionControlPort({
           skillTurn,
           core: this.core,
@@ -1790,6 +1815,7 @@ export class RunExecutor {
       }
 
       const runInput: AgentRunInput = {
+        consumedSuccessor: !!consumedDelivery,
         runPurpose: run.runPurpose,
         requireBlockingReadOnlyHook:
           (liveHandoffOrSynthesisDowngrade || execution.strictFrozenResume === true) &&
@@ -1874,7 +1900,8 @@ export class RunExecutor {
 
       if (!this.ownsExecution(execution, run.id)) {
         this.readOnlyGitSnapshots.delete(run.id)
-        this.settleUnstartedAutoPausedRun(execution, run)
+        if (consumedDelivery) failBeforeAttach()
+        else this.settleUnstartedAutoPausedRun(execution, run)
         return
       }
       if (expectedBackgroundHandoff) {
@@ -1897,7 +1924,8 @@ export class RunExecutor {
         await this.core.freshness.begin(run, cwd, auditEntry, formal, signal)
       signal.throwIfAborted()
       assertFreshAtDispatch?.()
-      this.core.publish(this.core.conversations.recordNativeEffects(run.id, 'pending'))
+      if (!runInput.consumedSuccessor)
+        this.core.publish(this.core.conversations.recordNativeEffects(run.id, 'pending'))
       if (expectedBackgroundHandoff && !inheritedWrite) {
         const previous = this.core.nativeObservations.get(expectedBackgroundHandoff.runId)
         if (previous?.adapter === adapter) previous.handoffToRunId = run.id
@@ -2077,6 +2105,7 @@ export class RunExecutor {
     } catch (error) {
       archiver.flushForeground()
       if (this.core.disposed) return
+      if (consumedDelivery && !dispatch.enteredNativeAdapter) failBeforeAttach()
       // Only this synchronous fence runs before native entry. Revert the claim
       // before failRun or finishCollaboration can consume the pending delivery.
       if (
@@ -2164,7 +2193,7 @@ export class RunExecutor {
         saved?.status === 'interrupted' &&
         isStopFailure(saved.failureKind)
       ) {
-        if (saved.nativeEffectsState === 'pending') {
+        if (!consumedDelivery && saved.nativeEffectsState === 'pending') {
           this.core.publish(
             this.core.conversations.recordNativeEffects(
               run.id,
@@ -2367,7 +2396,8 @@ export class RunExecutor {
           },
         )
       } else {
-        this.core.workspaceChanges?.observeUncertainEffects(run.id)
+        if (!consumedDelivery || dispatch.enteredNativeAdapter)
+          this.core.workspaceChanges?.observeUncertainEffects(run.id)
         this.core.publish(
           this.core.conversations.observationUnavailable(
             run.id,

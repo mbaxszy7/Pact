@@ -16,6 +16,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type {
   LiveBackgroundHandoffProjectionState,
   LiveBackgroundTurn,
+  PostTerminalSuccessor,
   AgentCollaborationSourceReader,
   AgentRunInput,
   RunLifecycleSink,
@@ -212,9 +213,11 @@ export function wrapClaudeLiveSessionHooks(
           async (hook, toolUseId, options) => {
             try {
               if (hook.hook_event_name !== 'PreToolUse') return {}
+              if (live.successor) await live.awaitSuccessorMaterializationIfConsumed(options.signal)
               const turn = live.owner?.input
               if (
                 !live.owner ||
+                live.owner.isControlRevoked() ||
                 (turn?.expectedBackgroundHandoff &&
                   turn.turnWriteAccess === 'read_only' &&
                   (!enableBlockOnFailure ||
@@ -276,9 +279,30 @@ export interface ClaudeBackgroundHandoff {
   readonly pendingRead?: Promise<IteratorResult<SDKMessage>> | undefined
 }
 
+export function isWakeTaskRead(name: string): boolean {
+  return name === 'list_active_tasks' || name === 'list_task_results' || name === 'read_task_result'
+}
+
+export interface ClaudePendingSuccessor {
+  readonly request: PostTerminalSuccessor
+  readonly ready: PromiseWithResolvers<boolean>
+  readonly result: PromiseWithResolvers<void>
+  readonly controller: AbortController
+  recalled?: boolean
+  yielded: boolean
+  consumed: boolean
+  stopRequested: boolean
+  cancel(): Promise<void>
+  handoff?: ClaudeBackgroundHandoff
+}
+
 export interface ClaudeLiveSessionOwner {
+  isControlRevoked(): boolean
+  canSubmitSuccessor(): boolean
+  submitSuccessor(request: PostTerminalSuccessor): Promise<void>
   readonly input: AgentRunInput
   readonly sessionControlSignal: AbortSignal
+  readonly backgroundControlSignal: AbortSignal
   readonly sourceReader: AgentCollaborationSourceReader | undefined
   readonly sourceGrant: { runId: string; grant: string; active: boolean } | undefined
   readonly canUseTool: CanUseTool
@@ -292,6 +316,7 @@ export interface ClaudeLiveSessionOwner {
   readonly isRetired: () => boolean
   readonly isPermissionWaiting: () => boolean
   readonly isPostTerminalWakeDelegationAllowed: () => boolean
+  readonly isPostTerminalWakeTaskControlAllowed: () => boolean
   readonly consumeAdmittedSessionControlCall: (
     toolUseId: string | undefined,
     toolName: string,
@@ -371,6 +396,37 @@ export class ClaudeLiveSession {
   actorExited = false
   actorExitCode: number | null = null
   actorExitSignal: NodeJS.Signals | null = null
+  successor: ClaudePendingSuccessor | undefined
+  sealingReport: Promise<void> | undefined
+
+  async awaitSuccessorMaterializationIfConsumed(signal?: AbortSignal): Promise<void> {
+    const pending = this.successor
+    if (!pending?.yielded) return
+    if (!pending.consumed) {
+      // An AsyncGenerator and its reader race can take several microtasks to expose
+      // a frame already on stdout. Never wait on the pending iterator itself.
+      await Promise.resolve()
+      while (!pending.consumed && this.successor === pending) {
+        signal?.throwIfAborted()
+        if (this.sealingReport) {
+          // oxlint-disable-next-line no-await-in-loop -- Only the current bounded report may precede the echo.
+          await withDeadline(this.sealingReport, 10_000, signal ?? this.abortController.signal)
+        }
+        // oxlint-disable-next-line no-await-in-loop -- Drain already queued frames, including a following report.
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        if (!this.sealingReport) break
+      }
+    }
+    if (
+      pending.consumed &&
+      !(await withDeadline(pending.ready.promise, 30_000, signal ?? this.abortController.signal))
+    )
+      throw new Error('The Claude successor lost its owner.')
+    signal?.throwIfAborted()
+    if (this.closed || pending.stopRequested || pending.controller.signal.aborted)
+      throw new Error('The Claude Query was stopped or closed.')
+  }
+
   nativeQueueCancellationSupported = false
   skillCatalogVersion = 0
   cachedSpeedDetail: string | undefined
@@ -426,7 +482,12 @@ export class ClaudeLiveSession {
   }
 
   get isIdle(): boolean {
-    return !this.closed && this.owner === undefined && this.backgroundHandoffHandler === undefined
+    return (
+      !this.closed &&
+      !this.successor &&
+      this.owner === undefined &&
+      this.backgroundHandoffHandler === undefined
+    )
   }
 
   // The resident Query keeps its launch flags even across multiple read-only owners.
@@ -502,11 +563,13 @@ export class ClaudeLiveSession {
     target: LiveBackgroundTurn & {
       readonly chromeEnabled: boolean | undefined
     },
+    successor = false,
   ): LiveBackgroundHandoffProjectionState {
     const current = this.owner?.input
     if (
       this.closed ||
-      !this.backgroundHandoffHandler ||
+      (successor ? !this.owner?.canSubmitSuccessor() : !this.backgroundHandoffHandler) ||
+      !!this.successor ||
       !this.query ||
       !this.iterator ||
       !current ||
@@ -684,6 +747,13 @@ export class ClaudeLiveSession {
   close(): Promise<boolean> {
     if (this.closingTask) return this.closingTask
     this.closed = true
+    const pending = this.successor
+    if (pending) {
+      pending.controller.abort()
+      pending.ready.resolve(false)
+      pending.result.reject(new Error('The Claude Query closed during successor delivery.'))
+      this.successor = undefined
+    }
     this.owner = undefined
     this.backgroundHandoffHandler = undefined
     this.clearIdleTimer()

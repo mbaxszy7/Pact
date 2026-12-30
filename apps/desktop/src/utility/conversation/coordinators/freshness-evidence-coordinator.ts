@@ -449,15 +449,21 @@ export class FreshnessEvidenceCoordinator {
         row: task?.specialistRunId ? this.store.evidence(task.specialistRunId) : undefined,
       }
     })
-    const busyBeforeCapture = this.core.writes.checkoutWriterActive(run.sessionId, run.id)
+    // A completed Lead can still have background tools writing through its own lease.
+    const liveRun = this.core.conversations.findRun(run.id) ?? run
+    const ignoreRunId =
+      liveRun.status === 'completed' || liveRun.dispatchPhase === 'ended' ? undefined : run.id
+    const busyBeforeCapture = this.core.writes.checkoutWriterActive(run.sessionId, ignoreRunId)
     // One shared consumption check per batch. Never spawn recursive agent turns.
     const baseline = records.find((r) => r.row?.baseline)?.row?.baseline
     const { current, mutated } = baseline
-      ? await this.watchedStamp(cwd, baseline, checkout, run.id, signal)
+      ? await this.watchedStamp(cwd, baseline, checkout, ignoreRunId, signal)
       : { current: undefined, mutated: false }
     const affected = new Set<string>()
     const writerActive =
-      busyBeforeCapture || mutated || this.core.writes.checkoutWriterActive(run.sessionId, run.id)
+      busyBeforeCapture ||
+      mutated ||
+      this.core.writes.checkoutWriterActive(run.sessionId, ignoreRunId)
     let coverage: WorkspaceFreshness['coverage'] = !current
       ? 'unknown'
       : current.complete
@@ -553,7 +559,8 @@ export class FreshnessEvidenceCoordinator {
     signal?.throwIfAborted()
     const data = {
       ...metadata(),
-      writerActive: writerActive || this.core.writes.checkoutWriterActive(run.sessionId, run.id),
+      writerActive:
+        writerActive || this.core.writes.checkoutWriterActive(run.sessionId, ignoreRunId),
       diff,
     }
     if (data.writerActive) for (const report of results) report.verified = false

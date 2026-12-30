@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 
-import type { AgentPromptEnvelope } from '@pact/agent-runtime'
+import type { AgentPromptEnvelope, ExpectedBackgroundHandoff } from '@pact/agent-runtime'
 import type {
   CollaborationActionInput,
   CollaborationTask,
@@ -19,6 +19,7 @@ import {
   DEFAULT_COLLABORATION_LIMITS,
   deriveCollaborationDecision,
   isCollaborationOpenMode,
+  isConcurrentReadDelegation,
   LEAD_ROLE_ID,
   parseComposerCommandPrefix,
   crossSessionReadOnlyEscalation,
@@ -684,12 +685,7 @@ export class CollaborationAndHandoffCoordinator {
         return
       }
     }
-    if (
-      this.core.gate.hasSessionOperation(sessionId, {
-        includeBackground: true,
-        allowDelegatedReaders: true,
-      })
-    ) {
+    if (this.core.gate.hasSessionOperation(sessionId, { allowDelegatedReaders: true })) {
       this.publishQueuedCrossSessionWait(sessionId)
       return
     }
@@ -701,7 +697,8 @@ export class CollaborationAndHandoffCoordinator {
     const queue = this.core.conversations.queueState(sessionId)
     if (queue.input?.state !== 'queued') return
     const input = this.core.conversations.readReceivedInput(sessionId)
-    const task = this.core.conversations.collaboration(sessionId)
+    const savedTask = this.core.conversations.collaboration(sessionId)
+    const task = savedTask?.status === 'complete' ? undefined : savedTask
     const session = this.core.sessions.find(sessionId)
     const isCrossSessionInput = Boolean(input?.metadata.originCrossSession)
     const dispatchAfterStopValid = hasValidDispatchAfterStop(
@@ -744,12 +741,97 @@ export class CollaborationAndHandoffCoordinator {
       !input.metadata.workflowCommand &&
       !input.metadata.originSideChat &&
       !input.metadata.replyToDecision
-    if (
-      !allowDelegatedReaders &&
-      this.core.gate.hasSessionOperation(sessionId, { includeBackground: true })
-    ) {
+    const prefix: ComposerCommandPrefix = isCrossSessionInput
+      ? { skills: [], argumentsStart: 0 }
+      : parseComposerCommandPrefix(input.content, input.metadata.skills)
+    const backgroundBusy = this.core.gate.hasSessionOperation(sessionId, {
+      includeBackground: true,
+      allowDelegatedReaders,
+    })
+    const liveLead =
+      backgroundBusy &&
+      allowDelegatedReaders &&
+      session.settings.lead.agentId === 'claude' &&
+      input.actor === 'claude' &&
+      !effectiveStopTarget &&
+      !input.metadata.writeLeaseWait &&
+      !input.metadata.allowFinalizationWait &&
+      !input.metadata.replaceTask &&
+      !input.metadata.parallelTargets?.length &&
+      input.metadata.route?.type !== 'all' &&
+      !prefix.error &&
+      !prefix.pact &&
+      !prefix.btw &&
+      !prefix.roleSlug &&
+      this.core.gate.pendingClaudeLeadBackground(sessionId)
+    if (backgroundBusy && (!liveLead || liveLead.id !== input.anchorRunId)) {
       this.publishQueuedCrossSessionWait(sessionId)
       return
+    }
+    // Keep the Stop epoch live through both the async launch check and enqueueSend preparation.
+    const watch = liveLead ? this.core.beginStopEpochWatch(sessionId) : undefined
+    using stopWatch = watch && { epoch: watch.epoch, [Symbol.dispose]: watch.release }
+    let liveHandoffTarget: ExpectedBackgroundHandoff | undefined
+    if (liveLead && stopWatch) {
+      const allowSuccessor =
+        queue.enabled ||
+        canAutoDispatchWhenQueueDisabled(input.metadata, input.inputId, input.digest, {
+          postTerminalSuccessor: true,
+        })
+      liveHandoffTarget = await this.core.gate.resolveImmediateLiveBackgroundHandoffFresh({
+        sessionId,
+        originalRun: liveLead,
+        allowSuccessor,
+        targetAgentId: session.settings.lead.agentId,
+        targetRoleId: LEAD_ROLE_ID,
+        allowSupersedeUnstartedWrite: false,
+        hasWorkflowTask: Boolean(task),
+        hasPactCommand: Boolean(prefix.pact),
+        isParallelFanout: false,
+        isCleanBrief: Boolean(input.metadata.independentReview || input.metadata.resumeFromRunId),
+        isAskOnly: input.metadata.replyIntentBasis?.kind === 'ask_only',
+        isReplyToDecision: Boolean(input.metadata.replyToDecision),
+        observedStop: Boolean(effectiveStopTarget),
+      })
+      if (
+        !liveHandoffTarget ||
+        this.core.disposed ||
+        this.core.gate.nativeQuitSealed() ||
+        this.core.stopEpoch(sessionId) !== stopWatch.epoch
+      )
+        return
+      const latestSession = this.core.sessions.find(sessionId)
+      const latestTask = this.core.conversations.collaboration(sessionId)
+      const latestQueue = this.core.conversations.queueState(sessionId)
+      const latest = this.core.conversations.receivedCollaborationInput(sessionId)
+      if (
+        !latestSession ||
+        latestSession.status === 'archived' ||
+        latestSession.settingsRevision !== session.settingsRevision ||
+        this.core.executor.isSessionFinalizingWorkspaceChanges(sessionId) ||
+        this.core.executor.hasFailedWorkspaceFinalization(sessionId) ||
+        latestQueue.enabled !== queue.enabled ||
+        latestQueue.revision !== queue.revision ||
+        latestQueue.input?.state !== 'queued' ||
+        latestQueue.input.id !== input.id ||
+        latest?.state !== 'accepted' ||
+        latest.id !== input.id ||
+        latest.actor !== input.actor ||
+        latest.taskId !== input.taskId ||
+        latest.queueRevision !== input.queueRevision ||
+        latest.inputId !== input.inputId ||
+        latest.digest !== input.digest ||
+        latest.anchorRunId !== liveHandoffTarget.runId ||
+        latest.metadataJson !== input.metadataJson ||
+        (latestTask && latestTask.status !== 'complete')
+      )
+        return
+      const admission = this.core.gate.resolveSendAdmission(sessionId, {
+        allowDelegatedReaders,
+        expectedBackgroundHandoff: liveHandoffTarget,
+        allowSuccessor,
+      })
+      if (admission.kind !== 'handoff' && admission.kind !== 'immediate') return
     }
     const anchorRunForGate =
       isCrossSessionInput && input.anchorRunId === input.id
@@ -812,7 +894,11 @@ export class CollaborationAndHandoffCoordinator {
       .nativeContexts(sessionId)
       .find((ctx) => (ctx.roleId ?? LEAD_ROLE_ID) === targetRoleId)
     const targetUnconfirmed =
-      this.core.gate.hasUnknownBackgroundForAutomaticWrite(sessionId, targetRoleId) ||
+      this.core.gate.hasUnknownBackgroundForAutomaticWrite(
+        sessionId,
+        targetRoleId,
+        liveHandoffTarget,
+      ) ||
       anchorRunForGate?.nativeEffectsState === 'unknown' ||
       Boolean(
         targetBinding &&
@@ -825,7 +911,7 @@ export class CollaborationAndHandoffCoordinator {
       )
     const allowFinalizationWait = Boolean(input.metadata.allowFinalizationWait)
     if (
-      !input.manuallyResumed &&
+      (!input.manuallyResumed || liveHandoffTarget) &&
       !stopTargetSettled &&
       !allowFinalizationWait &&
       targetUnconfirmed
@@ -840,9 +926,6 @@ export class CollaborationAndHandoffCoordinator {
       )
       return
     }
-    const prefix: ComposerCommandPrefix = isCrossSessionInput
-      ? { skills: [], argumentsStart: 0 }
-      : parseComposerCommandPrefix(input.content, input.metadata.skills)
     const expectedInTaskReview = Boolean(input.metadata.inTaskReview)
     const actualInTaskReview = Boolean(
       input.taskId && task && this.core.conversations.isInTaskReviewCommand(task, prefix.pact),
@@ -918,6 +1001,12 @@ export class CollaborationAndHandoffCoordinator {
         return
       }
       if (['starting', 'running', 'recovering'].includes(anchor.status)) return
+      let liveCompletedAnchor =
+        anchor.id === liveHandoffTarget?.runId &&
+        anchor.status === 'completed' &&
+        anchor.nativeOutcome === 'completed' &&
+        anchor.dispatchPhase === 'ended' &&
+        anchor.nativeEffectsState === 'pending'
       let effectiveAnchor = anchor
       if (
         !input.manuallyResumed &&
@@ -932,7 +1021,22 @@ export class CollaborationAndHandoffCoordinator {
         // checking the final Lead response instead of falsely pausing on member [0].
         let cursorRunId = anchor.id
         for (let hop = 0; hop < 32; hop += 1) {
-          const parentDelegations = this.core.conversations.listDelegationsForParentRun(cursorRunId)
+          let parentDelegations = this.core.conversations.listDelegationsForParentRun(cursorRunId)
+          if (liveCompletedAnchor && hop === 0) {
+            parentDelegations = parentDelegations.filter((row) => {
+              if (
+                row.capability !== 'read_only' ||
+                row.resumeLeadRunId ||
+                row.clarification?.status === 'pending_lead' ||
+                row.clarification?.status === 'pending_user'
+              )
+                return true
+              const full = this.core.conversations.getRoleDelegation(row.id)
+              return (
+                !full?.nativeCallId.startsWith('claude:wake:') || !isConcurrentReadDelegation(full)
+              )
+            })
+          }
           if (parentDelegations.length === 0) break
           if (
             parentDelegations.some(
@@ -966,6 +1070,7 @@ export class CollaborationAndHandoffCoordinator {
           const nextLead = this.core.conversations.findRun(resumeLeadRunId)
           if (!nextLead) break
           if (['starting', 'running', 'recovering'].includes(nextLead.status)) return
+          liveCompletedAnchor = false
           effectiveAnchor = nextLead
           cursorRunId = nextLead.id
         }
@@ -975,6 +1080,7 @@ export class CollaborationAndHandoffCoordinator {
         !stopTargetSettled &&
         !allowFinalizationWait &&
         !input.taskId &&
+        !liveCompletedAnchor &&
         (effectiveAnchor.status !== 'completed' ||
           effectiveAnchor.nativeOutcome !== 'completed' ||
           (!this.core.conversations.hasCompleteResponse(effectiveAnchor.id) &&
@@ -1004,7 +1110,8 @@ export class CollaborationAndHandoffCoordinator {
             (input.taskId && this.core.conversations.workflowInputWasNotSent(effectiveAnchor))
           )) ||
           (effectiveAnchor.nativeEffectsState !== 'settled' &&
-            effectiveAnchor.nativeEffectsState !== 'not_dispatched'))
+            effectiveAnchor.nativeEffectsState !== 'not_dispatched' &&
+            !liveCompletedAnchor))
       ) {
         return
       }
@@ -1029,10 +1136,9 @@ export class CollaborationAndHandoffCoordinator {
     }
     if (input.metadata.workflowCommand) {
       const reference = input.metadata.replaceTask
-      const unfinished = task && task.status !== 'complete' ? task : undefined
       if (
-        (unfinished && (!reference || reference.taskId !== unfinished.id)) ||
-        (!unfinished && reference && task?.id !== reference.taskId)
+        (task && (!reference || reference.taskId !== task.id)) ||
+        (!task && reference && savedTask?.id !== reference.taskId)
       ) {
         this.core.publish(
           this.core.conversations.pauseConversationQueue(
@@ -1310,6 +1416,9 @@ export class CollaborationAndHandoffCoordinator {
         receivedInputId: input.id,
         frozenUniversal: input.universalSkillInvocation ?? null,
         allowDelegatedReaders,
+        expectedBackgroundHandoff: liveHandoffTarget,
+        expectedSettingsRevision: session.settingsRevision,
+        baselineStopEpoch: stopWatch?.epoch,
         expectedReceivedQueueRevision: input.queueRevision,
         expectedReceivedBodyInputId: input.inputId,
         receivedComments: input.comments,
@@ -1380,8 +1489,13 @@ export class CollaborationAndHandoffCoordinator {
     void this.deliveryLoop.wake(sessionId)
   }
 
-  schedulePendingRoutedContinuations(continueWorkflowScan = false): void {
+  schedulePendingRoutedContinuations(sessionId?: string, continueWorkflowScan = false): void {
     if (this.core.disposed) return
+    if (
+      sessionId &&
+      this.core.conversations.receivedCollaborationInput(sessionId)?.queueState === 'queued'
+    )
+      this.wakeSession(sessionId)
     if (!continueWorkflowScan) {
       this.queueScanDone = false
       this.workflowScanDone = false
@@ -1409,6 +1523,7 @@ export class CollaborationAndHandoffCoordinator {
           if (this.core.pendingContinuationWakeAgain) {
             this.core.pendingContinuationWakeAgain = false
             this.schedulePendingRoutedContinuations(
+              undefined,
               Boolean(
                 this.core.workflowCandidateCursor ||
                 this.core.queueCandidateCursor ||

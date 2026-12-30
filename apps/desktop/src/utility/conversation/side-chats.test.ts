@@ -1371,4 +1371,70 @@ describe('Priority-scored idle eviction under twelve-slot pressure', () => {
       interval: 5,
     })
   }, 20_000)
+
+  it('M4: admits /btw and blank side-chat creation during healthy live background work while still blocking on background stopping and unowned recovery', async () => {
+    const f = await createFixture()
+    await f.sendAndSettle(f.parentSessionId, 'Initial turn before background work')
+    const parentRun = f.db.conversationRepository.latestAgentRun(f.parentSessionId, 'codex')!
+    f.db.conversationRepository.recordNativeEffects(parentRun.id, 'pending')
+
+    const coreObj: unknown = Reflect.get(f.conversation, 'core')
+    const nativeObservations: unknown =
+      coreObj && typeof coreObj === 'object' ? Reflect.get(coreObj, 'nativeObservations') : null
+    if (!(nativeObservations instanceof Map)) {
+      throw new Error('Expected nativeObservations Map on ConversationRuntimeCore')
+    }
+    const obsController = new AbortController()
+    const obs = {
+      sessionId: f.parentSessionId,
+      run: { ...parentRun, nativeEffectsState: 'pending' as const },
+      adapter: {
+        hasLiveBackgroundWork: () => true,
+        backgroundWork: () => 'stoppable' as const,
+        projectedBackgroundWork: () => 'stoppable' as const,
+      },
+      foregroundExited: true,
+      backgroundStop: false,
+      observationController: obsController,
+    }
+    nativeObservations.set(parentRun.id, obs)
+    try {
+      // Healthy live background work must admit both /btw and blank side chats.
+      const btwRes = await f.conversation.createSideChat({
+        operationId: randomUUID(),
+        parentSessionId: f.parentSessionId,
+        origin: 'btw',
+        initialTitleHint: 'Quick question while background runs',
+      })
+      expect(btwRes.ok).toBe(true)
+      const blankRes = await f.conversation.createSideChat({
+        operationId: randomUUID(),
+        parentSessionId: f.parentSessionId,
+        origin: 'btw',
+      })
+      expect(blankRes.ok).toBe(true)
+
+      // Background stopping must still block side-chat creation.
+      obs.backgroundStop = true
+      const stoppingRes = await f.conversation.createSideChat({
+        operationId: randomUUID(),
+        parentSessionId: f.parentSessionId,
+        origin: 'btw',
+      })
+      expect(stoppingRes).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
+
+      // Unowned pending nativeEffectsState (no live observation) must still block side-chat creation.
+      nativeObservations.delete(parentRun.id)
+      const unownedRes = await f.conversation.createSideChat({
+        operationId: randomUUID(),
+        parentSessionId: f.parentSessionId,
+        origin: 'btw',
+      })
+      expect(unownedRes.ok).toBe(false)
+    } finally {
+      obsController.abort()
+      nativeObservations.delete(parentRun.id)
+      f.db.conversationRepository.recordNativeEffects(parentRun.id, 'settled')
+    }
+  })
 })

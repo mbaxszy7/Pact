@@ -595,6 +595,7 @@ export const enConversationCatalog = {
     'Replace the current draft with the returned message',
   'conversation.composer.restoring': 'Restoring…',
   'conversation.composer.restore_returned': 'Restore returned message',
+  'conversation.composer.dismiss_returned': 'Dismiss',
   'conversation.composer.sent_to_main': 'Sent to main chat',
   'conversation.composer.sent_to_main_queued': 'Sent to main chat (queued)',
   'conversation.composer.view': 'View',

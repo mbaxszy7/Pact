@@ -3038,7 +3038,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     )
     expect(onOpenBtwSideChat).not.toHaveBeenCalled()
 
-    // Saved/returned input blocks /btw handoff with a notice.
+    // Saved rebuild recovery input blocks /btw handoff with a notice.
     vi.mocked(base.onNotice).mockClear()
     view.rerender(
       <ConversationView
@@ -3054,7 +3054,86 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     )
     expect(onOpenBtwSideChat).not.toHaveBeenCalled()
 
+    // Queue Edit returned input (composerQueueReturnOperationId) must NOT deadlock /btw,
+    // and unhydrated queue.returnedInput renders both Restore and Dismiss actions.
+    vi.mocked(base.onNotice).mockClear()
+    const queueReturnOpId = crypto.randomUUID()
+    const onDiscardQueueReturn = vi.fn<() => Promise<boolean>>(async () => true)
+    const queueActionsFixture = {
+      pending: false,
+      steer: vi.fn<() => Promise<boolean>>(async () => true),
+      remove: vi.fn<() => Promise<boolean>>(async () => true),
+      returnToComposer: vi.fn<() => Promise<boolean>>(async () => true),
+      restoreReturned: vi.fn<() => Promise<boolean>>(async () => true),
+      discardReturn: onDiscardQueueReturn,
+      resume: vi.fn<() => Promise<boolean>>(async () => true),
+      setEnabled: vi.fn<() => Promise<boolean>>(async () => true),
+    }
+    const queueReturnedInputFixture = {
+      operationId: queueReturnOpId,
+      inputId: crypto.randomUUID(),
+      expectedRevision: 4,
+      state: 'installed' as const,
+      claimId: crypto.randomUUID(),
+      installedCommentsRevision: 0,
+    }
+    view.rerender(
+      <ConversationView
+        {...base}
+        onOpenBtwSideChat={onOpenBtwSideChat}
+        onClearSubmittedDraft={onClearSubmittedDraft}
+        composerQueueReturnOperationId={queueReturnOpId}
+        history={{
+          ...base.history,
+          queueActions: queueActionsFixture,
+        }}
+        snapshot={{
+          ...base.snapshot!,
+          queue: {
+            enabled: true,
+            revision: 4,
+            input: null,
+            returnedInput: queueReturnedInputFixture,
+          },
+        }}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    await waitFor(() => expect(onOpenBtwSideChat).toHaveBeenCalledTimes(1))
+    expect(base.onNotice).not.toHaveBeenCalled()
+    expect(onClearSubmittedDraft).toHaveBeenCalledWith(7)
+
+    // With composerQueueReturnOperationId cleared (unhydrated), both Restore returned message and Dismiss render.
+    view.rerender(
+      <ConversationView
+        {...base}
+        composer=""
+        onOpenBtwSideChat={onOpenBtwSideChat}
+        onClearSubmittedDraft={onClearSubmittedDraft}
+        composerQueueReturnOperationId={undefined}
+        history={{
+          ...base.history,
+          queueActions: queueActionsFixture,
+        }}
+        snapshot={{
+          ...base.snapshot!,
+          queue: {
+            enabled: true,
+            revision: 4,
+            input: null,
+            returnedInput: queueReturnedInputFixture,
+          },
+        }}
+      />,
+    )
+    expect(screen.getByRole('button', { name: 'Restore returned message' })).toBeTruthy()
+    const dismissButton = screen.getByRole('button', { name: 'Dismiss' })
+    fireEvent.click(dismissButton)
+    expect(onDiscardQueueReturn).toHaveBeenCalledOnce()
+
     // Clean /btw draft opens side chat with stripped text and clears submitted draft revision.
+    onOpenBtwSideChat.mockClear()
+    onClearSubmittedDraft.mockClear()
     view.rerender(
       <ConversationView
         {...base}

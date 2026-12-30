@@ -115,7 +115,87 @@ import {
   type BeginRunResult,
 } from './types.js'
 
-export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput): BeginRunResult {
+export function materializeClaudeSuccessor(
+  repo: ConversationRepositoryHost,
+  input: BeginRunInput,
+  reservedRunId: string,
+  inherit: (run: AgentRun) => void,
+): BeginRunResult {
+  return repo.database.transaction(
+    (tx) => {
+      const receipt = repo.receivedCollaborationInput(input.sessionId)
+      const identity = receipt && storedReceivedMetadata(receipt.metadataJson).claudeSuccessor
+      if (
+        !receipt ||
+        receipt.id !== input.receivedInputId ||
+        receipt.queueState !== 'dispatching' ||
+        identity?.phase !== 'consumption_observed' ||
+        identity.reservedRunId !== reservedRunId ||
+        identity.settingsRevision !== input.settingsRevision ||
+        receipt.inputId !== identity.bodyInputId ||
+        receipt.digest !== identity.digest ||
+        input.clientMessageId !== receipt.id ||
+        identity.targetRunId !== receipt.anchorRunId ||
+        input.agentId !== 'claude' ||
+        input.roleId !== LEAD_ROLE_ID ||
+        input.collaboration ||
+        input.sessionId !== receipt.sessionId ||
+        !repo.ownsBackgroundControl(identity.targetRunId)
+      )
+        throw new RunOperationConflictError('Missing confirmed successor receipt.')
+      const started = beginRun(repo, input, reservedRunId)
+      if (
+        !started.created ||
+        started.run.id !== reservedRunId ||
+        started.run.settingsRevision !== input.settingsRevision
+      )
+        throw new RunOperationConflictError('The successor settings or identity changed.')
+      tx.update(agentRuns)
+        .set({ nativeEffectsState: 'pending' })
+        .where(eq(agentRuns.id, reservedRunId))
+        .run()
+      inherit(started.run)
+      const changed = tx
+        .update(agentRuns)
+        .set({
+          status: 'running',
+          dispatchPhase: 'accepted',
+          nativeTurnId: reservedRunId,
+          nativeInputIdsJson: JSON.stringify([reservedRunId]),
+        })
+        .where(
+          and(
+            eq(agentRuns.id, reservedRunId),
+            eq(agentRuns.executorId, identity.executorId),
+            eq(agentRuns.nativeSessionId, identity.nativeSessionId),
+            eq(agentRuns.bindingGeneration, identity.bindingGeneration),
+            eq(agentRuns.nativeEffectsReason, 'background_inherited'),
+          ),
+        )
+        .run()
+      if (changed.changes !== 1)
+        throw new RunOperationConflictError('Lost successor checkout transfer.')
+      repo.nativeFact(reservedRunId, 'native.dispatch_observed', {
+        phase: 'accepted',
+        nativeSessionId: identity.nativeSessionId,
+        executorId: identity.executorId,
+      })
+      const run = findRun(repo, reservedRunId)!
+      return {
+        ...started,
+        run,
+        patch: { ...started.patch, runs: [run, findRun(repo, identity.targetRunId)!] },
+      }
+    },
+    { behavior: 'immediate' },
+  )
+}
+
+export function beginRun(
+  repo: ConversationRepositoryHost,
+  input: BeginRunInput,
+  consumedId?: string,
+): BeginRunResult {
   const existing = repo.submittedRunReceipt(input)
   if (existing) return existing
   const receipt = input.receivedInputId
@@ -182,7 +262,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
   if (Buffer.byteLength(handoffSourceIds, 'utf8') > HANDOFF_SOURCE_IDS_BYTES)
     throw new HandoffTooLargeError('The required Agent context is too large to save safely.')
 
-  const runId = randomUUID()
+  const runId = consumedId ?? randomUUID()
   const userMessageId = input.clientMessageId
   const createdAt = new Date().toISOString()
   const isRoutedSecondLeg = Boolean(input.sourceMessageId)
@@ -427,8 +507,16 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
       : undefined
     if (input.queueReturnOperationId && (!queueReturn || queueReturn.state !== 'installed'))
       throw new RunOperationConflictError('The returned queue source was already consumed.')
-    if (input.queueReturnOperationId)
+    if (input.queueReturnOperationId) {
       repo.consumeQueuedReturn(input.sessionId, input.queueReturnOperationId)
+    } else if (
+      input.observedQueueReturnOperationId &&
+      !input.receivedInputId &&
+      !isExternalOrigin &&
+      freezeDrafts
+    ) {
+      repo.consumeQueuedReturn(input.sessionId, input.observedQueueReturnOperationId)
+    }
     const taskRevisionBeforeConsume = repo.collaboration(input.sessionId)?.revision
     let withdrewPendingReturnedBatch = false
     const returnId =
@@ -690,7 +778,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         !received ||
         received.id !== input.receivedInputId ||
         received.state !== 'accepted' ||
-        received.queueState !== 'queued' ||
+        received.queueState !== (consumedId ? 'dispatching' : 'queued') ||
         (currentReceivedMeta?.writeLeaseWait &&
           (received.actor !== input.agentId ||
             currentReceivedMeta.targetRoleId !== runRoleId ||
@@ -705,10 +793,11 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         (input.expectedReceivedBodyInputId !== undefined &&
           received.inputId !== input.expectedReceivedBodyInputId) ||
         (stopCheck.hasTarget && !stopCheck.settled) ||
-        (!session.queueEnabled &&
+        (!consumedId &&
+          !session.queueEnabled &&
           (Boolean(currentReceivedMeta?.disabledByQueueToggle) ||
             (!received.taskId && !effectiveOriginCrossSession && !allowBackgroundDispatch))) ||
-        session.queuePauseReason
+        (!consumedId && session.queuePauseReason)
       )
         throw new RunOperationConflictError('This received input is no longer eligible.')
     }

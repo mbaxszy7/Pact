@@ -535,6 +535,7 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.composer.restore_returned_title': '用退回的消息替换当前草稿',
   'conversation.composer.restoring': '恢复中…',
   'conversation.composer.restore_returned': '恢复退回的消息',
+  'conversation.composer.dismiss_returned': '忽略',
   'conversation.composer.sent_to_main': '已发送到主对话',
   'conversation.composer.sent_to_main_queued': '已发送到主对话（排队中）',
   'conversation.composer.view': '查看',

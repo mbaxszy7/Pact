@@ -194,6 +194,7 @@ export interface ConversationViewProps {
   composerMention?: ConversationComposerMention | undefined
   composerRoute?: ComposerDocument['route']
   composerReturnedInputOperationId?: string | undefined
+  composerQueueReturnOperationId?: string | undefined
   composerRevision?: number | undefined
   onClearSubmittedDraft?: ((expectedRevision: number) => void) | undefined
   handoffArriveKey?: string | number | undefined
@@ -339,6 +340,7 @@ export function ConversationView({
   composerMention,
   composerRoute,
   composerReturnedInputOperationId,
+  composerQueueReturnOperationId,
   composerRevision = 0,
   onClearSubmittedDraft,
   handoffArriveKey,
@@ -842,13 +844,14 @@ export function ConversationView({
       resolveAdvisorRole(session.settings.roles)?.agentId ?? session.settings.lead.agentId
     return [session.settings.lead.agentId, advisorAgentId]
   }, [session.settings])
+  const restoredDraftOriginId = composerReturnedInputOperationId ?? composerQueueReturnOperationId
   const resolvedComposerRoute = resolveComposerRoute(
     {
       text: composer,
       skills: composerSkills,
       mention: composerMention,
       route: composerRoute,
-      returnedInputOperationId: composerReturnedInputOperationId,
+      returnedInputOperationId: restoredDraftOriginId,
     },
     activePair[0],
     {
@@ -866,7 +869,7 @@ export function ConversationView({
     selections: composerSkills,
     route: composerRoute,
     mention: composerMention,
-    returnedInputOperationId: composerReturnedInputOperationId,
+    returnedInputOperationId: restoredDraftOriginId,
     mainTargetAgentId,
     disabled: skillComposerDisabled,
     recoveryGeneration,
@@ -1400,9 +1403,7 @@ export function ConversationView({
     secondaryAgentId: activePair[1],
     hasImages:
       composerImages.length > 0 || composerTerminals.length > 0 || composerConversations.length > 0,
-    hasReturnedOrSavedInput: Boolean(
-      composerReturnedInputOperationId || returnedInput?.state === 'installed',
-    ),
+    hasReturnedOrSavedInput: Boolean(restoredDraftOriginId || returnedInput?.state === 'installed'),
     hasUnsavedCommentEditor: Boolean(commentEditor?.body.trim()),
     getComposerDocument: () =>
       composerRef.current?.document() ?? {
@@ -1410,7 +1411,7 @@ export function ConversationView({
         skills: composerSkills,
         mention: composerMention,
         route: composerRoute,
-        returnedInputOperationId: composerReturnedInputOperationId,
+        returnedInputOperationId: restoredDraftOriginId,
       },
     resetScrollForSubmit,
     onClearComposerText: (submittedRevision) => {
@@ -1474,6 +1475,7 @@ export function ConversationView({
     composerMention,
     composerRoute,
     composerReturnedInputOperationId,
+    composerQueueReturnOperationId,
     composerRevision,
     composerImages,
     composerTerminals,
@@ -2004,6 +2006,7 @@ export function ConversationView({
           choosingImages={choosingImages}
           composerMention={composerMention}
           composerReturnedInputOperationId={composerReturnedInputOperationId}
+          composerQueueReturnOperationId={composerQueueReturnOperationId}
           editorValue={editorValue}
           pactCommandHint={pactCommandHint}
           readOnlyThreadControl={readOnlyThreadControl}

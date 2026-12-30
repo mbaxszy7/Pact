@@ -3,7 +3,7 @@ import type { query, SDKMessage } from '@anthropic-ai/claude-agent-sdk'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 
-import type { AgentRunInput, RunLifecycleSink } from '@pact/agent-runtime'
+import type { AgentRunInput, RunLifecycleSink, PostTerminalSuccessor } from '@pact/agent-runtime'
 import type { NormalizedAgentEvent } from '@pact/contracts'
 import type { DiagnosticEvent } from '@pact/contracts/diagnostics'
 
@@ -37,6 +37,7 @@ import {
   ClaudeLiveSession,
   waitForDrainFrameOrWake,
   type ClaudeBackgroundHandoff,
+  type ClaudePendingSuccessor,
   type ClaudeSessionReuseSignature,
 } from './live-session'
 import { ClaudeMessageProjector } from './message-projector'
@@ -103,7 +104,7 @@ export class ClaudeTurnSession {
   private readonly sessionScope = new TurnResourceScope()
   private readonly abortController = new AbortController()
   private readonly observation = new AbortController()
-  private readonly backgroundPermissionAbort = new AbortController()
+  private readonly backgroundControlAbort = new AbortController()
   private readonly runStartedAtMs = performance.now()
   private readonly queryMemory = new NativeWorkingMemory()
   private readonly answer: ClaudeAnswerAssembler
@@ -115,6 +116,7 @@ export class ClaudeTurnSession {
   private actorExitCode: number | null = null
   private actorExitSignal: NodeJS.Signals | null = null
   private interruptConfirmed = false
+  private rootOutputTransferred = false
   private drainTask: Promise<void> | undefined
   private parkIdleRequested = false
   private handoffRequest:
@@ -256,6 +258,7 @@ export class ClaudeTurnSession {
       isTerminalOrReleased: () =>
         this.terminalKnown || this.transportReleased || this.foregroundReleased,
       isPostTerminalWakeDelegationAllowed: () => this.isPostTerminalWakeDelegationAllowed(),
+      isPostTerminalWakeTaskControlAllowed: () => this.isPostTerminalWakeTaskControlAllowed(),
       onPostTerminalControlCallback: () => this.onPostTerminalWakeSignal('control_callback'),
       getProjectionFailure: () => this.projectionFailure,
       setProjectionFailure: (failure) => {
@@ -272,7 +275,7 @@ export class ClaudeTurnSession {
       runtime,
       input,
       signal,
-      backgroundPermissionSignal: this.backgroundPermissionAbort.signal,
+      backgroundControlSignal: this.backgroundControlAbort.signal,
       sessionControlSignal: this.sessionControlAbort.signal,
       resolvedSessionId: this.resolvedSessionId,
       policy: this.policy,
@@ -285,6 +288,12 @@ export class ClaudeTurnSession {
       sourceReader: this.sourceReader,
       sourceGrant: this.sourceGrant,
       startupDeadline: this.startupDeadline,
+      canSubmitSuccessor: (pending) => this.canSubmitSuccessor(pending),
+      isControlRevoked: () =>
+        this.terminalKnown && this.terminalOutcome === 'completed' && !this.interruptRequested
+          ? this.backgroundControlAbort.signal.aborted
+          : this.signal.aborted || this.interruptRequested,
+      submitSuccessor: (request) => this.submitSuccessor(request),
       currentQuery: () => this.session,
       currentLiveSession: () => this.liveSession,
       currentActor: () => this.nativeActor,
@@ -296,6 +305,7 @@ export class ClaudeTurnSession {
       reportUnknown: () => this.reportUnknown(),
       onAbort: this.onAbort,
       isPostTerminalWakeDelegationAllowed: () => this.isPostTerminalWakeDelegationAllowed(),
+      isPostTerminalWakeTaskControlAllowed: () => this.isPostTerminalWakeTaskControlAllowed(),
     })
     this.projector = new ClaudeMessageProjector({
       runtime,
@@ -352,11 +362,13 @@ export class ClaudeTurnSession {
         this.reportUnknown(true)
       },
       onWakeAttributionContradicted: () => {
+        const pending = this.liveSession?.successor
+        if (pending && !pending.yielded) void pending.cancel()
         this.planCapture.clearPendingWakeDelegations()
         this.nativeWork.clearWakeCandidate()
         if (this.postTerminalPhase === 'awaiting_wake') {
           this.enterDraining('abort')
-        } else if (this.wakeState !== 'idle' || this.postTerminalPhase === 'wake_running') {
+        } else if (this.isWakeRunning()) {
           this.reportUnknown(true)
           this.enterDraining('abort')
         }
@@ -471,6 +483,9 @@ export class ClaudeTurnSession {
 
   private reportUnknown(unconfirmed = true): void {
     this.rootObservationUnknown ||= unconfirmed
+    if (!this.backgroundControlAbort.signal.aborted) this.backgroundControlAbort.abort()
+    if (this.liveSession?.successor && this.liveSession.owner?.input === this.input)
+      this.liveSession.successor.result.reject(new Error('Claude successor observation was lost.'))
     if (this.unknownReported) return
     this.unknownReported = true
     this.kernel.reportNativeEffects('unknown', 'native_work_unconfirmed')
@@ -521,11 +536,15 @@ export class ClaudeTurnSession {
     }
   }
 
+  private isWakeRunning(): boolean {
+    return this.wakeState !== 'idle' || this.postTerminalPhase === 'wake_running'
+  }
+
   private notifyBackgroundWorkIfChanged(): void {
     const next = this.backgroundWork()
     const canHandoff = next === 'stoppable' && Boolean(this.liveSession?.backgroundHandoffHandler)
     const key = next
-      ? `${next}:${this.projectedBackgroundWork()}:${canHandoff}:${this.nativeWork.backgroundStartedAt}`
+      ? `${next}:${this.projectedBackgroundWork()}:${canHandoff}:${this.rootOutputTransferred}:${this.nativeWork.hooksRunning}:${this.isWakeRunning()}:${this.postTerminalPhase}:${this.nativeWork.backgroundStartedAt}`
       : undefined
     if (key === this.lastNotifiedBackgroundState) return
     this.lastNotifiedBackgroundState = key
@@ -577,6 +596,7 @@ export class ClaudeTurnSession {
 
   private canParkLiveSessionIdle(): boolean {
     return (
+      !this.liveSession?.successor &&
       this.isPersistentDrainEligible() &&
       !this.nativeWork.pending &&
       this.projector.outstandingToolCount === 0
@@ -585,6 +605,7 @@ export class ClaudeTurnSession {
 
   private canHandOffBackground(): boolean {
     return (
+      !this.liveSession?.successor &&
       this.isPersistentDrainEligible() &&
       !this.backgroundStopRequested &&
       !this.nativeWork.isUnconfirmed &&
@@ -593,6 +614,127 @@ export class ClaudeTurnSession {
       this.nativeWork.activeTaskCount > 0 &&
       !this.nativeWork.hooksRunning
     )
+  }
+
+  private canSubmitSuccessor(pending?: ClaudePendingSuccessor): boolean {
+    return (
+      this.isPersistentDrainEligible() &&
+      this.rootOutputTransferred &&
+      !!this.drainTask &&
+      !this.handoffRequest &&
+      this.liveSession?.successor === pending &&
+      this.liveSession?.owner?.input === this.input &&
+      !this.nativeWork.hooksRunning &&
+      !this.backgroundControlAbort.signal.aborted &&
+      !this.backgroundStopRequested &&
+      !this.nativeWork.isUnconfirmed &&
+      this.request.inputOpen &&
+      !this.projector.hasForeignBackgroundInput() &&
+      (this.postTerminalPhase === 'wake_running' || this.postTerminalPhase === 'awaiting_wake') &&
+      this.policy.isLeadRoot &&
+      !this.input.isSideChat &&
+      !this.input.delegationId &&
+      !this.input.promptEnvelope.collaboration &&
+      this.input.rolePersistence === 'persistent'
+    )
+  }
+
+  // One reservation uses the existing prompt producer, reader and Stop channel.
+  private async submitSuccessor(request: PostTerminalSuccessor): Promise<void> {
+    const live = this.liveSession
+    if (
+      !live ||
+      !this.canSubmitSuccessor() ||
+      request.signal.aborted ||
+      live.owner?.input !== this.input ||
+      request.turn.runId !== this.input.runId
+    )
+      throw new Error('Claude successor is no longer eligible.')
+    const controller = new AbortController()
+    const result = Promise.withResolvers<void>()
+    let recall: Promise<void> | undefined
+    const cancel = async () => {
+      if (pending.consumed || live.successor !== pending) return
+      try {
+        if (pending.yielded) {
+          const query = live.query
+          const fn = query && Reflect.get(query, 'cancelAsyncMessage')
+          if (typeof fn !== 'function') throw new Error('Claude recall is unsupported.')
+          const cancelled = await withDeadline(
+            Promise.resolve(fn.call(query, request.runId)),
+            NATIVE_INTERRUPT_TIMEOUT_MS,
+            controller.signal,
+          )
+          if (pending.consumed || live.successor !== pending) return
+          if (cancelled === false) {
+            // The CLI won the race. Keep the reader and tool fence until its exact echo.
+            await withDeadline(result.promise, NATIVE_INTERRUPT_TIMEOUT_MS, controller.signal)
+            return
+          }
+          if (cancelled !== true) throw new Error('Claude recall is unconfirmed.')
+          pending.recalled = true
+          request.recalled()
+        }
+        controller.abort()
+        result.reject(new Error('Claude successor was cancelled.'))
+      } catch (error) {
+        if (!pending.consumed) result.reject(error)
+      }
+    }
+    const pending: ClaudePendingSuccessor = {
+      request,
+      controller,
+      result,
+      ready: Promise.withResolvers<boolean>(),
+      yielded: false,
+      consumed: false,
+      stopRequested: false,
+      cancel: () => (recall ??= cancel()),
+    }
+    live.successor = pending
+    this.parkIdleRequested = false
+    this.cancelWakeTimers('wake')
+    const abort = () => {
+      pending.stopRequested = true
+      void pending.cancel()
+    }
+    request.signal.addEventListener('abort', abort, { once: true })
+    // Claude can only consume the prompt after the current tool returns.
+    const toolDeadline = performance.now() + 60 * 60_000
+    const timer = setTimeout(() => {
+      if (live.successor !== pending || pending.consumed) return
+      if (
+        pending.yielded &&
+        this.projector.outstandingToolCount &&
+        performance.now() < toolDeadline
+      )
+        timer.refresh()
+      else void pending.cancel()
+    }, 60_000)
+    timer.unref?.()
+    void pending.ready.promise.then(() => clearTimeout(timer))
+    try {
+      this.request.offerSuccessor(pending)
+      await result.promise
+    } catch (error) {
+      controller.abort()
+      pending.ready.resolve(false)
+      if (pending.yielded && !pending.recalled) {
+        this.reportUnknown()
+        void live.close()
+      } else {
+        if (live.successor === pending) live.successor = undefined
+        if (!this.backgroundStopRequested && !this.transportReleased) {
+          if (!this.nativeWork.active && !this.isWakeRunning())
+            this.reconcilePostTerminalEmptyWork('result')
+          this.notifyBackgroundWorkIfChanged()
+        }
+      }
+      throw error
+    } finally {
+      this.request.withdrawSuccessor(pending)
+      request.signal.removeEventListener('abort', abort)
+    }
   }
 
   private syncLiveBackgroundHandoff(): void {
@@ -692,6 +834,11 @@ export class ClaudeTurnSession {
     trigger: NonNullable<DiagnosticEvent['claudeWake']>['trigger'],
     allowAwaitWake = true,
   ): void {
+    if (this.liveSession?.successor) {
+      this.postTerminalPhase = 'awaiting_wake'
+      this.notifyBackgroundWorkIfChanged()
+      return
+    }
     if (allowAwaitWake && this.shouldAwaitWake()) {
       this.enterAwaitingWake(trigger)
       return
@@ -716,6 +863,7 @@ export class ClaudeTurnSession {
   }
 
   private enterDraining(trigger: NonNullable<DiagnosticEvent['claudeWake']>['trigger']): void {
+    if (this.liveSession?.successor && trigger !== 'abort' && trigger !== 'stop') return
     this.cancelWakeTimers()
     if (this.postTerminalPhase !== 'settled') this.postTerminalPhase = 'draining'
     if (this.canParkLiveSessionIdle() && this.wakeState === 'idle') {
@@ -729,7 +877,12 @@ export class ClaudeTurnSession {
 
   private onWakeTimeout(): void {
     this.clearWakeTimer = undefined
-    if (this.postTerminalPhase !== 'awaiting_wake' || this.permissionWait.waiting) return
+    if (
+      this.liveSession?.successor ||
+      this.postTerminalPhase !== 'awaiting_wake' ||
+      this.permissionWait.waiting
+    )
+      return
     this.nativeWork.clearWakeCandidate()
     this.logWakeStage('wake_timeout', 'timeout')
     this.enterDraining('timeout')
@@ -747,6 +900,8 @@ export class ClaudeTurnSession {
       this.notifyBackgroundWorkIfChanged()
       return
     }
+    const pending = this.liveSession?.successor
+    if (pending && !pending.yielded && this.nativeWork.isUnconfirmed) void pending.cancel()
     if (observation.tasksBecameEmpty && message.type === 'system') {
       const level = message.subtype === 'background_tasks_changed'
       this.logWakeStage(
@@ -778,7 +933,7 @@ export class ClaudeTurnSession {
       this.notifyBackgroundWorkIfChanged()
       return
     }
-    if (this.wakeState !== 'idle' || this.postTerminalPhase === 'wake_running') {
+    if (this.isWakeRunning()) {
       this.postTerminalPhase = 'wake_running'
       this.notifyBackgroundWorkIfChanged()
     } else if (this.permissionWait.waiting || this.postTerminalPhase === 'draining') {
@@ -859,20 +1014,16 @@ export class ClaudeTurnSession {
       return
     }
     this.logWakeStage('wake_result', 'result')
-    const wasWakeRunning = this.wakeState !== 'idle' || this.postTerminalPhase === 'wake_running'
     this.wakeState = 'idle'
     this.cancelWakeTimers('interrupt')
-    this.nativeWork.consumeWake()
+    this.nativeWork.consumeWake(result.originRunId)
     if (this.nativeWork.active) {
       this.cancelWakeTimers('wake')
       this.postTerminalPhase = 'background_active'
       this.notifyBackgroundWorkIfChanged()
       return
     }
-    this.reconcilePostTerminalEmptyWork(
-      'result',
-      wasWakeRunning && this.nativeWork.hasWakeCandidate,
-    )
+    this.reconcilePostTerminalEmptyWork('result', this.nativeWork.hasWakeCandidate)
   }
 
   private recordEnding(outcome: 'completed' | 'failed' | 'interrupted'): void {
@@ -969,6 +1120,14 @@ export class ClaudeTurnSession {
    * acknowledgement leaves the stop unconfirmed.
    */
   private async stopBackgroundWork(stopSignal: AbortSignal): Promise<void> {
+    const successor = this.liveSession?.successor
+    if (successor) {
+      successor.stopRequested = true
+      await successor.cancel()
+      if (successor.consumed) return
+      if (successor.yielded && !successor.recalled)
+        throw new Error('Claude successor recall is unconfirmed.')
+    }
     if (!this.terminalKnown) {
       const queryOwner = this.session
       const tasks = this.nativeWork.activeTaskInstances()
@@ -1014,8 +1173,9 @@ export class ClaudeTurnSession {
     this.cancelWakeTimers('wake')
     this.nativeWork.clearWakeCandidate()
     this.planCapture.clearPendingWakeDelegations()
-    if (!this.backgroundPermissionAbort.signal.aborted) {
-      this.backgroundPermissionAbort.abort()
+    this.planCapture.clearAdmittedSessionControlCalls()
+    if (!this.backgroundControlAbort.signal.aborted) {
+      this.backgroundControlAbort.abort()
     }
     const queryOwner = this.session
     if (!queryOwner || this.backgroundWork() !== 'stoppable') {
@@ -1097,6 +1257,13 @@ export class ClaudeTurnSession {
   }
 
   private closeInput(trigger?: NonNullable<DiagnosticEvent['claudeWake']>['trigger']): void {
+    if (
+      this.liveSession?.successor &&
+      !this.readerSettled &&
+      !this.rootObservationUnknown &&
+      trigger !== 'eof'
+    )
+      return
     this.request.closeInput(() => {
       if (this.terminalKnown && (this.observedBackgroundActivity || this.wakeRound > 0)) {
         this.logWakeStage('close_input', trigger)
@@ -1111,7 +1278,7 @@ export class ClaudeTurnSession {
     this.wakeState = 'idle'
     this.cancelWakeTimers()
     this.nativeWork.clearWakeCandidate()
-    if (!this.backgroundPermissionAbort.signal.aborted) this.backgroundPermissionAbort.abort()
+    if (!this.backgroundControlAbort.signal.aborted) this.backgroundControlAbort.abort()
     this.postTerminalPhase = 'settled'
     this.transportReleased = true
     this.projector.clearDeferredResult()
@@ -1224,7 +1391,7 @@ export class ClaudeTurnSession {
           this.planCapture.planCalls.size === 0 &&
           !this.permissionWait.waiting
         terminalPlanProjectionFailed = await this.planCapture.verifyTerminalPlanOnExit(settledRoot)
-        wakeUnfinished = this.wakeState !== 'idle' || this.postTerminalPhase === 'wake_running'
+        wakeUnfinished = this.isWakeRunning()
       } catch {
         this.reportUnknown(true)
       } finally {
@@ -1269,11 +1436,12 @@ export class ClaudeTurnSession {
     return this.releaseExitedTask
   }
 
-  private isPostTerminalWakeDelegationAllowed(): boolean {
+  private isPostTerminalWakeControlOwner(): boolean {
     return (
       this.policy.isLeadRoot &&
       !this.input.isSideChat &&
-      this.policy.delegateRoleAllowed &&
+      !this.nativeWork.isUnconfirmed &&
+      !this.backgroundControlAbort.signal.aborted &&
       this.terminalKnown &&
       this.terminalOutcome === 'completed' &&
       this.foregroundReleased &&
@@ -1291,6 +1459,14 @@ export class ClaudeTurnSession {
       !this.permissionWait.waiting &&
       this.projector.hasAttributableBackgroundWakeEvidence()
     )
+  }
+
+  private isPostTerminalWakeDelegationAllowed(): boolean {
+    return this.policy.delegateRoleAllowed && this.isPostTerminalWakeControlOwner()
+  }
+
+  private isPostTerminalWakeTaskControlAllowed(): boolean {
+    return Boolean(this.input.host?.taskControl) && this.isPostTerminalWakeControlOwner()
   }
 
   private waitForActorExit(stopAbort: RunStopAbortReason): Promise<boolean> {
@@ -1349,17 +1525,17 @@ export class ClaudeTurnSession {
     const drain = (async () => {
       let effectsKnown = false
       let readingNative = false
-      let rootOutputTransferred = false
+      let successor: ClaudePendingSuccessor | undefined
       try {
         while (true) {
           this.notifyBackgroundWorkIfChanged()
           if (this.tryCommitHandoff()) break
           if (this.parkIdleRequested && this.canParkLiveSessionIdle()) break
-          if (this.terminalKnown && !rootOutputTransferred) {
+          if (this.terminalKnown && !this.rootOutputTransferred) {
             // oxlint-disable-next-line no-await-in-loop -- One-time barrier precedes the first post-terminal SDK read.
             await this.input.host?.lifecycle?.waitForRootOutput?.()
             this.answer.discardProjection()
-            rootOutputTransferred = true
+            this.rootOutputTransferred = true
             this.notifyBackgroundWorkIfChanged()
             if (this.tryCommitHandoff()) break
             if (this.parkIdleRequested && this.canParkLiveSessionIdle()) break
@@ -1410,13 +1586,40 @@ export class ClaudeTurnSession {
             effectsKnown = true
             break
           }
+          const pending = this.liveSession?.successor
+          if (
+            pending?.yielded &&
+            this.projector.isSuccessorEcho(result.value, pending.request.runId)
+          ) {
+            pending.consumed = true
+            if (!this.isPersistentDrainEligible() || this.nativeWork.isUnconfirmed)
+              pending.controller.abort()
+            const live = this.liveSession!
+            live.acknowledgeRoster(pending.request.runId)
+            const deadline = setTimeout(() => {
+              if (live.successor === pending) void live.close()
+            }, 30_000)
+            deadline.unref?.()
+            void pending.ready.promise.then(() => clearTimeout(deadline))
+            // oxlint-disable-next-line no-await-in-loop -- The reader alone owns the exact transition frame.
+            await pending.request.materialize(pending.controller.signal)
+            this.pendingRead = Promise.resolve(result)
+            successor = pending
+            break
+          }
           const hadEnded = this.terminalKnown
           for (const event of this.projector.projectMessage(result.value)) {
             this.input.host?.effects?.recordArchivedEvent?.(event)
           }
           if (hadEnded) {
-            // oxlint-disable-next-line no-await-in-loop -- One background body is durably sealed before reading the next SDK frame.
-            await this.projector.backgroundReport(result.value)
+            const report = this.projector.backgroundReport(result.value)
+            if (this.liveSession) this.liveSession.sealingReport = report
+            try {
+              // oxlint-disable-next-line no-await-in-loop -- Seal the report before reading the successor echo.
+              await report
+            } finally {
+              if (this.liveSession) this.liveSession.sealingReport = undefined
+            }
           }
           this.notifyBackgroundWorkIfChanged()
           if (this.tryCommitHandoff()) break
@@ -1469,11 +1672,24 @@ export class ClaudeTurnSession {
         }
       } finally {
         this.drainWakeCallback = undefined
-        if (this.handoffRequest?.committed) {
+        if (successor) {
+          try {
+            await this.settlePersistentTurnForHandoff()
+            if (this.handoffResult) {
+              successor.handoff = this.handoffResult
+              successor.result.resolve()
+            } else successor.result.reject(new Error('Claude successor transfer was lost.'))
+          } catch (error) {
+            successor.result.reject(error)
+          }
+        } else if (this.handoffRequest?.committed) {
           await this.settlePersistentTurnForHandoff()
         } else if (this.parkIdleRequested && this.canParkLiveSessionIdle() && !this.iteratorDone) {
           await this.settlePersistentTurnToIdle()
         } else {
+          this.liveSession?.successor?.result.reject(
+            new Error('Claude closed before successor transfer.'),
+          )
           this.cancelWakeTimers()
           this.closeInput('eof')
           this.liveSession?.inbox.close()
@@ -1497,6 +1713,8 @@ export class ClaudeTurnSession {
       this.actorExitCode = code
       this.actorExitSignal = sig
       this.actorExited = true
+      live.successor?.controller.abort()
+      live.successor?.result.reject(new Error('Claude exited during successor delivery.'))
       if (this.observedBackgroundActivity || this.wakeRound > 0) {
         this.logWakeStage('actor_close', 'close')
       }
@@ -1509,7 +1727,7 @@ export class ClaudeTurnSession {
   private registerBackgroundRun(): void {
     this.runtime.backgroundRuns.set(this.input.runId, {
       observation: this.observation,
-      isWakeRunning: () => this.wakeState !== 'idle' || this.postTerminalPhase === 'wake_running',
+      isWakeRunning: () => this.isWakeRunning(),
       isPostTerminalDraining: () => this.isPostTerminalDraining(),
       isDetached: () => this.foregroundReleased,
       sourceGrant: this.sourceGrant,
@@ -1598,6 +1816,32 @@ export class ClaudeTurnSession {
     const promptFailure = Promise.withResolvers<never>()
     void promptFailure.promise.catch(() => undefined)
     this.promptFailure = promptFailure
+    if (this.input.consumedSuccessor) {
+      const successor = live.successor!
+      this.kernel.markReadyToDispatch(this.resolvedSessionId)
+      this.kernel.recordDispatch('accepted', this.resolvedSessionId, this.nativeExecutorId)
+      this.currentRequestMatched = true
+      if (
+        !live.inbox.attachTurn(this.request.steeringMessages(), (error) =>
+          promptFailure.reject(error),
+        )
+      )
+        throw new Error('Claude successor inbox closed.')
+      if (successor.stopRequested) {
+        try {
+          successor.request.stopAfterAttach()
+          if (!this.signal.aborted) throw new Error('Successor Stop was not acknowledged.')
+        } catch (error) {
+          void live.close()
+          throw error
+        }
+      }
+      live.successor = undefined
+      successor.ready.resolve(!successor.stopRequested)
+      yield this.request.startEvent()
+      yield* this.consumeForegroundStream()
+      return
+    }
     if (!this.request.defersStart) yield this.request.startEvent()
     yield* this.request.finishStartup({
       activeSession: activeQuery,
@@ -1826,6 +2070,27 @@ export class ClaudeTurnSession {
         this.refuseUnprotectedTurn()
       this.planCapture.initializeMetadataBudget()
 
+      if (this.input.consumedSuccessor) {
+        const live = [...this.runtime.liveSessions.values()].find(
+          (item) => item.successor?.request.runId === this.input.runId,
+        )
+        const pending = live?.successor
+        if (
+          !live ||
+          !pending?.handoff ||
+          live.isClosed ||
+          live.executorId !== this.input.expectedBackgroundHandoff?.executorId
+        )
+          throw new Error('The consumed Claude successor lost its original Query.')
+        this.nativeExecutorId = live.executorId
+        this.nativeWork.importHandoffState(pending.handoff.workState)
+        this.inheritedBackground = true
+        this.observedBackgroundActivity = true
+        this.liveHandoffPendingRead = pending.handoff.pendingRead
+        this.request.deliveryAttempted = true
+        yield* this.runReusedLiveSession(live, live.signature, undefined)
+        return
+      }
       const selection = await acquireClaudeLiveSession({
         liveSessions: this.runtime.liveSessions,
         input: this.input,

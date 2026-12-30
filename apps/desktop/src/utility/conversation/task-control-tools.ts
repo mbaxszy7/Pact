@@ -5,6 +5,7 @@ import {
   cancelTaskInputSchema,
   listActiveTasksInputSchema,
   listTaskResultsInputSchema,
+  isDelegatedReader,
   LEAD_ROLE_ID,
   TASK_RESULT_MAX_BYTES,
   type AgentRun,
@@ -13,13 +14,14 @@ import {
 import { TaskResultRangeError } from '@pact/persistence'
 
 import type { ConversationRuntimeCore } from './conversation-runtime-core'
-import type { ActiveExecution } from './conversation-types'
+import type { ActiveExecution, NativeObservation } from './conversation-types'
 
 export { isStopFailure } from '@pact/contracts'
 
 export function buildTaskControl(
   core: ConversationRuntimeCore,
   run: AgentRun,
+  owner: NativeObservation,
   current: () => boolean,
 ): RunTaskControlPort | undefined {
   if (
@@ -34,14 +36,34 @@ export function buildTaskControl(
   )
     return undefined
   const observed = new Map<string, { version: string; changed: boolean }>()
-  const check = (signal?: AbortSignal) => {
-    if (
-      signal?.aborted ||
-      core.disposed ||
-      !current() ||
-      core.activeExecutions.getActiveLead(run.sessionId)?.run.id !== run.id
-    )
-      throw Error('The Lead turn has ended.')
+  const check = (signal?: AbortSignal, allowBackground = true) => {
+    if (!signal?.aborted && !core.disposed) {
+      const saved = core.conversations.findRun(run.id)
+      if (
+        saved?.status === 'running' &&
+        saved.dispatchPhase === 'accepted' &&
+        !owner.foregroundExited &&
+        current() &&
+        core.activeExecutions.getActiveLead(run.sessionId)?.run.id === run.id
+      )
+        return saved
+      if (
+        allowBackground &&
+        run.agentId === 'claude' &&
+        saved?.status === 'completed' &&
+        saved.nativeEffectsState === 'pending' &&
+        core.nativeObservations.get(run.id) === owner &&
+        !owner.observationController.signal.aborted &&
+        !owner.backgroundStop &&
+        !owner.backgroundStopUnconfirmed &&
+        !core.activeExecutions
+          .forSession(run.sessionId)
+          .some((e) => e.run.id !== run.id && !isDelegatedReader(e.run)) &&
+        core.conversations.ownsBackgroundControl(run.id)
+      )
+        return saved
+    }
+    throw Error('The Lead turn has ended.')
   }
   return {
     listTaskResults(raw, signal) {
@@ -50,7 +72,7 @@ export function buildTaskControl(
       return core.conversations.tasks.listResults(run.id, run.sessionId, cursor)
     },
     async readTaskResult(raw, signal) {
-      check(signal)
+      const caller = check(signal)
       const parsed = readTaskResultInputSchema.safeParse(raw)
       if (!parsed.success) return { ok: false, code: 'invalid_input' }
       const { taskId, section = 'full', offset = 0, resultRevision } = parsed.data
@@ -64,7 +86,7 @@ export function buildTaskControl(
       const cwd = core.writes.location(run.sessionId)?.cwd
       if (!cwd) throw Error('Workspace unavailable')
       const { data } = await core.freshness.inspect(
-        run,
+        caller,
         cwd,
         [{ delegationId: taskId, index: 0 }],
         signal,
@@ -136,9 +158,11 @@ export function buildTaskControl(
       return readTaskResultOutputSchema.parse(page)
     },
     listActiveTasks(raw, signal) {
-      check(signal)
+      const caller = check(signal)
       const { cursor } = listActiveTasksInputSchema.parse(raw)
       const result = core.conversations.tasks.list(run.id, run.sessionId, cursor)
+      // Background reads never authorize cancellation.
+      if (owner.foregroundExited || caller.status === 'completed') return result
       // Keep earlier pages and never forget version drift on refresh.
       for (const { taskId, executionVersion } of result.tasks) {
         const prior = observed.get(taskId)
@@ -151,7 +175,7 @@ export function buildTaskControl(
       return result
     },
     cancelTask(raw, { nativeCallId, signal }) {
-      check(signal)
+      check(signal, false)
       const input = cancelTaskInputSchema.parse(raw)
       const listed = observed.get(input.taskId)
       const decision = core.conversations.tasks.cancel(

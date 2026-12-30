@@ -66,6 +66,11 @@ export const nativeForkWitnessSchema = z
     nativePath: z.string().min(1).max(4096).optional(),
     configurationGeneration: hash.optional(),
     idMap: z.array(z.tuple([nativeId, nativeId])).max(NATIVE_FORK_RECORDS),
+    /** Claude preserves the request UUID while remapping its queued_command attachment. */
+    queuedCommandSourceMap: z
+      .array(z.tuple([z.guid(), z.guid()]))
+      .max(NATIVE_FORK_RECORDS)
+      .optional(),
     initializedAt: z.string().datetime().optional(),
     initializedPrefixHash: hash.optional(),
     initializedPrefixBytes: z.number().int().positive().max(NATIVE_FORK_BYTES).optional(),
@@ -80,6 +85,19 @@ export const nativeForkWitnessSchema = z
       jsonUtf8WithinBytes(value, NATIVE_FORK_WITNESS_BYTES),
     'Native fork witness exceeds its unique-id or byte limit.',
   )
+  .refine((value) => {
+    const queued = value.queuedCommandSourceMap
+    if (!queued) return true
+    if (value.provider && value.provider !== 'claude') return false
+    const reserved = new Set(value.idMap.flat())
+    const targets = new Set(value.idMap.map(([, id]) => id))
+    if (targets.size !== value.idMap.length) return false
+    for (const [source, target] of queued) {
+      if (reserved.has(source) || !targets.delete(target)) return false
+      reserved.add(source)
+    }
+    return true
+  }, 'Invalid Claude queued command identity map.')
   .refine(
     (value) =>
       value.provider === 'agy'

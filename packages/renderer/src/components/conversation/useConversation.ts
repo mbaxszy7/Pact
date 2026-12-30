@@ -369,6 +369,7 @@ export function useConversation(
     revokeDelegationPolicy,
     performQueueAction,
     returnQueuedInputToComposer,
+    discardQueuedReturn,
     restoreReturnedInput,
     discardReturnedInput,
     stop,
@@ -560,8 +561,8 @@ export function useConversation(
     setComposer,
     setComposerDocument: (document) => composerStore.setComposerDocument(sessionId, document),
     composerRoute: composerDraft?.route,
-    composerReturnedInputOperationId:
-      composerDraft?.returnedInputOperationId ?? composerDraft?.queueReturnOperationId,
+    composerReturnedInputOperationId: composerDraft?.returnedInputOperationId,
+    composerQueueReturnOperationId: composerDraft?.queueReturnOperationId,
     composerSkills: composerDraft?.skills ?? EMPTY_COMPOSER_SKILLS,
     setComposerSkills: (skills: ComposerSkillSelection[]) =>
       composerStore.setComposerSkills(sessionId, skills),
@@ -617,6 +618,7 @@ export function useConversation(
         setEnabled: (enabled) => performQueueAction('enabled', enabled),
         returnToComposer: () => returnQueuedInputToComposer(true),
         restoreReturned: () => returnQueuedInputToComposer(false),
+        discardReturn: discardQueuedReturn,
       },
       admitComposerEdit: (nextChars) => composerStore.admitComposerEdit(sessionId, nextChars),
       restoringInput,

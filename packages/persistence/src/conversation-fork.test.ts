@@ -1113,3 +1113,82 @@ it('evaluates checkpoint restore fork eligibility, target anchor, and excludeJou
   expect(f.repo.unseenWorkspaceStateEvents(fork.sessionId, 'claude').events).toEqual([])
   expect(f.repo.unseenWorkspaceStateEvents(fork.sessionId, 'codex').events).toEqual([])
 })
+
+it('M6A: completeForkSide remaps Claude queued_command source_uuid to physical target UUID and fails closed if a completed Run lacks mapping', async () => {
+  const f = await fixture()
+  const selection = f.select()
+  const fork = f.repo.commitFork(randomUUID(), selection, f.boundaries, ['claude'])
+  const sourceClaudeRuns = f.db.drizzle
+    .select()
+    .from(agentRuns)
+    .where(eq(agentRuns.sessionId, fork.sessionId))
+    .all()
+    .filter((row) => row.agentId === 'claude')
+  expect(sourceClaudeRuns.length).toBeGreaterThanOrEqual(1)
+  const targetRun = sourceClaudeRuns[0]!
+  const logicalTurnId = randomUUID()
+  const physicalSourceAttachmentId = randomUUID()
+  const forkedPhysicalTargetId = randomUUID()
+  const newNativeSessionId = randomUUID()
+
+  f.db.drizzle
+    .update(agentRuns)
+    .set({
+      nativeTurnId: logicalTurnId,
+      nativeInputIdsJson: JSON.stringify([logicalTurnId]),
+    })
+    .where(eq(agentRuns.id, targetRun.id))
+    .run()
+
+  // Missing mapping for a completed Run must fail closed instead of silently skipping.
+  const otherIdMap: Array<[string, string]> = sourceClaudeRuns
+    .filter((r) => r.id !== targetRun.id && r.nativeTurnId)
+    .map((r) => [r.nativeTurnId!, randomUUID()])
+  const missingWitness = {
+    version: 'pact-native-fork-v1' as const,
+    nativeSessionId: newNativeSessionId,
+    sourceNativeSessionId: f.boundaries.claude.nativeSessionId,
+    sourceCutId: f.boundaries.claude.nativeCutId,
+    sourcePrefixHash: f.boundaries.claude.prefixHash,
+    candidatePrefixHash: f.boundaries.claude.prefixHash,
+    idMap: [...otherIdMap, [physicalSourceAttachmentId, forkedPhysicalTargetId]] as Array<
+      [string, string]
+    >,
+    initializedAt: timestamp,
+    model: null,
+    effort: null,
+    permissionMode: 'ask' as const,
+  }
+  f.repo.updateForkIntent(fork.sessionId, fork.id, 'claude', {
+    nativeSessionId: newNativeSessionId,
+    executorId: randomUUID(),
+    nativeWorkState: 'settled',
+    candidateVerified: true,
+    witnessJson: JSON.stringify(missingWitness),
+  })
+  expect(() =>
+    f.repo.completeForkSide(fork.sessionId, fork.id, 'claude', newNativeSessionId, missingWitness),
+  ).toThrow(/omitted a completed Run/u)
+
+  // Providing queuedCommandSourceMap remaps logicalTurnId -> forkedPhysicalTargetId in both nativeTurnId and nativeInputIdsJson.
+  const validWitness = {
+    ...missingWitness,
+    queuedCommandSourceMap: [[logicalTurnId, forkedPhysicalTargetId]] as Array<[string, string]>,
+  }
+  f.repo.updateForkIntent(fork.sessionId, fork.id, 'claude', {
+    witnessJson: JSON.stringify(validWitness),
+  })
+  f.repo.completeForkSide(fork.sessionId, fork.id, 'claude', newNativeSessionId, validWitness)
+  const updated = f.db.drizzle
+    .select({
+      nativeSessionId: agentRuns.nativeSessionId,
+      nativeTurnId: agentRuns.nativeTurnId,
+      nativeInputIdsJson: agentRuns.nativeInputIdsJson,
+    })
+    .from(agentRuns)
+    .where(eq(agentRuns.id, targetRun.id))
+    .get()!
+  expect(updated.nativeSessionId).toBe(newNativeSessionId)
+  expect(updated.nativeTurnId).toBe(forkedPhysicalTargetId)
+  expect(JSON.parse(updated.nativeInputIdsJson)).toEqual([forkedPhysicalTargetId])
+})

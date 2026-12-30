@@ -96,6 +96,9 @@ function isResult(value: unknown): value is NativeForkFileResult {
         pair.length === 2 &&
         pair.every((id) => typeof id === 'string' && id.length > 0 && id.length <= 1024),
     ) ||
+    (item.queuedCommandSourceMap !== undefined &&
+      !nativeForkWitnessSchema.shape.queuedCommandSourceMap.safeParse(item.queuedCommandSourceMap)
+        .success) ||
     (item.nativeStorageRoot != null &&
       (typeof item.nativeStorageRoot !== 'string' || item.nativeStorageRoot.length > 4096)) ||
     (item.nativePath != null &&
@@ -190,6 +193,7 @@ export interface NativeForkFileResult {
   prefixBytes: number
   prefixRecords: number
   idMap: Array<[string, string]>
+  queuedCommandSourceMap?: Array<[string, string]>
   rawHash: string
   rawBytes: number
   rawRecords: number

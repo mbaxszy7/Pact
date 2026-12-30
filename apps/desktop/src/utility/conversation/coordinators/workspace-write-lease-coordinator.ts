@@ -213,7 +213,7 @@ export class WorkspaceWriteLeaseCoordinator {
       !this.sessionWriteBlocked(sessionId) ||
       this.core.delegations.isAdvancingSession(sessionId) ||
       this.core.conversations.tasks.hasParkedQuestion(sessionId) ||
-      this.core.conversations.tasks.hasUnstartedWake(sessionId)
+      this.core.conversations.tasks.hasBlockingUnstartedWake(sessionId)
     )
       return false
     const task = this.core.conversations.collaboration(sessionId)
@@ -493,6 +493,7 @@ export class WorkspaceWriteLeaseCoordinator {
     from: ExpectedBackgroundHandoff,
     lease: InheritedWrite,
     signal: AbortSignal,
+    materialize?: (transfer: () => void) => void,
   ) {
     const { checkout, recorderId, recording } = lease
     const workspace = this.core.workspaceChanges
@@ -511,16 +512,17 @@ export class WorkspaceWriteLeaseCoordinator {
         if (
           !previous ||
           previous.handoffToRunId !== run.id ||
-          !current ||
-          !repo.ownsNativeControl(run.id) ||
-          previous.adapter !== current.adapter ||
-          previous.backgroundStop ||
+          (!materialize &&
+            (!current ||
+              !repo.ownsNativeControl(run.id) ||
+              previous.adapter !== current.adapter ||
+              previous.backgroundStop)) ||
           previous.backgroundStopUnconfirmed ||
           previous.observationController.signal.aborted ||
           previous.backgroundReportRecordingError ||
           previous.archiver.outputFailure ||
           previous.archiver.failureRecordingError ||
-          current.observationController.signal.aborted ||
+          current?.observationController.signal.aborted ||
           this.core.disposed ||
           repo.archives.blocksSession(run.sessionId) ||
           this.hostBusy(checkout) ||
@@ -532,13 +534,16 @@ export class WorkspaceWriteLeaseCoordinator {
           rows[0]?.token !== lease.token
         )
           throw new RunOperationConflictError('The background workspace changed before handoff.')
-        const commit = (persist: () => WorkspaceChangeSet | undefined) =>
+        const transfer = (persist: () => WorkspaceChangeSet | undefined) =>
           this.store.inheritClaudeWrite(lease, from, run.sessionId, run.id, () => {
             const summary = persist()
             if (summary?.fileCount) repo.recordWorkspaceChanges(summary)
             if (workspace && !recording)
               repo.recordWorkspaceRecordingUnavailable(run.id, NON_GIT_UNAVAILABLE_REASON)
           })
+        // Publish the in-memory recorder only after the outer successor transaction commits.
+        const commit = (persist: () => WorkspaceChangeSet | undefined) =>
+          materialize ? materialize(() => transfer(persist)) : transfer(persist)
         if (boundary) boundary.commit(commit)
         else commit(() => undefined)
       },

@@ -129,78 +129,110 @@ export class SideChatCoordinator {
     return undefined
   }
 
-  async createSideChat(input: CreateSideChatInput): Promise<RpcResult<CreateSideChatReceipt>> {
+  private assertParentReadyForSideChatCreation({
+    parentSessionId,
+    origin,
+    operationId,
+  }: CreateSideChatInput): RpcResult<never> | undefined {
     if (this.core.disposed) return this.core.shuttingDown()
     if (this.core.gate.nativeQuitSealed()) return this.core.quitPrepared()
-    if (this.core.conversations.archives.blocksSession(input.parentSessionId)) {
+    if (this.core.conversations.archives.blocksSession(parentSessionId)) {
       return this.core.archiveBusy()
     }
+    const parent = this.core.sessions.find(parentSessionId)
+    if (!parent || parent.status === 'archived') {
+      throw new RunOperationConflictError('The parent Session is unavailable.')
+    }
+    if (parent.parentSessionId) {
+      throw new RunOperationConflictError('Side chats cannot be nested inside another side chat.')
+    }
+    if (origin !== 'btw' || this.core.conversations.readCreateSideChatReceipt(operationId))
+      return undefined
+
+    if (this.core.conversations.rebuildInputRecovery(parentSessionId))
+      throw new RunOperationConflictError(
+        'Resolve the unsent Rebuild message before starting a side chat.',
+      )
+    if (this.core.conversations.forkOperation(parentSessionId)?.ready === false) {
+      throw new RunOperationConflictError('Finish or recover the active Fork before running /btw.')
+    }
+    const parentBackground = this.core.gate.activeBackgroundOwner(parentSessionId, {
+      includeEndingForeground: true,
+    })
+    const parentLive =
+      Boolean(parentBackground) || this.core.activeExecutions.hasAnyExecution(parentSessionId)
+    if (
+      this.core.conversations.nativeRecoveryBlocksInput(
+        parentSessionId,
+        parentLive ? 'live_background_queue' : 'interactive_send',
+      )
+    ) {
+      return this.core.nativeRecoveryRequired()
+    }
+    if (
+      parentBackground?.stopping ||
+      parentBackground?.stopUnconfirmed ||
+      (!parentLive && this.core.gate.hasBlockingBackgroundWork(parentSessionId))
+    ) {
+      throw new RunOperationConflictError(BACKGROUND_INPUT_REASON)
+    }
+    const issues = this.core.liveProjection.sessionIssues(
+      parentSessionId,
+      this.core.conversations.nativeContexts(parentSessionId),
+      false,
+    )
+    if (issues.inputGate === 'send_blocked') {
+      throw new RunOperationConflictError('Resolve the pending Session issue before running /btw.')
+    }
+    if (this.core.interactions.pendingNativeInteractions(parentSessionId).length > 0) {
+      throw new RunOperationConflictError(
+        'Respond to the pending native permission or question before running /btw.',
+      )
+    }
+    // Creating a side chat captures a cutoff. Sending from it checks execution access separately.
+    if (
+      this.core.gate.hasForegroundStop(parentSessionId) ||
+      this.core.executor.isSessionFinalizingWorkspaceChanges(parentSessionId) ||
+      this.core.executor.hasFailedWorkspaceFinalization(parentSessionId) ||
+      issues.leadDelivery === 'blocked' ||
+      issues.agents.some(
+        ({ phase }) =>
+          phase === 'background_stopping' ||
+          phase === 'background_check' ||
+          phase === 'background_checking',
+      )
+    ) {
+      throw new RunOperationConflictError(BACKGROUND_INPUT_REASON)
+    }
+    const received = this.core.conversations.receivedCollaborationInput(parentSessionId)
+    if (received?.state === 'blocked') {
+      throw new RunOperationConflictError('Resolve the blocked queued message before running /btw.')
+    }
+    this.core.conversations.assertDecisionInput({
+      sessionId: parentSessionId,
+      content: '',
+      imageIds: [],
+      commentIds: [],
+      route: { type: 'primary' },
+    })
+    const savedTask = this.core.conversations.collaboration(parentSessionId)
+    const task = savedTask?.status === 'complete' ? undefined : savedTask
+    const taskGate = task ? collaborationInputGate(task) : undefined
+    if (taskGate === 'needs_reply' || taskGate === 'incomplete') {
+      throw new RunOperationConflictError(
+        'Respond to the current workflow question or recovery prompt before running /btw.',
+      )
+    }
+    return undefined
+  }
+
+  async createSideChat(input: CreateSideChatInput): Promise<RpcResult<CreateSideChatReceipt>> {
     try {
-      const parent = this.core.sessions.find(input.parentSessionId)
-      if (!parent || parent.status === 'archived') {
-        throw new RunOperationConflictError('The parent Session is unavailable.')
-      }
-      if (parent.parentSessionId) {
-        throw new RunOperationConflictError('Side chats cannot be nested inside another side chat.')
-      }
-      if (
-        input.origin === 'btw' &&
-        !this.core.conversations.readCreateSideChatReceipt(input.operationId)
-      ) {
-        if (this.core.conversations.forkOperation(input.parentSessionId)?.ready === false) {
-          throw new RunOperationConflictError(
-            'Finish or recover the active Fork before running /btw.',
-          )
-        }
-        if (
-          this.core.conversations.nativeRecoveryBlocksInput(
-            input.parentSessionId,
-            'interactive_send',
-          )
-        ) {
-          return this.core.nativeRecoveryRequired()
-        }
-        const issues = this.core.liveProjection.sessionIssues(
-          input.parentSessionId,
-          this.core.conversations.nativeContexts(input.parentSessionId),
-          false,
-        )
-        if (issues.inputGate === 'send_blocked') {
-          throw new RunOperationConflictError(
-            'Resolve the pending Session issue before running /btw.',
-          )
-        }
-        if (this.core.interactions.pendingNativeInteractions(input.parentSessionId).length > 0) {
-          throw new RunOperationConflictError(
-            'Respond to the pending native permission or question before running /btw.',
-          )
-        }
-        if (this.core.gate.hasBlockingBackgroundWork(input.parentSessionId)) {
-          throw new RunOperationConflictError(BACKGROUND_INPUT_REASON)
-        }
-        const received = this.core.conversations.receivedCollaborationInput(input.parentSessionId)
-        if (received?.state === 'blocked') {
-          throw new RunOperationConflictError(
-            'Resolve the blocked queued message before running /btw.',
-          )
-        }
-        this.core.conversations.assertDecisionInput({
-          sessionId: input.parentSessionId,
-          content: '',
-          imageIds: [],
-          commentIds: [],
-          route: { type: 'primary' },
-        })
-        const savedTask = this.core.conversations.collaboration(input.parentSessionId)
-        const task = savedTask?.status === 'complete' ? undefined : savedTask
-        const taskGate = task ? collaborationInputGate(task) : undefined
-        if (taskGate === 'needs_reply' || taskGate === 'incomplete') {
-          throw new RunOperationConflictError(
-            'Respond to the current workflow question or recovery prompt before running /btw.',
-          )
-        }
-      }
+      const blocked = this.assertParentReadyForSideChatCreation(input)
+      if (blocked) return blocked
       const { markdownVisibleProjection } = await import('@pact/shared/message-anchor-text')
+      const rechecked = this.assertParentReadyForSideChatCreation(input)
+      if (rechecked) return rechecked
       this.core.sessionWorktrees?.assertSessionWorkspaceAdmissibleSync(input.parentSessionId)
       const receipt = this.core.conversations.createSideChat(input, {
         resolveVisibleText: markdownVisibleProjection,

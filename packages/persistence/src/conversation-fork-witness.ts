@@ -36,6 +36,8 @@ export function assertForkWitnessMatchesAgent(
   requireInitialized = false,
 ): void {
   assertForkBoundaryMatchesAgent(agentId, source)
+  if (agentId !== 'claude' && witness.queuedCommandSourceMap !== undefined)
+    throw new Error('Only Claude Fork witnesses can carry queued command identities.')
   if (
     witness.nativeSessionId !== expectedCandidateId ||
     witness.sourceNativeSessionId !== source.nativeSessionId ||

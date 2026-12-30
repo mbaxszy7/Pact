@@ -1010,6 +1010,8 @@ export function receiveCollaborationInput(
     if (input.queueReturnOperationId) {
       repo.requireInstalledQueueReturn(input.sessionId, input.queueReturnOperationId)
       repo.consumeQueuedReturn(input.sessionId, input.queueReturnOperationId)
+    } else if (input.observedQueueReturnOperationId && !isExternalOrigin && freezeDrafts) {
+      repo.consumeQueuedReturn(input.sessionId, input.observedQueueReturnOperationId)
     }
     if (effectiveTask && !workflowCommand && !inTaskReview) {
       repo.registerWorkflowInput(input.sessionId, input.clientMessageId, askOnly)
@@ -1286,6 +1288,11 @@ export function recoverCollaborationTasks(repo: ConversationRepositoryHost): voi
       ),
     )
     .run()
+  // A prepared successor never crossed the SDK yield boundary. Later phases stay locked.
+  repo.database.run(sql`UPDATE collaboration_inputs SET queue_state='paused',
+    metadata_json=json_remove(metadata_json,'$.claudeSuccessor')
+    WHERE state IN ('accepted','blocked') AND queue_state='dispatching'
+    AND json_extract(metadata_json,'$.claudeSuccessor.phase')='prepared'`)
   repo.database
     .update(collaborationInputs)
     .set({

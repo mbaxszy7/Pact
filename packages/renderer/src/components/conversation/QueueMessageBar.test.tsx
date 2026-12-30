@@ -7,6 +7,7 @@ import type { DesktopBridge, LocaleSnapshot, SessionSettings } from '@pact/contr
 import { defaultBuiltInAdvisorRole } from '@pact/contracts'
 
 import { LocaleProvider } from '../../i18n/LocaleProvider'
+import { resolveComposerIdlePlaceholder } from './conversation-view-helpers'
 import { QueueMessageBar } from './QueueMessageBar'
 
 afterEach(() => {
@@ -444,5 +445,118 @@ describe('QueueMessageBar compact floating tray states', () => {
     await waitFor(() => expect(screen.getByText('等待写入')).toBeTruthy())
     expect(screen.getByText('正在等待当前文件修改完成…')).toBeTruthy()
     expect(screen.queryByText(/等待后台工作/u)).toBeNull()
+  })
+
+  it('M1: suppresses stale Waiting for background work when liveBackgroundClear is true and keeps Composer placeholder consistent across providers', async () => {
+    stubLocale('en')
+    const staleBgQueueInput = {
+      id: '88888888-8888-4888-8888-888888888888',
+      revision: 2,
+      recipient: 'claude' as const,
+      preview: 'Continue after background check',
+      workflowCommand: false,
+      state: 'queued' as const,
+      waitingForBackground: true,
+      imageCount: 0,
+      commentCount: 0,
+      skillCount: 0,
+    }
+    const view = render(
+      <LocaleProvider>
+        <QueueMessageBar
+          queue={{ enabled: true, revision: 2, input: staleBgQueueInput }}
+          sessionSettings={sessionSettingsFixture}
+          pending={false}
+          disabled={false}
+          showSteer={false}
+          canSteer={false}
+          steerUnavailableReason=""
+          liveBackgroundClear={false}
+          onSteer={async () => true}
+          onEdit={async () => true}
+          onRemove={async () => true}
+          onResume={async () => true}
+          onSetEnabled={async () => true}
+        />
+      </LocaleProvider>,
+    )
+    await waitFor(() => expect(screen.getByText('Waiting for background work')).toBeTruthy())
+
+    view.rerender(
+      <LocaleProvider>
+        <QueueMessageBar
+          queue={{ enabled: true, revision: 2, input: staleBgQueueInput }}
+          sessionSettings={sessionSettingsFixture}
+          pending={false}
+          disabled={false}
+          showSteer={false}
+          canSteer={false}
+          steerUnavailableReason=""
+          liveBackgroundClear
+          onSteer={async () => true}
+          onEdit={async () => true}
+          onRemove={async () => true}
+          onResume={async () => true}
+          onSetEnabled={async () => true}
+        />
+      </LocaleProvider>,
+    )
+    await waitFor(() => expect(screen.getByText('Queued')).toBeTruthy())
+    expect(screen.queryByText('Waiting for background work')).toBeNull()
+
+    // resolveComposerIdlePlaceholder must suppress optimistic writer/worker copy whenever leadDelivery
+    // is queue/checking/blocked or a queued message is waiting, across Claude, Codex, and Antigravity.
+    const t = ((key: string) => key) as Parameters<typeof resolveComposerIdlePlaceholder>[2]
+    for (const agentId of ['claude', 'codex', 'agy'] as const) {
+      for (const leadDelivery of ['queue', 'checking', 'blocked'] as const) {
+        expect(
+          resolveComposerIdlePlaceholder(
+            {
+              runs: [],
+              delegations: [],
+              writerActiveReadOnly: true,
+              sessionIssues: {
+                sessionId: '11111111-1111-4111-8111-111111111111',
+                inputGate: leadDelivery === 'blocked' ? 'send_blocked' : 'open',
+                leadDelivery,
+                agents: [
+                  {
+                    agentId,
+                    generation: 1,
+                    phase: 'background_working',
+                    title: 'Working in background',
+                    reason: '',
+                    inputDisposition: 'submitted',
+                    resultDisposition: 'pending',
+                    action: 'none',
+                  },
+                ],
+              },
+              queue: { enabled: true, revision: 1, input: null },
+            },
+            false,
+            t,
+          ),
+        ).toBe('conversation.composer.placeholder_default')
+      }
+      expect(
+        resolveComposerIdlePlaceholder(
+          {
+            runs: [],
+            delegations: [],
+            writerActiveReadOnly: true,
+            sessionIssues: {
+              sessionId: '11111111-1111-4111-8111-111111111111',
+              inputGate: 'read_only',
+              leadDelivery: 'coordinate_read_only',
+              agents: [],
+            },
+            queue: { enabled: true, revision: 1, input: null },
+          },
+          false,
+          t,
+        ),
+      ).toBe('conversation.composer.placeholder_writer_active')
+    }
   })
 })

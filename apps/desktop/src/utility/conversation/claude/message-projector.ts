@@ -163,7 +163,6 @@ export class ClaudeMessageProjector {
   private lastAssistantContextUsed: number | undefined
   private knownContextWindow: number | undefined
 
-  private observedReportableTask = false
   private foreignBackgroundInput = false
   private observedBackgroundActivity = false
   private nativeMessageIdentityUnconfirmed = false
@@ -296,7 +295,7 @@ export class ClaudeMessageProjector {
 
   hasAttributableBackgroundWakeEvidence(): boolean {
     return (
-      this.observedReportableTask &&
+      this.host.nativeWork.observedReportableTask &&
       !this.nativeMessageIdentityUnconfirmed &&
       !this.foreignBackgroundInput
     )
@@ -321,7 +320,7 @@ export class ClaudeMessageProjector {
   private *projectPostTerminalToolUses(
     message: Extract<SDKMessage, { type: 'assistant' }>,
   ): Generator<NormalizedAgentEvent> {
-    if (this.host.getProjectionFailure() || !this.observedReportableTask) return
+    if (this.host.getProjectionFailure() || !this.host.nativeWork.observedReportableTask) return
     for (const block of message.message.content) {
       if (block.type !== 'tool_use') continue
       if (
@@ -374,9 +373,23 @@ export class ClaudeMessageProjector {
     })
   }
 
+  isSuccessorEcho(message: SDKMessage, runId: string): boolean {
+    const attribution = this.inspectPostTerminalAttribution(message, runId)
+    if (attribution.kind !== 'successor_echo') return false
+    if (
+      Reflect.get(message, 'session_id') !== this.host.resolvedSessionId ||
+      this.foreignBackgroundInput ||
+      this.nativeMessageIdentityUnconfirmed
+    )
+      throw new Error('Claude successor identity is unconfirmed.')
+    return true
+  }
+
   private inspectPostTerminalAttribution(
     message: SDKMessage,
+    pendingSuccessorRunId?: string,
   ):
+    | { readonly kind: 'successor_echo'; readonly runId: string }
     | { readonly kind: 'own_echo' }
     | { readonly kind: 'foreign_input' }
     | { readonly kind: 'wake_compatible'; readonly originRunId?: string | undefined } {
@@ -385,13 +398,23 @@ export class ClaudeMessageProjector {
     if (echoed !== undefined || echoes !== undefined) {
       const ownsInput = (id: unknown): boolean =>
         typeof id === 'string' &&
-        (id === this.host.input.runId || this.host.steeredInputs.get(id)?.finished === true)
+        (id === pendingSuccessorRunId ||
+          id === this.host.input.runId ||
+          this.host.steeredInputs.get(id)?.finished === true)
       const isForeignOrMalformed =
         (echoed !== undefined && !ownsInput(echoed)) ||
         (echoes !== undefined &&
           (!Array.isArray(echoes) ||
             echoes.length > 64 ||
             echoes.some((id: unknown) => !ownsInput(id))))
+      if (
+        pendingSuccessorRunId &&
+        (echoed === pendingSuccessorRunId ||
+          (Array.isArray(echoes) && echoes.includes(pendingSuccessorRunId)))
+      ) {
+        if (isForeignOrMalformed) throw new Error('Ambiguous Claude successor echo.')
+        return { kind: 'successor_echo', runId: pendingSuccessorRunId }
+      }
       return isForeignOrMalformed ? { kind: 'foreign_input' } : { kind: 'own_echo' }
     }
     const origin: unknown = Reflect.get(message, 'origin')
@@ -428,7 +451,7 @@ export class ClaudeMessageProjector {
       this.host.onWakeAttributionContradicted?.()
       return true
     }
-    if (attribution.kind === 'own_echo') {
+    if (attribution.kind !== 'wake_compatible') {
       return true
     }
     if (
@@ -445,7 +468,7 @@ export class ClaudeMessageProjector {
     if (this.observePostTerminalRequestAttribution(message)) return
     const recordBackgroundReport = this.host.input.host?.effects?.recordBackgroundReport
     if (
-      !this.observedReportableTask ||
+      !this.host.nativeWork.observedReportableTask ||
       this.nativeMessageIdentityUnconfirmed ||
       this.foreignBackgroundInput ||
       !recordBackgroundReport
@@ -550,7 +573,7 @@ export class ClaudeMessageProjector {
       providerSessionId === this.host.resolvedSessionId &&
       workObservation.reportableBackgroundObserved
     ) {
-      this.observedReportableTask = true
+      this.host.nativeWork.observedReportableTask = true
     }
     if (!this.observedBackgroundActivity && this.host.nativeWork.pending) {
       this.observedBackgroundActivity = true
@@ -564,7 +587,7 @@ export class ClaudeMessageProjector {
       this.host.onNativeWorkObserved(workObservation, message)
     if (this.host.isTerminalKnown()) {
       if (
-        this.observedReportableTask &&
+        this.host.nativeWork.observedReportableTask &&
         providerSessionId === this.host.resolvedSessionId &&
         message.type === 'system' &&
         message.subtype === 'task_notification' &&
@@ -667,7 +690,7 @@ export class ClaudeMessageProjector {
             return
           }
           if (
-            attribution.kind === 'own_echo' ||
+            attribution.kind !== 'wake_compatible' ||
             (attribution.originRunId !== undefined &&
               !this.host.nativeWork.hasObservedRunId(attribution.originRunId))
           ) {
@@ -709,7 +732,7 @@ export class ClaudeMessageProjector {
           this.host.onWakeAttributionContradicted?.()
           return
         }
-        if (attribution.kind === 'own_echo') {
+        if (attribution.kind !== 'wake_compatible') {
           return
         }
         if (
@@ -824,9 +847,8 @@ export class ClaudeMessageProjector {
         this.host.nativeWork.hasWakeCandidate &&
         !this.host.answer.hasNativeMessage(nativeMessageId)
       ) {
-        // Claude folds in-turn task_notifications into the next model round; once a new root
-        // assistant message starts, any prior wake candidate has been consumed by this turn.
-        this.host.nativeWork.clearWakeCandidate()
+        // Inherited wake triggers remain attributable until their matching result.
+        this.host.nativeWork.clearForegroundWakeCandidates()
         this.host.onNativeWorkObserved(workObservation, message)
       }
       try {
@@ -1543,6 +1565,17 @@ export class ClaudeMessageProjector {
         reason: 'A native result did not identify this exact user request.',
       })
       return
+    }
+    if (this.host.input.consumedSuccessor) {
+      const origin: unknown = Reflect.get(message, 'origin')
+      if (
+        origin &&
+        typeof origin === 'object' &&
+        Reflect.get(origin, 'kind') === 'task-notification'
+      ) {
+        const { value } = readBoundedRunId(origin)
+        if (value) this.host.nativeWork.consumeAbsorbedWake(value)
+      }
     }
     this.nativeResultNumber += 1
     const outcome =

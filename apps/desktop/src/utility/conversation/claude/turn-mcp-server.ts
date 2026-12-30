@@ -79,6 +79,7 @@ import {
 import { BoundedSourceReadQueue } from '../source-read-queue'
 import { resolveSourceToolResult, SourceResponseDrains } from '../source-tool-result'
 import { invokeTaskTool, taskToolCatalog } from '../task-control-mcp'
+import { isWakeTaskRead } from './live-session'
 import { claudeTurnInstructions } from './permissions-and-settings'
 import { claudeMcpTools } from './sdk'
 
@@ -89,6 +90,7 @@ interface ClaudeOpenPlanPublishState {
 }
 
 export interface ClaudeTurnMcpServerParams {
+  readonly successorBarrier?: (signal?: AbortSignal) => Promise<void> | undefined
   readonly serverName: PactMcpServerName
   readonly input: AgentRunInput
   readonly getInput?: (() => AgentRunInput) | undefined
@@ -119,6 +121,7 @@ export interface ClaudeTurnMcpServerParams {
     | ((toolUseId: string | undefined, toolName: string, rawInput: unknown) => string | undefined)
     | undefined
   readonly sessionControlSignal?: AbortSignal | undefined
+  readonly getWakeTaskControlSignal?: (() => AbortSignal | undefined) | undefined
   readonly getSessionControlSignal?: (() => AbortSignal | undefined) | undefined
   readonly openPlanPublish: ClaudeOpenPlanPublishState
   readonly permissionWait: NativePermissionWait
@@ -196,7 +199,19 @@ function delegationToolResult(payload: Record<string, unknown>, isError: boolean
  * `delegate_role` is physically registered and callable ONLY on `pact_lead` for Lead root turns.
  */
 export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
-  const { createSdkMcpServer, tool } = claudeMcpTools()
+  const { createSdkMcpServer, tool: sdkTool } = claudeMcpTools()
+  const tool: typeof sdkTool = (name, description, schema, handler, options) =>
+    sdkTool(
+      name,
+      description,
+      schema,
+      async (args, extra) => {
+        const wait = params.successorBarrier?.(extractClaudeToolSignal(extra))
+        if (wait) await wait
+        return handler(args, extra)
+      },
+      options,
+    )
   const {
     serverName,
     input,
@@ -222,6 +237,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
     consumeAdmittedSessionControlCall,
     sessionControlSignal,
     getSessionControlSignal,
+    getWakeTaskControlSignal,
     getInput,
     openPlanPublish,
     permissionWait,
@@ -237,9 +253,11 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
   } = params
   const currentInput = (): AgentRunInput => getInput?.() ?? input
   const isWaitingPermission = (): boolean => isPermissionWaiting?.() ?? permissionWait.waiting
-  const mergeSessionControlSignal = (extra: unknown): AbortSignal | undefined => {
+  const mergeSessionControlSignal = (
+    extra: unknown,
+    activeControlSignal = getSessionControlSignal?.() ?? sessionControlSignal,
+  ): AbortSignal | undefined => {
     const toolSignal = extractClaudeToolSignal(extra)
-    const activeControlSignal = getSessionControlSignal?.() ?? sessionControlSignal
     if (toolSignal && activeControlSignal) {
       return AbortSignal.any([toolSignal, activeControlSignal])
     }
@@ -381,17 +399,35 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
               taskInputSchemas[name].shape,
               async (raw, extra) => {
                 const callId = extractClaudeToolUseId(extra)
+                const turn = currentInput()
+                const retired = isRetired()
+                const wakeSignal =
+                  retired && isWakeTaskRead(name) ? getWakeTaskControlSignal?.() : undefined
+                const signal = mergeSessionControlSignal(extra, wakeSignal)
                 const admitted =
-                  callId && !isRetired()
+                  callId && (!retired || wakeSignal) && !signal?.aborted
                     ? consumeAdmittedSessionControlCall(callId, name, raw)
                     : undefined
-                return invokeTaskTool(
-                  taskControlFor(currentInput()),
+                const denied = () => invokeTaskTool(undefined, name, raw, undefined)
+                if (!admitted) return denied()
+                const result = await invokeTaskTool(
+                  taskControlFor(turn),
                   name,
                   raw,
-                  admitted ? `claude:${admitted}` : undefined,
-                  mergeSessionControlSignal(extra),
+                  `claude:${admitted}`,
+                  signal,
                 )
+                // This MCP server survives handoff. Never publish a retired owner's result.
+                if (
+                  signal?.aborted ||
+                  currentInput() !== turn ||
+                  (retired
+                    ? !wakeSignal || getWakeTaskControlSignal?.() !== wakeSignal
+                    : isRetired())
+                ) {
+                  return denied()
+                }
+                return result
               },
               { annotations, alwaysLoad: true },
             ),
@@ -1481,6 +1517,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
         _meta: { 'anthropic/alwaysLoad': true },
       },
       async (raw: unknown) => {
+        await params.successorBarrier?.()
         if (isRetired()) throw new Error('This review belongs to a retired root turn.')
         const parsed = admitCollaborationReviewInput(raw)
         if (!parsed.ok) throw new Error(parsed.error)
@@ -1513,6 +1550,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
         _meta: { 'anthropic/alwaysLoad': true },
       },
       async (raw: unknown) => {
+        await params.successorBarrier?.()
         collaborationPlanRetentionInputSchema.parse(raw)
         if (!canRetainPlan()) throw new Error('The current root cannot retain an unchanged plan.')
         return {
@@ -1561,6 +1599,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
         _meta: { 'anthropic/alwaysLoad': true },
       },
       async (raw: unknown, extra?: { signal?: AbortSignal }) => {
+        await params.successorBarrier?.(extra?.signal)
         const validatedRunId = currentInput().runId
         const facts = sourceFailureFacts(raw)
         const started = Date.now()

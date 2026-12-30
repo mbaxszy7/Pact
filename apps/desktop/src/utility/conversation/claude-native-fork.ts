@@ -272,6 +272,79 @@ function isRealUserInput(entry: RecordValue): boolean {
   )
 }
 
+function isQueuedCommandInputAttachment(
+  entry: RecordValue,
+): entry is RecordValue & { uuid: string; attachment: RecordValue } {
+  if (
+    entry.type !== 'attachment' ||
+    entry.isSidechain ||
+    entry.isMeta ||
+    !isObject(entry.attachment) ||
+    entry.attachment.type !== 'queued_command' ||
+    entry.attachment.isMeta === true ||
+    entry.attachment.commandMode === 'task-notification' ||
+    (isObject(entry.attachment.origin) && entry.attachment.origin.kind === 'task-notification') ||
+    (isObject(entry.attachment.forwardedIntent) &&
+      typeof entry.attachment.forwardedIntent.lineage === 'string' &&
+      entry.attachment.forwardedIntent.lineage.length > 0)
+  )
+    return false
+  // A malformed input must not disappear from the sequence of turn boundaries.
+  if (typeof entry.uuid !== 'string' || !UUID_PATTERN.test(entry.uuid))
+    throw new Error('Invalid Claude queued command UUID.')
+  return true
+}
+
+function resolveNativeUserInput(entry: RecordValue) {
+  if (isQueuedCommandInputAttachment(entry)) {
+    const source = entry.attachment.source_uuid
+    return {
+      physicalUuid: entry.uuid,
+      sourceUuid:
+        typeof source === 'string' && UUID_PATTERN.test(source) && source !== entry.uuid
+          ? source
+          : undefined,
+    }
+  }
+  if (!isRealUserInput(entry)) return undefined
+  if (typeof entry.uuid !== 'string' || !UUID_PATTERN.test(entry.uuid))
+    throw new Error('The Claude native input has no valid UUID.')
+  return { physicalUuid: entry.uuid, sourceUuid: undefined }
+}
+
+// SDK lineage maps physical nodes. A queued command also retains its original request UUID.
+function queuedCommandSources(
+  entries: RecordValue[],
+  sessionId: string,
+  idMap?: readonly [string, string][],
+): Map<string, string> {
+  const sources = new Map<string, string>()
+  const physical = new Set<string>()
+  const duplicates = new Set<string>()
+  for (const entry of entries) {
+    if (typeof entry.uuid === 'string') {
+      if (physical.has(entry.uuid)) duplicates.add(entry.uuid)
+      physical.add(entry.uuid)
+    }
+    if (entry.type !== 'attachment') continue
+    const identity = resolveNativeUserInput(entry)
+    if (!identity) continue
+    if (entry.sessionId !== sessionId) throw new Error('Invalid Claude queued command identity.')
+    const { physicalUuid, sourceUuid } = identity
+    if (!sourceUuid) continue
+    if (sources.has(sourceUuid)) throw new Error('Duplicate Claude queued command source UUID.')
+    sources.set(sourceUuid, physicalUuid)
+  }
+  if (!sources.size) return sources
+  const targets = idMap && new Set(idMap.map(([, target]) => target))
+  for (const [original] of idMap ?? []) physical.add(original)
+  for (const [source, target] of sources) {
+    if (physical.has(source) || duplicates.has(target) || (targets && !targets.has(target)))
+      throw new Error('Ambiguous Claude queued command identity.')
+  }
+  return sources
+}
+
 function observePlanArtifact(
   artifact: ClaudeNativePlan,
   calls: Map<string, { name: string; input: unknown }>,
@@ -643,6 +716,8 @@ export async function executeClaudeNativeFork(
     const expected = new Map(input.expectedSeed!.map((entry) => [entry.id, entry]))
     const rawSeedIds = new Set<string>()
     for (const entry of raw.entries) {
+      if (input.rejectAdditionalWork && isQueuedCommandInputAttachment(entry))
+        throw new Error('Additional native user work prevents an initialization-only confirmation.')
       const id = entry.uuid
       if (typeof id !== 'string' || !expected.has(id)) continue
       if (rawSeedIds.has(id))
@@ -759,11 +834,19 @@ export async function executeClaudeNativeFork(
       )
         throw new Error(UNSUPPORTED_FORK_CONTEXT)
     }
-    const prefix = normalizeClaudeForkEntries(
-      sourceEntries.slice(0, end),
-      input.nativeSessionId,
-      actualMap,
+    const frozen = sourceEntries.slice(0, end)
+    const queued = queuedCommandSources(frozen, input.nativeSessionId, actualMap)
+    const queuedCommandSourceMap = [...queued]
+    if (
+      (queued.size > 0 &&
+        sourceEntries
+          .slice(end)
+          .some((entry) => typeof entry.uuid === 'string' && queued.has(entry.uuid))) ||
+      JSON.stringify(queuedCommandSourceMap) !==
+        JSON.stringify(witness.queuedCommandSourceMap ?? [])
     )
+      throw new Error('Native Fork queued command map mismatch.')
+    const prefix = normalizeClaudeForkEntries(frozen, input.nativeSessionId, actualMap)
     const prefixHash = canonicalHash(prefix)
     if (prefixHash !== witness.candidatePrefixHash || prefixHash !== witness.sourcePrefixHash)
       throw new Error('Native Fork prefix changed or is incomplete.')
@@ -780,6 +863,7 @@ export async function executeClaudeNativeFork(
       prefixBytes: Buffer.byteLength(JSON.stringify(prefix)),
       prefixRecords: prefix.length,
       idMap: actualMap,
+      ...(queuedCommandSourceMap.length ? { queuedCommandSourceMap } : {}),
       rawHash: raw.rawHash,
       rawBytes: raw.rawBytes,
       rawRecords: raw.rawRecords,
@@ -795,60 +879,51 @@ export async function executeClaudeNativeFork(
       ['user', 'assistant', 'system', 'attachment'].includes(String(entry.type)) &&
       !entry.isSidechain,
   )
-  const start = main.findIndex(
-    (entry) => entry.uuid === input.nativeTurnId && entry.type === 'user',
-  )
+  const aliases = queuedCommandSources(sourceEntries, input.nativeSessionId)
+  const physicalId = (id: string) => aliases.get(id) ?? id
+  const findInput = (id: string) => {
+    const physical = physicalId(id)
+    const index = main.findIndex((entry) => entry.uuid === physical)
+    if (index < 0 || !resolveNativeUserInput(main[index]!)) return -1
+    if (main.some((entry, position) => position !== index && entry.uuid === physical))
+      throw new Error('The Claude native input has duplicate identities.')
+    return index
+  }
+  const start = input.nativeTurnId ? findInput(input.nativeTurnId) : -1
   if (start < 0) throw new Error('The complete Claude turn source is missing.')
   let next = main.length
-  let nativeInputIds: readonly string[]
   if (input.source) {
-    // Preparation already bound the complete prefix to an immutable hash/cut.
-    // Later Fork/readback must reuse that exact cut, including accepted next Turns.
+    // A prepared boundary freezes every input through the exact cut, even on legacy receipts.
     const cut = main.findIndex((entry) => entry.uuid === input.source!.nativeCutId)
-    if (cut < start) throw new Error('The prepared Claude Run cutoff is unavailable.')
+    if (cut < start || physicalId(input.source.nativeTurnId) !== main[start]!.uuid)
+      throw new Error('The prepared Claude Run cutoff is unavailable.')
     next = cut + 1
-    nativeInputIds = main.slice(start, next).flatMap((entry) => {
-      if (entry.type !== 'user' || entry.isMeta || typeof entry.uuid !== 'string') return []
-      const content = assertObject(entry.message).content
-      return Array.isArray(content) &&
-        content.length > 0 &&
-        content.every((block) => assertObject(block).type === 'tool_result')
-        ? []
-        : [entry.uuid]
-    })
-    if (
-      nativeInputIds.length < 1 ||
-      nativeInputIds.length > 64 ||
-      nativeInputIds[0] !== input.nativeTurnId ||
-      new Set(nativeInputIds).size !== nativeInputIds.length
-    )
-      throw new Error('The prepared Claude Run input chain is invalid.')
-  } else {
-    nativeInputIds = input.nativeInputIds ?? [input.nativeTurnId!]
-    const members = new Set(nativeInputIds)
-    const seen = new Set<string>()
-    let matched = 0
-    for (let index = start; index < main.length; index++) {
-      const entry = main[index]!
-      if (entry.type !== 'user') continue
-      const content = assertObject(entry.message).content
-      const toolResult =
-        Array.isArray(content) &&
-        content.length > 0 &&
-        content.every((block) => assertObject(block).type === 'tool_result')
-      if (toolResult || entry.isMeta) continue
-      if (typeof entry.uuid !== 'string' || !members.has(entry.uuid)) {
-        next = index
-        break
-      }
-      if (seen.has(entry.uuid) || entry.uuid !== nativeInputIds[matched])
-        throw new Error('The Claude Run native input chain is duplicated or out of order.')
-      seen.add(entry.uuid)
-      matched++
-    }
-    if (matched !== nativeInputIds.length)
-      throw new Error('A consumed Claude Run input is missing from its exact native chain.')
   }
+  const expected = (
+    input.source?.nativeInputIds ??
+    input.nativeInputIds ??
+    (input.source ? undefined : [input.nativeTurnId!])
+  )?.map(physicalId)
+  const matchedPhysicalIds = new Set<string>()
+  for (let index = start; index < next; index++) {
+    const entry = main[index]!
+    const identity = resolveNativeUserInput(entry)
+    if (!identity) continue
+    const { physicalUuid } = identity
+    if (!input.source && expected && !expected.includes(physicalUuid)) {
+      next = index
+      break
+    }
+    if (
+      matchedPhysicalIds.has(physicalUuid) ||
+      matchedPhysicalIds.size >= 64 ||
+      (expected && physicalUuid !== expected[matchedPhysicalIds.size])
+    )
+      throw new Error('The Claude Run native input chain is duplicated or out of order.')
+    matchedPhysicalIds.add(physicalUuid)
+  }
+  if (!matchedPhysicalIds.size || (expected && matchedPhysicalIds.size !== expected.length))
+    throw new Error('A consumed Claude Run input is missing from its exact native chain.')
   const selected = main.slice(start + 1, next)
   // Require ancestry to the exact root input for both natural output and metadata.
   const chain = new Map(
@@ -856,7 +931,7 @@ export async function executeClaudeNativeFork(
       .slice(start, next)
       .flatMap((entry) => (typeof entry.uuid === 'string' ? [[entry.uuid, entry] as const] : [])),
   )
-  const ancestry = new Map<string, boolean>(nativeInputIds.map((id) => [id, true]))
+  const ancestry = new Map<string, boolean>(Array.from(matchedPhysicalIds, (id) => [id, true]))
   const belongsToRoot = (entry: RecordValue): boolean => {
     const visited = new Set<string>()
     let cursor: RecordValue | undefined = entry
@@ -1027,7 +1102,7 @@ export async function executeClaudeNativeFork(
   let checkpointBinding: ClaudePlanBinding | undefined
   if (input.planCheckpoint) {
     const checkpoint = input.planCheckpoint,
-      sourceIndex = main.findIndex((entry) => entry.uuid === checkpoint.sourceNativeTurnId),
+      sourceIndex = findInput(checkpoint.sourceNativeTurnId),
       ancestorIds = new Set(ancestors.map((entry) => entry.uuid)),
       positions = new Map(main.map((entry, index) => [entry, index]))
     if (
@@ -1035,14 +1110,13 @@ export async function executeClaudeNativeFork(
       checkpoint.targetNativeTurnId !== input.nativeTurnId ||
       sourceIndex < 0 ||
       sourceIndex >= start ||
-      !ancestorIds.has(checkpoint.sourceNativeTurnId) ||
-      !isRealUserInput(main[sourceIndex]!) ||
+      !ancestorIds.has(main[sourceIndex]!.uuid) ||
       main[sourceIndex]!.agentId ||
       main[sourceIndex]!.parent_tool_use_id
     )
       throw new Error('The published plan checkpoint belongs to another native root.')
     const interval = main.slice(sourceIndex + 1, start)
-    if (interval.some(isRealUserInput))
+    if (interval.some(resolveNativeUserInput))
       throw new Error('The published plan checkpoint has intervening native input.')
     const uses = interval.flatMap((entry) => {
       const content = isObject(entry.message) ? entry.message.content : undefined
@@ -1231,7 +1305,7 @@ export async function executeClaudeNativeFork(
     if (binding && (!inherited || binding.path !== inherited.binding.path)) {
       inherited = new ClaudeNativePlan(binding, reservePlan)
       inheritedCalls = new Map()
-    } else if (inherited && isRealUserInput(entry)) {
+    } else if (inherited && resolveNativeUserInput(entry)) {
       inherited.finish()
       inherited = new ClaudeNativePlan(inherited.binding, reservePlan, inherited.completeText)
       inheritedCalls = new Map()
@@ -1467,11 +1541,11 @@ export async function executeClaudeNativeFork(
     createHash('sha256').update(answer).digest('hex') !== input.responseHash
   )
     throw new Error('Claude native answer does not match the complete selected Pact answer.')
-  const rawStart = sourceEntries.findIndex((entry) => entry.uuid === input.nativeTurnId)
+  const rawStart = sourceEntries.indexOf(rootEntry)
   const rawEnd = input.source
     ? sourceEntries.findIndex((entry) => entry.uuid === input.source!.nativeCutId) + 1
     : next < main.length
-      ? sourceEntries.findIndex((entry) => entry.uuid === main[next]!.uuid)
+      ? sourceEntries.indexOf(main[next]!)
       : sourceEntries.length
   if (rawStart < 0 || rawEnd <= rawStart)
     throw new Error('Claude native turn boundary is incomplete.')
@@ -1555,6 +1629,7 @@ export async function executeClaudeNativeFork(
           String(assertObject(entry.forkedFrom).messageUuid),
           String(entry.uuid),
         ])
+      const queuedCommandSourceMap = [...queuedCommandSources(values, key.sessionId, idMap)]
       const prefix = normalizeClaudeForkEntries(values, key.sessionId, idMap)
       result = {
         nativeSessionId: key.sessionId,
@@ -1563,6 +1638,7 @@ export async function executeClaudeNativeFork(
         prefixBytes: Buffer.byteLength(JSON.stringify(prefix)),
         prefixRecords: prefix.length,
         idMap,
+        ...(queuedCommandSourceMap.length ? { queuedCommandSourceMap } : {}),
         rawHash: '',
         rawBytes: 0,
         rawRecords: values.length,

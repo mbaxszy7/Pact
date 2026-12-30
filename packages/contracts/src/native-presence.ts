@@ -179,9 +179,20 @@ export const sessionIssueSchema = z.strictObject({
   actionReason: z.string().max(512).optional(),
 })
 export type SessionIssue = z.infer<typeof sessionIssueSchema>
+
+export const leadDeliveryStateSchema = z.enum([
+  'immediate',
+  'coordinate_read_only',
+  'queue',
+  'checking',
+  'blocked',
+])
+export type LeadDeliveryState = z.infer<typeof leadDeliveryStateSchema>
+
 export const sessionIssuesSchema = z.strictObject({
   sessionId: z.string().uuid(),
   inputGate: z.enum(['open', 'send_blocked', 'read_only']),
+  leadDelivery: leadDeliveryStateSchema.optional(),
   agents: z.array(sessionIssueSchema).max(MAX_NATIVE_CONTEXT_PATCH_ITEMS),
   stoppingAgentId: runtimeAgentIdSchema.optional(),
 })

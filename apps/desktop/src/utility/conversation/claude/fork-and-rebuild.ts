@@ -18,6 +18,9 @@ import type {
 import type { NativeEvidenceIdentity, NativeProbeResult, SkillBinding } from '@pact/contracts'
 
 import { containsPactPromptEnvelopeMarker } from '@pact/agent-runtime'
+import { nativeForkWitnessSchema } from '@pact/contracts/native-fork'
+
+import type { NativeForkFileResult } from '../native-fork-files'
 
 import {
   AgentExecutionError,
@@ -58,6 +61,7 @@ export class ClaudeLifecycleCoordinator {
       nativeSessionId: input.nativeSessionId,
       nativeTurnId: input.nativeTurnId,
       nativeCutId: prefix.nativeCutId,
+      ...(input.nativeInputIds?.length ? { nativeInputIds: [...input.nativeInputIds] } : {}),
       bindingGeneration: input.bindingGeneration,
       throughSequence: input.throughSequence,
       deliveryCursor: input.deliveryCursor,
@@ -81,6 +85,28 @@ export class ClaudeLifecycleCoordinator {
       throw new NativeCapacityError(
         'Claude native context capacity is unavailable; no Fork was created.',
       )
+    const buildWitness = (prefix: NativeForkFileResult): AgentNativeForkWitness =>
+      nativeForkWitnessSchema.parse({
+        version: 'pact-native-fork-v1',
+        nativeSessionId: prefix.nativeSessionId,
+        sourceNativeSessionId: input.source.nativeSessionId,
+        sourceCutId: input.source.nativeCutId,
+        sourcePrefixHash: input.source.prefixHash,
+        candidatePrefixHash: prefix.prefixHash,
+        idMap: prefix.idMap,
+        ...(prefix.queuedCommandSourceMap?.length
+          ? { queuedCommandSourceMap: prefix.queuedCommandSourceMap }
+          : {}),
+        candidatePrefixRecords: prefix.rawRecords,
+        ...(prefix.nativeProjectKey ? { nativeProjectKey: prefix.nativeProjectKey } : {}),
+        ...(prefix.nativeProjectDevice ? { nativeProjectDevice: prefix.nativeProjectDevice } : {}),
+        ...(prefix.nativeProjectInode ? { nativeProjectInode: prefix.nativeProjectInode } : {}),
+        ...(prefix.nativeStorageRoot ? { nativeStorageRoot: prefix.nativeStorageRoot } : {}),
+        ...(prefix.nativePath ? { nativePath: prefix.nativePath } : {}),
+        model: input.model,
+        effort: input.effort,
+        permissionMode: input.permissionMode,
+      })
     const executorId = randomUUID()
     const prefix = await this.runtime.nativeForkFiles.execute(
       {
@@ -94,30 +120,7 @@ export class ClaudeLifecycleCoordinator {
       },
       signal,
       async (candidate) => {
-        const witness: AgentNativeForkWitness = {
-          version: 'pact-native-fork-v1',
-          nativeSessionId: candidate.nativeSessionId,
-          sourceNativeSessionId: input.source.nativeSessionId,
-          sourceCutId: input.source.nativeCutId,
-          sourcePrefixHash: input.source.prefixHash,
-          candidatePrefixHash: candidate.prefixHash,
-          idMap: candidate.idMap,
-          candidatePrefixRecords: candidate.rawRecords,
-          ...(candidate.nativeProjectKey ? { nativeProjectKey: candidate.nativeProjectKey } : {}),
-          ...(candidate.nativeProjectDevice
-            ? { nativeProjectDevice: candidate.nativeProjectDevice }
-            : {}),
-          ...(candidate.nativeProjectInode
-            ? { nativeProjectInode: candidate.nativeProjectInode }
-            : {}),
-          ...(candidate.nativeStorageRoot
-            ? { nativeStorageRoot: candidate.nativeStorageRoot }
-            : {}),
-          ...(candidate.nativePath ? { nativePath: candidate.nativePath } : {}),
-          model: input.model,
-          effort: input.effort,
-          permissionMode: input.permissionMode,
-        }
+        const witness = buildWitness(candidate)
         signal.throwIfAborted()
         await input.onDispatched(executorId)
         this.runtime.latestExecutorId = executorId
@@ -125,24 +128,7 @@ export class ClaudeLifecycleCoordinator {
         await input.onCandidate(candidate.nativeSessionId, witness)
       },
     )
-    const witness: AgentNativeForkWitness = {
-      version: 'pact-native-fork-v1',
-      nativeSessionId: prefix.nativeSessionId,
-      sourceNativeSessionId: input.source.nativeSessionId,
-      sourceCutId: input.source.nativeCutId,
-      sourcePrefixHash: input.source.prefixHash,
-      candidatePrefixHash: prefix.prefixHash,
-      idMap: prefix.idMap,
-      candidatePrefixRecords: prefix.rawRecords,
-      ...(prefix.nativeProjectKey ? { nativeProjectKey: prefix.nativeProjectKey } : {}),
-      ...(prefix.nativeProjectDevice ? { nativeProjectDevice: prefix.nativeProjectDevice } : {}),
-      ...(prefix.nativeProjectInode ? { nativeProjectInode: prefix.nativeProjectInode } : {}),
-      ...(prefix.nativeStorageRoot ? { nativeStorageRoot: prefix.nativeStorageRoot } : {}),
-      ...(prefix.nativePath ? { nativePath: prefix.nativePath } : {}),
-      model: input.model,
-      effort: input.effort,
-      permissionMode: input.permissionMode,
-    }
+    const witness = buildWitness(prefix)
     input.reportNativeWork({ executorId, state: 'settled' })
     return { nativeSessionId: prefix.nativeSessionId, witness }
   }

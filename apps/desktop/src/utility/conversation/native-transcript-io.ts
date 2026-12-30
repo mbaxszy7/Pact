@@ -244,10 +244,12 @@ export function isNativeForkWorkerInput(value: unknown): value is NativeForkFile
       !['fork', 'initialize'].includes(value.lastDispatchedPhase))
   )
     return false
-  return (
-    (value.source == null || nativeForkBoundarySchema.safeParse(value.source).success) &&
-    (value.witness == null || nativeForkWitnessSchema.safeParse(value.witness).success)
-  )
+  if (value.witness != null) {
+    const witness = nativeForkWitnessSchema.safeParse(value.witness)
+    if (!witness.success || (value.provider !== 'claude' && witness.data.queuedCommandSourceMap))
+      return false
+  }
+  return value.source == null || nativeForkBoundarySchema.safeParse(value.source).success
 }
 
 function canonicalValue(value: unknown): unknown {

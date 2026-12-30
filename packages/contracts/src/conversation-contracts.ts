@@ -1037,7 +1037,7 @@ export const conversationQueueActionInputSchema = z.strictObject({
 })
 export type ConversationQueueActionInput = z.infer<typeof conversationQueueActionInputSchema>
 export const conversationQueueReturnInputSchema = conversationQueueActionInputSchema.extend({
-  phase: z.enum(['return', 'claim']).default('return'),
+  phase: z.enum(['return', 'claim', 'discard']).default('return'),
   claimId: z.string().uuid().optional(),
   expectedCommentsRevision: z.number().int().nonnegative().optional(),
 })
@@ -1900,6 +1900,8 @@ export const conversationSendInputSchema = z
     clientMessageId: z.string().uuid(),
     returnedInputOperationId: z.string().uuid().optional(),
     queueReturnOperationId: z.string().uuid().optional(),
+    /** An unhydrated queue return visible when this fresh submission started. */
+    observedQueueReturnOperationId: z.string().uuid().optional(),
     leadHandoffRunId: z.string().uuid().optional(),
     /** The Composer preserves whether the user chose a recipient explicitly. */
     routeIntent: z.enum(['implicit', 'explicit']).optional(),
@@ -2051,6 +2053,17 @@ const queuedCollaborationRouteSchema = z.union([
 ])
 
 export const collaborationReceivedMetadataSchema = z.strictObject({
+  claudeSuccessor: backgroundStopTargetSchema
+    .omit({ runId: true })
+    .extend({
+      targetRunId: z.string().uuid(),
+      settingsRevision: z.number().int().nonnegative(),
+      bodyInputId: z.string().uuid(),
+      digest: z.string().regex(/^[a-f0-9]{64}$/u),
+      reservedRunId: z.string().uuid(),
+      phase: z.enum(['prepared', 'possibly_sent', 'consumption_observed']),
+    })
+    .optional(),
   remoteRestricted: z.literal(true).optional(),
   ...supersededDelegationReceiptFields,
   // Lease-wait queues may have no owning Run yet, so they use the bounded inline form.
@@ -2184,7 +2197,10 @@ export function canAutoDispatchWhenQueueDisabled(
   metadata: CollaborationReceivedMetadata | undefined,
   inputId: string | undefined,
   digest: string | undefined,
-  options?: { readonly dispatchAfterStopSettled?: boolean | undefined },
+  options?: {
+    readonly dispatchAfterStopSettled?: boolean | undefined
+    readonly postTerminalSuccessor?: boolean
+  },
 ): boolean {
   if (metadata?.disabledByQueueToggle) return false
   const dispatchAfterStopOk =
@@ -2192,7 +2208,8 @@ export function canAutoDispatchWhenQueueDisabled(
       ? options.dispatchAfterStopSettled
       : hasValidDispatchAfterStop(metadata, inputId, digest)
   return (
-    Boolean(metadata?.allowBackgroundWait) ||
+    // Permission to wait for background work does not authorize injecting into an active wake.
+    (!options?.postTerminalSuccessor && Boolean(metadata?.allowBackgroundWait)) ||
     dispatchAfterStopOk ||
     hasValidManualResumePermit(metadata, inputId, digest)
   )

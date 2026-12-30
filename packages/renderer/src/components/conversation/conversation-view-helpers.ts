@@ -1131,16 +1131,54 @@ export function resolveComposerIdlePlaceholder(
   snapshot:
     | Pick<
         import('./conversation-window').ConversationViewProjection,
-        'runs' | 'delegations' | 'writerActiveReadOnly'
+        'runs' | 'delegations' | 'writerActiveReadOnly' | 'sessionIssues' | 'queue'
       >
     | undefined,
   responseInProgress: boolean,
   t: I18nRuntime['t'],
 ): string {
-  if (!responseInProgress && snapshot?.writerActiveReadOnly) {
+  if (responseInProgress) {
+    return t('conversation.composer.placeholder_default')
+  }
+  const issues = snapshot?.sessionIssues
+  const leadDelivery = issues?.leadDelivery
+  const hasBlockingBackgroundIssue = Boolean(
+    issues?.agents.some(
+      (issue) =>
+        issue.phase === 'background_stopping' ||
+        issue.phase === 'background_check' ||
+        issue.phase === 'background_checking' ||
+        (issue.phase === 'background_working' &&
+          issue.reasonKey === 'conversation.background.strip_hint_queued'),
+    ),
+  )
+  const queueInput = snapshot?.queue?.input
+  const queueWaiting = Boolean(
+    queueInput &&
+    (queueInput.waitingForWriteLease ||
+      (queueInput.waitingForBackground &&
+        (issues === undefined ||
+          issues.agents.some(
+            (issue) =>
+              issue.phase === 'background_working' ||
+              issue.phase === 'background_stopping' ||
+              issue.phase === 'background_check' ||
+              issue.phase === 'background_checking',
+          )))),
+  )
+  if (
+    hasBlockingBackgroundIssue ||
+    queueWaiting ||
+    leadDelivery === 'queue' ||
+    leadDelivery === 'checking' ||
+    leadDelivery === 'blocked'
+  ) {
+    return t('conversation.composer.placeholder_default')
+  }
+  if (snapshot?.writerActiveReadOnly) {
     return t('conversation.composer.placeholder_writer_active')
   }
-  if (!responseInProgress && hasActiveDelegatedReadOnlyWorkers(snapshot)) {
+  if (hasActiveDelegatedReadOnlyWorkers(snapshot)) {
     return t('conversation.composer.placeholder_workers_active')
   }
   return t('conversation.composer.placeholder_default')

@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from 'node:util'
 
 import {
   activeQueuedStopTarget,
+  canAutoDispatchWhenQueueDisabled,
   BUILTIN_ADVISOR_ROLE_ID,
   CONVERSATION_PAGE_BYTES,
   CONVERSATION_PAGE_ITEMS,
@@ -63,6 +64,7 @@ import {
 } from '../side-chat-persistence.js'
 import { assertSessionAvailable } from '../workspace-archive-repository.js'
 import { sessionHasActiveWritableRoleTx } from './cross-session-inbox-queries.js'
+import { ordinaryLiveParent } from './delegation-background.js'
 import {
   assertQueuedUniversalSkills,
   fitsPage,
@@ -138,6 +140,34 @@ export function queuedSteerDelivery(
   repo: ConversationRepositoryHost,
   row: typeof collaborationInputs.$inferSelect,
 ): { run: AgentRun; operationId: string; canReleaseSlot: boolean } | undefined {
+  const successor = storedReceivedMetadata(row.metadataJson).claudeSuccessor
+  if (successor) {
+    // A completed predecessor is still live while dispatching. Only an explicit
+    // removal of an unknown receipt may release this slot, never its input facts.
+    const run = repo.findRun(successor.targetRunId)
+    if (
+      !run ||
+      run.id !== row.anchorRunId ||
+      run.sessionId !== row.sessionId ||
+      run.agentId !== 'claude' ||
+      run.bindingGeneration !== successor.bindingGeneration ||
+      run.nativeSessionId !== successor.nativeSessionId ||
+      run.executorId !== successor.executorId ||
+      row.inputId !== successor.bodyInputId ||
+      row.digest !== successor.digest
+    )
+      return undefined
+    return {
+      run,
+      operationId: successor.reservedRunId,
+      canReleaseSlot:
+        row.queueState === 'unknown' &&
+        successor.phase !== 'prepared' &&
+        run.controlDisposition === 'abandoned' &&
+        (repo.nativeContext(row.sessionId, run.agentId, run.roleId)?.bindingGeneration ?? 0) >
+          successor.bindingGeneration,
+    }
+  }
   const op = repo.database
     .select()
     .from(conversationQueueOperations)
@@ -442,8 +472,13 @@ export function setConversationQueueEnabled(
       .run()
     if (!input.enabled) {
       const row = repo.receivedCollaborationInput(input.sessionId)
-      if (row && !['dispatching', 'unknown'].includes(row.queueState)) {
-        const existingMeta = storedReceivedMetadata(row.metadataJson)
+      const existingMeta = row && storedReceivedMetadata(row.metadataJson)
+      if (
+        row &&
+        existingMeta &&
+        row.queueState !== 'unknown' &&
+        (row.queueState !== 'dispatching' || existingMeta.claudeSuccessor?.phase === 'prepared')
+      ) {
         const hadCompoundStop =
           existingMeta.dispatchAfterStop !== undefined ||
           existingMeta.dispatchAfterStopContent !== undefined
@@ -624,9 +659,103 @@ export function verifyQueuedStopTargetSettledTx(
   return { hasTarget: true, settled }
 }
 
+type SuccessorReceipt = NonNullable<CollaborationReceivedMetadata['claudeSuccessor']>
+
+/** The original queue row remains the only owner of all sources until native consumption. */
+export function transitionClaudeSuccessor(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  id: string,
+  revision: number,
+  receipt: SuccessorReceipt,
+  disposition?: 'paused' | 'unknown',
+): ConversationPatch {
+  return repo.database.transaction(() => {
+    const row = repo.receivedCollaborationInput(sessionId)
+    if (
+      !row ||
+      row.id !== id ||
+      row.queueRevision !== revision ||
+      row.anchorRunId !== receipt.targetRunId ||
+      row.inputId !== receipt.bodyInputId ||
+      row.digest !== receipt.digest ||
+      row.state !== 'accepted' ||
+      row.taskId ||
+      row.actor !== 'claude'
+    )
+      throw new RunOperationConflictError('The queued successor changed.')
+    const metadata = storedReceivedMetadata(row.metadataJson)
+    const old = metadata.claudeSuccessor
+    const initial = !disposition && receipt.phase === 'prepared'
+    if (
+      initial
+        ? row.queueState !== 'queued' || old
+        : row.queueState !== 'dispatching' ||
+          old?.reservedRunId !== receipt.reservedRunId ||
+          old.executorId !== receipt.executorId ||
+          old.nativeSessionId !== receipt.nativeSessionId ||
+          old.bindingGeneration !== receipt.bindingGeneration ||
+          old.settingsRevision !== receipt.settingsRevision ||
+          old.targetRunId !== receipt.targetRunId
+    )
+      throw new RunOperationConflictError('The successor receipt is stale.')
+    if (!disposition) {
+      if (
+        !ordinaryLiveParent(repo, sessionId, receipt.targetRunId, {
+          ...receipt,
+          runId: receipt.targetRunId,
+        }) ||
+        (receipt.phase === 'possibly_sent' && old?.phase !== 'prepared') ||
+        (receipt.phase === 'consumption_observed' && old?.phase !== 'possibly_sent')
+      )
+        throw new RunOperationConflictError('The original background owner changed.')
+      if (receipt.phase !== 'consumption_observed') {
+        const queue = repo.queueState(sessionId)
+        if (
+          metadata.workflowCommand ||
+          metadata.originCrossSession ||
+          metadata.originSideChat ||
+          metadata.replyToDecision ||
+          metadata.writeLeaseWait ||
+          metadata.parallelTargets?.length ||
+          (metadata.targetRoleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID ||
+          activeQueuedStopTarget(metadata, row.inputId, row.digest) ||
+          (!queue.enabled &&
+            !canAutoDispatchWhenQueueDisabled(metadata, row.inputId, row.digest, {
+              postTerminalSuccessor: true,
+            }))
+        )
+          throw new RunOperationConflictError('The queue was paused.')
+      }
+      metadata.claudeSuccessor = receipt
+    } else if (disposition === 'paused') {
+      if (old?.phase === 'consumption_observed')
+        throw new RunOperationConflictError('Input was consumed.')
+      delete metadata.claudeSuccessor
+    }
+    const metadataJson = JSON.stringify(metadata)
+    if (Buffer.byteLength(metadataJson) > 64 * 1024)
+      throw new RunOperationConflictError('Received metadata exceeds 64 KiB.')
+    const queueReason =
+      disposition === 'paused'
+        ? 'Message was not sent. Resume the queue when ready.'
+        : disposition === 'unknown'
+          ? 'Native delivery could not be confirmed. It will not be sent again automatically.'
+          : null
+    repo.database
+      .update(collaborationInputs)
+      .set({ metadataJson, queueState: disposition ?? 'dispatching', queueReason })
+      .where(eq(collaborationInputs.id, id))
+      .run()
+    advanceQueue(repo, sessionId, queueReason)
+    return repo.metadataPatch(sessionId)
+  })
+}
+
 export function resumeConversationQueue(
   repo: ConversationRepositoryHost,
   input: ConversationQueueActionInput,
+  options?: { allowPendingBackgroundAnchorRunId?: string | undefined },
 ): ConversationPatch {
   return repo.database.transaction(() => {
     const check = queueOperation(repo, input, 'resume')
@@ -640,6 +769,10 @@ export function resumeConversationQueue(
         'The original work has not settled. Check it, or use Edit message or Remove for this queued input.',
       )
     }
+    // Utility proves live ownership. Recheck the completed, pending Lead and its cursor in this transaction.
+    const pendingId = options?.allowPendingBackgroundAnchorRunId
+    const allowedId =
+      pendingId && ordinaryLiveParent(repo, input.sessionId, pendingId) ? pendingId : undefined
     const isSelfAnchoredIdleQueue = Boolean(check.row && check.row.anchorRunId === check.row.id)
     if (isSelfAnchoredIdleQueue) {
       const unsettled = repo.database
@@ -648,12 +781,21 @@ export function resumeConversationQueue(
         .where(
           and(
             eq(agentRuns.sessionId, input.sessionId),
-            sql`((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned') OR ${agentRuns.nativeEffectsState} = 'pending')`,
+            allowedId ? sql`${agentRuns.id} <> ${allowedId}` : undefined,
+            sql`((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned')
+              OR ${agentRuns.nativeEffectsState} = 'pending'
+              ${allowedId ? sql`OR (${agentRuns.nativeEffectsState} = 'unknown' AND ${agentRuns.controlDisposition} <> 'abandoned')` : sql``})`,
           ),
         )
         .limit(1)
         .get()
-      if (unsettled || repo.nativeRecoveryBlocksInput(input.sessionId, 'interactive_send')) {
+      if (
+        unsettled ||
+        repo.nativeRecoveryBlocksInput(
+          input.sessionId,
+          allowedId ? 'live_background_queue' : 'interactive_send',
+        )
+      ) {
         throw new RunOperationConflictError(
           'The original work has not settled. Check it, or use Edit message or Remove for this queued input.',
         )
@@ -664,7 +806,8 @@ export function resumeConversationQueue(
         !anchor ||
         ['starting', 'running', 'recovering'].includes(anchor.status) ||
         !['ended', 'not_sent', 'rejected'].includes(anchor.dispatchPhase ?? 'not_sent') ||
-        !['settled', 'not_dispatched'].includes(anchor.nativeEffectsState ?? '')
+        (anchor.id !== allowedId &&
+          !['settled', 'not_dispatched'].includes(anchor.nativeEffectsState ?? ''))
       )
         throw new RunOperationConflictError(
           'The original work has not settled. Check it, or use Edit message or Remove for this queued input.',
@@ -910,7 +1053,9 @@ export function removeQueuedConversationMessage(
       repo.nativeFact(run.id, 'conversation.queue_item_removed', {
         operationId: input.operationId,
         inputId: input.inputId,
-        steerOperationId: operationId,
+        ...(check.row && storedReceivedMetadata(check.row.metadataJson).claudeSuccessor
+          ? { reservedRunId: operationId }
+          : { steerOperationId: operationId }),
         bindingGeneration: run.bindingGeneration,
         deliveryUnconfirmed: true,
         slotReleasedOnly: true,
@@ -1029,6 +1174,37 @@ export function returnQueuedConversationMessage(
   input: ConversationQueueReturnInput,
 ): ConversationPatch {
   return repo.database.transaction(() => {
+    if (input.phase === 'discard') {
+      assertSessionAvailable(repo.database, input.sessionId)
+      const receipt = repo.database
+        .select({
+          inputId: conversationQueueOperations.inputId,
+          state: conversationQueueOperations.state,
+          claimId: conversationQueueOperations.claimId,
+        })
+        .from(conversationQueueOperations)
+        .where(
+          and(
+            eq(conversationQueueOperations.id, input.operationId),
+            eq(conversationQueueOperations.sessionId, input.sessionId),
+            eq(conversationQueueOperations.kind, 'return'),
+          ),
+        )
+        .get()
+      if (!receipt)
+        throw new RunOperationConflictError('This returned message receipt is unavailable.')
+      if (receipt.inputId !== input.inputId)
+        throw new RunOperationConflictError('This returned message receipt does not match.')
+      if (receipt.state === 'consumed') return repo.metadataPatch(input.sessionId)
+      if (receipt.state === 'installed' && receipt.claimId && input.claimId !== receipt.claimId)
+        throw new RunOperationConflictError(
+          'This returned message was restored again. Refresh before dismissing.',
+        )
+      // Dismiss only the receipt. Draft Comments and any newer queue pause remain intact.
+      consumeQueuedReturn(repo, input.sessionId, input.operationId)
+      advanceQueue(repo, input.sessionId)
+      return repo.metadataPatch(input.sessionId)
+    }
     const checked = queueOperation(repo, input, 'return')
     if (checked.old && input.phase !== 'claim') return repo.metadataPatch(input.sessionId)
     if (
@@ -1036,6 +1212,21 @@ export function returnQueuedConversationMessage(
       (!checked.old || !['returned', 'installed'].includes(checked.old.state))
     )
       throw new RunOperationConflictError('Return this input before restoring it.')
+    const protectedReturn = repo.database
+      .select({ id: nativeRebuildOperations.id })
+      .from(nativeRebuildOperations)
+      .where(
+        and(
+          eq(nativeRebuildOperations.sessionId, input.sessionId),
+          sql`json_extract(${nativeRebuildOperations.returnedInputJson}, '$.state') IN ('pending', 'installed')`,
+        ),
+      )
+      .limit(1)
+      .get()
+    if (protectedReturn)
+      throw new RunOperationConflictError(
+        'Send, restore, or dismiss the previous unsent message before editing the queued message.',
+      )
     const row =
       checked.row ??
       repo.database
@@ -1093,31 +1284,6 @@ export function returnQueuedConversationMessage(
       session.commentsRevision !== input.expectedCommentsRevision
     )
       throw new RunOperationConflictError('Comment drafts changed before restoring this message.')
-    const rebuildReturns = repo.database
-      .select({
-        id: nativeRebuildOperations.id,
-        record: nativeRebuildOperations.returnedInputJson,
-      })
-      .from(nativeRebuildOperations)
-      .where(
-        and(
-          eq(nativeRebuildOperations.sessionId, input.sessionId),
-          sql`json_extract(${nativeRebuildOperations.returnedInputJson}, '$.state') IN ('pending','installed')`,
-        ),
-      )
-      .limit(2)
-      .all()
-    for (const prior of rebuildReturns) {
-      const record = repo.parseReturnedInput(prior.record)
-      if (record) {
-        record.state = 'consumed'
-        repo.database
-          .update(nativeRebuildOperations)
-          .set({ returnedInputJson: JSON.stringify(record) })
-          .where(eq(nativeRebuildOperations.id, prior.id))
-          .run()
-      }
-    }
     // Explicit Edit overwrites current drafts; archived Batch sources remain immutable.
     repo.database
       .update(anchoredComments)
