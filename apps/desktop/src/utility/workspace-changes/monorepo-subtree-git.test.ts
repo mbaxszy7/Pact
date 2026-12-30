@@ -1,6 +1,6 @@
 import { eq } from 'drizzle-orm'
 import { execFileSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -615,6 +615,150 @@ describe('Monorepo Subtree-Scoped Git support', () => {
     // Undo MUST restore the exact raw CRLF bytes from the baseline snapshot (never HEAD's LF blob).
     await f.workspace.undo(run.id)
     expect(await readFile(crlfPath, 'utf8')).toBe('export const a = 1\r\nexport const b = 2\r\n')
+
+    // And Uncommitted diff MUST recognize index-only ancestor `.gitattributes` so clean CRLF `win.ts`
+    // is NOT falsely reported as modified, while a 1-line edit reports exact `+1 -1` with raw CRLF hash!
+    const cleanUncommitted = await f.workspace.readWorkingTreeDiff({ sessionId: appSessionId })
+    expect(cleanUncommitted.fileCount).toBe(0)
+    expect(cleanUncommitted.files).toEqual([])
+
+    const editedRaw = Buffer.from('export const a = 42\r\nexport const b = 2\r\n', 'utf8')
+    await writeFile(crlfPath, editedRaw)
+    const dirtyUncommitted = await f.workspace.readWorkingTreeDiff({ sessionId: appSessionId })
+    expect(dirtyUncommitted.fileCount).toBe(1)
+    expect(dirtyUncommitted.files[0]).toMatchObject({
+      path: 'src/win.ts',
+      kind: 'modified',
+      additions: 1,
+      deletions: 1,
+      after: {
+        bytes: editedRaw.length,
+        hash: createHash('sha256').update(editedRaw).digest('hex'),
+      },
+    })
+  }, 30_000)
+
+  it('reproduces monorepo subdir with ancestor LFS + 300 clean PNGs + 12 dirty specs while isolating sibling edits and enforcing remoteRestricted rename source checks', async () => {
+    const f = await createMonorepoFixture()
+    const now = new Date().toISOString()
+
+    await writeFile(
+      join(f.repoRoot, '.gitattributes'),
+      '*.png filter=lfs diff=lfs merge=lfs -text\n* text=auto eol=lf\n',
+      'utf8',
+    )
+    await mkdir(join(f.appRoot, 'docs/user-guide'), { recursive: true })
+    await mkdir(join(f.appRoot, '.ssh'), { recursive: true })
+    const pngs = Array.from({ length: 300 }, (_, i) => ({
+      rel: `docs/user-guide/img-${String(i).padStart(3, '0')}.png`,
+      buf: Buffer.from([
+        0x89,
+        0x50,
+        0x4e,
+        0x47,
+        0x0d,
+        0x0a,
+        0x1a,
+        0x0a,
+        0x00,
+        i & 0xff,
+        (i >> 8) & 0xff,
+      ]),
+    }))
+    await Promise.all([
+      ...pngs.map(({ rel, buf }) => {
+        const sha = createHash('sha256').update(buf).digest('hex')
+        return writeFile(
+          join(f.appRoot, rel),
+          `version https://git-lfs.github.com/spec/v1\noid sha256:${sha}\nsize ${buf.length}\n`,
+          'utf8',
+        )
+      }),
+      writeFile(
+        join(f.appRoot, '.ssh/secret-src.ts'),
+        'export function secretHelper() {\n  return "top-secret-value-12345"\n}\n',
+        'utf8',
+      ),
+      writeFile(join(f.appRoot, '.ssh/large-secret.bin'), Buffer.alloc(1_150_000, 0x5a)),
+    ])
+    const noFilterArgs = [
+      '-c',
+      'filter.lfs.clean=',
+      '-c',
+      'filter.lfs.smudge=',
+      '-c',
+      'filter.lfs.process=',
+      '-c',
+      'filter.lfs.required=false',
+    ]
+    git(f.repoRoot, [...noFilterArgs, 'add', '.'])
+    git(f.repoRoot, [
+      ...noFilterArgs,
+      'commit',
+      '-m',
+      'seed ancestor LFS + sensitive rename source',
+      '--quiet',
+    ])
+
+    // Materialize all 300 binary PNGs on disk under web-portal + dirty sibling project.
+    await Promise.all([
+      ...pngs.map(({ rel, buf }) => writeFile(join(f.appRoot, rel), buf)),
+      writeFile(join(f.siblingRoot, 'src/admin.ts'), 'export const admin = 777\n', 'utf8'),
+    ])
+    // Edit 2 tracked files + rename `.ssh/secret-src.ts` -> `src/public-dst.ts` + add 9 untracked specs = 12 files.
+    await writeFile(join(f.appRoot, 'src/index.ts'), 'export const v = 99\n', 'utf8')
+    await writeFile(join(f.appRoot, 'src/keep.ts'), 'export const keep = false\n', 'utf8')
+    await rm(join(f.appRoot, '.ssh/secret-src.ts'))
+    await writeFile(
+      join(f.appRoot, 'src/public-dst.ts'),
+      'export function secretHelper() {\n  return "top-secret-value-12345"\n}\n',
+      'utf8',
+    )
+    await rm(join(f.appRoot, '.ssh/large-secret.bin'))
+    await writeFile(join(f.appRoot, 'src/public-large.bin'), Buffer.alloc(1_150_000, 0x5a))
+    await Promise.all(
+      Array.from({ length: 8 }, (_, i) =>
+        writeFile(join(f.appRoot, `src/mod-${i}.spec.ts`), `export const s${i} = 1\n`, 'utf8'),
+      ),
+    )
+
+    const appProjectId = randomUUID()
+    const appSessionId = randomUUID()
+    f.db.projectCatalogRepository.add({
+      id: appProjectId,
+      name: 'web-portal',
+      directoryPath: f.appRoot,
+      kind: 'git',
+      createdAt: now,
+    })
+    f.db.sessionRepository.create(
+      { id: appSessionId, projectId: appProjectId, title: 'Subdir LFS', createdAt: now },
+      defaultSettings,
+    )
+
+    const wtDiff = await f.workspace.readWorkingTreeDiff({ sessionId: appSessionId })
+    expect(wtDiff.completeness).toBe('complete')
+    expect(wtDiff.unavailableReason).toBeNull()
+    expect(wtDiff.fileCount).toBe(12)
+    expect(wtDiff.files.some((item) => item.path.startsWith('docs/'))).toBe(false)
+    expect(wtDiff.files.find((item) => item.path === 'src/public-dst.ts')).toMatchObject({
+      kind: 'renamed',
+      previousPath: '.ssh/secret-src.ts',
+    })
+
+    // Remote restricted file preview MUST block BOTH `before` and `after` when rename source is `.ssh/...`
+    // (including >1 MiB renamed files that exceed WORKSPACE_PREVIEW_BYTES on fast-path)!
+    for (const dstPath of ['src/public-dst.ts', 'src/public-large.bin']) {
+      for (const side of ['before', 'after'] as const) {
+        // oxlint-disable-next-line no-await-in-loop
+        await expect(
+          f.workspace.readWorkingTreeDiffFile(
+            { sessionId: appSessionId, path: dstPath, side },
+            { remoteRestricted: true },
+          ),
+        ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+      }
+    }
   }, 30_000)
 
   it('enforces remoteRestricted sensitive segment checks across repoPrefix in previews and Undo', async () => {

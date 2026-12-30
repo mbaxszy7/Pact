@@ -1,6 +1,7 @@
+import type { BigIntStats } from 'node:fs'
+
 import { createHash } from 'node:crypto'
-import { constants, type BigIntStats } from 'node:fs'
-import { lstat, open } from 'node:fs/promises'
+import { lstat } from 'node:fs/promises'
 import { join } from 'node:path'
 
 import {
@@ -12,13 +13,18 @@ import {
   type WorkingTreeDiffPage,
   type WorkspaceChangeFilePreview,
 } from '@pact/contracts'
-import { type PersistedWorkspaceFileChange, type SessionCheckpointRecord } from '@pact/persistence'
+import {
+  compareUtf8Path,
+  type PersistedWorkspaceFileChange,
+  type SessionCheckpointRecord,
+} from '@pact/persistence'
 
 import {
   batchCheckObjectSizes,
   captureTreeSnapshot,
   diffTrees,
   GitObjectMissingError,
+  GitRoundBudgetError,
   hasSymlinkAncestor,
   isEnoentOrEnotdir,
   isMissingGitObjectError,
@@ -32,20 +38,36 @@ import {
   type ProtectedLiveDbScope,
   type VerifiedGitRoot,
 } from './git-checkpoint-store'
+import {
+  captureUncommittedTree,
+  compareSingleUncommittedFile,
+  fileSignature,
+  readBoundedLiveRegularFile,
+  readHeadPointer,
+  type LiveTreeContext,
+} from './git-uncommitted-tree'
 import { stripBlobOids } from './workspace-checkpoint-ops'
 import { workspaceGitBuffer } from './workspace-git'
 import { WorkspaceChangeError } from './workspace-restore-engine'
 
-/** Canonical Git empty tree OIDs used when diffing an unborn repository with zero commits. */
-const GIT_EMPTY_TREE_OID_SHA1 = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
-const GIT_EMPTY_TREE_OID_SHA256 = '6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321'
+export { readBoundedLiveRegularFile, type LiveTreeContext } from './git-uncommitted-tree'
 
 export function skippedPathFingerprint(snapshot: {
   skippedPaths: readonly string[]
+  skippedPathStats?: Readonly<Record<string, string>>
   incomplete: boolean
 }) {
   return createHash('sha256')
-    .update(JSON.stringify([snapshot.incomplete, snapshot.skippedPaths.toSorted()]))
+    .update(
+      JSON.stringify([
+        snapshot.incomplete,
+        snapshot.skippedPathStats
+          ? snapshot.skippedPaths
+              .toSorted(compareUtf8Path)
+              .map((path) => [path, snapshot.skippedPathStats?.[path]])
+          : snapshot.skippedPaths.toSorted(),
+      ]),
+    )
     .digest('hex')
 }
 
@@ -88,32 +110,6 @@ async function resolveCurrentBranchName(cwd: string, signal: AbortSignal): Promi
   return name.length > 0 && name.length <= 256 ? name : null
 }
 
-async function resolveHeadTreeOid(
-  topLevel: string,
-  headCommitOid: string | null,
-  repoPrefix: string,
-  liveTreeOid: string,
-  signal: AbortSignal,
-  knownHeadSubtreeOid?: string | null,
-): Promise<string> {
-  const subtreeOid =
-    knownHeadSubtreeOid !== undefined
-      ? knownHeadSubtreeOid
-      : await resolveHeadSubtreeOid(topLevel, headCommitOid, repoPrefix, signal)
-  if (subtreeOid === null) {
-    return liveTreeOid.length === 64 ? GIT_EMPTY_TREE_OID_SHA256 : GIT_EMPTY_TREE_OID_SHA1
-  }
-  return subtreeOid
-}
-
-export interface LiveTreeContext {
-  initialHeadCommitOid?: string | null
-  verifiedRoot: VerifiedGitRoot
-  storageRoot: string
-  protectedDb: ProtectedLiveDbScope
-  signal: AbortSignal
-}
-
 export function captureLiveTree({
   initialHeadCommitOid,
   verifiedRoot,
@@ -144,28 +140,23 @@ export async function captureWorkingTreeDiff(
   const { sessionId, verifiedRoot, ignoreWhitespace, signal } = input
   const [branch, captured] = await Promise.allSettled([
     resolveCurrentBranchName(verifiedRoot.topLevel, signal),
-    captureLiveTree(input),
+    captureUncommittedTree(input),
   ])
   if (captured.status === 'rejected') throw captured.reason
   const live = captured.value
   try {
-    if (branch.status === 'rejected') throw branch.reason
-    const branchName = branch.value
-    let headTreeOid: string
+    let branchName: string | null
+    if (live.retried) branchName = await resolveCurrentBranchName(verifiedRoot.topLevel, signal)
+    else if (branch.status === 'rejected') throw branch.reason
+    else branchName = branch.value
     let diff: Awaited<ReturnType<typeof diffTrees>>
     try {
-      headTreeOid = await resolveHeadTreeOid(
-        verifiedRoot.topLevel,
-        live.headCommitOid,
-        verifiedRoot.repoPrefix,
-        live.treeOid,
-        signal,
-        live.headSubtreeOid,
-      )
-      diff = await diffTrees(verifiedRoot.topLevel, headTreeOid, live.treeOid, signal, {
+      diff = await diffTrees(verifiedRoot.topLevel, live.headTreeOid, live.treeOid, signal, {
         lookupPath: input.lookupPath,
         ...(ignoreWhitespace !== undefined ? { ignoreWhitespace } : {}),
         postSkippedPaths: live.skippedPaths,
+        postSkippedPathStats: live.skippedPathStats,
+        enforceRoundBudget: true,
         ...(live.objectEnv ? { objectEnv: live.objectEnv } : {}),
       })
     } catch (error) {
@@ -180,7 +171,41 @@ export async function captureWorkingTreeDiff(
       throw error
     }
 
-    const publicFiles = diff.files.map(stripBlobOids)
+    const project = (file: PersistedWorkspaceFileChange) => {
+      const projected = stripBlobOids(file)
+      const raw = live.rawOverrides.get(file.path)
+      if (raw) projected.after = { ...projected.after, hash: raw.rawSha256, bytes: raw.rawBytes }
+      const sourcePointer =
+        file.kind === 'renamed' && file.previousPath
+          ? live.headPointers.has(file.previousPath)
+          : file.kind === 'deleted' && live.headPointers.has(file.path)
+      if (raw?.isLfs || sourcePointer) {
+        projected.additions = null
+        projected.deletions = null
+        if (
+          sourcePointer ||
+          raw?.materialized ||
+          raw?.isBinaryPayload ||
+          (raw?.hasHeadPointer && !raw.pointerEdit)
+        ) {
+          projected.reason ??= 'Git LFS file changes cannot be undone automatically.'
+          projected.undoStrategy = 'unavailable'
+          projected.beforeAvailable = false
+          projected.afterAvailable = false
+        }
+      }
+      if (live.absentWorktreeIgnoredPaths.has(file.path)) {
+        projected.after = { ...projected.after, hash: null, bytes: 0 }
+        projected.afterAvailable = false
+      }
+      if (live.worktreeIgnoredPaths.has(file.path)) {
+        projected.undoStrategy = 'unavailable'
+        projected.reason ??= 'Working tree file is excluded by Git index flags.'
+      }
+      return projected
+    }
+    const publicFiles = diff.files.map(project)
+    const lookedUpFile = diff.lookedUpFile ? project(diff.lookedUpFile) : undefined
     const additions = publicFiles.reduce((sum, file) => sum + (file.additions ?? 0), 0)
     const deletions = publicFiles.reduce((sum, file) => sum + (file.deletions ?? 0), 0)
     const unavailableReason = diff.truncated
@@ -198,9 +223,11 @@ export async function captureWorkingTreeDiff(
       deletions,
       unavailableReason,
       completeness: diff.truncated || live.incomplete ? 'truncated' : 'complete',
-      ...(diff.lookedUpFile ? { lookedUpFile: stripBlobOids(diff.lookedUpFile) } : {}),
+      ...(lookedUpFile ? { lookedUpFile } : {}),
       ...(diff.truncated
-        ? { lookupBasis: `${live.headCommitOid}:${live.treeOid}:${skippedPathFingerprint(live)}` }
+        ? {
+            lookupBasis: `${live.headCommitOid}:${live.treeOid}:${skippedPathFingerprint(live)}:${live.conversionFingerprint}`,
+          }
         : {}),
       files: publicFiles,
       nextPath: null,
@@ -299,15 +326,6 @@ function buildAvailableDiskPreview(input: {
     : workspaceChangeFilePreviewSchema.parse(candidate)
 }
 
-const LIVE_PREVIEW_READ_CHUNK_BYTES = 64 * 1024
-
-function isBoundedOpenFallbackError(error: unknown): boolean {
-  if (isEnoentOrEnotdir(error)) return true
-  if (!error || typeof error !== 'object' || !('code' in error)) return false
-  const code = error.code
-  return code === 'ELOOP' || code === 'ENXIO' || code === 'EAGAIN' || code === 'EISDIR'
-}
-
 export async function isPathVisibleInGitWorktree(
   verifiedRoot: VerifiedGitRoot,
   safePath: string,
@@ -336,86 +354,7 @@ export async function isPathVisibleInGitWorktree(
 }
 
 /**
- * Safely reads a single regular file up to `maxBytes` using `O_NOFOLLOW | O_NONBLOCK`,
- * re-verifying `(dev, ino)` and `protectedDb` on the opened file descriptor and checking
- * `AbortSignal` per chunk so concurrent symlink swaps, FIFOs, or growing files cannot bypass
- * boundaries or buffer unbounded bytes.
- */
-export async function readBoundedLiveRegularFile(
-  scopeRoot: string,
-  safePath: string,
-  absPath: string,
-  expectedInfo: BigIntStats,
-  protectedDb: ProtectedLiveDbScope,
-  maxBytes: number,
-  signal: AbortSignal,
-): Promise<{ kind: 'ok'; bytes: Buffer } | { kind: 'too_large' } | { kind: 'fallback' }> {
-  signal.throwIfAborted()
-  if (await hasSymlinkAncestor(scopeRoot, safePath, new Map())) {
-    return { kind: 'fallback' }
-  }
-  let handle: Awaited<ReturnType<typeof open>>
-  try {
-    handle = await open(
-      absPath,
-      constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0),
-    )
-  } catch (error) {
-    if (isBoundedOpenFallbackError(error)) return { kind: 'fallback' }
-    throw error
-  }
-  try {
-    signal.throwIfAborted()
-    const st = await handle.stat({ bigint: true })
-    if (
-      !st.isFile() ||
-      st.dev !== expectedInfo.dev ||
-      st.ino !== expectedInfo.ino ||
-      st.ctimeNs !== expectedInfo.ctimeNs ||
-      isProtectedLiveDbPath(absPath, protectedDb, st)
-    ) {
-      return { kind: 'fallback' }
-    }
-    if (st.size > BigInt(maxBytes)) return { kind: 'too_large' }
-    const expectedSize = Number(st.size)
-    const buffer = Buffer.allocUnsafe(expectedSize)
-    let offset = 0
-    while (offset < expectedSize) {
-      signal.throwIfAborted()
-      // oxlint-disable-next-line no-await-in-loop -- Bounded sequential 64 KiB descriptor reads enforce AbortSignal and maxBytes.
-      const { bytesRead } = await handle.read(
-        buffer,
-        offset,
-        Math.min(LIVE_PREVIEW_READ_CHUNK_BYTES, expectedSize - offset),
-        offset,
-      )
-      if (bytesRead === 0) return { kind: 'fallback' }
-      offset += bytesRead
-    }
-    signal.throwIfAborted()
-    const afterSt = await handle.stat({ bigint: true })
-    if (afterSt.size > BigInt(maxBytes)) return { kind: 'too_large' }
-    // An atomic rename can leave a stable but detached descriptor.
-    const named = await lstat(absPath, { bigint: true }).catch(() => undefined)
-    if (
-      !named ||
-      named.dev !== st.dev ||
-      named.ino !== st.ino ||
-      named.ctimeNs !== st.ctimeNs ||
-      afterSt.size !== st.size ||
-      afterSt.mtimeNs !== st.mtimeNs ||
-      afterSt.ctimeNs !== st.ctimeNs
-    ) {
-      return { kind: 'fallback' }
-    }
-    return { kind: 'ok', bytes: buffer }
-  } finally {
-    await handle.close().catch(() => undefined)
-  }
-}
-
-/**
- * Serves single-file live working-tree / session-diff previews in O(1) without scanning the entire
+ * Serves raw single-file Session previews in O(1) without scanning the entire
  * repository with `captureTreeSnapshot`, falling back to `undefined` whenever Git rename (`-M`)
  * detection, symlink/submodule transitions, or incomplete checkpoint snapshots apply.
  */
@@ -745,51 +684,81 @@ export async function tryFastLiveFilePreview(
       unchangedErrorMessage: 'The requested file is not in this Session diff.',
     })
   }
-  let headSubtreeOid: string | null = null
-  if (headCommitOid !== null) {
-    try {
-      headSubtreeOid = await resolveHeadSubtreeOid(
-        verifiedRoot.topLevel,
-        headCommitOid,
-        verifiedRoot.repoPrefix,
-        signal,
-      )
-    } catch (error) {
-      if (error instanceof GitObjectMissingError) {
-        return unavailableFilePreview(sessionId, sessionId, safePath, side, 'blob_missing')
-      }
-      throw error
-    }
+  if (input.remoteRestricted) {
+    const checked = validateRemoteScopedRelativePath(safePath, verifiedRoot.repoPrefix)
+    if (!checked.ok) throw new WorkspaceChangeError('PERMISSION_DENIED', checked.reason)
   }
-  return tryFastWorkingTreeFilePreview({
-    ...input,
-    changeSetId: sessionId,
-    fromTreeOid: headSubtreeOid,
-    preSkippedPaths: [],
-    preIncomplete: false,
-    updatedAt: new Date().toISOString(),
-    unchangedErrorMessage: 'The requested file has no uncommitted changes against HEAD.',
-  })
+  try {
+    const tree = await resolveHeadSubtreeOid(
+      verifiedRoot.topLevel,
+      headCommitOid,
+      verifiedRoot.repoPrefix,
+      signal,
+    )
+    const head = tree
+      ? await readSingleTreeEntry(verifiedRoot.topLevel, tree, safePath, signal)
+      : undefined
+    if (head && (head.type !== 'blob' || (head.mode !== '100644' && head.mode !== '100755')))
+      return undefined
+    const result = await compareSingleUncommittedFile(input, safePath, head, headCommitOid)
+    if (result.kind === 'unchanged')
+      throw new WorkspaceChangeError(
+        'VALIDATION',
+        'The requested file has no uncommitted changes against HEAD.',
+      )
+    // Rename pairing requires the complete tree, including restricted source paths.
+    if (tree && !head && (side === 'before' || input.remoteRestricted)) return undefined
+    if (result.kind === 'unavailable_not_recorded')
+      return unavailableFilePreview(sessionId, sessionId, safePath, side, 'not_recorded')
+    if (result.kind === 'too_large')
+      return unavailableFilePreview(sessionId, sessionId, safePath, side, 'too_large')
+    if (result.kind !== 'changed') return undefined
+    const updatedAt = new Date().toISOString()
+    if (side === 'before' && head) {
+      if (result.hidePointer)
+        return unavailableFilePreview(sessionId, sessionId, safePath, side, 'unsupported_encoding')
+      return await readBlobPreview({
+        cwd: verifiedRoot.topLevel,
+        scopeRoot: verifiedRoot.scopeRoot,
+        changeSetId: sessionId,
+        sessionId,
+        relativePath: safePath,
+        side,
+        oid: head.oid,
+        allowMissingAsEmpty: false,
+        knownBytes: result.beforeSize,
+        updatedAt,
+        signal,
+      })
+    }
+    return buildAvailableDiskPreview({
+      ...input,
+      scopeRoot: verifiedRoot.scopeRoot,
+      changeSetId: sessionId,
+      rawBytes: side === 'after' ? result.raw : null,
+      updatedAt,
+    })
+  } catch (error) {
+    if (error instanceof GitObjectMissingError)
+      return unavailableFilePreview(sessionId, sessionId, safePath, side, 'blob_missing')
+    if (error instanceof GitRoundBudgetError)
+      return unavailableFilePreview(sessionId, sessionId, safePath, side, 'too_large')
+    throw error
+  }
 }
 
 export async function readWorkingTreeDiffFilePreview(
   input: LivePreviewInput,
 ): Promise<WorkspaceChangeFilePreview> {
   const { sessionId, safePath, side, verifiedRoot, signal, remoteRestricted } = input
-  const live = await captureLiveTree(input)
+  const live = await captureUncommittedTree(input)
   try {
     let diff: Awaited<ReturnType<typeof diffTrees>>
     try {
-      const headTreeOid = await resolveHeadTreeOid(
-        verifiedRoot.topLevel,
-        live.headCommitOid,
-        verifiedRoot.repoPrefix,
-        live.treeOid,
-        signal,
-        live.headSubtreeOid,
-      )
-      diff = await diffTrees(verifiedRoot.topLevel, headTreeOid, live.treeOid, signal, {
+      diff = await diffTrees(verifiedRoot.topLevel, live.headTreeOid, live.treeOid, signal, {
         postSkippedPaths: live.skippedPaths,
+        postSkippedPathStats: live.skippedPathStats,
+        enforceRoundBudget: true,
         computeSha256: false,
         pathFilter: [safePath],
         ...(live.objectEnv ? { objectEnv: live.objectEnv } : {}),
@@ -813,7 +782,7 @@ export async function readWorkingTreeDiffFilePreview(
       if (!checkedPath.ok) {
         throw new WorkspaceChangeError('PERMISSION_DENIED', checkedPath.reason)
       }
-      if (side === 'before' && match.previousPath) {
+      if (match.previousPath) {
         const checkedPrev = validateRemoteScopedRelativePath(
           match.previousPath,
           verifiedRoot.repoPrefix,
@@ -823,6 +792,22 @@ export async function readWorkingTreeDiffFilePreview(
         }
       }
     }
+    const updatedAt = new Date().toISOString()
+    const diskPreview = (rawBytes: Buffer | null) =>
+      buildAvailableDiskPreview({
+        ...input,
+        changeSetId: sessionId,
+        scopeRoot: verifiedRoot.scopeRoot,
+        rawBytes,
+        updatedAt,
+      })
+    if (
+      (side === 'after' && match.kind === 'deleted') ||
+      (side === 'before' && match.kind === 'added')
+    )
+      return diskPreview(null)
+    if (side === 'after' && live.absentWorktreeIgnoredPaths.has(match.path))
+      return unavailableFilePreview(sessionId, sessionId, match.path, side, 'not_recorded')
     if (side === 'after' && match.afterBlobOid === null && live.incomplete) {
       return unavailableFilePreview(sessionId, sessionId, match.path, side, 'too_large')
     }
@@ -834,6 +819,46 @@ export async function readWorkingTreeDiffFilePreview(
           : 'not_recorded'
       return unavailableFilePreview(sessionId, sessionId, match.path, side, reason)
     }
+    const raw = live.rawOverrides.get(match.path)
+    if (side === 'after') {
+      const abs = join(verifiedRoot.scopeRoot, match.path)
+      const conflict = new WorkspaceChangeError(
+        'CONFLICT',
+        'The file changed during preview. Refresh the diff and try again.',
+      )
+      if (!raw || (await hasSymlinkAncestor(verifiedRoot.scopeRoot, match.path, new Map())))
+        throw conflict
+      const info = await lstat(abs, { bigint: true }).catch(() => null)
+      if (!info || !info.isFile() || fileSignature(info) !== raw.signature) throw conflict
+      const read = await readBoundedLiveRegularFile(
+        verifiedRoot.scopeRoot,
+        match.path,
+        abs,
+        info,
+        input.protectedDb,
+        WORKSPACE_PREVIEW_BYTES,
+        signal,
+      )
+      if (read.kind === 'too_large')
+        return unavailableFilePreview(sessionId, sessionId, match.path, side, 'too_large')
+      if (
+        read.kind !== 'ok' ||
+        createHash('sha256').update(read.bytes).digest('hex') !== raw.rawSha256
+      )
+        throw conflict
+      return diskPreview(read.bytes)
+    }
+    if (
+      (match.kind === 'renamed' || !raw?.pointerEdit) &&
+      match.beforeBlobOid &&
+      (await readHeadPointer(
+        verifiedRoot.topLevel,
+        match.beforeBlobOid,
+        signal,
+        match.before.bytes,
+      ))
+    )
+      return unavailableFilePreview(sessionId, sessionId, match.path, side, 'unsupported_encoding')
     return await readBlobPreview({
       cwd: verifiedRoot.topLevel,
       scopeRoot: verifiedRoot.scopeRoot,
@@ -841,14 +866,11 @@ export async function readWorkingTreeDiffFilePreview(
       sessionId,
       relativePath: match.path,
       side,
-      oid: side === 'before' ? match.beforeBlobOid : match.afterBlobOid,
-      allowMissingAsEmpty:
-        (side === 'before' && match.kind === 'added') ||
-        (side === 'after' && match.kind === 'deleted'),
-      knownBytes: side === 'before' ? match.before.bytes : match.after.bytes,
-      updatedAt: new Date().toISOString(),
+      oid: match.beforeBlobOid,
+      allowMissingAsEmpty: false,
+      knownBytes: match.before.bytes,
+      updatedAt,
       signal,
-      ...(live.objectEnv ? { objectEnv: live.objectEnv } : {}),
     })
   } finally {
     await live.cleanup()

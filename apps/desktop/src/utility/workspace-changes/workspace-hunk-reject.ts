@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto'
+import { lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 
 import type { PactDrizzleTransaction, SessionCheckpointRecord } from '@pact/persistence'
 
@@ -23,8 +25,22 @@ import {
   validateRemoteScopedRelativePath,
   type ProtectedLiveDbScope,
   type SnapshotMetadata,
+  type TreeDiffResult,
   type VerifiedGitRoot,
 } from './git-checkpoint-store'
+import { hasTrackedProtectedDbInHead } from './git-raw-snapshot-helpers'
+import {
+  attributeEnabled,
+  captureUncommittedTree,
+  parseLfsPointer,
+  readUncommittedAttributes,
+} from './git-uncommitted-tree'
+import {
+  readEffectiveUncommittedGitConfig,
+  readRepoDriverDisableArgs,
+  workspaceGitBuffer,
+  WorkspaceGitCommandError,
+} from './workspace-git'
 import {
   commitAndApplyDiskPlan,
   computeUndoMode,
@@ -308,6 +324,7 @@ export async function executeWorkspaceHunkReject(input: {
   }
 
   // 2. Resolve baseline tree OID according to scope (`session` vs `uncommitted`).
+  const headCommitOid = request.scope === 'uncommitted' ? await readExpectedHead() : null
   let beforeTreeOid: string | null = null
   if (request.scope === 'session') {
     if (!input.baselineCheckpoint) {
@@ -328,7 +345,6 @@ export async function executeWorkspaceHunkReject(input: {
     }
     beforeTreeOid = input.baselineCheckpoint.treeOid
   } else {
-    const headCommitOid = await readExpectedHead()
     beforeTreeOid =
       headCommitOid !== null
         ? await resolveHeadSubtreeOid(
@@ -362,6 +378,103 @@ export async function executeWorkspaceHunkReject(input: {
       beforeBytes = await readBlobBytes(verifiedRoot.topLevel, entry.oid, signal)
     }
   }
+
+  // HEAD holds clean-filter output. Writing it verbatim can replace a materialized
+  // payload with a pointer or splice incompatible encodings into the working file.
+  const assertSafeHeadWrite = async (checkHead: boolean) => {
+    if (beforeBytes === null) return
+    const unsafe = async (args?: readonly string[], cleanGitDir?: string) => {
+      const attrs = (
+        await readUncommittedAttributes(verifiedRoot, [safePath], signal, args, cleanGitDir)
+      ).get(safePath)!
+      const encoding = attrs['working-tree-encoding']
+      return (
+        attributeEnabled(attrs.filter) ||
+        (attributeEnabled(encoding) && !/^utf-8$/iu.test(encoding))
+      )
+    }
+    const unsafeHead = async (cleanGitDir?: string) => {
+      if (!headCommitOid) return false
+      try {
+        return await unsafe(['--source', headCommitOid], cleanGitDir)
+      } catch (error) {
+        if (!(error instanceof WorkspaceGitCommandError && error.exitCode === 129)) throw error
+        // Older Git cannot query historical attributes. Require unchanged attribute files.
+        const root = verifiedRoot.topLevel
+        const drivers = await readRepoDriverDisableArgs(root, signal)
+        const { stdout } = await workspaceGitBuffer(
+          [
+            ...drivers,
+            'diff-index',
+            '--no-ext-diff',
+            '--no-textconv',
+            '--name-only',
+            '-z',
+            headCommitOid,
+            '--',
+            ':(glob)**/.gitattributes',
+            '.gitattributes',
+          ],
+          root,
+          signal,
+        )
+        return stdout.length !== 0
+      }
+    }
+    const unsafeViews = async (cleanGitDir?: string) => {
+      // Drain every query before removing the isolated Git directory.
+      const results = await Promise.allSettled([
+        unsafe([], cleanGitDir),
+        unsafe(['--cached'], cleanGitDir),
+        ...(checkHead ? [unsafeHead(cleanGitDir)] : []),
+      ])
+      return results.some((result) => {
+        if (result.status === 'rejected') throw result.reason
+        return result.value
+      })
+    }
+    // info/attributes has higher priority than even --source. Repeat without that overlay.
+    const unsafeWithoutInfo = async () => {
+      const dirs = new Set([verifiedRoot.gitCommonDir, verifiedRoot.gitDir])
+      const found = await Promise.all(
+        [...dirs].map((dir) =>
+          lstat(join(dir, 'info', 'attributes')).catch((error: NodeJS.ErrnoException) => {
+            if (error.code !== 'ENOENT') throw error
+            return null
+          }),
+        ),
+      )
+      if (!found.some(Boolean)) return false
+      const work = join(storageRoot, 'work')
+      await mkdir(work, { recursive: true, mode: 0o700 })
+      const dir = await mkdtemp(join(work, 'attr-'))
+      try {
+        const { ignoreCase } = await readEffectiveUncommittedGitConfig(
+          verifiedRoot.topLevel,
+          signal,
+        )
+        const config =
+          `[core]\n\tignorecase = ${ignoreCase}\n` +
+          (headCommitOid?.length === 64
+            ? 'repositoryformatversion = 1\n[extensions]\nobjectformat = sha256\n'
+            : 'repositoryformatversion = 0\n')
+        await mkdir(join(dir, 'objects'))
+        await mkdir(join(dir, 'refs'))
+        await writeFile(join(dir, 'HEAD'), 'ref: refs/heads/main\n', { flag: 'wx' })
+        await writeFile(join(dir, 'config'), config, { flag: 'wx' })
+        return await unsafeViews(dir)
+      } finally {
+        await rm(dir, { recursive: true, force: true, maxRetries: 2 })
+      }
+    }
+    if (parseLfsPointer(beforeBytes) || (await unsafeViews()) || (await unsafeWithoutInfo())) {
+      throw new WorkspaceChangeError(
+        'VALIDATION',
+        'Reject cannot safely write Git LFS pointers, filtered content or encoded HEAD bytes to the working tree.',
+      )
+    }
+  }
+  if (request.scope === 'uncommitted') await assertSafeHeadWrite(true)
 
   if (request.scope === 'session' && input.baselineCheckpoint?.incomplete && beforeBytes === null) {
     throw new WorkspaceChangeError(
@@ -424,11 +537,17 @@ export async function executeWorkspaceHunkReject(input: {
     wholeFile || isSingleHunkAddedFileReject || isSingleHunkDeletedFileReject
 
   if (effectiveWholeFile) {
-    if (
+    const trackFileMode =
       process.platform !== 'win32' &&
       live.exists &&
+      (request.expectedLiveExecutable !== undefined || beforeBytes !== null) &&
+      (request.scope === 'session' ||
+        (await readEffectiveUncommittedGitConfig(verifiedRoot.topLevel, signal)).fileMode)
+    const execMask = request.scope === 'uncommitted' ? 0o100 : 0o111
+    if (
+      trackFileMode &&
       request.expectedLiveExecutable !== undefined &&
-      ((live.mode & 0o111) !== 0) !== request.expectedLiveExecutable
+      ((live.mode & execMask) !== 0) !== request.expectedLiveExecutable
     ) {
       throw new WorkspaceChangeError(
         'CONFLICT',
@@ -482,9 +601,7 @@ export async function executeWorkspaceHunkReject(input: {
         }
       }
       const execChanged =
-        process.platform !== 'win32' &&
-        live.exists &&
-        ((live.mode & 0o111) !== 0) !== ((beforeMode & 0o111) !== 0)
+        trackFileMode && ((live.mode & execMask) !== 0) !== ((beforeMode & execMask) !== 0)
       const targetMode = live.exists
         ? computeUndoMode(live.mode, beforeMode, execChanged)
         : beforeMode
@@ -518,6 +635,48 @@ export async function executeWorkspaceHunkReject(input: {
     nextSha256 = spliced.nextSha256
   }
 
+  const involvesRename = (file: TreeDiffResult['files'][number]) =>
+    (file.path === safePath || file.previousPath === safePath) &&
+    (file.kind === 'renamed' || file.previousPath !== null)
+  const assertNoRename = (diff: TreeDiffResult) => {
+    if (
+      diff.files.some(involvesRename) ||
+      (diff.lookedUpFile && involvesRename(diff.lookedUpFile))
+    ) {
+      throw new WorkspaceChangeError(
+        'CONFLICT',
+        'This file is part of a rename. Refresh the diff and review both paths.',
+      )
+    }
+  }
+  const checkRenames = async (from: string, to: string, objectEnv?: Record<string, string>) => {
+    const diff = await diffTrees(verifiedRoot.topLevel, from, to, signal, {
+      computeSha256: false,
+      pathFilter: [safePath],
+      ...(objectEnv ? { objectEnv } : {}),
+    })
+    assertNoRename(diff)
+  }
+  const checkLiveRenames = async () => {
+    const liveTree = await captureUncommittedTree({
+      storageRoot,
+      verifiedRoot,
+      protectedDb,
+      signal,
+      initialHeadCommitOid: headCommitOid,
+    })
+    try {
+      if (liveTree.headCommitOid !== headCommitOid)
+        throw new WorkspaceChangeError(
+          'CONFLICT',
+          'The HEAD commit changed during rejection. Refresh the diff and try again.',
+        )
+      await checkRenames(liveTree.headTreeOid, liveTree.treeOid, liveTree.objectEnv)
+    } finally {
+      await liveTree.cleanup()
+    }
+  }
+
   // 5. Capture protective checkpoint + execute verified atomic disk plan.
   let discardCommentIds: readonly string[] = []
   const applied = await commitAndApplyDiskPlan({
@@ -537,28 +696,98 @@ export async function executeWorkspaceHunkReject(input: {
         protectedLiveDbScope: protectedDb,
       })
       if (beforeTreeOid !== null) {
-        // Filter only after Git has paired renames across the entire scope with -M.
-        const diff = await diffTrees(
+        const rawDiff = await diffTrees(
           verifiedRoot.topLevel,
           beforeTreeOid,
           snapshot.treeOid,
           signal,
           {
             computeSha256: false,
-            pathFilter: [safePath],
+            postSkippedPaths: snapshot.skippedPaths,
+            ...(snapshot.skippedPathStats
+              ? { postSkippedPathStats: snapshot.skippedPathStats }
+              : {}),
+            lookupPath: safePath,
           },
         )
-        if (diff.files.some((file) => file.kind === 'renamed' || file.previousPath !== null)) {
-          throw new WorkspaceChangeError(
-            'CONFLICT',
-            'This file is part of a rename. Refresh the diff and review both paths.',
-          )
+        assertNoRename(rawDiff)
+
+        // lookupPath indexes destinations only. A truncated page can hide a raw rename source.
+        if (rawDiff.truncated && beforeBytes !== null && !rawDiff.lookedUpFile)
+          await checkRenames(beforeTreeOid, snapshot.treeOid)
+
+        // Without -B an addition needs a missing source, possibly paired differently after cleaning.
+        if (
+          request.scope === 'uncommitted' &&
+          (!live.exists ||
+            rawDiff.truncated ||
+            (beforeBytes === null
+              ? snapshot.skippedPaths.length > 0 ||
+                rawDiff.files.some((file) => file.kind === 'deleted' || file.kind === 'renamed')
+              : rawDiff.files.some(
+                  (file) =>
+                    file.path === safePath && (file.kind === 'added' || file.kind === 'deleted'),
+                )))
+        ) {
+          await checkLiveRenames()
         }
       }
       return await input.captureProtectiveCheckpoint(snapshot)
     },
     onBeforeFirstWrite: async (plannedPaths, protectiveCheckpointId) => {
-      if (request.scope === 'uncommitted') await readExpectedHead()
+      if (request.scope === 'uncommitted') {
+        if (beforeTreeOid !== null) {
+          if (!live.exists) await checkLiveRenames()
+          else if (beforeBytes === null) {
+            // A new destination needs a missing, type-changed or excluded HEAD source.
+            const { topLevel, scopeRoot } = verifiedRoot
+            const options = { trustRoot: topLevel }
+            const drivers = await readRepoDriverDisableArgs(topLevel, signal)
+            const [wtDt, idxDt, hasProtectedDbInHead] = await Promise.all([
+              workspaceGitBuffer(
+                [
+                  ...drivers,
+                  '-c',
+                  'attr.tree=',
+                  'diff-files',
+                  '--no-ext-diff',
+                  '--ignore-submodules=dirty',
+                  '--name-only',
+                  '--diff-filter=DT',
+                  '-z',
+                  '--',
+                  '.',
+                ],
+                scopeRoot,
+                signal,
+                options,
+              ),
+              workspaceGitBuffer(
+                [
+                  'diff-index',
+                  '--cached',
+                  '--no-ext-diff',
+                  '--no-renames',
+                  '--diff-filter=DT',
+                  '--name-only',
+                  '-z',
+                  headCommitOid!,
+                  '--',
+                  '.',
+                ],
+                scopeRoot,
+                signal,
+                options,
+              ),
+              hasTrackedProtectedDbInHead(topLevel, scopeRoot, beforeTreeOid, protectedDb, signal),
+            ])
+            if (wtDt.stdout.length || idxDt.stdout.length || hasProtectedDbInHead)
+              await checkLiveRenames()
+          }
+        }
+        await assertSafeHeadWrite(false)
+        await readExpectedHead()
+      }
       for (const path of plannedPaths) checkRemotePath(path)
       // No async gap between checking the latest revision and recording the write intent.
       const latest = checkDrafts(effectiveWholeFile)

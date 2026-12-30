@@ -43,6 +43,7 @@ import {
   disposeIsolatedGitNullFile,
   formatGitConfigNativePath,
   isPathInsideRoot,
+  readEffectiveUncommittedGitConfig,
   readRepoDriverDisableArgs,
   readRepoSnapshotConfig,
   resolveTrustedGitExecutable,
@@ -753,5 +754,77 @@ it('W5: warm RawTreeBaseline detects equal-size rewrite with restored mtime via 
   } finally {
     clearRawBlobCache(dir)
     await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('resolves global and XDG core.fileMode, core.symlinks, core.autocrlf, and core.eol with local override precedence', async () => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'pact-scalar-cfg-')))
+  const homeDir = join(base, 'home')
+  const xdgDir = join(base, 'xdg')
+  const repoDir = join(base, 'repo')
+  const prevHome = process.env['HOME']
+  const prevXdg = process.env['XDG_CONFIG_HOME']
+  const signal = new AbortController().signal
+  try {
+    await mkdir(join(xdgDir, 'git'), { recursive: true })
+    await mkdir(homeDir, { recursive: true })
+    await mkdir(repoDir, { recursive: true })
+    await workspaceGitBuffer(['init', '-b', 'main'], repoDir, signal)
+    await writeFile(
+      join(xdgDir, 'git', 'config'),
+      '[core]\n\tautocrlf = true\n\teol = lf\n\tfileMode = false\n\tsymlinks = false\n',
+      'utf8',
+    )
+    await writeFile(
+      join(homeDir, '.gitconfig'),
+      '[core]\n\tautocrlf = input\n\teol = crlf\n',
+      'utf8',
+    )
+    process.env['HOME'] = homeDir
+    process.env['XDG_CONFIG_HOME'] = xdgDir
+
+    // Remove git init's auto-written local `core.filemode` so XDG/global `fileMode = false` is tested first.
+    await workspaceGitBuffer(
+      ['config', '--local', '--unset-all', 'core.filemode'],
+      repoDir,
+      signal,
+      {
+        allowedExitCodes: [0, 5],
+      },
+    )
+    await workspaceGitBuffer(
+      ['config', '--local', '--unset-all', 'core.ignorecase'],
+      repoDir,
+      signal,
+      {
+        allowedExitCodes: [0, 5],
+      },
+    )
+    const fromGlobal = await readEffectiveUncommittedGitConfig(repoDir, signal)
+    expect(fromGlobal).toEqual({
+      autocrlf: 'input',
+      eol: 'crlf',
+      fileMode: false,
+      ignoreCase: false,
+      symlinks: false,
+    })
+
+    await workspaceGitBuffer(['config', 'core.symlinks', 'true'], repoDir, signal)
+    await workspaceGitBuffer(['config', 'core.filemode', 'true'], repoDir, signal)
+    await workspaceGitBuffer(['config', 'core.ignorecase', 'true'], repoDir, signal)
+    const withLocalOverride = await readEffectiveUncommittedGitConfig(repoDir, signal)
+    expect(withLocalOverride).toEqual({
+      autocrlf: 'input',
+      eol: 'crlf',
+      fileMode: true,
+      ignoreCase: true,
+      symlinks: true,
+    })
+  } finally {
+    if (prevHome === undefined) delete process.env['HOME']
+    else process.env['HOME'] = prevHome
+    if (prevXdg === undefined) delete process.env['XDG_CONFIG_HOME']
+    else process.env['XDG_CONFIG_HOME'] = prevXdg
+    await rm(base, { recursive: true, force: true })
   }
 })

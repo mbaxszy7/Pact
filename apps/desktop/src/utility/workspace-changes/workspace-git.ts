@@ -416,6 +416,83 @@ export async function readRepoDriverDisableArgs(
   return driverDisableArgsFor(decodeDriverKeys(result.stdout).split('\0'), platform)
 }
 
+export interface EffectiveUncommittedGitConfig {
+  readonly autocrlf: 'true' | 'false' | 'input'
+  readonly eol: 'lf' | 'crlf' | 'native'
+  readonly fileMode: boolean
+  readonly ignoreCase: boolean
+  readonly symlinks: boolean
+}
+
+function gitBoolean(value: string, fallback: boolean): boolean {
+  if (['true', 'yes', 'on', '1'].includes(value)) return true
+  if (['false', 'no', 'off', '0', ''].includes(value)) return false
+  return fallback
+}
+
+const scalarQuery = ['--includes', '--show-scope', '-z', '--get-regexp']
+const scalarKeys = '^core\\.(autocrlf|eol|filemode|ignorecase|symlinks)$'
+const systemScalarQuery = ['config', '--system', ...scalarQuery, scalarKeys]
+
+/** Only these scalar values cross from the user's Git environment into discovery. */
+export async function readEffectiveUncommittedGitConfig(
+  cwd: string,
+  signal: AbortSignal,
+  platform: NodeJS.Platform = process.platform,
+): Promise<EffectiveUncommittedGitConfig> {
+  const userHome = process.env['HOME']
+  const home = userHome && isAbsolute(userHome) ? userHome : homedir()
+  const xdg = process.env['XDG_CONFIG_HOME']
+  const globalQuery = (file: string) => ['config', '--file', file, ...scalarQuery, scalarKeys]
+  const repoQuery = ['config', ...scalarQuery, scalarKeys]
+  const sources = [
+    systemScalarQuery,
+    globalQuery(join(xdg && isAbsolute(xdg) ? xdg : join(home, '.config'), 'git', 'config')),
+    globalQuery(join(home, '.gitconfig')),
+    repoQuery,
+  ]
+  const values = new Map<string, string>()
+  for (const args of sources) {
+    const repo = args === repoQuery
+    // oxlint-disable-next-line no-await-in-loop -- Respect Git precedence without occupying four child slots per preview.
+    const result = await workspaceGitBuffer(args, cwd, signal, {
+      allowedExitCodes: [0, 1],
+      maxOutputBytes: 16 * 1024,
+    }).catch((error: unknown) => {
+      signal.throwIfAborted()
+      if (repo || !(error instanceof WorkspaceGitCommandError)) throw error
+      return null
+    })
+    if (!result) continue
+    const records = result.stdout.toString('utf8').split('\0')
+    for (let i = 0; i + 1 < records.length; i += 2) {
+      const scope = records[i]
+      // Explicit --file sources are reported as command scope, without injected -c records.
+      if (repo && scope !== 'local' && scope !== 'worktree') continue
+      const record = records[i + 1]!
+      const lf = record.indexOf('\n')
+      values.set(
+        lf < 0 ? record : record.slice(0, lf),
+        lf < 0
+          ? 'true'
+          : record
+              .slice(lf + 1)
+              .trim()
+              .toLowerCase(),
+      )
+    }
+  }
+  const autocrlf = values.get('core.autocrlf') ?? 'false'
+  const eol = values.get('core.eol')
+  return {
+    autocrlf: autocrlf === 'input' ? 'input' : gitBoolean(autocrlf, false) ? 'true' : 'false',
+    eol: eol === 'lf' || eol === 'crlf' ? eol : 'native',
+    fileMode: platform !== 'win32' && gitBoolean(values.get('core.filemode') ?? 'true', true),
+    ignoreCase: gitBoolean(values.get('core.ignorecase') ?? 'false', false),
+    symlinks: gitBoolean(values.get('core.symlinks') ?? 'true', true),
+  }
+}
+
 function normalizeAutocrlf(value: string | undefined): string {
   const normalized = value?.trim().toLowerCase()
   if (normalized === 'input') return 'input'
@@ -885,6 +962,8 @@ async function runWorkspaceGit(
     operationSignal.throwIfAborted()
 
     const env = buildMinimalGitEnv(cwd, options.env)
+    // Private fixed read-only invocation. No caller can opt arbitrary Git commands into system config.
+    if (args === systemScalarQuery) delete env['GIT_CONFIG_NOSYSTEM']
     const outputFile = options.outputFile
     const maxOutputBytes =
       options.maxOutputBytes ?? (outputFile ? WORKSPACE_FILE_BYTES : DEFAULT_OUTPUT_BYTES)

@@ -5,7 +5,10 @@ import { existsSync } from 'node:fs'
 import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 
-import { defaultBuiltInAdvisorRole } from '../../../packages/contracts/src/index.js'
+import {
+  defaultBuiltInAdvisorRole,
+  type DesktopBridge,
+} from '../../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../../packages/persistence/src/index.js'
 import { quitPact } from '../native-quit.js'
 import { createRuntimeFixture, test, type RuntimeFixture } from '../runtime-fixture.js'
@@ -575,6 +578,248 @@ test('Code Review Workbench walkthrough: monorepo subtree scope, accept/reject o
       expect(shiftedBackBox!.x).toBeGreaterThanOrEqual(84)
       await maybeCaptureScreenshot(page, '07-titlebar-macos-inset-en-light.png')
     }
+  } finally {
+    if (app) await quitPact(app)
+    await fixture.dispose()
+  }
+})
+
+function makePng(seed: number): Buffer {
+  return Buffer.from([
+    0x89,
+    0x50,
+    0x4e,
+    0x47,
+    0x0d,
+    0x0a,
+    0x1a,
+    0x0a,
+    0x00,
+    seed & 0xff,
+    (seed >> 8) & 0xff,
+    0x55,
+  ])
+}
+
+function makePtr(buf: Buffer): string {
+  return `version https://git-lfs.github.com/spec/v1\noid sha256:${createHash('sha256').update(buf).digest('hex')}\nsize ${buf.length}\n`
+}
+
+test('Uncommitted Git Diff & Code Lens handle 270+ clean Git LFS binaries + CRLF edits in a monorepo subdirectory without false 256 overflow or LFS pointer overwrite', async () => {
+  const fixture = await createRuntimeFixture({ mode: 'ui' })
+  let app: ElectronApplication | undefined
+
+  try {
+    const monoRoot = await fixture.createProjectDirectory('acme-monorepo')
+    const appRoot = join(monoRoot, 'acme-frontend/apps/web-portal')
+    await mkdir(join(appRoot, 'docs/user-guide'), { recursive: true })
+    await mkdir(join(appRoot, 'src/app'), { recursive: true })
+
+    await writeFile(
+      join(monoRoot, '.gitattributes'),
+      '*.png filter=lfs diff=lfs merge=lfs -text\n* text=auto\n',
+      'utf8',
+    )
+
+    const cleanLfsFiles: Array<{ rel: string; buf: Buffer }> = [
+      { rel: 'docs/user-guide/status-banner.png', buf: makePng(0) },
+      ...Array.from({ length: 269 }, (_, idx) => ({
+        rel: `docs/user-guide/shot-${String(idx + 1).padStart(3, '0')}.png`,
+        buf: makePng(idx + 1),
+      })),
+    ]
+    const editedPngBefore = makePng(900)
+    const editedPngAfter = makePng(901)
+    const serviceHeadLf = 'export const a = 1\nexport const b = 2\nexport const c = 3\n'
+    const cleanCrlfFile = 'export const cleanOnly = true\r\n'
+
+    await Promise.all([
+      ...cleanLfsFiles.map(({ rel, buf }) => writeFile(join(appRoot, rel), makePtr(buf), 'utf8')),
+      writeFile(join(appRoot, 'docs/edited.png'), makePtr(editedPngBefore), 'utf8'),
+      writeFile(join(appRoot, 'src/app/service.ts'), serviceHeadLf, 'utf8'),
+      writeFile(join(appRoot, 'src/app/clean-crlf.ts'), 'export const cleanOnly = true\n', 'utf8'),
+    ])
+
+    const noFilterArgs = [
+      '-c',
+      'filter.lfs.clean=',
+      '-c',
+      'filter.lfs.smudge=',
+      '-c',
+      'filter.lfs.process=',
+      '-c',
+      'filter.lfs.required=false',
+    ]
+    git(monoRoot, ['init', '-b', 'feature/lfs-subdir', '--quiet'])
+    git(monoRoot, [...noFilterArgs, 'add', '.'])
+    git(monoRoot, [...noFilterArgs, 'commit', '--quiet', '-m', 'seed 270 LFS pointers + specs'])
+    const headOid = git(monoRoot, ['rev-parse', 'HEAD'])
+
+    // Materialize all 270 clean LFS PNGs + clean CRLF file + 3 real uncommitted changes on disk.
+    const serviceAfterCrlf = 'export const a = 1\r\nexport const b = 222\r\nexport const c = 3\r\n'
+    const addedSpec = 'export const migratedSpec = true\n'
+    await Promise.all([
+      ...cleanLfsFiles.map(({ rel, buf }) => writeFile(join(appRoot, rel), buf)),
+      writeFile(join(appRoot, 'src/app/clean-crlf.ts'), cleanCrlfFile, 'utf8'),
+      writeFile(join(appRoot, 'docs/edited.png'), editedPngAfter),
+      writeFile(join(appRoot, 'src/app/service.ts'), serviceAfterCrlf, 'utf8'),
+      writeFile(join(appRoot, 'src/app/toolbar-actions-menu.module.spec.ts'), addedSpec, 'utf8'),
+    ])
+
+    const canonicalAppRoot = await realpath(appRoot)
+    const database = await PactDatabase.open({
+      filePath: fixture.databaseFile,
+      migrationsFolder,
+    })
+    const projectId = randomUUID()
+    const sessionId = randomUUID()
+    const sessionTitle = 'LFS & CRLF Monorepo Subdir Session'
+    const createdAt = new Date().toISOString()
+    try {
+      database.projectCatalogRepository.add({
+        id: projectId,
+        name: 'web-portal',
+        directoryPath: canonicalAppRoot,
+        kind: 'git',
+        createdAt,
+      })
+      database.sessionRepository.create(
+        { id: sessionId, projectId, title: sessionTitle, createdAt },
+        {
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('claude')],
+        },
+      )
+      const started = database.conversationRepository.beginRun({
+        sessionId,
+        clientMessageId: randomUUID(),
+        content: 'Add standalone migration spec.',
+        expectedCommentsRevision: 0,
+        commentIds: [],
+        agentId: 'codex',
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+      })
+      database.conversationRepository.applyEvent(sessionId, started.run.id, {
+        agentId: 'codex',
+        type: 'text.completed',
+        turnId: 'lfs-turn-1',
+        outputId: 'lfs-out-1',
+        text: 'Added `src/app/toolbar-actions-menu.module.spec.ts` and updated `src/app/service.ts`.',
+      })
+      database.conversationRepository.applyEvent(sessionId, started.run.id, {
+        agentId: 'codex',
+        type: 'turn.completed',
+        turnId: 'lfs-turn-1',
+        outcome: 'completed',
+      })
+      const changeSet = database.workspaceChangesRepository.begin({
+        runId: started.run.id,
+        sessionId,
+        projectId,
+        agentId: 'codex',
+        root: canonicalAppRoot,
+        preCheckpointId: null,
+        preTreeOid: null,
+      })
+      const settled = database.workspaceChangesRepository.settle({
+        id: changeSet.id,
+        postCheckpointId: null,
+        postTreeOid: null,
+        files: [
+          {
+            path: 'src/app/toolbar-actions-menu.module.spec.ts',
+            previousPath: null,
+            kind: 'added',
+            beforeBlobOid: null,
+            afterBlobOid: null,
+            before: { hash: null, bytes: 0, mode: 0 },
+            after: { hash: sha256(addedSpec), bytes: Buffer.byteLength(addedSpec), mode: 0o100644 },
+            additions: 1,
+            deletions: 0,
+            hidden: false,
+            reason: null,
+            beforeAvailable: false,
+            afterAvailable: true,
+            modeKnown: true,
+            undoStrategy: 'three_way',
+          },
+        ],
+      })
+      database.conversationRepository.recordWorkspaceChanges(settled)
+    } finally {
+      database.close()
+    }
+
+    app = await fixture.launch()
+    const page = await app.firstWindow()
+    await page.setViewportSize({ width: 1440, height: 900 })
+
+    await page.getByRole('button', { name: sessionTitle, exact: true }).click()
+    await page.getByRole('button', { name: 'View changes', exact: true }).click()
+
+    // 1. Switch to Uncommitted tab in the right Inspector: must show exact count `3` and zero 256 overflow!
+    const uncommittedTab = page.getByRole('tab', { name: /^Uncommitted/u })
+    await expect(uncommittedTab).toBeVisible()
+    await expect(uncommittedTab).toContainText('3', { timeout: 15_000 })
+    await uncommittedTab.click()
+    await expect(page.getByText('Uncommitted diff unavailable')).toHaveCount(0)
+    await expect(page.getByText('status-banner.png')).toHaveCount(0)
+
+    // 2. Open Code Lens Workbench in Uncommitted scope: verify exact 3 files, `+1 / -1` on CRLF file, and real CRLF hunk Reject!
+    await page.locator('[data-pact-open-code-review-btn]').first().click()
+    const workbench = page.locator('[data-pact-code-review-workbench]')
+    await expect(workbench).toBeVisible()
+    await expect(
+      page.locator('[data-pact-cr-changed-file="docs/user-guide/status-banner.png"]'),
+    ).toHaveCount(0)
+    await expect(page.locator('[data-pact-cr-changed-file="docs/edited.png"]')).toBeVisible()
+    await expect(
+      page.locator('[data-pact-cr-changed-file="src/app/toolbar-actions-menu.module.spec.ts"]'),
+    ).toBeVisible()
+
+    const serviceRow = page.locator('[data-pact-cr-changed-file="src/app/service.ts"]')
+    await expect(serviceRow).toBeVisible()
+    await expect(serviceRow).toContainText('+1')
+    await serviceRow.click()
+    await expect(page.locator('[data-pact-cr-hunk-pill]').first()).toBeVisible({ timeout: 15_000 })
+    await page.locator('[data-pact-cr-hunk-reject]').first().click()
+
+    await expect
+      .poll(() => readFile(join(canonicalAppRoot, 'src/app/service.ts'), 'utf8'), {
+        timeout: 10_000,
+      })
+      .toBe('export const a = 1\r\nexport const b = 2\nexport const c = 3\r\n')
+
+    // 3. Verify IPC fail-closed guard blocks overwriting materialized LFS PNG on disk with HEAD's 130-byte pointer!
+    const ptrBytes = Buffer.from(makePtr(editedPngBefore), 'utf8')
+    const lfsRejectRes = await page.evaluate(
+      async ({ sid, hOid, beforeSha, liveSha }) => {
+        const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+        return bridge.rejectWorkspaceHunk!({
+          sessionId: sid,
+          scope: 'uncommitted',
+          scopeKey: `uncommitted:${hOid}`,
+          path: 'docs/edited.png',
+          wholeFile: true,
+          origStartLine: 1,
+          origLineCount: 0,
+          modStartLine: 1,
+          modLineCount: 0,
+          expectedBeforeSha256: beforeSha,
+          expectedLiveSha256: liveSha,
+        })
+      },
+      {
+        sid: sessionId,
+        hOid: headOid,
+        beforeSha: createHash('sha256').update(ptrBytes).digest('hex'),
+        liveSha: createHash('sha256').update(editedPngAfter).digest('hex'),
+      },
+    )
+    expect(lfsRejectRes.ok).toBe(false)
+    expect(await readFile(join(canonicalAppRoot, 'docs/edited.png'))).toEqual(editedPngAfter)
   } finally {
     if (app) await quitPact(app)
     await fixture.dispose()
