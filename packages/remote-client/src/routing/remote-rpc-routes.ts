@@ -113,8 +113,6 @@ export const REMOTE_WORKSPACE_RPC_METHODS: Readonly<
   readCreateSideChatReceipt: { rpc: 'side-chat.create-receipt.request', wrapInput: true },
   listSideChats: { rpc: 'side-chat.list.request', wrapInput: true },
   discardEmptySideChat: { rpc: 'side-chat.discard-empty.request', wrapInput: true },
-  syncSideChatToMain: { rpc: 'side-chat.sync-main.request', wrapInput: true },
-  readSyncSideChatReceipt: { rpc: 'side-chat.sync-main-receipt.request', wrapInput: true },
   listSessionChangeSteps: { rpc: 'session-change-steps.list.request', wrapInput: true },
   readSessionLineOrigins: { rpc: 'workspace-changes.read-line-origins.request', wrapInput: true },
   readSessionDiff: { rpc: 'session-diff.read.request', wrapInput: true },

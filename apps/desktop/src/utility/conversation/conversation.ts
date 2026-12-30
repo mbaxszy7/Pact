@@ -72,8 +72,6 @@ import type {
   SessionNotificationEvent,
   SessionUsageGetInput,
   SessionUsageSnapshot,
-  SideChatSyncMainInput,
-  SideChatSyncMainReceipt,
   SkillCatalogPage,
   SkillCatalogRead,
   SkillDocument,
@@ -812,18 +810,5 @@ export class Conversation {
     input: DiscardEmptySideChatInput,
   ): Promise<RpcResult<DiscardEmptySideChatResult>> {
     return this.sideChats.discardEmptySideChat(input)
-  }
-
-  async readSyncSideChatReceipt(
-    input: ReadSideChatReceiptInput,
-  ): Promise<RpcResult<SideChatSyncMainReceipt | null>> {
-    return this.sideChats.readSyncSideChatReceipt(input)
-  }
-
-  syncSideChatToMain(
-    input: SideChatSyncMainInput,
-    ownerKey?: string,
-  ): Promise<RpcResult<SideChatSyncMainReceipt>> {
-    return this.sideChats.syncSideChatToMain(input, ownerKey)
   }
 }

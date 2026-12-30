@@ -303,7 +303,10 @@ export async function steerQueuedConversationMessage(
         {
           sessionId,
           userMessageId: queued.id,
-          queuedCutoffId: queued.metadata.originSideChat?.cutoffId,
+          queuedCutoffId:
+            queued.metadata.originCrossSession?.kind === 'side_chat'
+              ? queued.metadata.originCrossSession.cutoffId
+              : undefined,
           isSideChat: steerIsSideChat,
           run,
           envelope,

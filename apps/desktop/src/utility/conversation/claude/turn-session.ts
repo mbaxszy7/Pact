@@ -2140,7 +2140,8 @@ export class ClaudeTurnSession {
         // Cancelling an unread root cannot cancel the previously accepted native tasks.
         this.request.nativeNotStarted = true
         this.request.closeInput()
-        this.kernel.recordDispatch('rejected', this.resolvedSessionId, this.nativeExecutorId)
+        if (!this.request.inputWithheldError)
+          this.kernel.recordDispatch('rejected', this.resolvedSessionId, this.nativeExecutorId)
         if (isRequestedStop(readRunStopAbortReason(this.signal))) return
         throw error
       }

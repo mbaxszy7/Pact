@@ -912,8 +912,6 @@ export const REMOTE_ALLOWED_RPC_METHOD_LIST = [
   'side-chat.create-receipt.request',
   'side-chat.list.request',
   'side-chat.discard-empty.request',
-  'side-chat.sync-main.request',
-  'side-chat.sync-main-receipt.request',
   // Workspace files (strictly workspaceOnly + sensitive-file deny), diffs, checkpoints & worktree delivery
   'project-file.read.request',
   'project-image.read.request',
@@ -1025,7 +1023,6 @@ const REMOTE_TOP_LEVEL_OWNER_KEY_METHODS = new Set<string>([
   'conversation.image.write.request',
   'conversation.image.read.request',
   'conversation.send.request',
-  'side-chat.sync-main.request',
   'terminal.list.request',
   'terminal.remote-view.request',
   'terminal.claim-control.request',

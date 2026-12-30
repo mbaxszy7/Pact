@@ -36,6 +36,7 @@ import type { ConversationRepositoryHost } from './context.js'
 import type { HandoffSourceRef } from './types.js'
 
 import { appendAgentEvent } from '../agent-event-journal.js'
+import { effectiveLeadPermissionMode } from '../effective-session-settings.js'
 import { workspaceGenerationFor } from '../live-predicates.js'
 import {
   agentRuns,
@@ -641,7 +642,7 @@ export function beginDelegationResumeLeadRun(
         leadEffort: sessionSettingsRevisions.leadEffort,
         leadSpeed: sessionSettingsRevisions.leadSpeed,
         leadCapability: sessionSettingsRevisions.leadCapability,
-        leadPermissionMode: sessionSettingsRevisions.leadPermissionMode,
+        leadPermissionMode: effectiveLeadPermissionMode,
       })
       .from(sessionSettingsRevisions)
       .where(
@@ -988,7 +989,6 @@ export function beginDelegationResumeLeadRun(
 
     const workflowOrSideChatFrozenResume = Boolean(
       parentFacts?.workflowOrSideChatFrozenResume ||
-      session.parentSessionId !== null ||
       resumingPlanDraft ||
       (nextTask && !['implement', 'repair', 'collaborate'].includes(nextTask.stage)) ||
       (!nextTask &&

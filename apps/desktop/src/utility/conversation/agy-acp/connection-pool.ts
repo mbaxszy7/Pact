@@ -331,6 +331,8 @@ export class AgyAcpConnectionPool {
       }
 
       const key = `${canonicalCwd}\0${input.permissionScope}`
+      // Revalidate after realpath and on each capacity wake before touching a grant.
+      if (input.permissionScope === 'full') input.assertFullAccessAllowed?.()
       let entry = this.entries.get(key)
       if (entry && !this.isReusableEntry(entry)) {
         this.detachNonReusableEntry(entry)
@@ -378,6 +380,7 @@ export class AgyAcpConnectionPool {
               false,
             )
           }
+          if (input.permissionScope === 'full') input.assertFullAccessAllowed?.()
           this.recheckUnconfirmedClosings()
           this.evictSettledEntries()
           const existing = this.entries.get(key)

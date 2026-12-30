@@ -367,6 +367,8 @@ export class ConversationRuntimeCore {
       publishCatalogPush: (event) => this.publishSessionCatalogPush(event),
       scheduleTargetContinuations: () => this.collaboration?.schedulePendingRoutedContinuations(),
       wakeTargetSession: (sessionId) => this.collaboration?.wakeSession(sessionId),
+      blocksParentMessage: (id) =>
+        this.gate.nativeQuitSealed() || this.interactions.pendingNativeInteractions(id).length > 0,
       hasActiveSessionWork: (sessionId) =>
         this.gate.hasSessionOperation(sessionId, { includeBackground: true }),
       canSteerTarget: (sessionId) => this.sendAndSteer?.canLiveSteerSession(sessionId) ?? false,
@@ -610,36 +612,70 @@ export class ConversationRuntimeCore {
       parentSession?.archivedAt ||
       project?.archivedAt,
     )
-    const hasAgyWritableRole = Boolean(
-      session &&
-      resolveActiveRoles(session.settings.roles).some(
-        (role) => role.agentId === 'agy' && role.capability === 'write',
-      ),
-    )
-    const hasAgyWritableLead = Boolean(
-      session &&
-      session.settings.lead.agentId === 'agy' &&
-      (session.settings.lead.capability ?? 'write') !== 'read_only',
-    )
-    const agyFullAccess =
-      !isArchived &&
-      (session?.settings.lead.permissionMode ?? 'ask') === 'full' &&
-      (hasAgyWritableLead || hasAgyWritableRole)
-    if (!agyFullAccess) {
-      const retireTasks: Promise<void>[] = []
-      for (const cached of this.adapters.values()) {
-        if (cached.sessionId === sessionId && cached.retireFullAccess)
-          retireTasks.push(cached.retireFullAccess({ cwd: cached.cwd, sessionId }))
+    const canKeepFullAccess = (candidate: typeof session) =>
+      Boolean(
+        !isArchived &&
+        candidate &&
+        !candidate.archivedAt &&
+        candidate.status !== 'archived' &&
+        candidate.settings.lead.permissionMode === 'full' &&
+        ((candidate.settings.lead.agentId === 'agy' &&
+          candidate.settings.lead.capability !== 'read_only') ||
+          resolveActiveRoles(candidate.settings.roles).some(
+            (role) => role.agentId === 'agy' && role.capability === 'write',
+          )),
+      )
+    const retireTasks: Promise<void>[] = []
+    const retire = new Set<string>()
+    if (!canKeepFullAccess(session)) retire.add(sessionId)
+    const children = new Set<string>()
+    if (session && !session.parentSessionId) {
+      const candidates = new Set(this.interestedSessionIds)
+      for (const cached of this.adapters.values()) candidates.add(cached.sessionId)
+      for (const execution of this.activeExecutions.values())
+        candidates.add(execution.run.sessionId)
+      for (const id of candidates) {
+        if (id === sessionId) continue
+        const child = this.sessions.find(id)
+        if (child?.parentSessionId !== sessionId) continue
+        if (!canKeepFullAccess(child)) retire.add(id)
+        if (!child.archivedAt && child.status !== 'archived') children.add(id)
       }
-      for (const pool of new Set([...this.agyConnectionPools.values(), ...this.retiringAgyPools])) {
-        retireTasks.push(pool.retireFullAccess({ sessionId }))
-      }
-      if (retireTasks.length) await Promise.all(retireTasks)
     }
+    for (const cached of this.adapters.values()) {
+      if (retire.has(cached.sessionId) && cached.retireFullAccess)
+        retireTasks.push(cached.retireFullAccess({ cwd: cached.cwd, sessionId: cached.sessionId }))
+    }
+    for (const pool of new Set([...this.agyConnectionPools.values(), ...this.retiringAgyPools])) {
+      for (const id of retire) retireTasks.push(pool.retireFullAccess({ sessionId: id }))
+      // A shared pool may still hold a grant after its adapter was evicted.
+      if (session && !session.parentSessionId)
+        retireTasks.push(
+          pool.retireFullAccess({
+            matchesSession: (id) => {
+              if (id === sessionId || children.has(id)) return false
+              const child = this.sessions.find(id)
+              return child?.parentSessionId === sessionId && !canKeepFullAccess(child)
+            },
+          }),
+        )
+    }
+    if (retireTasks.length) await Promise.all(retireTasks)
     if (!isArchived && !this.disposed) {
       const affected = [...new Set(fanoutBatchId ? [...batches, fanoutBatchId] : batches)]
       const options = { fanoutBatchId: affected[0], resyncMessages: affected.length > 1 }
       this.publish(this.conversations.metadataPatch(sessionId, options))
+      for (const id of children) {
+        if (!this.interestedSessionIds.has(id) && !this.activeExecutions.hasAnyExecution(id))
+          continue
+        const child = this.sessions.find(id)
+        if (child?.parentSessionId !== sessionId || child.status === 'archived') continue
+        this.publish(this.conversations.metadataPatch(id))
+        this.publishSessionCatalogPush({
+          kind: 'session-change',
+          change: this.sessions.resolveNativeSession(id),
+        })
+      }
       this.collaboration.schedulePendingRoutedContinuations()
     }
   }

@@ -26,6 +26,7 @@ import {
   hasCompletedRunOutput,
   hasCompleteOutputForSessionIssue as hasCompleteOutputForSessionIssueQuery,
 } from '../conversation-output-snapshots.js'
+import { effectiveLeadPermissionMode } from '../effective-session-settings.js'
 import {
   nativeSessionIssueMetadata,
   refreshNativeSessionMetadata,
@@ -430,7 +431,7 @@ export function runSettingsAt(
   const settings = repo.database
     .select({
       leadAgentId: sessionSettingsRevisions.leadAgentId,
-      leadPermissionMode: sessionSettingsRevisions.leadPermissionMode,
+      leadPermissionMode: effectiveLeadPermissionMode,
       leadSpeed: sessionSettingsRevisions.leadSpeed,
       leadCapability: sessionSettingsRevisions.leadCapability,
     })

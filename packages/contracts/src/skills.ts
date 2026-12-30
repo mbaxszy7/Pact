@@ -390,35 +390,6 @@ export function skillArguments(
   return (result + content.slice(offset)).trim()
 }
 
-/** Rejects residual Pact/agent directives left after stripping a leading `@Main` target. */
-export function validateSideChatMainSyncContent(
-  content: string,
-  selections: readonly Pick<SkillSelection, 'name' | 'start' | 'end'>[] = [],
-): { ok: true } | { ok: false; message: string } {
-  const prefix = parseComposerCommandPrefix(content, selections)
-  if (prefix.error) return { ok: false, message: prefix.error }
-  if (prefix.btw) {
-    return {
-      ok: false,
-      message: '/btw opens a side chat instead of sending a regular message.',
-    }
-  }
-  if (prefix.pact) {
-    return {
-      ok: false,
-      message: 'Pact commands (/plan, /review) can only be used directly in the main chat.',
-    }
-  }
-  if (prefix.route || prefix.roleSlug) {
-    return {
-      ok: false,
-      message:
-        'Remove @role or retired agent mentions after @Main before sending to the main chat.',
-    }
-  }
-  return { ok: true }
-}
-
 export const UNIVERSAL_SKILL_EXPLICIT_MAX_BYTES = 32 * 1024
 export const UNIVERSAL_SKILL_INDEX_MAX_BYTES = 4 * 1024
 export const UNIVERSAL_SKILL_INDEX_MAX_ITEMS = 32

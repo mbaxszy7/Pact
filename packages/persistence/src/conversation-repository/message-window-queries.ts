@@ -103,7 +103,6 @@ import {
   fitsPage,
   listPageBudget,
   messagePageBudget,
-  liveOriginSideChatTitles,
   liveProtectiveCheckpointIds,
   readProgressStepRunsForUsers,
   storedReceivedMetadata,
@@ -113,12 +112,16 @@ import {
   toMessageRoute,
   toMessageSkills,
   toOriginCrossSession,
-  toOriginSideChat,
   toTerminalAttachments,
   toWorkspaceRestore,
 } from './helpers.js'
 import { readActivityBody } from './message-queries.js'
-import { pageMessageQuery, toMessage } from './message-queries.js'
+import {
+  pageMessageQuery,
+  toMessage,
+  messageMetadataColumns,
+  messageProjection,
+} from './message-queries.js'
 import { projectNativeContext, projectPageMessage, toRun } from './message-window-projections.js'
 import { readDelegationBrief } from './role-delegation-queries.js'
 import { messageText, messageBytes, activityText, activityBytes } from './stream-chunks.js'
@@ -313,7 +316,12 @@ export function read(repo: ConversationRepositoryHost, sessionId: string): Conve
     .all()
     .map((run) => toRun(repo, run))
   const messages = repo.database
-    .select({ ...getTableColumns(conversationMessages), content: messageText })
+    .select({
+      ...messageMetadataColumns,
+      isVisible: conversationMessages.isVisible,
+      skillInvocationJson: conversationMessages.skillInvocationJson,
+      content: messageText,
+    })
     .from(conversationMessages)
     .where(eq(conversationMessages.sessionId, sessionId))
     .orderBy(asc(conversationMessages.sequence))
@@ -329,7 +337,7 @@ export function read(repo: ConversationRepositoryHost, sessionId: string): Conve
     session.titleSource,
     session.parentSessionId ? 'side_chat' : 'session',
   )
-  const liveSideChatTitles = liveOriginSideChatTitles(repo, messages)
+  const liveSources = liveOriginCrossSessionSources(repo.database, messages)
   const liveProtectiveIds = liveProtectiveCheckpointIds(repo, messages)
   const liveHandoffs = liveWorkflowHandoffs(repo, messages)
   const snapshotWorktree = resolveProjectedSessionWorktree(
@@ -356,7 +364,7 @@ export function read(repo: ConversationRepositoryHost, sessionId: string): Conve
       ...(snapshotWorktree ? { worktree: snapshotWorktree } : {}),
     },
     messages: messages.map((entry) =>
-      toMessage(repo, entry, liveSideChatTitles, liveProtectiveIds, liveHandoffs),
+      toMessage(repo, entry, liveSources, liveProtectiveIds, liveHandoffs),
     ),
     comments: repo.database
       .select()
@@ -1226,7 +1234,6 @@ export function readPage(
       input.sessionId,
       candidatePageDelegationIds,
     )
-    const liveSideChatTitles = liveOriginSideChatTitles(repo, candidates)
     const liveCrossSessionSources = liveOriginCrossSessionSources(repo.database, candidates)
     const liveProtectiveIds = liveProtectiveCheckpointIds(repo, candidates)
     const liveHandoffs = liveWorkflowHandoffs(repo, candidates)
@@ -1310,7 +1317,6 @@ export function readPage(
         ...(row.routePendingAgentId ? { pendingAgentId: row.routePendingAgentId } : {}),
         ...toMessageRoute(row),
         ...toMessageSkills(row),
-        ...toOriginSideChat(row, liveSideChatTitles),
         ...toOriginCrossSession(row, liveCrossSessionSources),
         ...toWorkspaceRestore(row, liveProtectiveIds),
         ...(systemKindForMessage(row.role, row.content)
@@ -1926,39 +1932,8 @@ export function messageChange(
   const readReplacement = requestedMode === 'replace' && text === undefined
   const row = repo.database
     .select({
-      id: conversationMessages.id,
-      sessionId: conversationMessages.sessionId,
-      runId: conversationMessages.runId,
+      ...messageProjection,
       isVisible: conversationMessages.isVisible,
-      replyToMessageId: conversationMessages.replyToMessageId,
-      role: conversationMessages.role,
-      agentId: conversationMessages.agentId,
-      roleId: conversationMessages.roleId,
-      roleSlug: conversationMessages.roleSlug,
-      roleDisplayName: conversationMessages.roleDisplayName,
-      roleCapability: conversationMessages.roleCapability,
-      rolePersistence: conversationMessages.rolePersistence,
-      contextMode: conversationMessages.contextMode,
-      delegationId: conversationMessages.delegationId,
-      fanoutBatchId: conversationMessages.fanoutBatchId,
-      routeKind: conversationMessages.routeKind,
-      routeAgentsJson: conversationMessages.routeAgentsJson,
-      routePendingAgentId: conversationMessages.routePendingAgentId,
-      sourceMessageId: conversationMessages.sourceMessageId,
-      originSideChatJson: conversationMessages.originSideChatJson,
-      originCrossSessionJson: conversationMessages.originCrossSessionJson,
-      workspaceRestoreJson: conversationMessages.workspaceRestoreJson,
-      terminalAttachmentsJson: conversationMessages.terminalAttachmentsJson,
-      conversationAttachmentsJson: conversationMessages.conversationAttachmentsJson,
-      skillsJson: sql<
-        string | null
-      >`json_extract(${conversationMessages.skillInvocationJson}, '$.selections')`,
-      contentRevision: conversationMessages.contentRevision,
-      state: conversationMessages.state,
-      sequence: conversationMessages.sequence,
-      createdAt: conversationMessages.createdAt,
-      updatedAt: conversationMessages.updatedAt,
-      contentBytes: messageBytes,
       systemKindMarker: sql<string | null>`CASE
         WHEN ${conversationMessages.role} = 'system' AND ${conversationMessages.content} = ${CONTEXT_CARRYOVER_MARKER} THEN 'context_carryover'
         WHEN ${conversationMessages.role} = 'system' AND ${conversationMessages.content} = ${CONTINUED_IN_NEW_THREAD_MARKER} THEN 'continued_in_new_thread'
@@ -1981,7 +1956,6 @@ export function messageChange(
         ? 'advance'
         : 'invalidate'
       : requestedMode
-  const liveSideChatTitles = liveOriginSideChatTitles(repo, [row])
   const liveCrossSessionSources = liveOriginCrossSessionSources(repo.database, [row])
   const liveProtectiveIds = liveProtectiveCheckpointIds(repo, [row])
   const liveHandoffs = liveWorkflowHandoffs(repo, [row])
@@ -2022,7 +1996,6 @@ export function messageChange(
       ...(row.routePendingAgentId ? { pendingAgentId: row.routePendingAgentId } : {}),
       ...toMessageRoute(row),
       ...toMessageSkills(row),
-      ...toOriginSideChat(row, liveSideChatTitles),
       ...toOriginCrossSession(row, liveCrossSessionSources),
       ...toWorkspaceRestore(row, liveProtectiveIds),
       ...(row.systemKindMarker === 'context_carryover' ||

@@ -22,20 +22,18 @@ import {
   conversationBodyInputs,
   conversationCutoffRevisions,
   conversationCutoffs,
-  conversationImageAssets,
   conversationMessages,
   nativeAgentContexts,
   sessionForkOperations,
   sessions,
-  sideChatOperations,
   workspaceArchiveOperations,
   workspaceChangeSets,
 } from './schema/index.js'
 import {
   SideChatPersistenceError,
   allocateSessionMessageSequence,
+  captureCutoffInTransaction,
   preserveMessagesBeforeCutoffMutation,
-  recoverIncompleteSyncMainOperations,
 } from './side-chat-persistence.js'
 
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
@@ -1253,23 +1251,7 @@ describe('side-chat persistence', () => {
       seedReadyImage(db, withImageId, 'window-1')
       expect(db.conversationRepository.discardEmptySideChat(withImageId)).toBe(false)
 
-      // 7. Has sync_main operation
-      const withSyncOpId = makeDraftBtw()
-      db.drizzle
-        .insert(sideChatOperations)
-        .values({
-          id: randomUUID(),
-          kind: 'sync_main',
-          sessionId: withSyncOpId,
-          targetSessionId: parentId,
-          requestSha256: sha256('sync'),
-          receiptJson: null,
-          createdAt: now,
-        })
-        .run()
-      expect(db.conversationRepository.discardEmptySideChat(withSyncOpId)).toBe(false)
-
-      // 8. Edited seeded cutoff_message comment (non-empty body OR draftRevision > 1)
+      // 7. Edited seeded cutoff_message comment (non-empty body OR draftRevision > 1)
       const withEditedBodyId = makeDraftSelection()
       db.drizzle
         .update(anchoredComments)
@@ -1387,7 +1369,6 @@ describe('side-chat persistence', () => {
         withBodyInputId,
         withCollabInputId,
         withImageId,
-        withSyncOpId,
         withEditedBodyId,
         withEditedRevId,
         withFileCommentId,
@@ -1400,401 +1381,154 @@ describe('side-chat persistence', () => {
     })
   })
 
-  describe('@Main sync-back, zero-copy images, recovery, and liveOriginSideChatTitles', () => {
-    it('prepares and finalizes @Main sync-back with frozen cutoff_message anchors, zero-copy storageObjectId refcounts, idempotent receipts, and liveOriginSideChatTitles across read/readPage/messageChange', async () => {
-      const { db, parentId } = await openMemoryDb()
-      const sideChatReceipt = db.conversationRepository.createSideChat({
-        origin: 'btw',
-        operationId: randomUUID(),
-        parentSessionId: parentId,
-      })
-      const sideChatId = sideChatReceipt.sideChat.id
-
-      // Seed a side-chat message and attach a message draft comment + ready image
-      const sideChatMessageText = 'Root cause is stale cursor state on reconnect.'
-      const sideChatMsgId = insertMessage(db, {
-        sessionId: sideChatId,
-        role: 'assistant',
-        agentId: 'codex',
-        content: sideChatMessageText,
-      })
-      const draftCommentId = randomUUID()
-      db.conversationRepository.saveCommentDraft({
-        mode: 'create',
-        sessionId: sideChatId,
-        commentId: draftCommentId,
-        expectedCommentsRevision: 0,
-        body: 'Capture this root cause',
-        anchor: {
-          type: 'message',
-          messageId: sideChatMsgId,
-          contentHash: sha256(sideChatMessageText),
-          textBasis: MESSAGE_ANCHOR_TEXT_BASIS,
-          startOffset: 14,
-          endOffset: 32,
-          quote: 'stale cursor state',
-        },
-      })
-      const ownerKey = 'window-sync'
-      const { imageId, storageObjectId } = seedReadyImage(db, sideChatId, ownerKey)
-
-      const syncOpId = randomUUID()
-      const syncInput = {
-        operationId: syncOpId,
-        sideChatId,
-        content: 'Apply the stale cursor fix to the main branch.',
-        imageIds: [imageId],
-        commentIds: [draftCommentId],
-        skills: [],
-        expectedCommentsRevision: 1,
-      }
-
-      const prepared = db.conversationRepository.prepareMainSyncBack(syncInput, ownerKey)
-      expect(prepared.parentSessionId).toBe(parentId)
-      expect(prepared.sideChatTitle).toBe('New side chat')
-      expect(prepared.mainImageIds).toHaveLength(1)
-      expect(prepared.mainCommentIds).toHaveLength(1)
-      expect(prepared.originSideChat).toEqual({
-        sideChatId,
-        cutoffId: prepared.cutoffId,
-        sideChatTitle: 'New side chat',
-        sideChatTitlePlaceholderKind: 'side_chat',
-      })
-
-      // Idempotent replay before finalization returns same preparation; mismatched hash rejects
-      expect(db.conversationRepository.prepareMainSyncBack(syncInput, ownerKey)).toEqual(prepared)
-      expect(() =>
-        db.conversationRepository.prepareMainSyncBack(
-          { ...syncInput, content: 'Different text' },
-          ownerKey,
-        ),
-      ).toThrow('This sync operation ID belongs to a different request.')
-
-      // Side-chat draft comment stays intact until finalization
-      expect(db.conversationRepository.hasSideChatDrafts(sideChatId)).toBe(true)
-
-      // Parent minted comment has frozen cutoff_message anchor pointing to side chat cutoff
-      const mintedCommentRow = db.drizzle
-        .select()
-        .from(anchoredComments)
-        .where(eq(anchoredComments.id, prepared.mainCommentIds[0]!))
-        .get()!
-      expect(mintedCommentRow.sessionId).toBe(parentId)
-      expect(mintedCommentRow.pendingReceiptId).toBe(prepared.mainMessageId)
-      expect(JSON.parse(mintedCommentRow.anchorJson)).toMatchObject({
-        type: 'cutoff_message',
-        sourceSessionId: sideChatId,
-        cutoffId: prepared.cutoffId,
-        messageId: sideChatMsgId,
-        quote: 'stale cursor state',
-        contentSha256: sha256(sideChatMessageText),
-      })
-
-      // Zero-copy image clone shares storageObjectId with source image
-      const clonedImageId = prepared.mainImageIds[0]!
-      expect(db.conversationRepository.imageStorageObjectId(clonedImageId)).toBe(storageObjectId)
-      expect(db.conversationRepository.imageStorageObjectReferenced(storageObjectId)).toBe(true)
-
-      // Releasing source image keeps storageObjectId alive because parent clone still references it
-      const releaseSource = db.conversationRepository.releaseImageAsset(
-        imageId,
-        sideChatId,
-        ownerKey,
-      )
-      expect(releaseSource).toEqual({ released: true, deleteStorageObjectId: null })
-      expect(db.conversationRepository.imageStorageObjectReferenced(storageObjectId)).toBe(true)
-
-      // Commit the parent run with originSideChat + syncMainOperationId (finalizes receipt atomically)
-      const parentSettings = db.sessionRepository.find(parentId)!.settings
-      const beginResult = db.conversationRepository.beginRun({
-        sessionId: parentId,
-        clientMessageId: prepared.mainMessageId,
-        content: syncInput.content,
-        imageIds: prepared.mainImageIds,
-        imageOwnerKey: ownerKey,
-        expectedCommentsRevision: 0,
-        commentIds: prepared.mainCommentIds,
-        agentId: 'codex',
-        settingsRevision: 1,
-        model: parentSettings.lead.model,
-        effort: parentSettings.lead.effort,
-        originSideChat: prepared.originSideChat,
-        syncMainOperationId: syncOpId,
-      })
-
-      // Receipt is finalized, side-chat draft is consumed, and replay returns existingReceipt
-      const receipt = db.conversationRepository.readSyncSideChatReceipt(syncOpId)
-      expect(receipt).toEqual({
-        operationId: syncOpId,
-        sideChatId,
-        parentSessionId: parentId,
-        cutoffId: prepared.cutoffId,
-        disposition: 'sent',
-        mainMessageId: prepared.mainMessageId,
-        queuedOperationId: null,
-      })
-      expect(db.conversationRepository.hasSideChatDrafts(sideChatId)).toBe(false)
-      expect(
-        db.conversationRepository.prepareMainSyncBack(syncInput, ownerKey).existingReceipt,
-      ).toEqual(receipt)
-
-      // Finalizing again with identical receipt is idempotent; conflicting settlement throws
-      expect(db.conversationRepository.completeMainSyncBackReceipt(receipt!)).toEqual(receipt)
-      expect(() =>
-        db.conversationRepository.completeMainSyncBackReceipt({
-          ...receipt!,
-          disposition: 'queued',
-          mainMessageId: null,
-          queuedOperationId: randomUUID(),
-        }),
-      ).toThrow('Side-chat sync operation already settled differently.')
-
-      // Rename the side chat and verify liveOriginSideChatTitles resolves live title across read(), readPage(), and messageChange()
-      db.sessionRepository.rename(sideChatId, 'Cursor reconnect analysis')
-
-      const fullRead = db.conversationRepository.read(parentId)
-      const readMsg = fullRead.messages.find((m) => m.id === prepared.mainMessageId)!
-      expect(readMsg.originSideChat).toEqual({
-        sideChatId,
-        cutoffId: prepared.cutoffId,
-        sideChatTitle: 'Cursor reconnect analysis',
-      })
-
-      const paged = db.conversationRepository.readPage({ scope: 'messages', sessionId: parentId })
-      if (paged.scope !== 'messages') throw new Error('Expected messages page.')
-      const pagedMsg = paged.messages.find((m) => m.message.id === prepared.mainMessageId)!
-      expect(pagedMsg.message.originSideChat?.sideChatTitle).toBe('Cursor reconnect analysis')
-
-      // messageChange() via beginRun idempotent replay returns live side-chat title
-      const replayPatch = db.conversationRepository.beginRun({
-        sessionId: parentId,
-        clientMessageId: prepared.mainMessageId,
-        content: syncInput.content,
-        imageIds: prepared.mainImageIds,
-        imageOwnerKey: ownerKey,
-        expectedCommentsRevision: 0,
-        commentIds: prepared.mainCommentIds,
-        agentId: 'codex',
-        settingsRevision: 1,
-        model: parentSettings.lead.model,
-        effort: parentSettings.lead.effort,
-        originSideChat: prepared.originSideChat,
-        syncMainOperationId: syncOpId,
-      })
-      expect(replayPatch.created).toBe(false)
-      expect(
-        replayPatch.patch.messages.find((c) => c.message.id === prepared.mainMessageId)?.message
-          .originSideChat?.sideChatTitle,
-      ).toBe('Cursor reconnect analysis')
-      // Also verify messageChange() via failRun metadata patch
-      const failedPatch = db.conversationRepository.failRun(
-        beginResult.run.id,
-        'user_stopped',
-        'Stopped in test',
-      )
-      expect(
-        failedPatch.messages.find((c) => c.message.id === prepared.mainMessageId)?.message
-          .originSideChat?.sideChatTitle,
-      ).toBe('Cursor reconnect analysis')
-    })
-
-    it('rolls back unfinalized sync-back preparations cleanly and reconciles sent/queued/orphaned sync operations on recovery', async () => {
+  describe('live parent permission inheritance, ordinary read-only side chats, and side_chat originCrossSession projection', () => {
+    it('R01 & R03: side chat dynamically follows parent permissionMode across Ask -> Full -> Auto -> Ask, fails closed on missing parent revision, and keeps Full access on ordinary read-only side-chat runs', async () => {
       const { db, parentId } = await openMemoryDb()
       const sideChatId = db.conversationRepository.createSideChat({
         origin: 'btw',
         operationId: randomUUID(),
         parentSessionId: parentId,
       }).sideChat.id
-      const sideChatMsgId = insertMessage(db, {
+
+      expect(db.sessionRepository.find(sideChatId)?.settingsRevision).toBe(1)
+      expect(db.sessionRepository.find(sideChatId)?.settings.lead.permissionMode).toBe('native')
+
+      // Parent Ask -> Full
+      db.sessionRepository.savePermission({
+        sessionId: parentId,
+        agentId: 'codex',
+        mode: 'full',
+        expectedRevision: 1,
+        confirmedFullAccess: true,
+      })
+      expect(db.sessionRepository.find(sideChatId)?.settingsRevision).toBe(1)
+      expect(db.sessionRepository.find(sideChatId)?.settings.lead.permissionMode).toBe('full')
+
+      // R03: Ordinary read-only side-chat run inherits Full access (NOT downgraded to 'ask')
+      const roRun = db.conversationRepository.beginRun({
+        sessionId: sideChatId,
+        clientMessageId: randomUUID(),
+        content: 'Read-only check while main is in Full access',
+        agentId: 'codex',
+        settingsRevision: 1,
+        model: DEFAULT_SETTINGS.lead.model,
+        effort: DEFAULT_SETTINGS.lead.effort,
+        expectedCommentsRevision: 0,
+        commentIds: [],
+        turnWriteAccess: 'read_only',
+      })
+      expect(roRun.run.permissionMode).toBe('full')
+      db.conversationRepository.failRun(roRun.run.id, 'user_stopped', 'Done')
+
+      // Parent Full -> Auto -> Ask
+      db.sessionRepository.savePermission({
+        sessionId: parentId,
+        agentId: 'codex',
+        mode: 'auto',
+        expectedRevision: 2,
+        confirmedFullAccess: false,
+      })
+      expect(db.sessionRepository.find(sideChatId)?.settings.lead.permissionMode).toBe('auto')
+
+      db.sessionRepository.savePermission({
+        sessionId: parentId,
+        agentId: 'codex',
+        mode: 'ask',
+        expectedRevision: 3,
+        confirmedFullAccess: false,
+      })
+      expect(db.sessionRepository.find(sideChatId)?.settings.lead.permissionMode).toBe('ask')
+      expect(db.sessionRepository.find(sideChatId)?.settingsRevision).toBe(1)
+    })
+
+    it('R10: resolves live side-chat titles and sync_main cutoffs from originCrossSession(kind=side_chat) across read(), readPage(), and messageChange()', async () => {
+      const { db, projectId, parentId } = await openMemoryDb()
+      const sideChatId = db.conversationRepository.createSideChat({
+        origin: 'btw',
+        operationId: randomUUID(),
+        parentSessionId: parentId,
+      }).sideChat.id
+
+      insertMessage(db, {
         sessionId: sideChatId,
         role: 'assistant',
-        content: 'Side chat finding',
-      })
-      const ownerKey = 'window-rollback'
-      const { imageId, storageObjectId } = seedReadyImage(db, sideChatId, ownerKey)
-      const draftId = randomUUID()
-      db.conversationRepository.saveCommentDraft({
-        mode: 'create',
-        sessionId: sideChatId,
-        commentId: draftId,
-        expectedCommentsRevision: 0,
-        body: 'Draft for rollback test',
-        anchor: {
-          type: 'message',
-          messageId: sideChatMsgId,
-          contentHash: sha256('Side chat finding'),
-          textBasis: MESSAGE_ANCHOR_TEXT_BASIS,
-          startOffset: 0,
-          endOffset: 9,
-          quote: 'Side chat',
-        },
+        agentId: 'codex',
+        content: 'Root cause is stale cursor state on reconnect.',
       })
 
-      // 1. Explicit rollback cleans up minted comments, cloned images, cutoff, and sync op while preserving side-chat drafts
-      const rollbackOpId = randomUUID()
-      const preparedRollback = db.conversationRepository.prepareMainSyncBack(
-        {
-          operationId: rollbackOpId,
-          sideChatId,
-          content: 'Will be rolled back',
-          imageIds: [imageId],
-          commentIds: [draftId],
-          skills: [],
-          expectedCommentsRevision: 1,
-        },
-        ownerKey,
+      const actionId = randomUUID()
+      const cutoff = db.drizzle.transaction((tx) =>
+        captureCutoffInTransaction(tx, {
+          sourceSessionId: sideChatId,
+          ownerKind: 'sync_main',
+          ownerOperationId: actionId,
+        }),
       )
-      expect(db.conversationRepository.rollbackMainSyncBack(rollbackOpId)).toBe(true)
-      expect(
-        db.drizzle
-          .select()
-          .from(sideChatOperations)
-          .where(eq(sideChatOperations.id, rollbackOpId))
-          .get(),
-      ).toBeUndefined()
-      expect(
-        db.drizzle
-          .select()
-          .from(anchoredComments)
-          .where(eq(anchoredComments.id, preparedRollback.mainCommentIds[0]!))
-          .get(),
-      ).toBeUndefined()
-      expect(
-        db.drizzle
-          .select()
-          .from(conversationImageAssets)
-          .where(eq(conversationImageAssets.id, preparedRollback.mainImageIds[0]!))
-          .get(),
-      ).toBeUndefined()
-      expect(
-        db.drizzle
-          .select()
-          .from(conversationCutoffs)
-          .where(eq(conversationCutoffs.id, preparedRollback.cutoffId))
-          .get(),
-      ).toBeUndefined()
-      // Source image is now the sole reference; releasing it returns storageObjectId for file deletion
-      expect(db.conversationRepository.releaseImageAsset(imageId, sideChatId, ownerKey)).toEqual({
-        released: true,
-        deleteStorageObjectId: storageObjectId,
-      })
-      // Side chat draft remained untouched
-      expect(db.conversationRepository.hasSideChatDrafts(sideChatId)).toBe(true)
 
-      // 2. Startup recovery: Case A (orphaned -> rolled back), Case B (sent message exists -> finalized as 'sent'), Case C (queued input exists -> finalized as 'queued')
-      const orphanOpId = randomUUID()
-      db.conversationRepository.prepareMainSyncBack({
-        operationId: orphanOpId,
-        sideChatId,
-        content: 'Orphaned sync',
-        imageIds: [],
-        commentIds: [],
-        skills: [],
-        expectedCommentsRevision: 1,
-      })
-
-      const sentOpId = randomUUID()
-      const sentPrep = db.conversationRepository.prepareMainSyncBack({
-        operationId: sentOpId,
-        sideChatId,
-        content: 'Committed before crash',
-        imageIds: [],
-        commentIds: [],
-        skills: [],
-        expectedCommentsRevision: 1,
-      })
-      insertMessage(db, {
-        id: sentPrep.mainMessageId,
+      const parentSettings = db.sessionRepository.find(parentId)!.settings
+      const mainMessageId = randomUUID()
+      const originCrossSession = {
+        kind: 'side_chat' as const,
+        cutoffId: cutoff.cutoffId,
+        sourceSessionId: sideChatId,
+        sourceProjectId: projectId,
+        sourceProjectName: 'Side Chat Project',
+        sourceSessionTitle: 'New side chat',
+        sourceSessionTitlePlaceholderKind: 'side_chat' as const,
+        sourceRunId: null,
+        actionId,
+        crossProject: false,
+        hopDepth: 1,
+      }
+      const beginResult = db.conversationRepository.beginRun({
         sessionId: parentId,
-        role: 'user',
-        content: 'Committed before crash',
-      })
-      // Rollback refuses once message is materialized
-      expect(db.conversationRepository.rollbackMainSyncBack(sentOpId)).toBe(false)
-
-      const queuedOpId = randomUUID()
-      const queuedPrep = db.conversationRepository.prepareMainSyncBack({
-        operationId: queuedOpId,
-        sideChatId,
-        content: 'Queued before crash',
-        imageIds: [],
+        clientMessageId: mainMessageId,
+        content: 'Apply the stale cursor fix to the main branch.',
+        agentId: 'codex',
+        settingsRevision: 1,
+        model: parentSettings.lead.model,
+        effort: parentSettings.lead.effort,
+        expectedCommentsRevision: 0,
         commentIds: [],
-        skills: [],
-        expectedCommentsRevision: 1,
+        originCrossSession,
       })
-      const queueBodyId = randomUUID()
-      const now = '2026-11-19T10:30:00.000Z'
-      db.drizzle
-        .insert(conversationBodyInputs)
-        .values({
-          id: queueBodyId,
-          sessionId: parentId,
-          clientMessageId: queuedPrep.mainMessageId,
-          ownerKey: 'window-1',
-          purpose: 'input',
-          createdAt: now,
-          updatedAt: now,
-        })
-        .run()
-      db.drizzle
-        .insert(collaborationInputs)
-        .values({
-          id: queuedPrep.mainMessageId,
-          sessionId: parentId,
-          anchorRunId: randomUUID(),
-          inputId: queueBodyId,
-          metadataJson: '{}',
-          digest: sha256('Queued before crash'),
-          actor: 'codex',
-          policy: 'next_round',
-          state: 'accepted',
-          createdAt: now,
-          deadline: now,
-        })
-        .run()
-      // Rollback refuses once queued input exists
-      expect(db.conversationRepository.rollbackMainSyncBack(queuedOpId)).toBe(false)
 
-      // Remove side-chat draft before recovery? No — keep it to verify sent/queued operations that had NO minted comments finalize cleanly!
-      // Wait: prepareMainSyncBack minted ALL current side-chat drafts (`draftsToMint`) for both sentPrep and queuedPrep!
-      // Let's check: because sentPrep and queuedPrep both minted `draftId`, let's verify recovery handles single-owner draft consumption cleanly by testing queued recovery on its own side chat.
-      // Cleanly isolate queued recovery on a second side chat so draft consumption does not collide between sentOpId and queuedOpId.
-      db.drizzle
-        .delete(anchoredComments)
-        .where(eq(anchoredComments.pendingReceiptId, queuedPrep.mainMessageId))
-        .run()
-      db.drizzle
-        .delete(anchoredComments)
-        .where(eq(anchoredComments.pendingReceiptId, sentPrep.mainMessageId))
-        .run()
+      // Before rename, placeholder kind stays 'side_chat'
+      const beforeRead = db.conversationRepository
+        .read(parentId)
+        .messages.find((m) => m.id === mainMessageId)!
+      expect(beforeRead.originCrossSession).toMatchObject({
+        kind: 'side_chat',
+        cutoffId: cutoff.cutoffId,
+        sourceSessionId: sideChatId,
+        sourceSessionTitle: 'New side chat',
+        sourceSessionTitlePlaceholderKind: 'side_chat',
+      })
 
-      recoverIncompleteSyncMainOperations(db.drizzle)
+      // Rename the side chat and verify live title resolves across read(), readPage(), and failRun()
+      db.sessionRepository.rename(sideChatId, 'Cursor reconnect analysis')
 
+      const fullRead = db.conversationRepository.read(parentId)
+      const readMsg = fullRead.messages.find((m) => m.id === mainMessageId)!
+      expect(readMsg.originCrossSession?.sourceSessionTitle).toBe('Cursor reconnect analysis')
+      expect(readMsg.originCrossSession?.sourceSessionTitlePlaceholderKind).toBeUndefined()
+
+      const paged = db.conversationRepository.readPage({ scope: 'messages', sessionId: parentId })
+      if (paged.scope !== 'messages') throw new Error('Expected messages page.')
+      const pagedMsg = paged.messages.find((m) => m.message.id === mainMessageId)!
+      expect(pagedMsg.message.originCrossSession?.sourceSessionTitle).toBe(
+        'Cursor reconnect analysis',
+      )
+
+      const failedPatch = db.conversationRepository.failRun(
+        beginResult.run.id,
+        'user_stopped',
+        'Stopped in test',
+      )
       expect(
-        db.drizzle
-          .select()
-          .from(sideChatOperations)
-          .where(eq(sideChatOperations.id, orphanOpId))
-          .get(),
-      ).toBeUndefined()
-      expect(db.conversationRepository.readSyncSideChatReceipt(sentOpId)).toEqual({
-        operationId: sentOpId,
-        sideChatId,
-        parentSessionId: parentId,
-        cutoffId: sentPrep.cutoffId,
-        disposition: 'sent',
-        mainMessageId: sentPrep.mainMessageId,
-        queuedOperationId: null,
-      })
-      expect(db.conversationRepository.readSyncSideChatReceipt(queuedOpId)).toEqual({
-        operationId: queuedOpId,
-        sideChatId,
-        parentSessionId: parentId,
-        cutoffId: queuedPrep.cutoffId,
-        disposition: 'queued',
-        mainMessageId: null,
-        queuedOperationId: queuedPrep.mainMessageId,
-      })
+        failedPatch.messages.find((c) => c.message.id === mainMessageId)?.message.originCrossSession
+          ?.sourceSessionTitle,
+      ).toBe('Cursor reconnect analysis')
     })
   })
 

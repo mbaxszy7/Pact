@@ -28,6 +28,7 @@ import {
   listTerminalsToolInputSchema,
   createSessionToolInputSchema,
   sendSessionMessageToolInputSchema,
+  sendParentMessageToolInputSchema,
   organizeSessionToolInputSchema,
   proposeLeadSessionActionToolInputSchema,
   readPactLogsToolInputSchema,
@@ -177,7 +178,7 @@ interface PactTurnState {
 }
 
 import { codeTrailTool, trailReceipt } from './code-trail-mcp'
-import { createSideChatParentReadPort } from './collaboration-prompt'
+import { createSideChatParentPort } from './collaboration-prompt'
 import { PactPeerEndpoints, type ResolvedPeerEndpoint } from './pact-peer-endpoints'
 
 export class PactPeerToolServer {
@@ -455,15 +456,12 @@ export class PactPeerToolServer {
       subagentDepth === 0 &&
       !delegationId &&
       !sideChat
-    const isSideChatParentReader =
+    const isSideChatRoot =
       sideChat &&
       !delegationId &&
       subagentDepth === 0 &&
       (serverTier === PACT_MCP_SERVER_NAMES.lead ||
-        serverTier === PACT_MCP_SERVER_NAMES.specialistSource ||
-        serverTier === PACT_MCP_SERVER_NAMES.specialistDirect) &&
-      turnOptions?.sessionControl?.canReadParentSession === true &&
-      typeof turnOptions.sessionControl.readParentSession === 'function'
+        serverTier === PACT_MCP_SERVER_NAMES.specialistDirect)
     const scopedSessionControl: RunSessionControlPort | undefined =
       (turnOptions && isDelegatedSkillTurn(serverTier, turnOptions.sessionControl, turnOptions)) ||
       isMainLeadRoot ||
@@ -474,9 +472,17 @@ export class PactPeerToolServer {
         !delegationId &&
         isSkillReviewTier(serverTier, turnOptions?.sessionControl))
         ? turnOptions?.sessionControl
-        : isSideChatParentReader && turnOptions?.sessionControl?.readParentSession
-          ? createSideChatParentReadPort(
-              turnOptions.sessionControl.readParentSession,
+        : isSideChatRoot &&
+            turnOptions?.sessionControl &&
+            (turnOptions.sessionControl.canReadParentSession ||
+              turnOptions.sessionControl.canSendParentMessage)
+          ? createSideChatParentPort(
+              turnOptions.sessionControl.canReadParentSession
+                ? turnOptions.sessionControl.readParentSession
+                : undefined,
+              turnOptions.sessionControl.canSendParentMessage
+                ? turnOptions.sessionControl.sendParentMessage
+                : undefined,
               hasPactSkillTools(turnOptions.sessionControl)
                 ? turnOptions.sessionControl
                 : undefined,
@@ -930,10 +936,9 @@ export class PactPeerToolServer {
     const isDirectSpecialistEndpoint =
       endpointTier === PACT_MCP_SERVER_NAMES.specialistDirect && !endpoint.sideChat
     const isSessionControlReadEndpoint = isMainLeadEndpoint || isDirectSpecialistEndpoint
-    const isSideChatParentReadEndpoint =
+    const isSideChatParentEndpoint =
       endpoint.sideChat &&
       (endpointTier === PACT_MCP_SERVER_NAMES.lead ||
-        endpointTier === PACT_MCP_SERVER_NAMES.specialistSource ||
         endpointTier === PACT_MCP_SERVER_NAMES.specialistDirect)
     const isReviewEndpoint = endpointTier === PACT_MCP_SERVER_NAMES.specialistReview
     const delegatedSkills =
@@ -995,17 +1000,18 @@ export class PactPeerToolServer {
           ? turn.requireNativeTurnRoot
           : this.codexNativeTurnRootSupported
         const allowSessionControlReadCatalog = isSessionControlReadEndpoint && nativeRootSupported
-        const allowSideChatParentReadCatalog = isSideChatParentReadEndpoint && nativeRootSupported
-        const allowSideChatParentReadListing = Boolean(
-          isSideChatParentReadEndpoint &&
+        const sideChatRootListing = Boolean(
+          isSideChatParentEndpoint &&
           turn &&
+          turn === this.turn &&
           turn.serverTier === endpointTier &&
           turn.sideChat &&
           turn.subagentDepth === 0 &&
           !turn.delegationId &&
-          turn.requireNativeTurnRoot &&
-          turn.sessionControl?.canReadParentSession === true,
+          turn.requireNativeTurnRoot,
         )
+        const allowSideChatParentReadListing =
+          sideChatRootListing && turn?.sessionControl?.canReadParentSession === true
         const allowSessionControlWriteCatalog = isMainLeadEndpoint && nativeRootSupported
         const allowProposeLeadHandoffCatalog = isDirectSpecialistEndpoint && nativeRootSupported
         const allowProposeLeadHandoffListing = Boolean(
@@ -1171,8 +1177,20 @@ export class PactPeerToolServer {
                 },
               ]
             : []),
-          ...(allowSideChatParentReadCatalog
+          ...(sideChatRootListing
             ? [
+                {
+                  name: 'send_parent_message',
+                  allowedForTurn: turn?.sessionControl?.canSendParentMessage === true,
+                  description:
+                    'Send a self-contained message to the parent main chat only on user request.',
+                  inputSchema: sendParentMessageToolInputSchema.toJSONSchema(),
+                  annotations: {
+                    ...readOnlyAnnotations,
+                    readOnlyHint: false,
+                    idempotentHint: false,
+                  },
+                },
                 {
                   name: 'read_parent_session',
                   allowedForTurn: allowSideChatParentReadListing,
@@ -1873,9 +1891,7 @@ export class PactPeerToolServer {
             turn.subagentDepth === 0 &&
             (isSessionControlReadEndpoint ||
               (skillRead && isSkillReviewTier(endpointTier, turn.sessionControl)) ||
-              (skillRead &&
-                isSideChatParentReadEndpoint &&
-                turn.sessionControl?.canReadParentSession))
+              (skillRead && isSideChatParentEndpoint && turn.sessionControl?.canReadParentSession))
           if (
             !turn ||
             turn !== this.turn ||
@@ -1930,7 +1946,7 @@ export class PactPeerToolServer {
         }
         if (name === 'read_parent_session') {
           if (
-            !isSideChatParentReadEndpoint ||
+            !isSideChatParentEndpoint ||
             !turn ||
             turn !== this.turn ||
             turn.serverTier !== endpointTier ||
@@ -1979,22 +1995,30 @@ export class PactPeerToolServer {
           isWorktreeControlToolName(name) ||
           name === 'create_session' ||
           name === 'send_session_message' ||
+          name === 'send_parent_message' ||
           name === 'organize_session'
         ) {
+          const parentSend = name === 'send_parent_message'
           if (
-            !isMainLeadEndpoint ||
             !turn ||
             turn !== this.turn ||
-            turn.serverTier !== PACT_MCP_SERVER_NAMES.lead ||
-            turn.sideChat ||
-            turn.roleId !== LEAD_ROLE_ID ||
+            (parentSend
+              ? !isSideChatParentEndpoint ||
+                !turn.sideChat ||
+                turn.serverTier !== endpointTier ||
+                !turn.sessionControl?.canSendParentMessage ||
+                !turn.sessionControl.sendParentMessage
+              : !isMainLeadEndpoint ||
+                turn.serverTier !== PACT_MCP_SERVER_NAMES.lead ||
+                turn.sideChat ||
+                turn.roleId !== LEAD_ROLE_ID) ||
             turn.subagentDepth !== 0 ||
             Boolean(turn.delegationId) ||
             (isTaskTool(name) ? !turn.taskControl : !turn.sessionControl)
           ) {
             return makeSessionControlError(
               'unauthorized_caller',
-              `${name} is restricted to the active main session Lead root turn.`,
+              `${name} is unavailable for this root turn.`,
             )
           }
           if (!turn.requireNativeTurnRoot) {
@@ -2055,46 +2079,52 @@ export class PactPeerToolServer {
             }
           if (!turn.sessionControl)
             return makeSessionControlError('unauthorized_caller', 'Session control is unavailable.')
-          const result = isPactSkillWriteTool(name)
-            ? await invokeSkillProposal(
-                turn.sessionControl,
-                name,
-                args,
-                nativeCallId,
-                requestSignal,
-              )
-            : name === 'create_session'
-              ? turn.sessionControl.createSession
-                ? await turn.sessionControl.createSession(args, {
+          const result =
+            name === 'send_parent_message'
+              ? await turn.sessionControl.sendParentMessage!(args, {
+                  nativeCallId,
+                  signal: requestSignal,
+                })
+              : isPactSkillWriteTool(name)
+                ? await invokeSkillProposal(
+                    turn.sessionControl,
+                    name,
+                    args,
                     nativeCallId,
-                    signal: requestSignal,
-                  })
-                : {
-                    ok: false as const,
-                    code: 'unauthorized_caller' as const,
-                    message: 'create_session is not enabled for this turn.',
-                  }
-              : name === 'send_session_message'
-                ? turn.sessionControl.sendSessionMessage
-                  ? await turn.sessionControl.sendSessionMessage(args, {
-                      nativeCallId,
-                      signal: requestSignal,
-                    })
-                  : {
-                      ok: false as const,
-                      code: 'unauthorized_caller' as const,
-                      message: 'send_session_message is not enabled for this turn.',
-                    }
-                : turn.sessionControl.organizeSession
-                  ? await turn.sessionControl.organizeSession(args, {
-                      nativeCallId,
-                      signal: requestSignal,
-                    })
-                  : {
-                      ok: false as const,
-                      code: 'unauthorized_caller' as const,
-                      message: 'organize_session is not enabled for this turn.',
-                    }
+                    requestSignal,
+                  )
+                : name === 'create_session'
+                  ? turn.sessionControl.createSession
+                    ? await turn.sessionControl.createSession(args, {
+                        nativeCallId,
+                        signal: requestSignal,
+                      })
+                    : {
+                        ok: false as const,
+                        code: 'unauthorized_caller' as const,
+                        message: 'create_session is not enabled for this turn.',
+                      }
+                  : name === 'send_session_message'
+                    ? turn.sessionControl.sendSessionMessage
+                      ? await turn.sessionControl.sendSessionMessage(args, {
+                          nativeCallId,
+                          signal: requestSignal,
+                        })
+                      : {
+                          ok: false as const,
+                          code: 'unauthorized_caller' as const,
+                          message: 'send_session_message is not enabled for this turn.',
+                        }
+                    : turn.sessionControl.organizeSession
+                      ? await turn.sessionControl.organizeSession(args, {
+                          nativeCallId,
+                          signal: requestSignal,
+                        })
+                      : {
+                          ok: false as const,
+                          code: 'unauthorized_caller' as const,
+                          message: 'organize_session is not enabled for this turn.',
+                        }
           if (turn !== this.turn || requestSignal?.aborted) {
             return makeSessionControlError(
               'unauthorized_caller',

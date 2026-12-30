@@ -1797,7 +1797,7 @@ export type PactMcpServerName = (typeof PACT_MCP_SERVER_NAMES)[keyof typeof PACT
  * Only Lead root turns (`roleId === 'lead' && subagentDepth === 0 && !delegationId`) ever receive
  * `pact_lead`. Non-Lead `user_direct` root turns attach to `pact_specialist_direct` (separate
  * endpoint/token from `pact_specialist_source` so loaded Codex threads never reuse a stale cached
- * `tools/list` when switching between `user_direct` and `delegate_role`). Delegated and side-chat
+ * `tools/list` when switching between `user_direct` and `delegate_role`). Delegated and review
  * specialists attach to `pact_specialist_review` or `pact_specialist_source`.
  */
 export function resolvePactMcpServerName(params: {
@@ -1815,7 +1815,7 @@ export function resolvePactMcpServerName(params: {
   if (params.hasReviewTool) {
     return PACT_MCP_SERVER_NAMES.specialistReview
   }
-  if (subagentDepth === 0 && !params.delegationId && !params.isSideChat) {
+  if (subagentDepth === 0 && !params.delegationId) {
     return PACT_MCP_SERVER_NAMES.specialistDirect
   }
   return PACT_MCP_SERVER_NAMES.specialistSource

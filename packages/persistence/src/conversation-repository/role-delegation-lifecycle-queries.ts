@@ -36,6 +36,7 @@ import type { ConversationRepositoryHost } from './context.js'
 import type { HandoffSourceRef } from './types.js'
 
 import { appendAgentEvent } from '../agent-event-journal.js'
+import { effectiveLeadPermissionMode } from '../effective-session-settings.js'
 import { workspaceGenerationFor } from '../live-predicates.js'
 import {
   agentRuns,
@@ -941,7 +942,7 @@ export function beginDelegatedSpecialistRun(
     const revRow = transaction
       .select({
         leadAgentId: sessionSettingsRevisions.leadAgentId,
-        leadPermissionMode: sessionSettingsRevisions.leadPermissionMode,
+        leadPermissionMode: effectiveLeadPermissionMode,
       })
       .from(sessionSettingsRevisions)
       .where(
@@ -958,7 +959,6 @@ export function beginDelegatedSpecialistRun(
     const runId = input.runId ?? randomUUID()
     const turnWriteAccess = delegation.turnWriteAccess
     // Clamp permissionMode to 'ask' strictly for frozen workflow stages (e.g. /plan draft)
-    // and Side Chats; custom read-only roles outside frozen stages inherit leadPermissionMode.
     const parentAuth = host.collaborationTurnAuthorization(delegation.parentRunId)
     if (
       parentAuth &&
@@ -971,16 +971,15 @@ export function beginDelegatedSpecialistRun(
       throw new RunOperationConflictError(
         'Workflow delegation requires the exact frozen source scope.',
       )
-    const workflowOrSideChatStrictFrozen =
-      session.parentSessionId !== null ||
+    const workflowStrictFrozen =
       parentAuth?.replyIntentBasis?.kind === 'ask_only' ||
       Boolean(parentAuth && !['implement', 'repair', 'collaborate'].includes(parentAuth.stage)) ||
       Boolean(parentWfTurn && !['implement', 'repair', 'collaborate'].includes(parentWfTurn.stage))
     const parentStrictFrozenResume =
       parentRun.runPurpose === 'delegation_synthesis' &&
       delegationResumeFacts(host, delegation.parentRunId).strictFrozenResume
-    const isStrictFrozen = workflowOrSideChatStrictFrozen || parentStrictFrozenResume
-    const computedPermissionMode: SessionPermissionMode = workflowOrSideChatStrictFrozen
+    const isStrictFrozen = workflowStrictFrozen || parentStrictFrozenResume
+    const computedPermissionMode: SessionPermissionMode = workflowStrictFrozen
       ? 'ask'
       : delegationPermissionMode(
           revRow.leadPermissionMode ?? defaultLeadPermissionMode(activeRole.agentId),

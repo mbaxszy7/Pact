@@ -7,7 +7,6 @@ import type {
   CollaborationTask,
   ConversationMentionHit,
   RuntimeAgentId,
-  SideChatSyncMainReceipt,
   ComposerSkillSelection,
   TerminalSummary,
 } from '@pact/contracts'
@@ -23,7 +22,6 @@ import {
   resolveAdvisorRole,
   resolveRoleById,
   resolveRoleBySlug,
-  validateSideChatMainSyncContent,
 } from '@pact/contracts'
 
 import type { useI18n } from '../../i18n/LocaleProvider'
@@ -45,7 +43,7 @@ import {
   composerDifference,
   composerHasContent,
   extractBtwSideChatDraft,
-  extractMainSyncDraft,
+  isMainMentionTrailingBoundary,
   replaceComposerDocument,
   resolveComposerRoute,
   type ComposerDocument,
@@ -77,7 +75,6 @@ export interface UseConversationComposerControllerOptions {
   activePair: readonly [RuntimeAgentId, RuntimeAgentId]
   defaultRecipient: RuntimeAgentId
   disabledAgentSet?: ReadonlySet<RuntimeAgentId> | undefined
-  mainTargetAgentId?: RuntimeAgentId | undefined
   unfinishedTask?: CollaborationTask | undefined
   composer: string
   composerSkills: ComposerSkillSelection[]
@@ -94,7 +91,6 @@ export interface UseConversationComposerControllerOptions {
   disabled: boolean
   resendFreshBlocked?: boolean | undefined
   commonComposerBlocked: boolean
-  mainSyncComposerBlocked: boolean
   sending: boolean
   responseInProgress: boolean
   backgroundWorking?: boolean | undefined
@@ -132,7 +128,6 @@ export interface UseConversationComposerControllerOptions {
   onResetMentionMode?: (() => void) | undefined
   onClearSubmittedDraft?: ((expectedRevision: number) => void) | undefined
   onOpenBtwSideChat?: ((draft: ComposerDocument) => Promise<boolean>) | undefined
-  onSyncToMain?: ConversationFlow['syncToMain'] | undefined
   onSend: ConversationFlow['send']
   onNotice: (message: string) => void
   t: ReturnType<typeof useI18n>['t']
@@ -189,7 +184,6 @@ export function useConversationComposerController({
   activePair,
   defaultRecipient,
   disabledAgentSet,
-  mainTargetAgentId,
   unfinishedTask,
   composer,
   composerSkills,
@@ -206,7 +200,6 @@ export function useConversationComposerController({
   disabled,
   resendFreshBlocked,
   commonComposerBlocked,
-  mainSyncComposerBlocked,
   sending,
   responseInProgress,
   backgroundWorking = false,
@@ -238,7 +231,6 @@ export function useConversationComposerController({
   onResetMentionMode,
   onClearSubmittedDraft,
   onOpenBtwSideChat,
-  onSyncToMain,
   onSend,
   onNotice,
   t,
@@ -250,9 +242,6 @@ export function useConversationComposerController({
     }
   }, [session.id])
   const [btwSubmitting, setBtwSubmitting] = useState(false)
-  const [lastMainSync, setLastMainSync] = useState<
-    { sideChatId: string; receipt: SideChatSyncMainReceipt } | undefined
-  >()
   const [replacement, setReplacement] = useState<{
     sessionId: string
     taskId: string
@@ -1007,22 +996,24 @@ export function useConversationComposerController({
     if (!mentionQuery) return
     const current = composerRef.current?.document() ?? editorValue
     const selectedMention = current.mention
+    const isMainMention = option.kind === 'main' || !option.route
     const overlaps =
+      !isMainMention &&
       selectedMention &&
       mentionQuery.start < selectedMention.end &&
       mentionQuery.end > selectedMention.start
     const range = overlaps ? selectedMention : mentionQuery
     const suffix = current.text.slice(range.end)
-    const needsSpace = suffix.length === 0 || !/^\s/u.test(suffix)
+    const needsSpace = isMainMention
+      ? suffix.length === 0 || !isMainMentionTrailingBoundary(suffix[0], suffix[1])
+      : suffix.length === 0 || !/^\s/u.test(suffix)
     const insertion = `${option.token}${needsSpace ? ' ' : ''}`
     const previewText = current.text.slice(0, range.start) + insertion + suffix
     const bindsLeadingRoute =
-      option.route.type === 'main'
-        ? isSideChat && /^[ \t]*@Main(?=\s|$)/iu.test(previewText)
-        : option.route.type === 'role'
-          ? parseComposerCommandPrefix(previewText, current.skills).roleSlug ===
-            option.route.roleSlug
-          : true
+      !isMainMention &&
+      (option.route?.type === 'role'
+        ? parseComposerCommandPrefix(previewText, current.skills).roleSlug === option.route.roleSlug
+        : true)
     const remove = bindsLeadingRoute && selectedMention && !overlaps ? selectedMention : undefined
     const start =
       range.start - (remove && remove.start < range.start ? remove.end - remove.start : 0)
@@ -1031,7 +1022,7 @@ export function useConversationComposerController({
     try {
       const nextDocument = documentAfterEdits(edits)
       if (!nextDocument) return
-      if (bindsLeadingRoute) {
+      if (bindsLeadingRoute && option.route) {
         nextDocument.mention = {
           route: option.route,
           token: option.token,
@@ -1251,7 +1242,6 @@ export function useConversationComposerController({
       return
     }
     const { route: effectiveRoute, sendRoute } = resolveComposerRoute(document, defaultRecipient, {
-      allowMainRoute: isSideChat,
       secondaryAgentId: activePair[1],
       roles: session.settings.roles,
     })
@@ -1260,9 +1250,7 @@ export function useConversationComposerController({
     }
     if (disabledAgentSet && disabledAgentSet.size > 0) {
       const targetAgents = new Set<RuntimeAgentId>()
-      if (effectiveRoute.type === 'main') {
-        if (mainTargetAgentId) targetAgents.add(mainTargetAgentId)
-      } else if (prefix.pact === 'review' || prefix.pact === 'plan') {
+      if (prefix.pact === 'review' || prefix.pact === 'plan') {
         const activeRoles = resolveActiveRoles(session.settings.roles)
         const explicitReviewer = prefix.roleSlug
           ? resolveRoleBySlug(activeRoles, prefix.roleSlug)
@@ -1329,48 +1317,6 @@ export function useConversationComposerController({
         }
       } finally {
         setBtwSubmitting(false)
-      }
-      return
-    }
-    if (isSideChat && effectiveRoute.type === 'main') {
-      if (mainSyncComposerBlocked || !onSyncToMain) return
-      if (composerTerminals.length > 0 || composerConversations.length > 0) {
-        onNotice(t('conversation.composer.btw_remove_attachments'))
-        return
-      }
-      const syncDraft = extractMainSyncDraft(document)
-      const trimmedLead = syncDraft.text.length - syncDraft.text.trimStart().length
-      const syncContent = syncDraft.text.trim()
-      if (
-        syncContent.length === 0 &&
-        composerImages.length === 0 &&
-        draftComments.length === 0 &&
-        !history.draftPage?.hasMore &&
-        !history.draftPage?.hasEarlier
-      ) {
-        onNotice(t('conversation.composer.write_before_main'))
-        return
-      }
-      const shiftedSkills = syncDraft.skills.map((entry) =>
-        Object.assign({}, entry, {
-          start: entry.start - trimmedLead,
-          end: entry.end - trimmedLead,
-        }),
-      )
-      const syncValidation = validateSideChatMainSyncContent(syncContent, shiftedSkills)
-      if (!syncValidation.ok) {
-        onNotice(syncValidation.message)
-        return
-      }
-      const receipt = await onSyncToMain(
-        syncContent,
-        draftComments.map((comment) => comment.id),
-        shiftedSkills,
-      )
-      if (receipt) {
-        setLastMainSync({ sideChatId: session.id, receipt })
-        skillComposer.close()
-        setMentionQuery(undefined)
       }
       return
     }
@@ -1599,8 +1545,6 @@ export function useConversationComposerController({
 
   return {
     btwSubmitting,
-    lastMainSync,
-    setLastMainSync,
     replacement,
     replacementTask,
     replacementBusy,

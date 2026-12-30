@@ -20,6 +20,7 @@ import type { ConversationRepositoryHost } from './context.js'
 import type { HandoffSourceRef } from './types.js'
 
 import { appendAgentEvent } from '../agent-event-journal.js'
+import { effectiveLeadPermissionMode } from '../effective-session-settings.js'
 import { workspaceGenerationFor } from '../live-predicates.js'
 import {
   agentEventJournal,
@@ -907,7 +908,7 @@ export function beginDirectFanoutSiblingRun(
       .where(eq(sessions.id, input.sessionId))
       .get()
     const revRow = transaction
-      .select({ leadPermissionMode: sessionSettingsRevisions.leadPermissionMode })
+      .select({ leadPermissionMode: effectiveLeadPermissionMode })
       .from(sessionSettingsRevisions)
       .where(
         and(
@@ -924,8 +925,8 @@ export function beginDirectFanoutSiblingRun(
       isSideChat: sessionRow?.parentSessionId !== null,
     })
     if (!policy.ok) throw new RunOperationConflictError(policy.message)
-    const siblingPermissionMode =
-      sessionRow?.parentSessionId !== null ? 'ask' : (revRow?.leadPermissionMode ?? 'ask')
+    if (!revRow) throw new RunOperationConflictError('The session settings are unavailable.')
+    const siblingPermissionMode = revRow.leadPermissionMode
 
     const now = new Date().toISOString()
     const runId = randomUUID()

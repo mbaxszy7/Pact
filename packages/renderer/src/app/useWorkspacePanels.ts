@@ -5,7 +5,6 @@ import type {
   FileCommentAnchor,
   MessageCommentAnchor,
   SessionSettingsEditorState,
-  SideChatSyncMainReceipt,
 } from '@pact/contracts'
 
 import { isLocalRasterImagePath, MESSAGE_ANCHOR_TEXT_BASIS } from '@pact/contracts'
@@ -193,7 +192,6 @@ export interface WorkspacePanelsFlow {
     expectedGeneration?: number,
     revision?: number,
   ) => void
-  viewSyncedMainMessage: (receipt: SideChatSyncMainReceipt) => void
   jumpToSelectedSessionMessage: (messageId: string) => void
   navigateMainMessageTarget: (
     parentSessionId: string,
@@ -1691,26 +1689,6 @@ export function useWorkspacePanels({
     )
   }
 
-  const viewSyncedMainMessage = (receipt: SideChatSyncMainReceipt): void => {
-    if (!selectedSessionId || selectedSessionId !== receipt.parentSessionId) return
-    if (receipt.mainMessageId) {
-      navigateMainMessageTarget(receipt.parentSessionId, {
-        messageId: receipt.mainMessageId,
-        startOffset: 0,
-        endOffset: 0,
-      })
-      return
-    }
-    if (receipt.disposition === 'queued' && receipt.queuedOperationId) {
-      navigateMainMessageTarget(receipt.parentSessionId, {
-        messageId: receipt.queuedOperationId,
-        queuedOperationId: receipt.queuedOperationId,
-        startOffset: 0,
-        endOffset: 0,
-      })
-    }
-  }
-
   const openCommentById = (
     requestedSessionId: string,
     commentId: string,
@@ -2361,7 +2339,6 @@ export function useWorkspacePanels({
     openSideChatProjectFile,
     openSideChatSkillDocument,
     openSideChatWorkspaceChanges,
-    viewSyncedMainMessage,
     jumpToSelectedSessionMessage,
     navigateMainMessageTarget,
     openCommentById,

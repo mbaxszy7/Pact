@@ -1160,7 +1160,6 @@ describe('Side-chat UtilityProcessClient RPCs', () => {
     const sideChatId = randomUUID()
     const operationId = randomUUID()
     const cutoffId = randomUUID()
-    const ownerKey = randomUUID()
     const now = new Date().toISOString()
 
     const createReceipt = {
@@ -1193,15 +1192,6 @@ describe('Side-chat UtilityProcessClient RPCs', () => {
       activeCount: 0,
       attentionCount: 0,
       unreadCount: 0,
-    }
-    const syncReceipt = {
-      operationId,
-      sideChatId,
-      parentSessionId,
-      cutoffId,
-      disposition: 'sent' as const,
-      mainMessageId: randomUUID(),
-      queuedOperationId: null,
     }
 
     try {
@@ -1260,43 +1250,6 @@ describe('Side-chat UtilityProcessClient RPCs', () => {
         }),
       )
       await expect(discarded).resolves.toEqual({ ok: true, value: { discarded: true } })
-
-      const synced = client.syncSideChatToMain(
-        {
-          operationId,
-          sideChatId,
-          content: '@Main Summary',
-          imageIds: [],
-          commentIds: [],
-          skills: [],
-          expectedCommentsRevision: 0,
-        },
-        ownerKey,
-      )
-      const req4 = utilityRequestSchema.parse(child.posted[4])
-      expect(req4).toMatchObject({ type: 'side-chat.sync-main.request', ownerKey })
-      child.emit(
-        'message',
-        utilityResponseSchema.parse({
-          type: 'side-chat.sync-main.response',
-          requestId: req4.requestId,
-          result: { ok: true, value: syncReceipt },
-        }),
-      )
-      await expect(synced).resolves.toEqual({ ok: true, value: syncReceipt })
-
-      const readSync = client.readSyncSideChatReceipt({ operationId })
-      const req5 = utilityRequestSchema.parse(child.posted[5])
-      expect(req5.type).toBe('side-chat.sync-main-receipt.request')
-      child.emit(
-        'message',
-        utilityResponseSchema.parse({
-          type: 'side-chat.sync-main-receipt.response',
-          requestId: req5.requestId,
-          result: { ok: true, value: null },
-        }),
-      )
-      await expect(readSync).resolves.toEqual({ ok: true, value: null })
     } finally {
       client.dispose()
     }
@@ -1334,28 +1287,6 @@ describe('Side-chat UtilityProcessClient RPCs', () => {
       code: 'TIMEOUT',
       invoke: (client: ReturnType<typeof createUtilityProcessClient>) =>
         client.discardEmptySideChat({ sideChatId: randomUUID() }),
-    },
-    {
-      name: 'syncSideChatToMain',
-      deadline: 55_000,
-      code: 'UNCERTAIN',
-      invoke: (client: ReturnType<typeof createUtilityProcessClient>) =>
-        client.syncSideChatToMain({
-          operationId: randomUUID(),
-          sideChatId: randomUUID(),
-          content: '@Main Takeaway',
-          imageIds: [],
-          commentIds: [],
-          skills: [],
-          expectedCommentsRevision: 0,
-        }),
-    },
-    {
-      name: 'readSyncSideChatReceipt',
-      deadline: 5_000,
-      code: 'TIMEOUT',
-      invoke: (client: ReturnType<typeof createUtilityProcessClient>) =>
-        client.readSyncSideChatReceipt({ operationId: randomUUID() }),
     },
   ])(
     'enforces $deadline ms deadline and returns $code without auto-retry for $name',

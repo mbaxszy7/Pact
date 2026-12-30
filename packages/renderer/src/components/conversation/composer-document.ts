@@ -21,13 +21,11 @@ export type ComposerRoute =
   | { type: 'agent'; agentId: RuntimeAgentId }
   | { type: 'role'; roleSlug: string; agentId?: RuntimeAgentId }
   | { type: 'all'; firstAgentId?: RuntimeAgentId; secondAgentId?: RuntimeAgentId }
-  | { type: 'main' }
 
 export interface ComposerMention {
   route:
     | NonNullable<ConversationSendInput['route']>
     | { type: 'role'; roleSlug: string; agentId?: RuntimeAgentId }
-    | { type: 'main' }
   token: `@${string}`
   start: number
   end: number
@@ -56,9 +54,103 @@ export interface ComposerFileMention extends ComposerRange {
   path: string
   name: string
 }
-export type ComposerAtom = ComposerSkillSelection | ComposerPactCommand | ComposerFileMention
+export interface ComposerMainMention extends ComposerRange {
+  kind: 'main'
+  token: string
+}
+export type ComposerAtom =
+  | ComposerSkillSelection
+  | ComposerPactCommand
+  | ComposerFileMention
+  | ComposerMainMention
 
 export const MAX_COMPOSER_FILE_MENTIONS = 12
+export const MAX_COMPOSER_MAIN_MENTIONS = 12
+
+/** Shared leading boundary for `@` mentions (allows CJK/punctuation, rejects email/ASCII local parts). */
+export function isMentionLeadingBoundary(char: string | undefined): boolean {
+  return char === undefined || !/[A-Za-z0-9._@+-]/u.test(char)
+}
+
+/**
+ * Shared trailing boundary for inline `@Main` tokens.
+ * Allows whitespace, CJK, and ordinary punctuation (`Ask @Main.`, `(@Main)`, `让@Main知晓`),
+ * while rejecting longer identifiers (`@Mainland`), dotted file/domain extensions (`@main.ts`,
+ * `@Main.com`), and path/URL segments (`@main/index.ts`, `https://x.com/@main/a`).
+ */
+export function isMainMentionTrailingBoundary(
+  char: string | undefined,
+  nextChar?: string,
+): boolean {
+  if (char === undefined) return true
+  if (/[A-Za-z0-9_-]/u.test(char)) return false
+  if (char === '.' && nextChar !== undefined && /[A-Za-z0-9_-]/u.test(nextChar)) return false
+  if ((char === '/' || char === '\\') && nextChar !== undefined && /[A-Za-z0-9._-]/u.test(nextChar))
+    return false
+  return true
+}
+
+/**
+ * Pure projection extracting inline `@Main` mentions from canonical side-chat text.
+ * Supports CJK without surrounding ASCII spaces (e.g. `让@Main知晓`) while avoiding
+ * email addresses (`foo@Main.com`, `a+b@Main.com`), file/URL paths (`@main.ts`,
+ * `@main/index.ts`, `https://x.com/@main`), and longer ASCII identifiers (`@Mainland`).
+ */
+export function extractComposerMainMentions(
+  text: string,
+  options: { readonly maxItems?: number } = {},
+): ComposerMainMention[] {
+  const { maxItems = MAX_COMPOSER_MAIN_MENTIONS } = options
+  const mentions: ComposerMainMention[] = []
+  for (const match of text.matchAll(/@Main/giu)) {
+    const start = match.index
+    const token = match[0]
+    const end = start + token.length
+    if (
+      !isMentionLeadingBoundary(start > 0 ? text[start - 1] : undefined) ||
+      (start >= 2 && text[start - 1] === '/' && /[A-Za-z0-9._:-]/u.test(text[start - 2]!)) ||
+      !isMainMentionTrailingBoundary(
+        end < text.length ? text[end] : undefined,
+        end + 1 < text.length ? text[end + 1] : undefined,
+      )
+    ) {
+      continue
+    }
+    mentions.push({ kind: 'main', token, start, end })
+    if (mentions.length >= maxItems) break
+  }
+  return mentions
+}
+
+/**
+ * Collects non-skill composer atoms (`pact`, `file`, and non-overlapping `main`) in sorted order
+ * so DOM projection and incremental input reconciliation share one exact atom list.
+ */
+export function collectNonSkillComposerAtoms(
+  documentValue: ComposerDocument,
+  options: {
+    readonly allowPactCommands?: boolean | undefined
+    readonly allowMainMentions?: boolean | undefined
+  } = {},
+): ComposerAtom[] {
+  const pact = options.allowPactCommands ? composerPactCommand(documentValue) : undefined
+  const fileMentions = extractComposerFileMentions(documentValue.text, {
+    requireTrailingSpace: true,
+  })
+  const occupied: ComposerRange[] = [
+    ...documentValue.skills,
+    ...(pact ? [pact] : []),
+    ...fileMentions,
+  ]
+  const mainMentions = options.allowMainMentions
+    ? extractComposerMainMentions(documentValue.text).filter(
+        (token) => !occupied.some((range) => token.start < range.end && range.start < token.end),
+      )
+    : []
+  return [...(pact ? [pact] : []), ...fileMentions, ...mainMentions].toSorted(
+    (a, b) => a.start - b.start,
+  )
+}
 
 const EXTENSIONLESS_FILE_NAMES = new Set([
   'Makefile',
@@ -172,7 +264,7 @@ export function composerPactCommand(value: ComposerDocument): ComposerPactComman
 }
 
 export function releaseComposerRoute(route: ComposerRoute | undefined): ComposerRoute | undefined {
-  if (!route || route.type === 'role' || route.type === 'main') return undefined
+  if (!route || route.type === 'role') return undefined
   return route.type === 'primary'
     ? { type: 'primary' }
     : route.type === 'all'
@@ -245,36 +337,8 @@ export function extractBtwSideChatDraft(value: ComposerDocument): ComposerDocume
   const afterCommand = value.text.slice(prefix.btw.end)
   const trailingSpace = /^[ \t]+/u.exec(afterCommand)?.[0].length ?? 0
   const removeEnd = prefix.btw.end + trailingSpace
-  const preservedRoute =
-    value.route && value.route.type !== 'main' ? releaseComposerRoute(value.route) : undefined
+  const preservedRoute = value.route ? releaseComposerRoute(value.route) : undefined
   return removeDraftRange(value, removeStart, removeEnd, preservedRoute)
-}
-
-/** Strips `@Main` (mention or leading token) and shifts skill offsets before syncing to the main chat. */
-export function extractMainSyncDraft(value: ComposerDocument): ComposerDocument {
-  if (
-    value.mention?.route.type === 'main' &&
-    !/\S/u.test(value.text.slice(0, value.mention.start))
-  ) {
-    const start = value.mention.start
-    const end = value.mention.end
-    const hasTrailingSpace = /^[ \t]/u.test(value.text.slice(end))
-    const hasLeadingSpace = start > 0 && /[ \t]/u.test(value.text[start - 1]!)
-    const removeStart = !hasTrailingSpace && hasLeadingSpace ? start - 1 : start
-    const removeEnd = hasTrailingSpace ? end + 1 : end
-    return removeDraftRange(value, removeStart, removeEnd, { type: 'main' })
-  }
-  const leadingMain = /^([ \t]*@Main)(?=[ \t\r\n]|$)([ \t]*)/iu.exec(value.text)
-  if (leadingMain) {
-    return removeDraftRange(value, 0, leadingMain[0].length, { type: 'main' })
-  }
-  return {
-    text: value.text,
-    skills: value.skills.map((entry) => ({ ...entry })),
-    returnedInputOperationId: undefined,
-    mention: undefined,
-    route: { type: 'main' },
-  }
 }
 
 /** One edit transforms all canonical range facts together, never the displayed chip text. */
@@ -318,7 +382,6 @@ export function resolveComposerRoute(
   >,
   primaryAgentId: RuntimeAgentId,
   options?: {
-    allowMainRoute?: boolean | undefined
     secondaryAgentId?: RuntimeAgentId | undefined
     roles?: readonly SessionRole[] | undefined
   },
@@ -340,30 +403,20 @@ export function resolveComposerRoute(
         ...(matchedPrefixRole ? { agentId: matchedPrefixRole.agentId } : {}),
       }
     : undefined
-  const leadingMainRoute =
-    options?.allowMainRoute && !prefixRoute && /^[ \t]*@Main(?=\s|$)/iu.test(value.text)
-      ? ({ type: 'main' } as const)
-      : undefined
   const mentionRoute =
-    value.mention?.route.type === 'main'
-      ? leadingMainRoute
-      : value.mention?.route.type === 'role'
-        ? prefixRoleRoute && prefixRoleRoute.roleSlug === value.mention.route.roleSlug
-          ? value.mention.route
-          : undefined
-        : value.mention?.route
-  const requested = mentionRoute ?? prefixRoleRoute ?? prefixRoute ?? leadingMainRoute
+    value.mention?.route.type === 'role'
+      ? prefixRoleRoute && prefixRoleRoute.roleSlug === value.mention.route.roleSlug
+        ? value.mention.route
+        : undefined
+      : value.mention?.route
+  const requested = mentionRoute ?? prefixRoleRoute ?? prefixRoute
   const rawStored = value.returnedInputOperationId ? value.route : releaseComposerRoute(value.route)
   const stored =
     rawStored?.type === 'role'
       ? prefixRoleRoute?.roleSlug === rawStored.roleSlug
         ? rawStored
         : undefined
-      : rawStored?.type === 'main'
-        ? leadingMainRoute
-          ? rawStored
-          : undefined
-        : rawStored
+      : rawStored
   const keepsStored =
     stored &&
     (!requested ||
@@ -373,13 +426,6 @@ export function resolveComposerRoute(
         (stored.type !== 'role' ||
           (requested.type === 'role' && stored.roleSlug === requested.roleSlug))))
   const route: ComposerRoute = keepsStored ? stored : (requested ?? stored ?? { type: 'primary' })
-  if (route.type === 'main') {
-    return {
-      route,
-      targets: [primaryAgentId],
-      sendRoute: undefined,
-    }
-  }
   if (route.type === 'role') {
     const resolvedRole =
       options?.roles && resolveRoleBySlug(resolveActiveRoles(options.roles), route.roleSlug)
@@ -435,11 +481,18 @@ export function wholeComposerAtoms(
   value: ComposerDocument,
   range: ComposerRange,
   includePact = true,
+  includeMainMentions = false,
 ): ComposerRange {
   const next = { ...range }
   const pact = includePact ? composerPactCommand(value) : undefined
   const files = extractComposerFileMentions(value.text, { requireTrailingSpace: true })
-  const atoms: ComposerRange[] = [...value.skills, ...(pact ? [pact] : []), ...files]
+  const mainMentions = includeMainMentions ? extractComposerMainMentions(value.text) : []
+  const atoms: ComposerRange[] = [
+    ...value.skills,
+    ...(pact ? [pact] : []),
+    ...files,
+    ...mainMentions,
+  ]
   for (const atom of atoms) {
     if (next.start < atom.end && next.end > atom.start) {
       next.start = Math.min(next.start, atom.start)

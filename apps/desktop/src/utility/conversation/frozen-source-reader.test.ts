@@ -1622,8 +1622,21 @@ describe('session_history', () => {
       })
       .run()
     const messageId = f.started.run.userMessageId
+    const originCrossSession = {
+      kind: 'side_chat',
+      cutoffId,
+      sourceSessionId: sideChatId,
+      sourceProjectId: f.db.sessionRepository.find(f.sessionId)!.projectId,
+      sourceProjectName: 'Project',
+      sourceSessionTitle: 'Side',
+      sourceRunId: randomUUID(),
+      actionId: randomUUID(),
+      crossProject: false,
+      hopDepth: 1,
+      sourcePermissionMode: 'ask',
+    }
     f.db.drizzle.run(
-      sql`UPDATE conversation_messages SET origin_side_chat_json=${JSON.stringify({ sideChatId, cutoffId, sideChatTitle: 'Side' })} WHERE id=${messageId}`,
+      sql`UPDATE conversation_messages SET origin_cross_session_json=${JSON.stringify(originCrossSession)} WHERE id=${messageId}`,
     )
     const reader = new FrozenSourceReader(
       f.reader.identity,

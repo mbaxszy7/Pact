@@ -7,7 +7,7 @@ import {
   SIDE_CHAT_LIST_PAGE_BYTES,
   SIDE_CHAT_LIST_PAGE_ITEMS,
   SIDE_CHAT_QUOTE_PREVIEW_MAX_CHARS,
-  SIDE_CHAT_SYNC_INLINE_BYTES,
+  SESSION_CONTROL_SIDE_CHAT_TOOL_NAMES,
   anchoredCommentSchema,
   createSideChatInputSchema,
   createSideChatReceiptSchema,
@@ -17,19 +17,18 @@ import {
   discardEmptySideChatResultSchema,
   listSideChatsInputSchema,
   listSideChatsPageSchema,
-  originSideChatSchema,
+  originCrossSessionSchema,
   parseComposerCommandPrefix,
   readSideChatReceiptInputSchema,
+  sendParentMessageToolInputSchema,
+  sendParentMessageToolResultSchema,
   sideChatAnchorSchema,
   sideChatCursorSchema,
   sideChatOriginSchema,
   sideChatSummarySchema,
-  sideChatSyncMainInputSchema,
-  sideChatSyncMainReceiptSchema,
   utf8ByteLength,
   utilityRequestSchema,
   utilityResponseSchema,
-  validateSideChatMainSyncContent,
 } from './index.js'
 
 const UUID_1 = '11111111-1111-4111-8111-111111111111'
@@ -60,38 +59,84 @@ function makeSummary(overrides: Partial<Record<string, unknown>> = {}): Record<s
 }
 
 describe('side-chat contracts', () => {
-  it('validates originSideChatSchema and sideChatOriginSchema strictly', () => {
+  it('validates sideChatOriginSchema and side_chat originCrossSessionSchema provenance strictly', () => {
     expect(sideChatOriginSchema.parse('selection')).toBe('selection')
     expect(sideChatOriginSchema.parse('btw')).toBe('btw')
     expect(sideChatOriginSchema.safeParse('manual').success).toBe(false)
 
-    const valid = originSideChatSchema.parse({
-      sideChatId: UUID_1,
+    const valid = originCrossSessionSchema.parse({
+      kind: 'side_chat',
       cutoffId: UUID_2,
-      sideChatTitle: 'Database notes',
+      sourceSessionId: UUID_1,
+      sourceProjectId: UUID_3,
+      sourceProjectName: 'Pact',
+      sourceSessionTitle: 'Database notes',
+      sourceSessionTitlePlaceholderKind: 'side_chat',
+      sourceRunId: UUID_4,
+      actionId: UUID_5,
+      crossProject: false,
+      hopDepth: 1,
     })
-    expect(valid.sideChatTitle).toBe('Database notes')
+    expect(valid.kind).toBe('side_chat')
+    expect(valid.cutoffId).toBe(UUID_2)
 
+    // side_chat requires cutoffId, forbids crossProject=true and replyToCaller=true
     expect(
-      originSideChatSchema.safeParse({
-        sideChatId: UUID_1,
-        cutoffId: UUID_2,
-        sideChatTitle: '',
+      originCrossSessionSchema.safeParse({
+        kind: 'side_chat',
+        sourceSessionId: UUID_1,
+        sourceProjectId: UUID_3,
+        sourceProjectName: 'Pact',
+        sourceSessionTitle: 'Missing cutoff',
+        sourceRunId: UUID_4,
+        actionId: UUID_5,
+        crossProject: false,
+        hopDepth: 1,
       }).success,
     ).toBe(false)
     expect(
-      originSideChatSchema.safeParse({
-        sideChatId: UUID_1,
+      originCrossSessionSchema.safeParse({
+        kind: 'side_chat',
         cutoffId: UUID_2,
-        sideChatTitle: 'a'.repeat(241),
+        sourceSessionId: UUID_1,
+        sourceProjectId: UUID_3,
+        sourceProjectName: 'Pact',
+        sourceSessionTitle: 'Cross project forbidden',
+        sourceRunId: UUID_4,
+        actionId: UUID_5,
+        crossProject: true,
+        hopDepth: 1,
       }).success,
     ).toBe(false)
     expect(
-      originSideChatSchema.safeParse({
-        sideChatId: UUID_1,
+      originCrossSessionSchema.safeParse({
+        kind: 'side_chat',
         cutoffId: UUID_2,
-        sideChatTitle: 'Title',
-        extra: true,
+        sourceSessionId: UUID_1,
+        sourceProjectId: UUID_3,
+        sourceProjectName: 'Pact',
+        sourceSessionTitle: 'Reply to caller forbidden',
+        sourceRunId: UUID_4,
+        actionId: UUID_5,
+        crossProject: false,
+        hopDepth: 1,
+        replyToCaller: true,
+      }).success,
+    ).toBe(false)
+
+    // Non-side_chat kinds forbid cutoffId
+    expect(
+      originCrossSessionSchema.safeParse({
+        kind: 'sent',
+        cutoffId: UUID_2,
+        sourceSessionId: UUID_1,
+        sourceProjectId: UUID_3,
+        sourceProjectName: 'Pact',
+        sourceSessionTitle: 'Root session',
+        sourceRunId: UUID_4,
+        actionId: UUID_5,
+        crossProject: false,
+        hopDepth: 1,
       }).success,
     ).toBe(false)
   })
@@ -301,154 +346,38 @@ describe('side-chat contracts', () => {
     expect(discardEmptySideChatResultSchema.safeParse({ discarded: 'true' }).success).toBe(false)
   })
 
-  it('validates sideChatSyncMainInputSchema and sideChatSyncMainReceiptSchema invariants', () => {
-    const inlineValid = sideChatSyncMainInputSchema.parse({
-      operationId: UUID_1,
-      sideChatId: UUID_2,
-      content: '  Summary for main chat  ',
-      expectedCommentsRevision: 0,
+  it('validates send_parent_message tool contracts and exposes both parent tools for side chats', () => {
+    expect(SESSION_CONTROL_SIDE_CHAT_TOOL_NAMES).toEqual([
+      'read_parent_session',
+      'send_parent_message',
+    ])
+
+    const parsedInput = sendParentMessageToolInputSchema.parse({
+      message: '  Summary for parent main session  ',
     })
-    expect(inlineValid.content).toBe('Summary for main chat')
-    expect(inlineValid.imageIds).toEqual([])
-    expect(inlineValid.commentIds).toEqual([])
-    expect(inlineValid.skills).toEqual([])
+    expect(parsedInput).toEqual({ message: 'Summary for parent main session' })
 
-    // Sealed input requires contentSha256 and empty inline content
-    const sealedValid = sideChatSyncMainInputSchema.parse({
-      operationId: UUID_1,
-      sideChatId: UUID_2,
-      inputId: UUID_3,
-      contentSha256: SHA256_A,
-      content: '',
-      expectedCommentsRevision: 1,
+    expect(sendParentMessageToolInputSchema.safeParse({ message: '   ' }).success).toBe(false)
+    expect(
+      sendParentMessageToolInputSchema.safeParse({
+        message: 'valid',
+        targetSessionId: UUID_1,
+      }).success,
+    ).toBe(false)
+
+    const parsedResult = sendParentMessageToolResultSchema.parse({
+      ok: true,
+      actionId: UUID_1,
+      targetSessionId: UUID_2,
+      targetProjectId: UUID_3,
+      targetSessionTitle: 'Main session',
+      cutoffId: UUID_4,
+      deliveryStatus: 'dispatched',
+      deliveredMessageId: UUID_5,
+      hopDepth: 1,
     })
-    expect(sealedValid.inputId).toBe(UUID_3)
-
-    // Empty message without inputId, images, or comments is rejected
-    expect(
-      sideChatSyncMainInputSchema.safeParse({
-        operationId: UUID_1,
-        sideChatId: UUID_2,
-        content: '   ',
-        expectedCommentsRevision: 0,
-      }).success,
-    ).toBe(false)
-
-    // Comment-only or image-only sync is accepted
-    expect(
-      sideChatSyncMainInputSchema.safeParse({
-        operationId: UUID_1,
-        sideChatId: UUID_2,
-        content: '',
-        commentIds: [UUID_4],
-        expectedCommentsRevision: 1,
-      }).success,
-    ).toBe(true)
-    expect(
-      sideChatSyncMainInputSchema.safeParse({
-        operationId: UUID_1,
-        sideChatId: UUID_2,
-        content: '',
-        imageIds: [UUID_5],
-        expectedCommentsRevision: 0,
-      }).success,
-    ).toBe(true)
-
-    // Mixing inputId and inline content is rejected
-    expect(
-      sideChatSyncMainInputSchema.safeParse({
-        operationId: UUID_1,
-        sideChatId: UUID_2,
-        inputId: UUID_3,
-        contentSha256: SHA256_A,
-        content: 'both set',
-        expectedCommentsRevision: 0,
-      }).success,
-    ).toBe(false)
-
-    // Missing contentSha256 when inputId is provided, or vice versa
-    expect(
-      sideChatSyncMainInputSchema.safeParse({
-        operationId: UUID_1,
-        sideChatId: UUID_2,
-        inputId: UUID_3,
-        content: '',
-        expectedCommentsRevision: 0,
-      }).success,
-    ).toBe(false)
-    expect(
-      sideChatSyncMainInputSchema.safeParse({
-        operationId: UUID_1,
-        sideChatId: UUID_2,
-        contentSha256: SHA256_A,
-        content: 'inline with orphan digest',
-        expectedCommentsRevision: 0,
-      }).success,
-    ).toBe(false)
-
-    // Inline UTF-8 size limit (64 KiB)
-    expect(
-      sideChatSyncMainInputSchema.safeParse({
-        operationId: UUID_1,
-        sideChatId: UUID_2,
-        content: 'a'.repeat(SIDE_CHAT_SYNC_INLINE_BYTES),
-        expectedCommentsRevision: 0,
-      }).success,
-    ).toBe(true)
-    expect(
-      sideChatSyncMainInputSchema.safeParse({
-        operationId: UUID_1,
-        sideChatId: UUID_2,
-        content: 'a'.repeat(SIDE_CHAT_SYNC_INLINE_BYTES + 1),
-        expectedCommentsRevision: 0,
-      }).success,
-    ).toBe(false)
-
-    // Duplicate commentIds rejected
-    expect(
-      sideChatSyncMainInputSchema.safeParse({
-        operationId: UUID_1,
-        sideChatId: UUID_2,
-        content: 'note',
-        commentIds: [UUID_4, UUID_4],
-        expectedCommentsRevision: 1,
-      }).success,
-    ).toBe(false)
-
-    // Receipt schema (sent and queued)
-    expect(
-      sideChatSyncMainReceiptSchema.parse({
-        operationId: UUID_1,
-        sideChatId: UUID_2,
-        parentSessionId: UUID_3,
-        cutoffId: UUID_4,
-        disposition: 'sent',
-        mainMessageId: UUID_5,
-        queuedOperationId: null,
-      }).disposition,
-    ).toBe('sent')
-    expect(
-      sideChatSyncMainReceiptSchema.parse({
-        operationId: UUID_1,
-        sideChatId: UUID_2,
-        parentSessionId: UUID_3,
-        cutoffId: UUID_4,
-        disposition: 'queued',
-        mainMessageId: null,
-        queuedOperationId: UUID_5,
-      }).disposition,
-    ).toBe('queued')
-    expect(
-      sideChatSyncMainReceiptSchema.safeParse({
-        operationId: UUID_1,
-        sideChatId: UUID_2,
-        parentSessionId: UUID_3,
-        cutoffId: UUID_4,
-        disposition: 'failed',
-        mainMessageId: null,
-        queuedOperationId: null,
-      }).success,
-    ).toBe(false)
+    expect(parsedResult.cutoffId).toBe(UUID_4)
+    expect(parsedResult.deliveryStatus).toBe('dispatched')
   })
 
   it('registers all side-chat diagnostic request types, IPC channels, and utility RPC schemas', () => {
@@ -457,19 +386,21 @@ describe('side-chat contracts', () => {
       'side-chat.create-receipt.request',
       'side-chat.list.request',
       'side-chat.discard-empty.request',
-      'side-chat.sync-main.request',
-      'side-chat.sync-main-receipt.request',
     ] as const
     for (const requestType of expectedDiagnostics) {
       expect(diagnosticRequestTypeSchema.safeParse(requestType).success).toBe(true)
     }
+    expect(diagnosticRequestTypeSchema.safeParse('side-chat.sync-main.request').success).toBe(false)
+    expect(
+      diagnosticRequestTypeSchema.safeParse('side-chat.sync-main-receipt.request').success,
+    ).toBe(false)
 
     expect(IPC_CHANNELS.sideChatCreate).toBe('pact:side-chat:create')
     expect(IPC_CHANNELS.sideChatCreateReceipt).toBe('pact:side-chat:create-receipt')
     expect(IPC_CHANNELS.sideChatDiscardEmpty).toBe('pact:side-chat:discard-empty')
     expect(IPC_CHANNELS.sideChatList).toBe('pact:side-chat:list')
-    expect(IPC_CHANNELS.sideChatSyncMain).toBe('pact:side-chat:sync-main')
-    expect(IPC_CHANNELS.sideChatSyncMainReceipt).toBe('pact:side-chat:sync-main-receipt')
+    expect('sideChatSyncMain' in IPC_CHANNELS).toBe(false)
+    expect('sideChatSyncMainReceipt' in IPC_CHANNELS).toBe(false)
 
     // All IPC channel values remain unique
     const values = Object.values(IPC_CHANNELS)
@@ -539,9 +470,5 @@ describe('side-chat contracts', () => {
 
     expect(PACT_COMPOSER_SKILLS).toContain('btw')
     expect(parseComposerCommandPrefix('/btw check edge case').btw).toEqual({ start: 0, end: 4 })
-    expect(validateSideChatMainSyncContent('Takeaway summary')).toEqual({ ok: true })
-    expect(validateSideChatMainSyncContent('/plan write plan').ok).toBe(false)
-    expect(validateSideChatMainSyncContent('/btw nested').ok).toBe(false)
-    expect(validateSideChatMainSyncContent('@claude inspect').ok).toBe(false)
   })
 })

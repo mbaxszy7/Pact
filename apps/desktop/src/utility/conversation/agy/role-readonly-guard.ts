@@ -9,6 +9,7 @@ import {
   sep,
 } from 'node:path'
 
+import { hasUnsafeGlobTraversal } from '../local-read-glob'
 import { collectAgyTargetPaths } from '../native-file-changes'
 import { mergeArgsFingerprints } from './frame-validator'
 import {
@@ -180,7 +181,22 @@ export function isUnsafeAgyLocalReadPathSyntax(
   return false
 }
 
+const fileGlobKeys = new Set([
+  'glob',
+  'globs',
+  'include',
+  'includes',
+  'includepattern',
+  'includepatterns',
+  'filepattern',
+  'file_pattern',
+  'pathpattern',
+  'path_pattern',
+])
+const pathPatternTools = new Set(['glob', 'find_by_name', 'search_files'])
+
 function hasForbiddenAgyLocalReadArgOrTitle(
+  verifiedName: string,
   item: Record<string, unknown>,
   argSources: readonly Record<string, unknown>[],
 ): boolean {
@@ -188,8 +204,17 @@ function hasForbiddenAgyLocalReadArgOrTitle(
   if (title && AGY_FORBIDDEN_MCP_TITLE_RE.test(title)) return true
   for (const argsObj of argSources) {
     for (const [key, value] of Object.entries(argsObj)) {
-      if (value !== undefined && AGY_FORBIDDEN_LOCAL_READ_ARG_KEYS.has(key.toLowerCase())) {
-        return true
+      if (value === undefined) continue
+      const field = key.toLowerCase()
+      if (AGY_FORBIDDEN_LOCAL_READ_ARG_KEYS.has(field)) return true
+      // Grep patterns and queries describe file contents.
+      if (
+        fileGlobKeys.has(field) ||
+        ((field === 'pattern' || field === 'patterns') && pathPatternTools.has(verifiedName))
+      ) {
+        for (const pattern of Array.isArray(value) ? value : [value]) {
+          if (typeof pattern !== 'string' || hasUnsafeGlobTraversal(pattern)) return true
+        }
       }
     }
   }
@@ -476,7 +501,7 @@ export function accumulateAgyToolSecurityFacts(
     ...(effectiveArgsEvidence.kind === 'present' ? [effectiveArgsEvidence.args] : []),
     ...(state.mergedArgs ? [state.mergedArgs] : []),
   ]
-  if (hasForbiddenAgyLocalReadArgOrTitle(item, argSources)) {
+  if (hasForbiddenAgyLocalReadArgOrTitle(explicitLower, item, argSources)) {
     state.observedForbiddenLocalReadArg = true
   }
   const incomingPaths = [...collected.paths]
@@ -920,6 +945,7 @@ export function isAgyToolStateDisallowedStrictLocalRead(
   state: AgyToolState,
   cwd: string,
   appDataDirs: readonly string[],
+  requireCwdInterior = false,
 ): boolean {
   if (
     state.denyPendingPermissions ||
@@ -939,13 +965,13 @@ export function isAgyToolStateDisallowedStrictLocalRead(
   const verifiedName = (state.explicitToolName ?? '').trim().toLowerCase()
   const verifiedKind = state.observedKind
   if (!isAllowedStrictLocalReadToolIdentity(verifiedName, verifiedKind)) return true
-  const candidatePaths = new Set<string>(state.observedTargetPaths ?? [])
-  if (candidatePaths.size === 0) return true
-  const bidirectional = !AGY_SINGLE_FILE_READ_TOOL_NAMES.has(verifiedName)
-  for (const target of candidatePaths) {
-    if (isTargetInsideAnyAgyAppDataDir(target, cwd, appDataDirs, bidirectional)) return true
-  }
-  return false
+  return !allowedLocalReadPaths(
+    verifiedName,
+    new Set(state.observedTargetPaths),
+    cwd,
+    appDataDirs,
+    requireCwdInterior,
+  )
 }
 
 export function accumulateExistingAgyPermissionToolState(
@@ -976,6 +1002,7 @@ export function isAgyStrictReadOnlyAllowedLocalRead(
   cwd: string,
   appDataDirs: readonly string[],
   existingTool?: AgyToolState,
+  requireCwdInterior = false,
 ): boolean {
   if (
     !isPlainObject(toolCall) ||
@@ -1016,7 +1043,7 @@ export function isAgyStrictReadOnlyAllowedLocalRead(
     ...(argsEvidence.kind === 'present' ? [argsEvidence.args] : []),
     ...(existingTool?.mergedArgs ? [existingTool.mergedArgs] : []),
   ]
-  if (hasForbiddenAgyLocalReadArgOrTitle(toolCall, argSources)) return false
+  if (hasForbiddenAgyLocalReadArgOrTitle(verifiedName, toolCall, argSources)) return false
   const collected = collectAgyTargetPaths(toolCall)
   const historicalCollected =
     existingTool && (existingTool.locations || existingTool.content)
@@ -1045,10 +1072,57 @@ export function isAgyStrictReadOnlyAllowedLocalRead(
     }
     for (const val of extracted.paths) candidatePaths.add(val)
   }
+  return allowedLocalReadPaths(verifiedName, candidatePaths, cwd, appDataDirs, requireCwdInterior)
+}
+
+function allowedLocalReadPaths(
+  verifiedName: string,
+  candidatePaths: ReadonlySet<string>,
+  cwd: string,
+  appDataDirs: readonly string[],
+  requireCwdInterior: boolean,
+): boolean {
+  if (requireCwdInterior && !AGY_STRICT_LOCAL_READ_TOOL_NAMES.has(verifiedName)) return false
   if (candidatePaths.size === 0) return false
+  if (requireCwdInterior) {
+    try {
+      const root = realpathSync(cwd)
+      for (const path of candidatePaths) {
+        if (
+          path.split(/[\\/]/u).includes('..') ||
+          isUnsafeAgyLocalReadPathSyntax(path) ||
+          !isRelativeInsideRoot(root, realpathSync(resolvePath(root, path)))
+        )
+          return false
+      }
+    } catch {
+      return false
+    }
+  }
   const bidirectional = !AGY_SINGLE_FILE_READ_TOOL_NAMES.has(verifiedName)
   for (const target of candidatePaths) {
     if (isTargetInsideAnyAgyAppDataDir(target, cwd, appDataDirs, bidirectional)) return false
   }
   return true
+}
+
+export function isAgyCwdInteriorAllowedLocalRead(
+  exactToolName: string,
+  toolCall: unknown,
+  validated: ValidatedAgyFrame,
+  argsEvidence: ValidatedAgyFrame['argsEvidence'],
+  cwd: string,
+  appDataDirs: readonly string[],
+  existingTool?: AgyToolState,
+): boolean {
+  return isAgyStrictReadOnlyAllowedLocalRead(
+    exactToolName,
+    toolCall,
+    validated,
+    argsEvidence,
+    cwd,
+    appDataDirs,
+    existingTool,
+    true,
+  )
 }

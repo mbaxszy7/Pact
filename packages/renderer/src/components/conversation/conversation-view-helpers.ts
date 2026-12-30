@@ -49,6 +49,8 @@ import type { WorkspaceChangesList } from './WorkspaceChangesCard'
 import { assertComposerEditCapacity } from './composer-capacity'
 import {
   composerHasContent,
+  isMainMentionTrailingBoundary,
+  isMentionLeadingBoundary,
   replaceComposerDocument,
   resolveComposerRoute,
 } from './composer-document'
@@ -556,12 +558,13 @@ export interface MentionQuery {
 
 export interface MentionOption {
   token: `@${string}`
+  kind?: 'route' | 'main' | undefined
   label: string
   description: string
   capability?: RoleCapability | undefined
   roleId?: string | undefined
   agentId?: RuntimeAgentId | undefined
-  route: ConversationComposerMention['route']
+  route?: ConversationComposerMention['route'] | undefined
   icon: typeof Bot
 }
 
@@ -572,6 +575,7 @@ export function buildMentionOptions(
 ): MentionOption[] {
   const options: MentionOption[] = resolveActiveRoles(roles).map((role) => ({
     token: `@${role.slug}`,
+    kind: 'route',
     label:
       localizeBuiltinAdvisorName(
         role.displayName,
@@ -590,14 +594,16 @@ export function buildMentionOptions(
   }))
   if (isSideChat) {
     return [
-      ...options,
       {
         token: '@Main',
+        kind: 'main',
         label: t ? t('conversation.role.main_chat') : 'Main chat',
-        description: t ? t('conversation.role.send_to_main_desc') : 'Send to the main chat',
-        route: { type: 'main' },
+        description: t
+          ? t('conversation.role.mention_main_desc')
+          : 'Mention main chat so the agent can send a takeaway',
         icon: CornerUpLeft,
       },
+      ...options,
     ]
   }
   return options
@@ -605,11 +611,31 @@ export function buildMentionOptions(
 
 export function mentionQueryAt(value: string, cursor: number): MentionQuery | undefined {
   const prefix = value.slice(0, cursor)
-  const match = /(?:^|\s)@([^\s@]*)$/u.exec(prefix)
-  if (!match) return undefined
-  const start = cursor - match[1]!.length - 1
-  const atLineStart = !/\S/u.test(value.slice(0, start))
-  return { start, end: cursor, query: match[1]!, atLineStart }
+  const at = prefix.lastIndexOf('@')
+  if (at < 0) return undefined
+  const query = prefix.slice(at + 1)
+  if (/[\s@]/u.test(query)) return undefined
+  if (!isMentionLeadingBoundary(at > 0 ? prefix[at - 1] : undefined)) return undefined
+  if (at >= 2 && prefix[at - 1] === '/' && /[A-Za-z0-9._:-]/u.test(prefix[at - 2]!)) {
+    return undefined
+  }
+  if (/^main/iu.test(query)) {
+    const trailingChar = at + 5 < value.length ? value[at + 5] : undefined
+    const afterTrailingChar = at + 6 < value.length ? value[at + 6] : undefined
+    if (query.length > 4 && isMainMentionTrailingBoundary(trailingChar, afterTrailingChar)) {
+      return undefined
+    }
+    if (
+      query.length === 4 &&
+      trailingChar !== undefined &&
+      !/\s/u.test(trailingChar) &&
+      isMainMentionTrailingBoundary(trailingChar, afterTrailingChar)
+    ) {
+      return undefined
+    }
+  }
+  const atLineStart = !/\S/u.test(value.slice(0, at))
+  return { start: at, end: cursor, query, atLineStart }
 }
 
 export async function sha256Hex(value: string): Promise<string> {
@@ -776,7 +802,6 @@ export function validateReviewFixComposerDraft(input: {
     }
   }
   const { sendRoute } = resolveComposerRoute(input.document, input.defaultRecipient, {
-    allowMainRoute: false,
     secondaryAgentId: input.secondaryAgentId,
   })
   const targetLabel = input.targetActorLabel ?? agentDisplayName(input.targetActor)

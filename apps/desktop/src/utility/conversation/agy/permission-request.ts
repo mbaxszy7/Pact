@@ -33,6 +33,7 @@ import {
   accumulateExistingAgyPermissionToolState,
   isAgyRoleReadOnlyDisallowedWorkspaceWrite,
   isAgyStrictReadOnlyAllowedLocalRead,
+  isAgyCwdInteriorAllowedLocalRead,
 } from './role-readonly-guard'
 import {
   asString,
@@ -503,6 +504,21 @@ export async function handleAgyPermissionRequest(
     }
     accumulatedExistingState = true
   }
+  const autoAllowCwdRead =
+    !readOnlyStage &&
+    (permissionMode === 'ask' ||
+      permissionMode === 'native' ||
+      (roleReadOnly && permissionMode !== 'full')) &&
+    validTcId !== undefined &&
+    isAgyCwdInteriorAllowedLocalRead(
+      exactToolName,
+      params.toolCall,
+      validated,
+      effectivePermArgsEvidence,
+      cwd,
+      runtime.appDataDirs,
+      tools.get(validTcId),
+    )
   const autoAllowStrictLocalRead =
     readOnlyStage &&
     !roleReadOnly &&
@@ -585,7 +601,7 @@ export async function handleAgyPermissionRequest(
           NonNullable<NonNullable<AgentRunInput['host']>['interactions']>['requestPermission']
         >
       }
-  if (autoAllowRoleReadOnlyFull || autoAllowStrictLocalRead) {
+  if (autoAllowRoleReadOnlyFull || autoAllowStrictLocalRead || autoAllowCwdRead) {
     const allowOnceOptionId = findAllowOnceOptionId(params.options)
     if (
       !activeRun ||
@@ -679,7 +695,9 @@ export async function handleAgyPermissionRequest(
       trackedToolState,
       isFenceCurrent: isAutoAllowFenceCurrent,
       allowOnceOptionId: resolvedDispatch.allowOnceOptionId,
-      ...(autoAllowStrictLocalRead ? { strictLocalReadAppDataDirs: runtime.appDataDirs } : {}),
+      ...(autoAllowStrictLocalRead || autoAllowCwdRead
+        ? { strictLocalReadAppDataDirs: runtime.appDataDirs, requireCwdInterior: autoAllowCwdRead }
+        : {}),
     })
   }
   if (resolvedDispatch.kind === 'auto_allow') {

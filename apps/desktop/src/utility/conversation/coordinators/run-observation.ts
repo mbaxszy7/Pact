@@ -449,8 +449,12 @@ export function createRunObservation(
   }
   owner.release = release
 
-  const ports = (effectiveRoleId: string): Pick<RunExecutionHost, 'lifecycle' | 'effects'> => ({
+  const ports = (
+    effectiveRoleId: string,
+    assertPermissionCurrent?: () => void,
+  ): Pick<RunExecutionHost, 'lifecycle' | 'effects'> => ({
     lifecycle: {
+      assertPermissionCurrent,
       recordExecutor: (executorId) => {
         if (consumedSuccessor && run.executorId === executorId) return
         if (stillOwned()) {
@@ -483,8 +487,10 @@ export function createRunObservation(
       recordDispatch: (phase, nativeId, executorId) => {
         if (phase === 'possibly_sent') {
           try {
+            assertPermissionCurrent?.()
             core.conversations.assertWorkflowDispatch(run.id)
-          } catch {
+          } catch (error) {
+            if (error instanceof NativeInputWithheldError) throw error
             throw new NativeInputWithheldError()
           }
         }
@@ -852,9 +858,11 @@ export function createRunObservation(
               }
               if (
                 committedState === 'settled' &&
-                reasonToCommit === 'inherited_background_released' &&
                 saved &&
-                confirmedUnsent
+                confirmedUnsent &&
+                (reasonToCommit === 'inherited_background_released' ||
+                  (reasonToCommit === 'workflow_input_withheld' &&
+                    Boolean(core.sessions.find(saved.sessionId)?.parentSessionId)))
               ) {
                 if (saved.runPurpose === 'delegation_synthesis') {
                   const reverted = core.conversations.revertUnstartedDelegationResumeLeadRun({

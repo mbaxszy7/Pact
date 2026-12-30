@@ -42,7 +42,6 @@ import type {
   NativeRecoveredOutput,
   NormalizedAgentEvent,
   OriginCrossSession,
-  OriginSideChat,
   RebuildInputRecovery,
   RoleDelegationSummary,
   RunFailureKind,
@@ -50,8 +49,6 @@ import type {
   SessionControlActionKind,
   SessionControlActionSummary,
   SessionUsageSnapshot,
-  SideChatSyncMainInput,
-  SideChatSyncMainReceipt,
   TerminalAttachmentSnapshot,
   WorkspaceArchiveScope,
   WorkspaceChangeSet,
@@ -87,7 +84,6 @@ import type {
   CutoffInlineTailResult,
   CutoffSourcePage,
   MessageOriginCutoffInfo,
-  PrepareMainSyncBackResult,
   SideChatAnchorCutoffInfo,
 } from './side-chat-persistence.js'
 
@@ -387,37 +383,6 @@ export class ConversationRepository extends ConversationReviewQueries {
 
   readCreateSideChatReceipt(operationId: string): CreateSideChatReceipt | undefined {
     return mediaAndBodyQueries.readCreateSideChatReceipt(this.host, operationId)
-  }
-
-  prepareMainSyncBack(
-    input: SideChatSyncMainInput,
-    imageOwnerKey?: string,
-    resolvedContent?: string,
-    options?: { resolveVisibleText?: (content: string) => string },
-  ): PrepareMainSyncBackResult {
-    return mediaAndBodyQueries.prepareMainSyncBack(
-      this.host,
-      input,
-      imageOwnerKey,
-      resolvedContent,
-      options,
-    )
-  }
-
-  hasSideChatDrafts(sideChatId: string): boolean {
-    return mediaAndBodyQueries.hasSideChatDrafts(this.host, sideChatId)
-  }
-
-  completeMainSyncBackReceipt(receipt: SideChatSyncMainReceipt): SideChatSyncMainReceipt {
-    return mediaAndBodyQueries.completeMainSyncBackReceipt(this.host, receipt)
-  }
-
-  readSyncSideChatReceipt(operationId: string): SideChatSyncMainReceipt | undefined {
-    return mediaAndBodyQueries.readSyncSideChatReceipt(this.host, operationId)
-  }
-
-  rollbackMainSyncBack(operationId: string): boolean {
-    return mediaAndBodyQueries.rollbackMainSyncBack(this.host, operationId)
   }
 
   deliveredCutoffIds(
@@ -857,7 +822,6 @@ export class ConversationRepository extends ConversationReviewQueries {
     anchorRunId?: string,
     waitingForWork = true,
     options?: {
-      originSideChat?: OriginSideChat
       originCrossSession?: OriginCrossSession
       initialQueueState?: 'queued' | 'paused'
       initialQueueReason?: string
@@ -869,7 +833,6 @@ export class ConversationRepository extends ConversationReviewQueries {
       writeLeaseWait?: import('@pact/contracts').CollaborationReceivedMetadata['writeLeaseWait']
       allowBackgroundWait?: boolean
       allowFinalizationWait?: boolean
-      syncMainOperationId?: string
       targetRoleId?: string
       targetRoleSlug?: string
       terminalAttachments?: TerminalAttachmentSnapshot[]
@@ -1093,8 +1056,6 @@ export class ConversationRepository extends ConversationReviewQueries {
     waitingForWork = false,
     anchorRunId?: string,
     options?: {
-      originSideChat?: OriginSideChat
-      syncMainOperationId?: string
       targetRoleId?: string
       targetRoleSlug?: string
       terminalAttachments?: TerminalAttachmentSnapshot[]

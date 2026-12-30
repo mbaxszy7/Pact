@@ -3,8 +3,6 @@ import {
   ArrowUp,
   AtSign,
   BookOpen,
-  Check,
-  CornerUpLeft,
   ImagePlus,
   Info,
   ListEnd,
@@ -43,7 +41,6 @@ import {
   type SessionPermissionSaveInput,
   type SessionSpeedSaveInput,
   type SessionUsageSnapshot,
-  type SideChatSyncMainReceipt,
   type TerminalSummary,
   type WorkspaceFileSearchHit,
 } from '@pact/contracts'
@@ -141,12 +138,10 @@ export interface ComposerIslandProps {
   responseInProgress: boolean
   continuationBlocked: boolean
   agentActionsEnabled: boolean
-  effectiveMainSyncEnabled: boolean
   sideChatSettingsState?: 'loading' | 'error' | undefined
   composerDisabled: boolean
   disabled: boolean
   commonComposerBlocked: boolean
-  mainSyncComposerBlocked: boolean
   recoveryLocked: boolean
   sending: boolean
   stopping: boolean
@@ -156,7 +151,6 @@ export interface ComposerIslandProps {
   hasDraft: boolean
   isBtwReady: boolean
   btwSubmitting: boolean
-  isMainRoute: boolean
   hasUnfinishedTask: boolean
   hasReplacement: boolean
   queueEnabled: boolean
@@ -193,7 +187,6 @@ export interface ComposerIslandProps {
   editorValue: ComposerDocument
   pactCommandHint?: string | undefined
   handoffArriveKey?: string | number | undefined
-  lastMainSync?: { sideChatId: string; receipt: SideChatSyncMainReceipt } | undefined
   draftComments: readonly AnchoredComment[]
   commentEditorView: ReactNode
   commentDraftsView: ReactNode
@@ -281,9 +274,6 @@ export interface ComposerIslandProps {
   onActiveMentionIndexChange: (updater: number | ((index: number) => number)) => void
   onSubmit: () => Promise<void>
   onOpenBtwSideChat?: ((draft: ComposerDocument) => Promise<boolean>) | undefined
-  onSyncToMain?: ConversationFlow['syncToMain'] | undefined
-  onViewMainMessage?: ((receipt: SideChatSyncMainReceipt) => void) | undefined
-  onDismissMainSync: () => void
   onSaveSessionPermission?: ((input: SessionPermissionSaveInput) => Promise<boolean>) | undefined
   onSaveSessionSpeed?: ((input: SessionSpeedSaveInput) => Promise<boolean>) | undefined
   onSaveSessionLeadModel?: ((input: SessionLeadModelSaveInput) => Promise<boolean>) | undefined
@@ -441,12 +431,10 @@ function InteractiveComposerIsland({
   responseInProgress,
   continuationBlocked,
   agentActionsEnabled,
-  effectiveMainSyncEnabled,
   sideChatSettingsState,
   composerDisabled,
   disabled,
   commonComposerBlocked,
-  mainSyncComposerBlocked,
   recoveryLocked,
   sending,
   stopping,
@@ -456,7 +444,6 @@ function InteractiveComposerIsland({
   hasDraft,
   isBtwReady,
   btwSubmitting,
-  isMainRoute,
   hasUnfinishedTask,
   hasReplacement,
   queueEnabled,
@@ -487,7 +474,6 @@ function InteractiveComposerIsland({
   editorValue,
   pactCommandHint,
   handoffArriveKey,
-  lastMainSync,
   draftComments,
   commentEditorView,
   commentDraftsView,
@@ -565,9 +551,6 @@ function InteractiveComposerIsland({
   onActiveMentionIndexChange,
   onSubmit,
   onOpenBtwSideChat,
-  onSyncToMain,
-  onViewMainMessage,
-  onDismissMainSync,
   onSaveSessionPermission,
   onSaveSessionSpeed,
   onSaveSessionLeadModel,
@@ -633,13 +616,7 @@ function InteractiveComposerIsland({
   const [switchingWorkspace, setSwitchingWorkspace] = useState(false)
   const [recreatingWorktree, setRecreatingWorktree] = useState(false)
   const [dismissedArriveKey, setDismissedArriveKey] = useState<string | number | undefined>()
-  const [prevMainRoute, setPrevMainRoute] = useState(isMainRoute)
-  const [animateSendIcon, setAnimateSendIcon] = useState(false)
   const [sendSpinnerSessionId, setSendSpinnerSessionId] = useState<string | undefined>(undefined)
-  if (prevMainRoute !== isMainRoute) {
-    setPrevMainRoute(isMainRoute)
-    setAnimateSendIcon(true)
-  }
   useEffect(() => {
     if (!sending) return undefined
     const activeSessionId = session.id
@@ -1248,45 +1225,6 @@ function InteractiveComposerIsland({
                 </div>
               ) : null}
 
-              {isSideChat && lastMainSync?.sideChatId === session.id ? (
-                <div
-                  role="status"
-                  className="pact-side-chat-sync-bar flex items-center justify-between gap-2 rounded-xl border border-border bg-surface-raised px-3 py-1.5 text-caption"
-                >
-                  <span className="flex min-w-0 items-center gap-1.5 text-secondary">
-                    <Check
-                      aria-hidden="true"
-                      className="size-3.5 shrink-0 text-status-ready"
-                      strokeWidth={1.75}
-                    />
-                    <span className="truncate">
-                      {lastMainSync.receipt.disposition === 'queued'
-                        ? t('conversation.composer.sent_to_main_queued')
-                        : t('conversation.composer.sent_to_main')}
-                    </span>
-                  </span>
-                  <div className="flex shrink-0 items-center gap-2">
-                    {onViewMainMessage ? (
-                      <button
-                        type="button"
-                        className="cursor-pointer font-medium text-focus hover:underline focus-visible:outline-2 focus-visible:outline-focus"
-                        onClick={() => onViewMainMessage(lastMainSync.receipt)}
-                      >
-                        {t('conversation.composer.view')}
-                      </button>
-                    ) : null}
-                    <button
-                      type="button"
-                      aria-label={t('conversation.composer.dismiss_main_sync_aria')}
-                      className="grid size-5 cursor-pointer place-items-center rounded-control text-tertiary hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
-                      onClick={onDismissMainSync}
-                    >
-                      <X aria-hidden="true" className="size-3" strokeWidth={1.75} />
-                    </button>
-                  </div>
-                </div>
-              ) : null}
-
               {!planPanelExpanded &&
               loopBreaker &&
               onRespondLoopBreaker &&
@@ -1578,6 +1516,7 @@ function InteractiveComposerIsland({
                     editorRef={composerRef}
                     value={editorValue}
                     allowPactCommands={!isSideChat}
+                    allowMainMentions={isSideChat}
                     onChange={onAcceptComposerDocument}
                     admitEdit={history.admitComposerEdit}
                     onCursor={onCursorChanged}
@@ -1614,9 +1553,7 @@ function InteractiveComposerIsland({
                             })
                           : agentActionsEnabled
                             ? resolveComposerIdlePlaceholder(snapshot, responseInProgress, t)
-                            : isSideChat && effectiveMainSyncEnabled
-                              ? t('conversation.composer.placeholder_main_only')
-                              : t('conversation.composer.placeholder_paused')
+                            : t('conversation.composer.placeholder_paused')
                     }
                     disabled={composerDisabled || inputTakeover}
                     onKeyDown={(event) => {
@@ -1812,7 +1749,6 @@ function InteractiveComposerIsland({
                         }
                         if (
                           !isBtwReady &&
-                          !isMainRoute &&
                           responseInProgress &&
                           !queueEnabled &&
                           !hasUnfinishedTask
@@ -2197,26 +2133,23 @@ function InteractiveComposerIsland({
                     ) : null}
                     {showSend
                       ? (() => {
-                          const sendButtonLabel = isMainRoute
-                            ? t('conversation.composer.send_to_main')
-                            : reviewRepairSelection
-                              ? t('conversation.composer.send_repair_with', {
-                                  action: formatReviewRepairSendLabel(reviewRepairSelection, t),
-                                  role: resolveSessionRoleLabel(
-                                    session.settings,
-                                    { agentId: reviewRepairSelection.repairActor },
-                                    { t },
-                                  ),
-                                })
-                              : sending
-                                ? t('conversation.composer.sending')
-                                : t('conversation.composer.send_message')
-                          const showingSendButtonSpinner =
-                            showSendSpinner && !isMainRoute && !reviewRepairSelection
+                          const sendButtonLabel = reviewRepairSelection
+                            ? t('conversation.composer.send_repair_with', {
+                                action: formatReviewRepairSendLabel(reviewRepairSelection, t),
+                                role: resolveSessionRoleLabel(
+                                  session.settings,
+                                  { agentId: reviewRepairSelection.repairActor },
+                                  { t },
+                                ),
+                              })
+                            : sending
+                              ? t('conversation.composer.sending')
+                              : t('conversation.composer.send_message')
+                          const showingSendButtonSpinner = showSendSpinner && !reviewRepairSelection
                           return (
                             <button
                               className={`pact-pressable cursor-pointer rounded-xl bg-surface-inverse text-inverse hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-40 ${
-                                reviewRepairSelection && !isMainRoute
+                                reviewRepairSelection
                                   ? 'inline-flex h-9 items-center gap-1.5 px-3 text-caption font-medium'
                                   : 'grid size-9 place-items-center'
                               }`}
@@ -2231,32 +2164,18 @@ function InteractiveComposerIsland({
                                 switchingWorkspace ||
                                 recreatingWorktree ||
                                 fixSubmitting ||
-                                (reviewRepairSelection && !isMainRoute
+                                (reviewRepairSelection
                                   ? disabled || hasReplacement || responseInProgress
                                   : isBtwReady
                                     ? commonComposerBlocked || btwSubmitting || !onOpenBtwSideChat
-                                    : isMainRoute
-                                      ? mainSyncComposerBlocked || !onSyncToMain
-                                      : disabled ||
-                                        !hasDraft ||
-                                        hasReplacement ||
-                                        (responseInProgress && !queueEnabled && !hasUnfinishedTask))
+                                    : disabled ||
+                                      !hasDraft ||
+                                      hasReplacement ||
+                                      (responseInProgress && !queueEnabled && !hasUnfinishedTask))
                               }
                               onClick={() => void onSubmit()}
                             >
-                              {isMainRoute ? (
-                                <span
-                                  key="send-main"
-                                  data-animate={animateSendIcon ? 'true' : undefined}
-                                  className="pact-send-icon inline-flex items-center justify-center"
-                                >
-                                  <CornerUpLeft
-                                    aria-hidden="true"
-                                    className="size-4"
-                                    strokeWidth={1.9}
-                                  />
-                                </span>
-                              ) : reviewRepairSelection ? (
+                              {reviewRepairSelection ? (
                                 <>
                                   <span>
                                     {fixSubmitting
@@ -2268,8 +2187,7 @@ function InteractiveComposerIsland({
                               ) : (
                                 <span
                                   key="send-normal"
-                                  data-animate={animateSendIcon ? 'true' : undefined}
-                                  className="pact-send-icon inline-flex items-center justify-center"
+                                  className="inline-flex items-center justify-center"
                                 >
                                   {renderSendArrowIcon(showSendSpinner, 'size-4', 1.9)}
                                 </span>

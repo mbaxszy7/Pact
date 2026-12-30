@@ -15,7 +15,6 @@ import {
   skillArguments,
   SKILL_CATALOG_ITEMS,
   UNIVERSAL_SKILL_EXPLICIT_MAX_BYTES,
-  validateSideChatMainSyncContent,
   type SkillSelection,
 } from './skills.js'
 
@@ -93,25 +92,6 @@ describe('Composer command boundary', () => {
 
     const retiredBtwAll = parseComposerCommandPrefix('/btw @all compare options')
     expect(retiredBtwAll.error).toContain('@all has been retired')
-
-    expect(validateSideChatMainSyncContent('@all sync both')).toMatchObject({
-      ok: false,
-      message: expect.stringContaining('@all has been retired'),
-    })
-
-    expect(validateSideChatMainSyncContent('@advisor sync back')).toMatchObject({
-      ok: false,
-      message: expect.stringContaining('@role'),
-    })
-    expect(validateSideChatMainSyncContent('@agy sync back')).toMatchObject({
-      ok: false,
-      message: expect.stringContaining('retired'),
-    })
-    expect(validateSideChatMainSyncContent('@gemini sync back')).toMatchObject({
-      ok: false,
-      message: expect.stringContaining('retired'),
-    })
-    expect(validateSideChatMainSyncContent('Plain conclusion summary')).toEqual({ ok: true })
   })
 
   it('keeps body references and code text out of explicit command syntax', () => {

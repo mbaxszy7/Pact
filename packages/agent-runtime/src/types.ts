@@ -33,6 +33,7 @@ import type {
   RolePersistence,
   RunEffectiveExecutionSettings,
   SendSessionMessageToolResult,
+  SendParentMessageToolResult,
   SessionControlToolError,
   EnterWorktreeToolResult,
   ExitWorktreeToolResult,
@@ -347,6 +348,7 @@ export interface RunRecoveryPort {
 }
 
 export interface RunLifecycleSink {
+  readonly assertPermissionCurrent?: (() => void) | undefined
   /** The old reader keeps control through preparation. Commit synchronously at its transfer point. */
   prepareBackgroundHandoff?: (signal: AbortSignal) => Promise<{
     readonly commit: () => void
@@ -546,6 +548,11 @@ export interface RunSessionControlPort extends Partial<RunPactSkillPort> {
   readonly canOrganize?: boolean | undefined
   readonly canProposeLeadHandoff?: boolean | undefined
   readonly canReadParentSession?: boolean | undefined
+  readonly canSendParentMessage?: boolean | undefined
+  readonly sendParentMessage?: (
+    input: unknown,
+    options: { readonly nativeCallId: string; readonly signal?: AbortSignal | undefined },
+  ) => Promise<SendParentMessageToolResult | SessionControlToolError>
   readonly listSessions: (
     input: unknown,
     signal?: AbortSignal,
@@ -645,7 +652,7 @@ export interface AgentRunInput {
   turnWriteAccess?: TurnWriteAccess | undefined
   /**
    * True strictly for frozen collaboration stages (`/plan` draft, formal reviews, `reply`/`askOnly`),
-   * specialists delegated from a frozen workflow stage, Side Chats, and silent Lead clarification
+   * specialists delegated from a frozen workflow stage, and silent Lead clarification
    * micro-turns. When false while `turnWriteAccess === 'read_only'`, adapters apply `roleReadOnly`
    * (inheriting session permission mode & external MCPs while denying repository file-edit tools).
    */
@@ -692,7 +699,7 @@ export interface ReadOnlyModeFlags {
 /**
  * Single authoritative two-tier read-only mode classifier shared across Claude, AGY, and Codex.
  * Preserves fail-closed strict frozen isolation whenever a caller supplies legacy `readOnly: true`
- * without opting into `roleReadOnly: true`, or when `isSideChat` / `readOnlyStage` is active.
+ * without opting into `roleReadOnly: true`, or when `readOnlyStage` is active.
  */
 export function resolveReadOnlyModeFlags(input: {
   readonly strictFrozenReadOnly?: boolean | undefined
@@ -711,7 +718,6 @@ export function resolveReadOnlyModeFlags(input: {
   const strictFrozenReadOnly =
     input.strictFrozenReadOnly === true ||
     input.readOnlyStage === true ||
-    (input.isSideChat === true && isReadOnlyTurn) ||
     (input.strictFrozenReadOnly === undefined &&
       input.readOnly === true &&
       input.roleReadOnly !== true)

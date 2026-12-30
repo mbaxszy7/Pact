@@ -184,7 +184,12 @@ function handoffOrigin(json: string | null): HandoffCrossSessionOrigin | undefin
     const parsed = originCrossSessionSchema.safeParse(JSON.parse(json))
     if (parsed.success) {
       const { kind, sourceSessionId, hopDepth } = parsed.data
-      return { kind, sourceSessionId, hopDepth }
+      return {
+        kind,
+        sourceSessionId,
+        hopDepth,
+        ...(parsed.data.cutoffId ? { cutoffId: parsed.data.cutoffId } : {}),
+      }
     }
   } catch {
     // Ignore malformed historical origin payloads.

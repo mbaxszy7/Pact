@@ -21,6 +21,7 @@ import {
 import type { ConversationRepositoryHost } from './context.js'
 
 import { appendAgentEvent } from '../agent-event-journal.js'
+import { effectiveSessionSettings } from '../effective-session-settings.js'
 import { workspaceGenerationFor } from '../live-predicates.js'
 import {
   agentRuns,
@@ -328,7 +329,7 @@ export class IncrementalTriageQueries {
       )
         return undefined
       const cfg = tx
-        .select()
+        .select(effectiveSessionSettings)
         .from(sessionSettingsRevisions)
         .where(
           and(

@@ -1,4 +1,4 @@
-import { and, asc, eq, getTableColumns, sql } from 'drizzle-orm'
+import { and, asc, eq, sql } from 'drizzle-orm'
 
 import {
   CONVERSATION_MARKDOWN_BYTES,
@@ -22,13 +22,11 @@ import { toConversationAttachments } from './conversation-attachment-helpers.js'
 import { messageTail } from './fanout-delegation-queries.js'
 import { liveWorkflowHandoffs } from './handoff-workflow-queries.js'
 import {
-  liveOriginSideChatTitles,
   liveProtectiveCheckpointIds,
   systemKindForMessage,
   toMessageRoute,
   toMessageSkills,
   toOriginCrossSession,
-  toOriginSideChat,
   toTerminalAttachments,
   toWorkspaceRestore,
   truncateUtf16Safe,
@@ -48,42 +46,48 @@ function messageInSession(messageId: string, sessionId: string) {
   return and(eq(conversationMessages.id, messageId), eq(conversationMessages.sessionId, sessionId))
 }
 
+export const messageMetadataColumns = {
+  id: conversationMessages.id,
+  sessionId: conversationMessages.sessionId,
+  runId: conversationMessages.runId,
+  replyToMessageId: conversationMessages.replyToMessageId,
+  role: conversationMessages.role,
+  agentId: conversationMessages.agentId,
+  roleId: conversationMessages.roleId,
+  roleSlug: conversationMessages.roleSlug,
+  roleDisplayName: conversationMessages.roleDisplayName,
+  roleCapability: conversationMessages.roleCapability,
+  rolePersistence: conversationMessages.rolePersistence,
+  contextMode: conversationMessages.contextMode,
+  delegationId: conversationMessages.delegationId,
+  fanoutBatchId: conversationMessages.fanoutBatchId,
+  routeKind: conversationMessages.routeKind,
+  routeAgentsJson: conversationMessages.routeAgentsJson,
+  routePendingAgentId: conversationMessages.routePendingAgentId,
+  sourceMessageId: conversationMessages.sourceMessageId,
+  originCrossSessionJson: conversationMessages.originCrossSessionJson,
+  workspaceRestoreJson: conversationMessages.workspaceRestoreJson,
+  terminalAttachmentsJson: conversationMessages.terminalAttachmentsJson,
+  conversationAttachmentsJson: conversationMessages.conversationAttachmentsJson,
+  state: conversationMessages.state,
+  sequence: conversationMessages.sequence,
+  createdAt: conversationMessages.createdAt,
+  updatedAt: conversationMessages.updatedAt,
+  contentRevision: conversationMessages.contentRevision,
+}
+export const messageProjection = {
+  ...messageMetadataColumns,
+  contentBytes: messageBytes,
+  skillsJson: sql<
+    string | null
+  >`json_extract(${conversationMessages.skillInvocationJson}, '$.selections')`,
+}
+
 export function pageMessageQuery(repo: ConversationRepositoryHost) {
   return repo.database
     .select({
-      id: conversationMessages.id,
-      sessionId: conversationMessages.sessionId,
-      runId: conversationMessages.runId,
+      ...messageProjection,
       isVisible: conversationMessages.isVisible,
-      replyToMessageId: conversationMessages.replyToMessageId,
-      role: conversationMessages.role,
-      agentId: conversationMessages.agentId,
-      roleId: conversationMessages.roleId,
-      roleSlug: conversationMessages.roleSlug,
-      roleDisplayName: conversationMessages.roleDisplayName,
-      roleCapability: conversationMessages.roleCapability,
-      rolePersistence: conversationMessages.rolePersistence,
-      contextMode: conversationMessages.contextMode,
-      delegationId: conversationMessages.delegationId,
-      fanoutBatchId: conversationMessages.fanoutBatchId,
-      routeKind: conversationMessages.routeKind,
-      routeAgentsJson: conversationMessages.routeAgentsJson,
-      routePendingAgentId: conversationMessages.routePendingAgentId,
-      sourceMessageId: conversationMessages.sourceMessageId,
-      originSideChatJson: conversationMessages.originSideChatJson,
-      originCrossSessionJson: conversationMessages.originCrossSessionJson,
-      workspaceRestoreJson: conversationMessages.workspaceRestoreJson,
-      terminalAttachmentsJson: conversationMessages.terminalAttachmentsJson,
-      conversationAttachmentsJson: conversationMessages.conversationAttachmentsJson,
-      skillsJson: sql<
-        string | null
-      >`json_extract(${conversationMessages.skillInvocationJson}, '$.selections')`,
-      state: conversationMessages.state,
-      sequence: conversationMessages.sequence,
-      createdAt: conversationMessages.createdAt,
-      updatedAt: conversationMessages.updatedAt,
-      contentBytes: messageBytes,
-      contentRevision: conversationMessages.contentRevision,
       // The outer column must remain qualified: a raw interpolated column here
       // renders unqualified and SQLite resolves it against the inner table.
       hasComments: sql<number>`EXISTS (SELECT 1 FROM anchored_comments c WHERE c.sent_with_message_id = "conversation_messages"."id" LIMIT 1)`,
@@ -99,38 +103,7 @@ export function message(
 ): ConversationMessage | undefined {
   const row = repo.database
     .select({
-      id: conversationMessages.id,
-      sessionId: conversationMessages.sessionId,
-      runId: conversationMessages.runId,
-      replyToMessageId: conversationMessages.replyToMessageId,
-      role: conversationMessages.role,
-      agentId: conversationMessages.agentId,
-      roleId: conversationMessages.roleId,
-      roleSlug: conversationMessages.roleSlug,
-      roleDisplayName: conversationMessages.roleDisplayName,
-      roleCapability: conversationMessages.roleCapability,
-      rolePersistence: conversationMessages.rolePersistence,
-      contextMode: conversationMessages.contextMode,
-      delegationId: conversationMessages.delegationId,
-      fanoutBatchId: conversationMessages.fanoutBatchId,
-      routeKind: conversationMessages.routeKind,
-      routeAgentsJson: conversationMessages.routeAgentsJson,
-      routePendingAgentId: conversationMessages.routePendingAgentId,
-      sourceMessageId: conversationMessages.sourceMessageId,
-      originSideChatJson: conversationMessages.originSideChatJson,
-      originCrossSessionJson: conversationMessages.originCrossSessionJson,
-      workspaceRestoreJson: conversationMessages.workspaceRestoreJson,
-      terminalAttachmentsJson: conversationMessages.terminalAttachmentsJson,
-      conversationAttachmentsJson: conversationMessages.conversationAttachmentsJson,
-      skillsJson: sql<
-        string | null
-      >`json_extract(${conversationMessages.skillInvocationJson}, '$.selections')`,
-      state: conversationMessages.state,
-      sequence: conversationMessages.sequence,
-      createdAt: conversationMessages.createdAt,
-      updatedAt: conversationMessages.updatedAt,
-      contentBytes: messageBytes,
-      contentRevision: conversationMessages.contentRevision,
+      ...messageProjection,
       content: sql<
         string | null
       >`CASE WHEN ${messageBytes} <= ${CONVERSATION_MARKDOWN_BYTES} THEN ${messageText} ELSE NULL END`,
@@ -151,7 +124,9 @@ export function internalMessage(
 ): ConversationMessage | undefined {
   const row = repo.database
     .select({
-      ...getTableColumns(conversationMessages),
+      ...messageMetadataColumns,
+      isVisible: conversationMessages.isVisible,
+      skillInvocationJson: conversationMessages.skillInvocationJson,
       content: sql<
         string | null
       >`CASE WHEN ${messageBytes} <= ${BODY_INTERNAL_READ_BYTES} THEN ${messageText} ELSE NULL END`,
@@ -465,33 +440,20 @@ export function messagePreview(
 
 export function toMessage(
   repo: ConversationRepositoryHost,
-  row: Omit<
+  row: Pick<
     typeof conversationMessages.$inferSelect,
-    | 'contentChars'
-    | 'isVisible'
-    | 'finalSegmentOffset'
-    | 'skillInvocationJson'
-    | 'originSideChatJson'
-    | 'originCrossSessionJson'
-    | 'workspaceRestoreJson'
-    | 'terminalAttachmentsJson'
-    | 'conversationAttachmentsJson'
+    keyof typeof messageMetadataColumns | 'content'
   > & {
     isVisible?: boolean
     skillInvocationJson?: string | null
-    originSideChatJson?: string | null
-    originCrossSessionJson?: string | null
-    workspaceRestoreJson?: string | null
-    terminalAttachmentsJson?: string | null
-    conversationAttachmentsJson?: string | null
     skillsJson?: string | null
   },
-  liveSideChatTitles?: ReadonlyMap<string, ProjectedSessionTitle>,
+  liveSources?: ReadonlyMap<string, ProjectedSessionTitle>,
   liveProtectiveIds?: ReadonlySet<string>,
   liveHandoffs?: ReadonlyMap<string, WorkflowHandoffMessageMeta>,
 ): ConversationMessage {
-  const resolvedTitles = liveSideChatTitles ?? liveOriginSideChatTitles(repo, [row])
-  const resolvedCrossSessionSources = liveOriginCrossSessionSources(repo.database, [row])
+  const resolvedCrossSessionSources =
+    liveSources ?? liveOriginCrossSessionSources(repo.database, [row])
   const resolvedProtectiveIds = liveProtectiveIds ?? liveProtectiveCheckpointIds(repo, [row])
   const resolvedHandoffs = liveHandoffs ?? liveWorkflowHandoffs(repo, [row])
   const segMeta = row.role === 'assistant' ? segmentMetadata(repo.database, row.id) : undefined
@@ -525,7 +487,6 @@ export function toMessage(
     ...(row.routePendingAgentId ? { pendingAgentId: row.routePendingAgentId } : {}),
     ...toMessageRoute(row),
     ...toMessageSkills(row),
-    ...toOriginSideChat(row, resolvedTitles),
     ...toOriginCrossSession(row, resolvedCrossSessionSources),
     ...toWorkspaceRestore(row, resolvedProtectiveIds),
     ...(systemKindForMessage(row.role, row.content)

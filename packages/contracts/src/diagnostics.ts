@@ -177,8 +177,6 @@ export const diagnosticRequestTypeSchema = z.enum([
   'side-chat.create-receipt.request',
   'side-chat.list.request',
   'side-chat.discard-empty.request',
-  'side-chat.sync-main.request',
-  'side-chat.sync-main-receipt.request',
   'terminal.list.request',
   'terminal.create.request',
   'terminal.visibility.request',

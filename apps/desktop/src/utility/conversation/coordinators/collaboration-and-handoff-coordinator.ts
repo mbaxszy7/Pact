@@ -739,7 +739,6 @@ export class CollaborationAndHandoffCoordinator {
       !session.parentSessionId &&
       !isCrossSessionInput &&
       !input.metadata.workflowCommand &&
-      !input.metadata.originSideChat &&
       !input.metadata.replyToDecision
     const prefix: ComposerCommandPrefix = isCrossSessionInput
       ? { skills: [], argumentsStart: 0 }
@@ -1289,13 +1288,7 @@ export class CollaborationAndHandoffCoordinator {
     } else if (frozenTargetRoleId === LEAD_ROLE_ID) {
       targetActor = session.settings.lead.agentId
     }
-    if (
-      !next &&
-      !prefix.pact &&
-      !isCrossSessionInput &&
-      !input.metadata.originSideChat &&
-      frozenRole?.capability === 'write'
-    ) {
+    if (!next && !prefix.pact && !isCrossSessionInput && frozenRole?.capability === 'write') {
       if (
         !leaseWait &&
         !this.core.conversations.writes.pinQueuedWriter(
@@ -1422,7 +1415,6 @@ export class CollaborationAndHandoffCoordinator {
         expectedReceivedQueueRevision: input.queueRevision,
         expectedReceivedBodyInputId: input.inputId,
         receivedComments: input.comments,
-        ...(input.metadata.originSideChat ? { originSideChat: input.metadata.originSideChat } : {}),
         ...(input.metadata.originCrossSession
           ? { originCrossSession: input.metadata.originCrossSession }
           : {}),

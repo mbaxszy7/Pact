@@ -602,7 +602,6 @@ function freezeReturnedInput(repo: ConversationRepositoryHost, run: AgentRun): s
     message.role !== 'user' ||
     message.content === null ||
     message.originCrossSessionJson !== null ||
-    message.originSideChatJson !== null ||
     message.sourceMessageId !== null ||
     !returnedInputWasNotSubmitted(repo, run)
   )

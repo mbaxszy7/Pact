@@ -21,6 +21,7 @@ import {
 import type { PactDrizzleDatabase } from '../drizzle-database.js'
 import type { ConversationRepositoryHost } from './context.js'
 
+import { effectiveLeadPermissionMode } from '../effective-session-settings.js'
 import { isSilentClarification } from '../live-predicates.js'
 import {
   agentRuns,
@@ -187,7 +188,11 @@ export function coalesceCrossSessionQueuedInput(
     }
     const existingMeta = storedReceivedMetadata(existingRow.metadataJson)
     const existingOrigin = existingMeta.originCrossSession
-    if (!existingOrigin) {
+    if (
+      !existingOrigin ||
+      existingOrigin.kind === 'side_chat' ||
+      validatedIncoming.kind === 'side_chat'
+    ) {
       throw new RunOperationConflictError(
         'One user message is already waiting in the target session.',
       )
@@ -262,7 +267,7 @@ export function coalesceCrossSessionQueuedInput(
       .select({
         queueRevision: sessions.queueRevision,
         parentSessionId: sessions.parentSessionId,
-        leadPermissionMode: sessionSettingsRevisions.leadPermissionMode,
+        leadPermissionMode: effectiveLeadPermissionMode,
         leadCapability: sessionSettingsRevisions.leadCapability,
       })
       .from(sessions)

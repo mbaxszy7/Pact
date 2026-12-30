@@ -27,7 +27,6 @@ import type {
   NativeRebuildOperation,
   NormalizedAgentEvent,
   OriginCrossSession,
-  OriginSideChat,
   PendingNativeRebuild,
   RebuildInputRecovery,
   RebuildReturnedInputRecord,
@@ -307,7 +306,6 @@ export interface ConversationRepositoryHost {
     waitingForWork?: boolean,
     anchorRunId?: string,
     options?: {
-      originSideChat?: OriginSideChat
       originCrossSession?: OriginCrossSession
       initialQueueState?: 'queued' | 'paused'
       initialQueueReason?: string
@@ -318,7 +316,6 @@ export interface ConversationRepositoryHost {
         | undefined
       writeLeaseWait?: import('@pact/contracts').CollaborationReceivedMetadata['writeLeaseWait']
       allowBackgroundWait?: boolean
-      syncMainOperationId?: string
       targetRoleId?: string
       targetRoleSlug?: string
       terminalAttachments?: TerminalAttachmentSnapshot[]

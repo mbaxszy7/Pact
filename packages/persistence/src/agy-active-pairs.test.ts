@@ -337,7 +337,7 @@ describe('Module 1 persistence: Antigravity (agy), Lead CLI switching, and Custo
     expect(updated.session.settings.lead.permissionMode).toBe('full')
   })
 
-  it('enforces all atomic transaction gates when switching Lead CLI and resets retiring full access without mutating child Side Chats', async () => {
+  it('enforces all atomic transaction gates when switching Lead CLI and resets retiring full access while preserving child Side Chat locked Lead CLI and inheriting reset permission live', async () => {
     const { db, repo, sessions, sessionId } = await createFixture('codex', 'claude')
 
     // Grant 'full' permission to Lead codex and create a child Side Chat before switching
@@ -543,10 +543,10 @@ describe('Module 1 persistence: Antigravity (agy), Lead CLI switching, and Custo
     // Retiring Lead's 'full' permission was reset to 'ask'
     expect(swapped.session.settings.lead.permissionMode).toBe('ask')
 
-    // Child Side Chat's locked settings revision was NOT mutated
+    // Child Side Chat keeps its locked Lead CLI while dynamically inheriting parent's reset permission mode
     const childSideChat = sessions.find(sideReceipt.sideChat.id)!
     expect(childSideChat.settings.lead.agentId).toBe('codex')
-    expect(childSideChat.settings.lead.permissionMode).toBe('full')
+    expect(childSideChat.settings.lead.permissionMode).toBe('ask')
 
     // After switching Lead to agy, Lead's native context was reset to generation 2 / ready
     const leadCtx = repo.nativeContext(sessionId, 'agy', LEAD_ROLE_ID)

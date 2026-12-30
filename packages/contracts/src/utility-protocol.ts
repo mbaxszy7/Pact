@@ -427,8 +427,6 @@ import {
   listSideChatsInputSchema,
   listSideChatsPageSchema,
   readSideChatReceiptInputSchema,
-  sideChatSyncMainInputSchema,
-  sideChatSyncMainReceiptSchema,
   type CreateSideChatInput,
   type CreateSideChatReceipt,
   type DiscardEmptySideChatInput,
@@ -436,8 +434,6 @@ import {
   type ListSideChatsInput,
   type ListSideChatsPage,
   type ReadSideChatReceiptInput,
-  type SideChatSyncMainInput,
-  type SideChatSyncMainReceipt,
 } from './side-chats.js'
 import {
   skillCatalogReadSchema,
@@ -1193,17 +1189,6 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     input: discardEmptySideChatInputSchema,
   }),
   z.strictObject({
-    type: z.literal('side-chat.sync-main.request'),
-    requestId: z.string().uuid(),
-    input: sideChatSyncMainInputSchema,
-    ownerKey: z.string().uuid().optional(),
-  }),
-  z.strictObject({
-    type: z.literal('side-chat.sync-main-receipt.request'),
-    requestId: z.string().uuid(),
-    input: readSideChatReceiptInputSchema,
-  }),
-  z.strictObject({
     type: z.literal('terminal.list.request'),
     requestId: z.string().uuid(),
     input: terminalListInputSchema,
@@ -1723,16 +1708,6 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
     result: rpcResultSchema(discardEmptySideChatResultSchema),
   }),
   z.strictObject({
-    type: z.literal('side-chat.sync-main.response'),
-    requestId: z.string().uuid(),
-    result: rpcResultSchema(sideChatSyncMainReceiptSchema),
-  }),
-  z.strictObject({
-    type: z.literal('side-chat.sync-main-receipt.response'),
-    requestId: z.string().uuid(),
-    result: rpcResultSchema(sideChatSyncMainReceiptSchema.nullable()),
-  }),
-  z.strictObject({
     type: z.literal('terminal.list.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(terminalListResultSchema),
@@ -2192,10 +2167,6 @@ export interface DesktopBridge extends CodeReviewBridge, CodeIntelligenceBridge 
   discardEmptySideChat(
     input: DiscardEmptySideChatInput,
   ): Promise<RpcResult<DiscardEmptySideChatResult>>
-  syncSideChatToMain(input: SideChatSyncMainInput): Promise<RpcResult<SideChatSyncMainReceipt>>
-  readSyncSideChatReceipt(
-    input: ReadSideChatReceiptInput,
-  ): Promise<RpcResult<SideChatSyncMainReceipt | null>>
   writeConversationImage(
     input: import('./images.js').ImageWriteInput,
   ): Promise<RpcResult<import('./images.js').ImageWriteState>>

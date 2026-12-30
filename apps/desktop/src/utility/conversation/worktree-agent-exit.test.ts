@@ -345,9 +345,10 @@ describe('Stage 2: Unified 3-CLI exit_worktree MCP tool & bidirectional cutover'
     expect(codexWorktreeCatalog(true, mainPort).map((t) => t.name)).toEqual(['enter_worktree'])
 
     const mainMask = codexSessionControlMask(mainPort, true, false, true)
-    expect(mainMask).toHaveLength(7)
+    expect(mainMask).toHaveLength(8)
     expect(mainMask[1]).toBe('1')
     expect(mainMask[6]).toBe('0')
+    expect(mainMask[7]).toBe('0')
 
     // Move session to active worktree (after settling mainRun)
     settleLeadRun(f.db, sid, mainRun.id)
@@ -370,11 +371,12 @@ describe('Stage 2: Unified 3-CLI exit_worktree MCP tool & bidirectional cutover'
     expect(wtPort.canExitWorktree).toBe(true)
     expect(codexWorktreeCatalog(true, wtPort).map((t) => t.name)).toEqual(['exit_worktree'])
 
-    // Codex 7th-bit mask flips and forces cold catalog reload
+    // Codex exit_worktree bit flips and forces cold catalog reload
     const wtMask = codexSessionControlMask(wtPort, true, false, true)
-    expect(wtMask).toHaveLength(7)
+    expect(wtMask).toHaveLength(8)
     expect(wtMask[1]).toBe('0')
-    expect(wtMask[6]).toBe('1')
+    expect(wtMask[6]).toBe('0')
+    expect(wtMask[7]).toBe('1')
     expect(wtMask).not.toBe(mainMask)
     expect(
       codexRequiresColdCatalog(

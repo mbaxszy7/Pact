@@ -31,7 +31,6 @@ import {
   type ConversationQueueState,
   type PersistedSkillInvocation,
   type OriginCrossSession,
-  type OriginSideChat,
   type RuntimeAgentId,
   type TerminalAttachmentSnapshot,
 } from '@pact/contracts'
@@ -39,6 +38,7 @@ import {
 import type { ConversationRepositoryHost } from './context.js'
 
 import { freezeOutputAtSteer } from '../conversation-output-snapshots.js'
+import { effectiveLeadPermissionMode } from '../effective-session-settings.js'
 import { refreshNativeSessionMetadata } from '../native-presence-metadata.js'
 import { liveRebuildWorkSql, supersedeUnconfirmedNativeRebuildsTx } from '../native-work-queries.js'
 import {
@@ -336,7 +336,6 @@ export function receiveQueuedInput(
   anchorRunId?: string,
   waitingForWork = true,
   options?: {
-    originSideChat?: OriginSideChat
     originCrossSession?: OriginCrossSession
     initialQueueState?: 'queued' | 'paused'
     initialQueueReason?: string
@@ -345,7 +344,6 @@ export function receiveQueuedInput(
     universalSkillInvocation?: import('@pact/contracts').FrozenUniversalSkillInvocation | undefined
     writeLeaseWait?: import('@pact/contracts').CollaborationReceivedMetadata['writeLeaseWait']
     allowBackgroundWait?: boolean
-    syncMainOperationId?: string
     targetRoleId?: string
     targetRoleSlug?: string
     terminalAttachments?: TerminalAttachmentSnapshot[]
@@ -723,7 +721,6 @@ export function transitionClaudeSuccessor(
         if (
           metadata.workflowCommand ||
           metadata.originCrossSession ||
-          metadata.originSideChat ||
           metadata.replyToDecision ||
           metadata.writeLeaseWait ||
           metadata.parallelTargets?.length ||
@@ -1662,7 +1659,7 @@ export function prepareQueuedSteer(
         const targetRow = repo.database
           .select({
             parentSessionId: sessions.parentSessionId,
-            leadPermissionMode: sessionSettingsRevisions.leadPermissionMode,
+            leadPermissionMode: effectiveLeadPermissionMode,
             leadCapability: sessionSettingsRevisions.leadCapability,
           })
           .from(sessions)
@@ -2018,9 +2015,6 @@ export function markQueuedSteerAccepted(
         role: 'user',
         routeKind: route.type,
         routeAgentsJson: JSON.stringify([run.agentId]),
-        originSideChatJson: received.metadata.originSideChat
-          ? JSON.stringify(received.metadata.originSideChat)
-          : null,
         originCrossSessionJson: received.metadata.originCrossSession
           ? JSON.stringify(received.metadata.originCrossSession)
           : null,
@@ -2038,8 +2032,7 @@ export function markQueuedSteerAccepted(
         updatedAt: now,
       })
       .run()
-    if (!received.metadata.originSideChat && !received.metadata.originCrossSession)
-      advanceIntent(repo.database, op.sessionId)
+    if (!received.metadata.originCrossSession) advanceIntent(repo.database, op.sessionId)
     syncMessageSearchDocTx(repo.database, row.id)
     const { frozenSourceId, movedActivities } = freezeOutputAtSteer(
       repo.database,

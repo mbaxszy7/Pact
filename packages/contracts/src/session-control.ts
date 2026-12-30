@@ -88,7 +88,10 @@ export const SESSION_CONTROL_READ_TOOL_NAMES = [
 
 export type SessionControlReadToolName = (typeof SESSION_CONTROL_READ_TOOL_NAMES)[number]
 
-export const SESSION_CONTROL_SIDE_CHAT_TOOL_NAMES = ['read_parent_session'] as const
+export const SESSION_CONTROL_SIDE_CHAT_TOOL_NAMES = [
+  'read_parent_session',
+  'send_parent_message',
+] as const
 
 export type SessionControlSideChatToolName = (typeof SESSION_CONTROL_SIDE_CHAT_TOOL_NAMES)[number]
 
@@ -750,6 +753,18 @@ export const sendSessionMessageToolResultSchema = z.strictObject({
 })
 export type SendSessionMessageToolResult = z.infer<typeof sendSessionMessageToolResultSchema>
 
+export const sendParentMessageToolInputSchema = z.strictObject({
+  message: sendSessionMessageToolInputShape.message,
+})
+export type SendParentMessageToolInput = z.infer<typeof sendParentMessageToolInputSchema>
+export const sendParentMessageToolResultSchema = sendSessionMessageToolResultSchema
+  .omit({ crossProject: true, coalescedCount: true, replyToCaller: true, deduplicated: true })
+  .extend({
+    cutoffId: z.uuid(),
+    deliveryStatus: z.enum(['dispatched', 'queued', 'steered', 'queued_paused']),
+  })
+export type SendParentMessageToolResult = z.infer<typeof sendParentMessageToolResultSchema>
+
 export const organizeSessionToolInputShape = {
   sessionId: z.uuid().optional(),
   title: z.string().trim().min(1).max(160).optional(),
@@ -789,26 +804,36 @@ export type OriginCrossSessionCoalescedSource = z.infer<
   typeof originCrossSessionCoalescedSourceSchema
 >
 
-export const originCrossSessionSchema = z.strictObject({
-  kind: z.enum(['sent', 'created_starter', 'caller_reply']),
-  sourceSessionId: z.uuid(),
-  sourceProjectId: z.uuid(),
-  sourceProjectName: z.string().min(1).max(200),
-  sourceSessionTitle: z.string().min(1).max(240),
-  sourceRunId: z.uuid().nullable(),
-  actionId: z.uuid(),
-  crossProject: z.boolean(),
-  hopDepth: z.number().int().min(1).max(SESSION_CONTROL_MAX_HOP_DEPTH),
-  sourcePermissionMode: sessionPermissionModeSchema.optional(),
-  sourceReadOnly: z.boolean().optional(),
-  sourceDeleted: z.boolean().optional(),
-  replyToCaller: z.boolean().optional(),
-  coalescedCount: z.number().int().min(1).max(SESSION_CONTROL_INBOX_MAX_ITEMS).optional(),
-  coalescedSources: z
-    .array(originCrossSessionCoalescedSourceSchema)
-    .max(SESSION_CONTROL_INBOX_MAX_ITEMS)
-    .optional(),
-})
+export const originCrossSessionSchema = z
+  .strictObject({
+    kind: z.enum(['sent', 'created_starter', 'caller_reply', 'side_chat']),
+    cutoffId: z.uuid().optional(),
+    sourceSessionTitlePlaceholderKind: titlePlaceholderKindSchema.optional(),
+    sourceSessionId: z.uuid(),
+    sourceProjectId: z.uuid(),
+    sourceProjectName: z.string().min(1).max(200),
+    sourceSessionTitle: z.string().min(1).max(240),
+    sourceRunId: z.uuid().nullable(),
+    actionId: z.uuid(),
+    crossProject: z.boolean(),
+    hopDepth: z.number().int().min(1).max(SESSION_CONTROL_MAX_HOP_DEPTH),
+    sourcePermissionMode: sessionPermissionModeSchema.optional(),
+    sourceReadOnly: z.boolean().optional(),
+    sourceDeleted: z.boolean().optional(),
+    replyToCaller: z.boolean().optional(),
+    coalescedCount: z.number().int().min(1).max(SESSION_CONTROL_INBOX_MAX_ITEMS).optional(),
+    coalescedSources: z
+      .array(originCrossSessionCoalescedSourceSchema)
+      .max(SESSION_CONTROL_INBOX_MAX_ITEMS)
+      .optional(),
+  })
+  .refine(
+    (origin) =>
+      origin.kind === 'side_chat'
+        ? !!origin.cutoffId && !origin.crossProject && !origin.replyToCaller
+        : !('cutoffId' in origin) && !('sourceSessionTitlePlaceholderKind' in origin),
+    { message: 'Invalid side chat provenance.' },
+  )
 export type OriginCrossSession = z.infer<typeof originCrossSessionSchema>
 
 export const sessionControlActionKindSchema = z.enum([
@@ -824,6 +849,8 @@ export const sessionControlActionStatusSchema = z.enum(['completed', 'queued_pau
 export type SessionControlActionStatus = z.infer<typeof sessionControlActionStatusSchema>
 
 export const sessionControlActionSummaryPayloadSchema = z.strictObject({
+  toParentMainChat: z.boolean().optional(),
+  cutoffId: z.uuid().optional(),
   messagePreview: z.string().max(240).optional(),
   messageFull: z.string().max(4_000).optional(),
   worktreeAttached: z.boolean().optional(),

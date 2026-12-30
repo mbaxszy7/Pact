@@ -7,10 +7,9 @@ import type {
   CollaborationTask,
   CreateSideChatInput,
   CreateSideChatReceipt,
-  RuntimeAgentId,
 } from '@pact/contracts'
 
-import { MAX_COMMENT_QUOTE_LENGTH, resolveMainChatSyncTarget } from '@pact/contracts'
+import { MAX_COMMENT_QUOTE_LENGTH } from '@pact/contracts'
 
 import type { ComposerDocument } from '../components/conversation/composer-document'
 import type { MessageTextSelection } from '../components/conversation/MessageSelectionSurface'
@@ -20,7 +19,7 @@ import type { SessionWorkspaceFlow } from '../components/workspace/useSessionWor
 
 import { useConversation } from '../components/conversation/useConversation'
 import { useSideChats } from '../components/workspace/useSideChats'
-import { useI18n } from '../i18n/LocaleProvider'
+import { resolveDisplayTitle, useI18n } from '../i18n/LocaleProvider'
 import { unwrapRpcResult } from '../query-client'
 import { formatLocalizedError } from '../rpc-result'
 
@@ -64,7 +63,6 @@ export interface SideChatFlow {
   subscribedSideChatId: string | undefined
   sideChatNavigationToken: number
   collaborationTask: CollaborationTask | null | undefined
-  mainTargetAgentId: RuntimeAgentId | undefined
   sideChatSettingsState: SideChatSettingsState
   creatingSideChat: boolean
   sideChatHandoffKey: string | undefined
@@ -325,14 +323,6 @@ export function useSideChatFlow({
     },
     staleTime: 5_000,
   })
-
-  const activeParentTask =
-    mainCollaborationQuery.data?.status === 'complete'
-      ? undefined
-      : (mainCollaborationQuery.data ?? undefined)
-  const mainTargetAgentId = selectedMainSession
-    ? resolveMainChatSyncTarget(selectedMainSession.settings.lead.agentId, activeParentTask)
-    : undefined
 
   const updateSideChatFromSession = sideChats.updateSideChatFromSession
   useLayoutEffect(() => {
@@ -976,14 +966,20 @@ export function useSideChatFlow({
   const resolveSideChatTitle = useCallback(
     (sideChatId: string, fallbackTitle: string): string => {
       if (sideChatSnapshotSession?.id === sideChatId) {
-        return sideChatSnapshotSession.title
+        return resolveDisplayTitle(
+          sideChatSnapshotSession.title,
+          sideChatSnapshotSession.titlePlaceholderKind,
+          t,
+        )
       }
       const cached = sideChatSessionsById[sideChatId]
-      if (cached) return cached.title
+      if (cached) return resolveDisplayTitle(cached.title, cached.titlePlaceholderKind, t)
       const summary = sideChats.items.find((item) => item.id === sideChatId)
-      return summary?.title ?? fallbackTitle
+      return summary
+        ? resolveDisplayTitle(summary.title, summary.titlePlaceholderKind, t)
+        : fallbackTitle
     },
-    [sideChatSnapshotSession, sideChatSessionsById, sideChats.items],
+    [sideChatSnapshotSession, sideChatSessionsById, sideChats.items, t],
   )
 
   const hasLockedSideChatSettings = (sideChatId: string): boolean => {
@@ -1095,7 +1091,6 @@ export function useSideChatFlow({
       effectiveSideChatVisible || effectivePreviewActive ? sideChatConversationId : undefined,
     sideChatNavigationToken,
     collaborationTask: mainCollaborationQuery.data,
-    mainTargetAgentId,
     sideChatSettingsState,
     creatingSideChat,
     sideChatHandoffKey,

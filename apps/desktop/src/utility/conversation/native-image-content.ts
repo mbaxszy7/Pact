@@ -83,7 +83,7 @@ function buildCutoffSupplementSections(
   }
   if (supplement.canReadParentSession) {
     sections.push(
-      'Parent session incremental read: Initial parent context is frozen at side-chat creation. Call read_parent_session only when the user asks about newer main-chat messages or latest parent progress.',
+      '@Main refers to the parent main chat. Initial parent context is frozen at side-chat creation. For questions about newer messages or progress use read_parent_session without sending anything. Only when the user asks in natural language to relay information, send a summary, notify or assign work to the main chat (with or without @Main), call send_parent_message({ message }). Make the message self-contained because the main chat cannot see this side chat history. Prefer built-in read-only and search tools for local code inspection.',
     )
   }
   return sections

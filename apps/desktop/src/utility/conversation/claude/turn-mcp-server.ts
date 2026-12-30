@@ -37,6 +37,7 @@ import {
   readPactLogsToolInputShape,
   readSessionToolInputShape,
   readTerminalToolInputShape,
+  sendParentMessageToolInputSchema,
   sendSessionMessageToolInputShape,
   sessionTitleInputSchema,
   sessionTitleInputShape,
@@ -114,6 +115,7 @@ export interface ClaudeTurnMcpServerParams {
   readonly sessionControlExitWorktreeAllowed?: boolean | undefined
   readonly sessionControlReadAllowed?: boolean | undefined
   readonly sessionControlReadParentAllowed?: boolean | undefined
+  readonly sessionControlSendParentAllowed?: boolean | undefined
   readonly sessionControlCreateOrMessageAllowed?: boolean | undefined
   readonly sessionControlOrganizeAllowed?: boolean | undefined
   readonly sessionControlProposeLeadHandoffAllowed?: boolean | undefined
@@ -231,6 +233,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
     delegateRoleAllowed,
     sessionControlReadAllowed,
     sessionControlReadParentAllowed,
+    sessionControlSendParentAllowed,
     sessionControlCreateOrMessageAllowed,
     sessionControlOrganizeAllowed,
     sessionControlProposeLeadHandoffAllowed,
@@ -315,6 +318,17 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
     input.host?.sessionControl?.canReadParentSession === true &&
     typeof input.host?.sessionControl?.readParentSession === 'function' &&
     typeof consumeAdmittedSessionControlCall === 'function',
+  )
+  const allowSessionControlSendParent = Boolean(
+    sessionControlSendParentAllowed &&
+    input.isSideChat &&
+    !input.delegationId &&
+    (input.subagentDepth ?? 0) === 0 &&
+    (serverName === PACT_MCP_SERVER_NAMES.lead ||
+      serverName === PACT_MCP_SERVER_NAMES.specialistDirect) &&
+    input.host?.sessionControl?.canSendParentMessage &&
+    input.host.sessionControl.sendParentMessage &&
+    consumeAdmittedSessionControlCall,
   )
   const allowSessionControlCreateOrMessage = Boolean(
     sessionControlCreateOrMessageAllowed &&
@@ -1169,6 +1183,54 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                   readOnlyHint: true,
                   destructiveHint: false,
                   idempotentHint: true,
+                  openWorldHint: false,
+                },
+              },
+            ),
+          ]
+        : []),
+      ...(allowSessionControlSendParent
+        ? [
+            tool(
+              'send_parent_message',
+              'Relay a self-contained message to the parent main chat only when requested by the user.',
+              sendParentMessageToolInputSchema.shape,
+              async (raw, extra) => {
+                const port = currentInput().host?.sessionControl
+                const id = consumeAdmittedSessionControlCall?.(
+                  extractClaudeToolUseId(extra),
+                  'send_parent_message',
+                  raw,
+                )
+                if (isRetired() || !port?.canSendParentMessage || !port.sendParentMessage || !id)
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message: 'Parent message was not admitted by the active side chat.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                const result = await port.sendParentMessage(raw, {
+                  nativeCallId: `claude:${id}`,
+                  signal: mergeSessionControlSignal(extra),
+                })
+                return {
+                  content: [{ type: 'text' as const, text: JSON.stringify(result) }],
+                  isError: !result.ok,
+                }
+              },
+              {
+                searchHint: 'send notify parent main chat',
+                annotations: {
+                  readOnlyHint: false,
+                  destructiveHint: false,
+                  idempotentHint: false,
                   openWorldHint: false,
                 },
               },

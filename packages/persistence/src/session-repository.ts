@@ -100,6 +100,7 @@ import {
   SessionPermissionConfirmationError,
 } from './default-session-settings-repository.js'
 import { lazyStatement, type PactDrizzleDatabase } from './drizzle-database.js'
+import { effectiveSessionSettings } from './effective-session-settings.js'
 import { liveRootSessions, liveSideChatsOf, sidebarVisibleSessions } from './live-predicates.js'
 import { updateSessionNativeMetadata } from './native-presence-metadata.js'
 import { readPinnedSkills, pinnedSkillsJson } from './pinned-skills.js'
@@ -351,7 +352,7 @@ export class SessionRepository {
         session: sessions,
         latestUserPromptRaw,
         forkError: sessionForkErrorExpr,
-        settings: sessionSettingsRevisions,
+        settings: effectiveSessionSettings,
         worktree: sessionWorktrees,
         latestRun: {
           agentId: agentRuns.agentId,
@@ -914,7 +915,7 @@ export class SessionRepository {
       .select({
         session: sessions,
         latestUserPromptRaw,
-        settings: sessionSettingsRevisions,
+        settings: effectiveSessionSettings,
         worktree: sessionWorktrees,
         forkError: sessionForkErrorExpr,
         groupId: sql<
@@ -1061,7 +1062,7 @@ export class SessionRepository {
       .select({
         session: sessions,
         latestUserPromptRaw,
-        settings: sessionSettingsRevisions,
+        settings: effectiveSessionSettings,
         forkError: sessionForkErrorExpr,
         sideChatHasContext: sql<
           number | null
@@ -1148,7 +1149,7 @@ export class SessionRepository {
 
   findSettingsRevision(sessionId: string, revision: number): SessionSettings | undefined {
     const row = this.database
-      .select()
+      .select(effectiveSessionSettings)
       .from(sessionSettingsRevisions)
       .where(
         and(

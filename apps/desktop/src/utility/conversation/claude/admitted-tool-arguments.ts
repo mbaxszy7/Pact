@@ -16,6 +16,7 @@ import {
   readSessionToolInputSchema,
   readTerminalToolInputSchema,
   sendSessionMessageToolInputSchema,
+  sendParentMessageToolInputSchema,
 } from '@pact/contracts'
 
 import { pactSkillInputs } from '../pact-skills/skill-mcp'
@@ -41,6 +42,7 @@ export function normalizeSessionControlArgs(toolName: string, raw: unknown): unk
     exit_worktree: exitWorktreeToolInputSchema,
     create_session: createSessionToolInputSchema,
     send_session_message: sendSessionMessageToolInputSchema,
+    send_parent_message: sendParentMessageToolInputSchema,
     organize_session: organizeSessionToolInputSchema,
     propose_lead_session_action: proposeLeadSessionActionToolInputSchema,
   }

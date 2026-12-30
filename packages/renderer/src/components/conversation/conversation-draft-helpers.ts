@@ -241,40 +241,6 @@ export const INITIAL_SYNC_TIMEOUT_MS = 20_000
 export const INLINE_INPUT_BYTES = 64 * 1024
 const INPUT_UPLOAD_TIMEOUT_MS = 10_000
 const INPUT_UPLOAD_CHARS = 8192
-export const MAX_PENDING_SYNC_MAIN_SESSIONS = 32
-
-export interface PendingSyncMain {
-  operationId: string
-  phase: 'preparing' | 'dispatched'
-  content: string
-  imageIds: string[]
-  commentIds: string[]
-  skills: ComposerSkillSelection[]
-  expectedRevision: number
-  expectedCommentsRevision: number
-  sourceDocument?: ConversationComposerDraft | undefined
-  inputId?: string | undefined
-  contentSha256?: string | undefined
-  inputPreparation?: AbortController | undefined
-}
-
-export function sameSyncMainPayload(
-  left: PendingSyncMain,
-  right: Omit<
-    PendingSyncMain,
-    'operationId' | 'phase' | 'inputPreparation' | 'inputId' | 'contentSha256' | 'sourceDocument'
-  >,
-): boolean {
-  return (
-    left.content === right.content &&
-    left.expectedCommentsRevision === right.expectedCommentsRevision &&
-    left.imageIds.length === right.imageIds.length &&
-    left.imageIds.every((id, index) => id === right.imageIds[index]) &&
-    left.commentIds.length === right.commentIds.length &&
-    left.commentIds.every((id, index) => id === right.commentIds[index]) &&
-    JSON.stringify(left.skills) === JSON.stringify(right.skills)
-  )
-}
 
 export async function sha256Hex(value: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', bodyTextEncoder.encode(value))
@@ -1063,11 +1029,6 @@ export interface ConversationFlow {
     expectedRevision: number,
     consumedImageIds?: readonly string[],
   ): void
-  syncToMain?: (
-    content: string,
-    commentIds: string[],
-    skills?: ComposerSkillSelection[],
-  ) => Promise<import('@pact/contracts').SideChatSyncMainReceipt | undefined>
   loading: boolean
   sending: boolean
   stopping: boolean

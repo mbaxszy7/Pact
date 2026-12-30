@@ -62,7 +62,11 @@ import {
   sessions,
   sessionSettingsRevisions,
 } from './schema/index.js'
-import { hasUnreadSessionMessage, projectSessionTitle } from './session-projection.js'
+import {
+  hasUnreadSessionMessage,
+  projectSessionTitle,
+  type ProjectedSessionTitle,
+} from './session-projection.js'
 
 function escapeSqlLikePattern(raw: string): string {
   return raw.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_')
@@ -1052,6 +1056,13 @@ function encodeBoundedActionSummary(summary: SessionControlActionSummaryPayload)
     return serialized
   }
   const minimal: SessionControlActionSummaryPayload = {
+    ...(validated.toParentMainChat
+      ? {
+          toParentMainChat: true,
+          cutoffId: validated.cutoffId,
+          deliveryStatus: validated.deliveryStatus,
+        }
+      : {}),
     ...(validated.messagePreview ? { messagePreview: validated.messagePreview.slice(0, 200) } : {}),
     ...(validated.worktreeAttached !== undefined
       ? { worktreeAttached: validated.worktreeAttached }
@@ -1394,7 +1405,7 @@ export function listSessionControlActionsTargetingChild(
 export function liveOriginCrossSessionSources(
   database: PactDrizzleDatabase,
   rows: ReadonlyArray<{ originCrossSessionJson?: string | null }>,
-): Map<string, { readonly title: string }> {
+): Map<string, ProjectedSessionTitle> {
   const ids = new Set<string>()
   for (const row of rows) {
     if (!row.originCrossSessionJson) continue
@@ -1405,7 +1416,7 @@ export function liveOriginCrossSessionSources(
       /* Ignore malformed metadata rows. */
     }
   }
-  const sources = new Map<string, { readonly title: string }>()
+  const sources = new Map<string, ProjectedSessionTitle>()
   if (ids.size === 0) return sources
   const uniqueIds = [...ids]
   for (let start = 0; start < uniqueIds.length; start += 200) {
@@ -1414,14 +1425,19 @@ export function liveOriginCrossSessionSources(
       .select({
         id: sessions.id,
         title: sessions.title,
+        parentSessionId: sessions.parentSessionId,
         titleSource: sessions.titleSource,
       })
       .from(sessions)
       .where(inArray(sessions.id, chunk))
       .all()
     for (const entry of fetched) {
-      const projected = projectSessionTitle(entry.title, entry.titleSource, 'session')
-      sources.set(entry.id, { title: projected.title.slice(0, 240) })
+      const projected = projectSessionTitle(
+        entry.title,
+        entry.titleSource,
+        entry.parentSessionId ? 'side_chat' : 'session',
+      )
+      sources.set(entry.id, { ...projected, title: projected.title.slice(0, 240) })
     }
   }
   return sources

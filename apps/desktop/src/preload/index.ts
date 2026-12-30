@@ -2,12 +2,7 @@ import { contextBridge, ipcRenderer } from 'electron'
 
 import type { DesktopBridge } from '@pact/contracts'
 
-import {
-  IPC_CHANNELS,
-  SIDE_CHAT_SYNC_INLINE_BYTES,
-  CONVERSATION_INPUT_PART_CHARS,
-} from '@pact/contracts/channels'
-import { utf8ByteLength } from '@pact/contracts/utf8'
+import { IPC_CHANNELS, CONVERSATION_INPUT_PART_CHARS } from '@pact/contracts/channels'
 import {
   isIpcTraffic,
   hasLogicalIpcFixtureNonce,
@@ -485,16 +480,6 @@ const bridge: DesktopBridge = {
   readCreateSideChatReceipt: (input) => invoke(IPC_CHANNELS.sideChatCreateReceipt, input),
   listSideChats: (input) => invoke(IPC_CHANNELS.sideChatList, input),
   discardEmptySideChat: (input) => invoke(IPC_CHANNELS.sideChatDiscardEmpty, input),
-  syncSideChatToMain: async (input) => {
-    if (typeof input?.content === 'string') {
-      const trimmed = input.content.trim()
-      if (utf8ByteLength(trimmed) > SIDE_CHAT_SYNC_INLINE_BYTES)
-        throw new RangeError('Inline side-chat sync content exceeds the 64 KiB limit.')
-      return invoke(IPC_CHANNELS.sideChatSyncMain, { ...input, content: trimmed })
-    }
-    return invoke(IPC_CHANNELS.sideChatSyncMain, input)
-  },
-  readSyncSideChatReceipt: (input) => invoke(IPC_CHANNELS.sideChatSyncMainReceipt, input),
   writeConversationImage: (input) => invoke(IPC_CHANNELS.conversationImageWrite, input),
   chooseConversationImages: (input) => invoke(IPC_CHANNELS.conversationImageChoose, input),
   readConversationImage: (input) => invoke(IPC_CHANNELS.conversationImageRead, input),

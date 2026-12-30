@@ -23,7 +23,6 @@ import type {
   NativeQuitPreparation,
   NativeUserInputResult,
   OriginCrossSession,
-  OriginSideChat,
   RoleCapability,
   RolePersistence,
   RpcResult,
@@ -903,17 +902,6 @@ export interface DirectFanoutOwner {
   completion: Promise<void>
 }
 
-export interface SendSyncOptions {
-  frozenUniversal?: FrozenUniversalSkillInvocation | null | undefined
-  originSideChat?: OriginSideChat | undefined
-  syncMainOperationId?: string | undefined
-  initialWaitContext?: {
-    readonly anchorRunId?: string | undefined
-    readonly stopEpoch: number
-    readonly stopObserved: boolean
-  }
-}
-
 export interface DirectWriter {
   sessionId: string
   roleId: string
@@ -951,9 +939,7 @@ export interface SendOptions {
   queuedPlanReviewerRoleId?: string | undefined
   retryOriginalRoleId?: string | undefined
   retryOriginalTurnWriteAccess?: 'read_only' | 'write' | undefined
-  originSideChat?: OriginSideChat | undefined
   originCrossSession?: OriginCrossSession | undefined
-  syncMainOperationId?: string | undefined
   resolvedTerminalAttachments?: TerminalAttachmentSnapshot[] | undefined
   resolvedConversationAttachments?: ConversationAttachmentSnapshot[] | undefined
   resendFreshFromRunId?: string | undefined

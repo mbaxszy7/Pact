@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -706,67 +706,67 @@ describe('FrozenSourceReader authorizedCutoffIds enforcement and bounds', () => 
   })
 })
 
-describe('syncSideChatToMain behavior', () => {
-  it('bypasses side-chat busy state, strips @Main, routes originSideChat with live title, and queues when parent is busy', async () => {
+describe('send_parent_message natural-language tool and live permission inheritance', () => {
+  it('R05, R08, R10: delivers send_parent_message with originCrossSession(kind=side_chat), live title, cutoff, idempotency, and queues when parent is busy without coalescing', async () => {
     const f = await createFixture()
     const created = await f.createSideChat()
     const sideChatId = created.sideChat.id
 
-    // Hold a run active on the side chat so the side chat is busy.
+    // Hold a live side-chat Lead root turn so we can invoke its real sessionControl.sendParentMessage port.
     mockState.holdSessions.add(sideChatId)
     const sideSend = await f.conversation.send({
       sessionId: sideChatId,
       clientMessageId: randomUUID(),
-      content: 'Investigate deadlock',
+      content: '你总结一下上面的聊天，让@Main知晓',
       expectedCommentsRevision: 0,
       commentIds: [],
     })
     expect(sideSend.ok).toBe(true)
     await vi.waitFor(() => expect(mockState.heldRuns.has(sideChatId)).toBe(true), { interval: 5 })
 
-    const commentsRevisionFor = (sessionId: string): number => {
-      const drafts = f.db.conversationRepository.readPage({ scope: 'drafts', sessionId })
-      if (drafts.scope !== 'drafts') throw new Error('Missing drafts page')
-      return drafts.commentsRevision
-    }
+    const sideRun = mockState.heldRuns.get(sideChatId)!
+    const scPort = sideRun.input.host?.sessionControl
+    expect(scPort?.canReadParentSession).toBe(true)
+    expect(scPort?.canSendParentMessage).toBe(true)
+    expect(scPort?.canCreateOrMessage).toBe(false)
 
-    // Sync to main succeeds even while side chat is actively streaming!
-    const syncOpId = randomUUID()
-    const synced = await f.conversation.syncSideChatToMain({
-      operationId: syncOpId,
-      sideChatId,
-      content: '@Main Use optimistic locking here',
-      imageIds: [],
-      commentIds: [],
-      skills: [],
-      expectedCommentsRevision: commentsRevisionFor(sideChatId),
+    // 1. Invoke send_parent_message with a summary (and verify idempotent replay with same nativeCallId).
+    const callId = `call-${randomUUID()}`
+    const delivered = await scPort!.sendParentMessage!(
+      { message: 'Takeaway: use optimistic locking on cursor updates.' },
+      { nativeCallId: callId },
+    )
+    expect(delivered).toMatchObject({
+      ok: true,
+      targetSessionId: f.parentSessionId,
+      deliveryStatus: 'dispatched',
     })
-    expect(synced.ok).toBe(true)
-    if (!synced.ok) throw new Error(synced.error.message)
-    expect(synced.value).toMatchObject({
-      operationId: syncOpId,
-      sideChatId,
-      parentSessionId: f.parentSessionId,
-      disposition: 'sent',
-      queuedOperationId: null,
-    })
-    expect(synced.value.mainMessageId).toBeTruthy()
+    if (!delivered.ok) throw new Error(delivered.message)
+    expect(delivered.cutoffId).toBeTruthy()
+    expect(delivered.deliveredMessageId).toBeTruthy()
 
-    // Idempotent receipt read returns the exact same receipt.
-    await expect(
-      f.conversation.readSyncSideChatReceipt({ operationId: syncOpId }),
-    ).resolves.toEqual(synced)
+    const replayed = await scPort!.sendParentMessage!(
+      { message: 'Takeaway: use optimistic locking on cursor updates.' },
+      { nativeCallId: callId },
+    )
+    expect(replayed).toEqual(delivered)
 
-    // Wait for parent run to finish and check originSideChat metadata + stripped content.
+    // Release side-chat run and verify parent wakes up and runs with the summary.
+    sideRun.release()
     await vi.waitFor(
       () => expect(mockState.runs.some((r) => r.sessionId === f.parentSessionId)).toBe(true),
       { interval: 5 },
     )
-    const parentRun = mockState.runs.find((r) => r.sessionId === f.parentSessionId)!
-    expect(parentRun.promptEnvelope.message.content).toBe('Use optimistic locking here')
-    expect(parentRun.host?.workflow?.sourceReader).toBeDefined()
+    await vi.waitFor(() => expect(f.conversation.diagnostics().activeExecutions).toBe(0), {
+      interval: 5,
+    })
 
-    // Live title resolution updates originSideChat.sideChatTitle on read.
+    const parentRun = mockState.runs.find((r) => r.sessionId === f.parentSessionId)!
+    expect(parentRun.promptEnvelope.message.content).toBe(
+      'Takeaway: use optimistic locking on cursor updates.',
+    )
+
+    // R10: Live side-chat title updates originCrossSession.sourceSessionTitle on read.
     f.db.sessionRepository.rename(sideChatId, 'Deadlock investigation')
     const parentPage = await f.conversation.load({
       scope: 'messages',
@@ -776,26 +776,30 @@ describe('syncSideChatToMain behavior', () => {
       throw new Error('Expected messages page')
     }
     const syncedMsg = parentPage.value.messages.find(
-      (entry) => entry.message.id === synced.value.mainMessageId,
+      (entry) => entry.message.id === delivered.deliveredMessageId,
     )
-    expect(syncedMsg?.message.originSideChat).toEqual({
-      sideChatId,
-      cutoffId: synced.value.cutoffId,
-      sideChatTitle: 'Deadlock investigation',
+    expect(syncedMsg?.message.originCrossSession).toMatchObject({
+      kind: 'side_chat',
+      cutoffId: delivered.cutoffId,
+      sourceSessionId: sideChatId,
+      sourceSessionTitle: 'Deadlock investigation',
+      crossProject: false,
     })
 
-    // Release side chat run, then hold a parent run so next sync queues cleanly.
-    mockState.heldRuns.get(sideChatId)?.release()
-    await vi.waitFor(() => expect(f.conversation.diagnostics().activeExecutions).toBe(0), {
-      interval: 5,
-    })
+    // R09: Calling sendParentMessage on a retired turn fails closed.
+    const retiredRes = await scPort!.sendParentMessage!(
+      { message: 'Late message after turn settled' },
+      { nativeCallId: `call-${randomUUID()}` },
+    )
+    expect(retiredRes).toMatchObject({ ok: false, code: 'unauthorized_caller' })
 
+    // R08: Hold a parent run, then send from a fresh side-chat turn -> queues cleanly; second send conflicts (no coalescing).
     mockState.holdSessions.add(f.parentSessionId)
     const parentBusySend = await f.conversation.send({
       sessionId: f.parentSessionId,
       clientMessageId: randomUUID(),
       content: 'Long parent task',
-      expectedCommentsRevision: commentsRevisionFor(f.parentSessionId),
+      expectedCommentsRevision: 0,
       commentIds: [],
     })
     expect(parentBusySend.ok).toBe(true)
@@ -803,384 +807,71 @@ describe('syncSideChatToMain behavior', () => {
       interval: 5,
     })
 
-    const queueSyncOpId = randomUUID()
-    const queuedSync = await f.conversation.syncSideChatToMain({
-      operationId: queueSyncOpId,
-      sideChatId,
-      content: '@Main Follow up once finished',
-      imageIds: [],
-      commentIds: [],
-      skills: [],
-      expectedCommentsRevision: commentsRevisionFor(sideChatId),
-    })
-    expect(queuedSync.ok).toBe(true)
-    if (!queuedSync.ok) throw new Error(queuedSync.error.message)
-    expect(queuedSync.value).toMatchObject({
-      operationId: queueSyncOpId,
-      sideChatId,
-      parentSessionId: f.parentSessionId,
-      disposition: 'queued',
-      mainMessageId: null,
-    })
-    expect(queuedSync.value.queuedOperationId).toBeTruthy()
-
-    // A second sync while one message is already queued on parent is refused.
-    const secondQueued = await f.conversation.syncSideChatToMain({
-      operationId: randomUUID(),
-      sideChatId,
-      content: '@Main Another queued message',
-      imageIds: [],
-      commentIds: [],
-      skills: [],
-      expectedCommentsRevision: commentsRevisionFor(sideChatId),
-    })
-    expect(secondQueued).toMatchObject({
-      ok: false,
-      error: { code: 'CONFLICT', message: expect.stringMatching(/already queued/u) },
-    })
-
-    mockState.heldRuns.get(f.parentSessionId)?.release()
-  })
-
-  it('refuses syncSideChatToMain on native takeover, recovery required, archived, archive-busy, quit-sealed, and disposed states', async () => {
-    const f = await createFixture()
-    const created = await f.createSideChat()
-    const sideChatId = created.sideChat.id
-
-    const trySync = () => {
-      const drafts = f.db.conversationRepository.readPage({
-        scope: 'drafts',
-        sessionId: sideChatId,
-      })
-      const rev = drafts.scope === 'drafts' ? drafts.commentsRevision : 0
-      return f.conversation.syncSideChatToMain({
-        operationId: randomUUID(),
-        sideChatId,
-        content: '@Main Takeaway',
-        imageIds: [],
-        commentIds: [],
-        skills: [],
-        expectedCommentsRevision: rev,
-      })
+    const commentsRevisionFor = (sessionId: string): number => {
+      const drafts = f.db.conversationRepository.readPage({ scope: 'drafts', sessionId })
+      if (drafts.scope !== 'drafts') throw new Error('Missing drafts page')
+      return drafts.commentsRevision
     }
 
-    // 1. Native takeover on side chat (pending native permission interaction).
-    mockState.requestPermissionSessions.add(sideChatId)
-    const permSend = await f.conversation.send({
+    const sideSend2 = await f.conversation.send({
       sessionId: sideChatId,
       clientMessageId: randomUUID(),
-      content: 'Needs permission',
-      expectedCommentsRevision: 0,
+      content: '把第二个结论发给主聊',
+      expectedCommentsRevision: commentsRevisionFor(sideChatId),
       commentIds: [],
     })
-    expect(permSend.ok).toBe(true)
-    await vi.waitFor(
-      async () => {
-        const page = await f.conversation.load({ scope: 'messages', sessionId: sideChatId })
-        expect(
-          page.ok &&
-            page.value.scope === 'messages' &&
-            (page.value.header.pendingNativeInteractions?.length ?? 0) > 0,
-        ).toBe(true)
-      },
-      { interval: 5 },
+    expect(sideSend2).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(mockState.heldRuns.has(sideChatId)).toBe(true), { interval: 5 })
+    const sideRun2 = mockState.heldRuns.get(sideChatId)!
+
+    const queuedRes = await sideRun2.input.host!.sessionControl!.sendParentMessage!(
+      { message: '/plan Follow up once finished (must stay plain text, never workflow)' },
+      { nativeCallId: `call-${randomUUID()}` },
     )
-    expect(await trySync()).toMatchObject({
-      ok: false,
-      error: { code: 'CONFLICT', message: expect.stringMatching(/pending native permission/u) },
-    })
-    // Settle the takeover run cleanly by responding to the pending permission.
-    mockState.requestPermissionSessions.delete(sideChatId)
-    const pendingPage = await f.conversation.load({ scope: 'messages', sessionId: sideChatId })
-    if (!pendingPage.ok || pendingPage.value.scope !== 'messages') {
-      throw new Error('Expected messages page')
-    }
-    const pendingInteraction = pendingPage.value.header.pendingNativeInteractions![0]!
-    const heldRun = mockState.heldRuns.get(sideChatId)!
-    expect(
-      f.conversation.respondNativePermission({
-        operationId: heldRun.input.runId,
-        permissionId: pendingInteraction.request.id,
-        decision: 'allow',
-      }).ok,
-    ).toBe(true)
-    mockState.heldRuns.get(sideChatId)?.release()
+    expect(queuedRes).toMatchObject({ ok: true, deliveryStatus: 'queued' })
+
+    const secondConflict = await sideRun2.input.host!.sessionControl!.sendParentMessage!(
+      { message: 'Another queued message while one is already waiting' },
+      { nativeCallId: `call-${randomUUID()}` },
+    )
+    expect(secondConflict).toMatchObject({ ok: false, code: 'conflict' })
+
+    sideRun2.release()
+    mockState.holdSessions.delete(f.parentSessionId)
+    mockState.heldRuns.get(f.parentSessionId)?.release()
     await vi.waitFor(() => expect(f.conversation.diagnostics().activeExecutions).toBe(0), {
       interval: 5,
     })
-
-    // 2. Active native check on parent session (and on side chat).
-    await f.sendAndSettle(f.parentSessionId, 'Establish parent native context')
-    f.db.conversationRepository.setContinuation(f.parentSessionId, 'codex', 'checking')
-    expect(await trySync()).toMatchObject({
-      ok: false,
-      error: { code: 'NATIVE_CONTEXT_RECOVERY_REQUIRED' },
-    })
-    f.db.conversationRepository.setContinuation(f.parentSessionId, 'codex', 'ready')
-    f.db.conversationRepository.setContinuation(sideChatId, 'codex', 'checking')
-    expect(await trySync()).toMatchObject({
-      ok: false,
-      error: { code: 'NATIVE_CONTEXT_RECOVERY_REQUIRED' },
-    })
-    f.db.conversationRepository.setContinuation(sideChatId, 'codex', 'ready')
-
-    // 3. Archive operation actively stopping parent blocks side chat sync.
-    const archiveOpId = randomUUID()
-    const archiveOwner = randomUUID()
-    const archiveContext = f.db.conversationRepository.archives.context({
-      kind: 'session',
-      sessionId: f.parentSessionId,
-    })
-    f.db.conversationRepository.archives.prepare(
-      {
-        operationId: archiveOpId,
-        scope: { kind: 'session', sessionId: f.parentSessionId },
-        ...archiveContext,
-        tasks: [],
-        expiresAt: new Date(Date.now() + 60_000).toISOString(),
-      },
-      archiveOwner,
-    )
-    f.db.conversationRepository.archives.claim(archiveOpId, archiveOwner, [], [], () => undefined)
-    expect(f.db.conversationRepository.archives.blocksSession(sideChatId)).toBe(true)
-    expect(await trySync()).toMatchObject({
-      ok: false,
-      error: { code: 'CONFLICT' },
-    })
-    f.db.conversationRepository.archives.fail(
-      archiveOpId,
-      [],
-      'Cancelled test archive block',
-      false,
-    )
-    f.db.conversationRepository.archives.releaseResolved(archiveOpId)
-
-    // 4. Archived side chat refuses sync.
-    const archivedSide = await f.createSideChat()
-    f.db.sessionRepository.archive(archivedSide.sideChat.id)
-    expect(
-      await f.conversation.syncSideChatToMain({
-        operationId: randomUUID(),
-        sideChatId: archivedSide.sideChat.id,
-        content: '@Main Should fail',
-        imageIds: [],
-        commentIds: [],
-        skills: [],
-        expectedCommentsRevision: 0,
-      }),
-    ).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
-
-    // 5. Quit-sealed (closing) state refuses sync.
-    const quitOpId = randomUUID()
-    const quitPrep = f.conversation.prepareNativeQuit({ operationId: quitOpId })
-    expect(quitPrep.ok).toBe(true)
-    expect(await trySync()).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
-    f.conversation.cancelNativeQuit({ operationId: quitOpId })
-
-    // 6. Disposed (closing) state refuses sync.
-    await f.conversation.dispose()
-    expect(await trySync()).toMatchObject({ ok: false, error: { code: 'RUNTIME_UNAVAILABLE' } })
+    // R06: The /plan-prefixed Agent message did NOT start a collaboration workflow on parent.
+    expect(f.db.conversationRepository.collaboration(f.parentSessionId)).toBeUndefined()
   })
 
-  it('validates Skills against the parent target Agent and rejects residual Pact/route directives', async () => {
-    const f = await createFixture()
-    const codexSkillPath = join(f.projectDir, 'codex-deploy.md')
-    const claudeSkillPath = join(f.projectDir, 'claude-only.md')
-    await writeFile(codexSkillPath, '# Deploy skill\n')
-    await writeFile(claudeSkillPath, '# Claude-only skill\n')
-    mockState.skills.codex = [
-      { name: 'deploy', description: 'Deploy via codex', scope: 'user', path: codexSkillPath },
-    ]
-    mockState.skills.claude = [
-      {
-        name: 'claudeonly',
-        description: 'Only available on claude',
-        scope: 'user',
-        path: claudeSkillPath,
-      },
-    ]
-
-    const created = await f.createSideChat()
-    const sideChatId = created.sideChat.id
-
-    // Residual Pact commands or agent routes after @Main are rejected.
-    for (const badContent of [
-      '@Main /plan write plan',
-      '@Main /build code it',
-      '@Main /review review it',
-      '@Main /btw nested',
-      '@Main @claude ask claude',
-      '@Main @all ask both',
-    ]) {
-      // oxlint-disable-next-line no-await-in-loop -- Validate each residual directive independently.
-      const rejected = await f.conversation.syncSideChatToMain({
-        operationId: randomUUID(),
-        sideChatId,
-        content: badContent,
-        imageIds: [],
-        commentIds: [],
-        skills: [],
-        expectedCommentsRevision: 0,
-      })
-      expect(rejected).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
-    }
-
-    // Skill existing only on claude fails validation against parent target agent (codex).
-    const claudeCatalog = await f.conversation.readSkillCatalog({
-      sessionId: f.parentSessionId,
-      agentId: 'claude',
-      query: '',
-      offset: 0,
-      refresh: false,
-    })
-    if (!claudeCatalog.ok) throw new Error(claudeCatalog.error.message)
-    const claudeEntry = claudeCatalog.value.skills[0]!
-
-    const wrongAgentOpId = randomUUID()
-    const wrongAgentResult = await f.conversation.syncSideChatToMain({
-      operationId: wrongAgentOpId,
-      sideChatId,
-      content: '@Main /claudeonly do work',
-      imageIds: [],
-      commentIds: [],
-      skills: [
-        {
-          id: claudeEntry.id,
-          name: 'claudeonly',
-          agentId: 'claude',
-          start: 6,
-          end: 17,
-        },
-      ],
-      expectedCommentsRevision: 0,
-    })
-    expect(wrongAgentResult).toMatchObject({ ok: false })
-    expect(await f.conversation.readSyncSideChatReceipt({ operationId: wrongAgentOpId })).toEqual({
-      ok: true,
-      value: null,
-    })
-    expect(f.db.conversationRepository.read(f.parentSessionId).messages).toHaveLength(0)
-
-    // Skill valid on parent target agent (codex) succeeds with shifted offsets and frozen invocation.
-    const codexCatalog = await f.conversation.readSkillCatalog({
-      sessionId: f.parentSessionId,
-      agentId: 'codex',
-      query: '',
-      offset: 0,
-      refresh: false,
-    })
-    if (!codexCatalog.ok) throw new Error(codexCatalog.error.message)
-    const codexEntry = codexCatalog.value.skills[0]!
-
-    const validResult = await f.conversation.syncSideChatToMain({
-      operationId: randomUUID(),
-      sideChatId,
-      content: '@Main /deploy staging',
-      imageIds: [],
-      commentIds: [],
-      skills: [
-        {
-          id: codexEntry.id,
-          name: 'deploy',
-          agentId: 'codex',
-          start: 6,
-          end: 13,
-        },
-      ],
-      expectedCommentsRevision: 0,
-    })
-    expect(validResult.ok).toBe(true)
-    await vi.waitFor(() => expect(mockState.runs).toHaveLength(1), { interval: 5 })
-    expect(mockState.runs[0]!.sessionId).toBe(f.parentSessionId)
-    expect(mockState.runs[0]!.promptEnvelope.skillInvocation?.bindings).toEqual([
-      expect.objectContaining({ agentId: 'codex', name: 'deploy', id: codexEntry.id }),
-    ])
-    expect(mockState.runs[0]!.promptEnvelope.skillInvocation?.arguments).toBe('staging')
-  })
-
-  it('shares images zero-copy via storageObjectId refcounts and deletes files only when all references drop', async () => {
+  it('R07: pauses read-only @advisor send_parent_message to writable parent while allowing writable Lead without pause', async () => {
     const f = await createFixture()
     const created = await f.createSideChat()
     const sideChatId = created.sideChat.id
-    const ownerKey = randomUUID()
-    const pngBytes = Buffer.from('fake-png-binary-payload-for-zero-copy-sync')
 
-    const {
-      imageId: sourceImageId,
-      storageObjectId: sourceStorageObjectId,
-      filePath,
-    } = await f.seedImage(sideChatId, ownerKey, pngBytes)
-
-    const synced = await f.conversation.syncSideChatToMain(
-      {
-        operationId: randomUUID(),
-        sideChatId,
-        content: '@Main See attached diagram',
-        imageIds: [sourceImageId],
-        commentIds: [],
-        skills: [],
-        expectedCommentsRevision: 0,
-      },
-      ownerKey,
+    // Direct @advisor (configured read_only role) inside side chat sends to writable parent -> queued_paused
+    mockState.holdSessions.add(sideChatId)
+    const advisorSend = await f.conversation.send({
+      sessionId: sideChatId,
+      clientMessageId: randomUUID(),
+      content: '@advisor 帮我总结并发给 @Main',
+      expectedCommentsRevision: 0,
+      commentIds: [],
+    })
+    expect(advisorSend.ok).toBe(true)
+    await vi.waitFor(() => expect(mockState.heldRuns.has(sideChatId)).toBe(true), { interval: 5 })
+    const advisorRun = mockState.heldRuns.get(sideChatId)!
+    const pausedRes = await advisorRun.input.host!.sessionControl!.sendParentMessage!(
+      { message: 'Advisor recommendation for main chat' },
+      { nativeCallId: `call-${randomUUID()}` },
     )
-    expect(synced.ok).toBe(true)
+    expect(pausedRes).toMatchObject({ ok: true, deliveryStatus: 'queued_paused' })
+    advisorRun.release()
     await vi.waitFor(() => expect(f.conversation.diagnostics().activeExecutions).toBe(0), {
       interval: 5,
     })
-
-    // Parent message owns a distinct cloned image ID backed by the same storageObjectId.
-    const parentPage = await f.conversation.load({
-      scope: 'messages',
-      sessionId: f.parentSessionId,
-    })
-    if (!parentPage.ok || parentPage.value.scope !== 'messages') {
-      throw new Error('Expected messages page')
-    }
-    const parentMsg = parentPage.value.messages.find((entry) => entry.message.role === 'user')!
-    expect(parentMsg.message.images).toHaveLength(1)
-    const clonedImageId = parentMsg.message.images![0]!.id
-    expect(clonedImageId).not.toBe(sourceImageId)
-    expect(f.db.conversationRepository.imageStorageObjectId(clonedImageId)).toBe(
-      sourceStorageObjectId,
-    )
-
-    // Releasing the temporary side-chat image must keep the shared backing file intact.
-    await f.images.release(sideChatId, sourceImageId, ownerKey)
-    expect(f.db.conversationRepository.imageRecord(sourceImageId)).toBeUndefined()
-    await expect(access(filePath)).resolves.toBeUndefined()
-
-    // Parent can still read the complete shared image bytes from disk.
-    const readBack = await f.images.read(
-      { sessionId: f.parentSessionId, imageId: clonedImageId, variant: 'original', offset: 0 },
-      ownerKey,
-    )
-    expect(Buffer.from(readBack.data, 'base64').equals(pngBytes)).toBe(true)
-
-    // When a sync fails and rolls back, releasing the temporary source image deletes the file (refcount = 0).
-    const { imageId: orphanImageId, filePath: orphanPath } = await f.seedImage(
-      sideChatId,
-      ownerKey,
-      Buffer.from('rollback-image-bytes'),
-    )
-    f.db.conversationRepository.setContinuation(f.parentSessionId, 'codex', 'checking')
-    const failedSync = await f.conversation.syncSideChatToMain(
-      {
-        operationId: randomUUID(),
-        sideChatId,
-        content: '@Main Should roll back image',
-        imageIds: [orphanImageId],
-        commentIds: [],
-        skills: [],
-        expectedCommentsRevision: 0,
-      },
-      ownerKey,
-    )
-    expect(failedSync).toMatchObject({
-      ok: false,
-      error: { code: 'NATIVE_CONTEXT_RECOVERY_REQUIRED' },
-    })
-    await f.images.release(sideChatId, orphanImageId, ownerKey)
-    await expect(access(orphanPath)).rejects.toThrow(/ENOENT/u)
   })
 })
 

@@ -38,6 +38,7 @@ import {
 
 import type { ConversationRepositoryHost } from './context.js'
 
+import { effectiveLeadPermissionMode } from '../effective-session-settings.js'
 import { ordinaryReviewThread, workspaceGenerationFor } from '../live-predicates.js'
 import {
   agentRuns,
@@ -453,7 +454,7 @@ export function evaluateApprovalBaseKindTx(
       delegationLimitDisabled: sessions.delegationLimitDisabled,
       parentMode: agentRuns.permissionMode,
       leadAgentId: sessionSettingsRevisions.leadAgentId,
-      leadPermissionMode: sessionSettingsRevisions.leadPermissionMode,
+      leadPermissionMode: effectiveLeadPermissionMode,
     })
     .from(sessions)
     .innerJoin(

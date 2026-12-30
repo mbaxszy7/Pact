@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNotNull, lte, sql } from 'drizzle-orm'
+import { and, eq, inArray, lte, sql } from 'drizzle-orm'
 
 import {
   agentDisplayName,
@@ -165,7 +165,7 @@ export function frozenRunHandoffMessageIdsWithOriginCutoffs(
         and(
           eq(conversationMessages.sessionId, sessionId),
           inArray(conversationMessages.id, chunk),
-          isNotNull(conversationMessages.originSideChatJson),
+          sql`json_extract(${conversationMessages.originCrossSessionJson}, '$.kind') = 'side_chat'`,
           ...(throughSequence !== undefined
             ? [lte(conversationMessages.sequence, throughSequence)]
             : []),
@@ -189,7 +189,6 @@ export function liveWorkflowHandoffs(
     id: string
     role: string
     runId?: string | null
-    originSideChatJson?: string | null
     originCrossSessionJson?: string | null
     skillInvocationJson?: string | null
     skillsJson?: string | null
@@ -201,7 +200,6 @@ export function liveWorkflowHandoffs(
     if (
       row.role !== 'user' ||
       !row.runId ||
-      row.originSideChatJson ||
       row.originCrossSessionJson ||
       row.skillInvocationJson ||
       row.skillsJson

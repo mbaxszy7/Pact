@@ -504,7 +504,7 @@ export class ClaudeTurnRequest {
               this.owner.resolvedSessionId,
               this.owner.currentExecutorId(),
             )
-            return false
+            throw error
           }
           this.owner.currentLiveSession()?.markRosterSent()
           this.deliveryAttempted = true
@@ -561,6 +561,7 @@ export class ClaudeTurnRequest {
       {
         cwd: this.owner.input.cwd,
         permissionMode: this.owner.policy.effectivePermissionMode,
+        isSideChat: this.owner.input.isSideChat,
         readOnly: this.owner.policy.effectiveReadOnly,
         strictFrozenReadOnly: this.owner.policy.strictFrozenReadOnly,
         roleReadOnly: this.owner.policy.roleReadOnly,
@@ -568,11 +569,10 @@ export class ClaudeTurnRequest {
         allowAskUserQuestion: this.owner.policy.allowLeadInteractiveQuestions,
         allowReadOnlySubagents: this.owner.policy.allowReadOnlySubagents,
         allowDeferredToolSearch: this.owner.policy.hasDeferredMcpTools,
-        allowLeadProgressTools:
-          this.owner.policy.isLeadRoot &&
+        allowRootProgressTools:
           !this.owner.input.delegationId &&
-          !this.owner.input.isSideChat &&
-          !this.owner.policy.effectiveReadOnly,
+          (this.owner.input.subagentDepth ?? 0) === 0 &&
+          !this.owner.policy.strictFrozenReadOnly,
         isTurnEnded: () => this.owner.isTerminal() || this.owner.isTransportReleased(),
         requestPermission: this.owner.input.host?.interactions?.requestPermission,
         requestUserInput: this.owner.input.host?.interactions?.requestUserInput,

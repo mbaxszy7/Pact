@@ -1133,7 +1133,7 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
     expect(task.review?.resolvedByRunId).toBeTruthy()
   }, 30_000)
 
-  it('Check #5: Read-only + full main session inherits full for non-frozen Lead while clamping Side-Chat and Fork to ask + readOnly', async () => {
+  it('Check #5: Read-only + full main session inherits full for non-frozen Lead and Side-Chat while clamping Fork to ask + readOnly', async () => {
     const f = await createFixture({
       leadAgent: 'codex',
       leadCapability: 'read_only',
@@ -1153,7 +1153,7 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
     expect(harness.runs[0]?.turnWriteAccess).toBe('read_only')
     expect(harness.runs[0]?.strictFrozenReadOnly).toBe(false)
 
-    // Create Side-Chat and send a question -> MUST run with permissionMode='ask' and turnWriteAccess='read_only'
+    // Create Side-Chat and send a question -> inherits parent permissionMode='full' live while keeping turnWriteAccess='read_only'
     const sideCreated = await f.flow.createSideChat({
       parentSessionId: f.sessionId,
       origin: 'btw',
@@ -1167,8 +1167,9 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
     ).toBe(true)
     await f.waitForIdle(sideCreated.value.sideChat.id)
     const sideRun = harness.runs.at(-1)!
-    expect(sideRun.permissionMode).toBe('ask')
+    expect(sideRun.permissionMode).toBe('full')
     expect(sideRun.turnWriteAccess).toBe('read_only')
+    expect(sideRun.strictFrozenReadOnly).toBe(false)
 
     // Fork main session -> adapter forkNativeSession receives readOnly: true and permissionMode: 'ask'
     const mainRead = f.db.conversationRepository.read(f.sessionId)

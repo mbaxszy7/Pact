@@ -134,8 +134,6 @@ import type {
   SessionWorktreeMutationResult,
   SessionWorktreeRecreateInput,
   SetSessionGroupInput,
-  SideChatSyncMainInput,
-  SideChatSyncMainReceipt,
   SkillCatalogPage,
   SkillCatalogRead,
   SkillDocument,
@@ -434,13 +432,6 @@ export interface WorkspaceRpcClient
   discardEmptySideChat(
     input: DiscardEmptySideChatInput,
   ): Promise<RpcResult<DiscardEmptySideChatResult>>
-  syncSideChatToMain(
-    input: SideChatSyncMainInput,
-    ownerKey?: string,
-  ): Promise<RpcResult<SideChatSyncMainReceipt>>
-  readSyncSideChatReceipt(
-    input: ReadSideChatReceiptInput,
-  ): Promise<RpcResult<SideChatSyncMainReceipt | null>>
   subscribeConversation(listener: (patch: ConversationPatch, progress: boolean) => void): () => void
   subscribeSessionCatalogPush?(listener: (event: SessionCatalogPushEvent) => void): () => void
   selectCodeIntelligenceExecutable?: CodeIntelligenceBridge['selectCodeIntelligenceExecutable']

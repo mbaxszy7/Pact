@@ -19,7 +19,6 @@ import {
   resolveLeadDelegationPolicy,
   PACT_SKILL_READ_TOOL_NAMES,
   SESSION_CONTROL_READ_TOOL_NAMES,
-  SESSION_CONTROL_SIDE_CHAT_TOOL_NAMES,
   type CollaborationTask,
   type CollaborationTurnAuthorization,
   type SessionSettings,
@@ -547,6 +546,7 @@ export function collaborationToolAllowed(
     readonly allowCodeTrail?: boolean | undefined
     readonly allowSessionControlRead?: boolean | undefined
     readonly allowSessionControlReadParent?: boolean | undefined
+    readonly allowSessionControlSendParent?: boolean | undefined
     readonly allowSessionControlCreateOrMessage?: boolean | undefined
     readonly allowSessionControlOrganize?: boolean | undefined
     readonly allowSessionControlProposeLeadHandoff?: boolean | undefined
@@ -569,7 +569,8 @@ export function collaborationToolAllowed(
       : []),
     ...(options.allowCodeTrail && ownServer === 'pact_lead' ? ['present_code_trail'] : []),
     ...(options.allowSessionControlRead ? SESSION_CONTROL_READ_TOOL_NAMES : []),
-    ...(options.allowSessionControlReadParent ? SESSION_CONTROL_SIDE_CHAT_TOOL_NAMES : []),
+    ...(options.allowSessionControlReadParent ? ['read_parent_session'] : []),
+    ...(options.allowSessionControlSendParent ? ['send_parent_message'] : []),
     ...(options.allowSessionControlCreateOrMessage && ownServer === 'pact_lead'
       ? ['create_session', 'send_session_message']
       : []),
@@ -583,6 +584,7 @@ export function collaborationToolAllowed(
   const hasDeferredSessionControlTools = Boolean(
     options.allowSessionControlRead ||
     options.allowSessionControlReadParent ||
+    options.allowSessionControlSendParent ||
     options.allowSessionControlCreateOrMessage ||
     options.allowSessionControlOrganize ||
     options.allowSessionControlProposeLeadHandoff,
@@ -610,9 +612,10 @@ const denyNonSideChatSessionControlTool = async () => ({
   message: 'This session control operation is not authorized inside side chats.',
 })
 
-/** Side chats may only inspect their parent and explicitly granted Pact skills. */
-export function createSideChatParentReadPort(
-  readParentSession: NonNullable<RunSessionControlPort['readParentSession']>,
+/** Side chats can communicate only with their own parent. */
+export function createSideChatParentPort(
+  readParentSession: RunSessionControlPort['readParentSession'],
+  sendParentMessage: RunSessionControlPort['sendParentMessage'],
   skills?: RunPactSkillPort,
 ): RunSessionControlPort {
   return {
@@ -628,13 +631,13 @@ export function createSideChatParentReadPort(
           checkPactSkill: skills.checkPactSkill,
         }
       : {}),
-    canReadParentSession: true,
+    ...(readParentSession ? { canReadParentSession: true, readParentSession } : {}),
+    ...(sendParentMessage ? { canSendParentMessage: true, sendParentMessage } : {}),
     listSessions: denyNonSideChatSessionControlTool,
     readSession: denyNonSideChatSessionControlTool,
     readPactLogs: denyNonSideChatSessionControlTool,
     listTerminals: denyNonSideChatSessionControlTool,
     readTerminal: denyNonSideChatSessionControlTool,
-    readParentSession,
   }
 }
 

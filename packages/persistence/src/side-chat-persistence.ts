@@ -1,26 +1,19 @@
-import { and, asc, eq, gt, gte, inArray, isNotNull, isNull, max, or, sql } from 'drizzle-orm'
+import { and, asc, eq, gte, inArray, sql } from 'drizzle-orm'
 
 import {
   CONVERSATION_MARKDOWN_BYTES,
   LEAD_ROLE_ID,
   MESSAGE_ANCHOR_TEXT_BASIS,
-  commentAnchorSchema,
   createSideChatReceiptSchema,
   cutoffMessageCommentAnchorSchema,
   isConversationBackgroundReport,
-  originSideChatSchema,
+  originCrossSessionSchema,
   sideChatAnchorSchema,
-  sideChatSyncMainReceiptSchema,
-  storedCommentAnchor,
-  type CommentAnchor,
-  type ConversationImage,
   type CreateSideChatInput,
   type CreateSideChatReceipt,
-  type OriginSideChat,
+  type OriginCrossSession,
   type RuntimeAgentId,
   type SideChatSummary,
-  type SideChatSyncMainInput,
-  type SideChatSyncMainReceipt,
 } from '@pact/contracts'
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
@@ -45,11 +38,7 @@ import {
   workspaceArchiveOperations,
   workspaceChangeSets,
 } from './schema/index.js'
-import {
-  deleteCommentSearchDocsByIdsTx,
-  syncCommentSearchDocTx,
-  syncSessionSearchDocTx,
-} from './search-index-mutations.js'
+import { syncCommentSearchDocTx, syncSessionSearchDocTx } from './search-index-mutations.js'
 import { projectSessionTitle } from './session-projection.js'
 import { cloneActiveSessionRolesTx } from './session-repository/session-role-queries.js'
 import {
@@ -59,15 +48,9 @@ import {
   DELIVERED_CUTOFF_MAX_ITEMS,
   deterministicUuid,
   formatQuotePreview,
-  loadCutoffVisibleMessage,
-  readCutoffMessageBoundedText,
-  readCutoffMessageSha256,
-  readFrozenMessageByteInfo,
   sha256Hex,
   SideChatPersistenceError,
-  SQLITE_IN_CHUNK_SIZE,
   trimToUtf8ByteLimit,
-  type PrepareMainSyncBackResult,
 } from './side-chat-cutoff-storage.js'
 import { assertSessionAvailable } from './workspace-archive-repository.js'
 
@@ -75,7 +58,6 @@ export {
   allocateSessionMessageSequence,
   buildCutoffInlineTail,
   captureCutoffInTransaction,
-  hasSideChatDrafts,
   preserveMessagesBeforeCutoffMutation,
   readCutoffSource,
   SideChatPersistenceError,
@@ -84,7 +66,6 @@ export {
   type CutoffCatalogItem,
   type CutoffInlineTailResult,
   type CutoffSourcePage,
-  type PrepareMainSyncBackResult,
 } from './side-chat-cutoff-storage.js'
 
 /** Create a side chat Session atomically with parent settings snapshot, O(1) cutoff, and idempotent receipt. */
@@ -266,6 +247,7 @@ export function createSideChatInTransaction(
     .insert(sessionSettingsRevisions)
     .values({
       ...settingsCols,
+      leadPermissionMode: 'ask',
       sessionId: sideChatId,
       revision: 1,
       createdAt: now,
@@ -361,487 +343,6 @@ export function createSideChatInTransaction(
     .run()
 
   return receipt
-}
-
-/** Prepare @Main sync-back: freezes side-chat own messages, clones zero-copy images, mints cutoff_message anchors, consumes side-chat drafts. */
-export function prepareMainSyncBackInTransaction(
-  transaction: PactDrizzleDatabase,
-  input: SideChatSyncMainInput,
-  resolveImages: (sessionId: string, imageIds: string[], ownerKey?: string) => ConversationImage[],
-  imageOwnerKey?: string,
-  resolvedContent?: string,
-  options?: { resolveVisibleText?: (content: string) => string },
-): PrepareMainSyncBackResult {
-  const effectiveContent = resolvedContent ?? input.content
-  if (
-    resolvedContent !== undefined &&
-    input.contentSha256 &&
-    sha256Hex(resolvedContent) !== input.contentSha256.toLowerCase()
-  ) {
-    throw new SideChatPersistenceError('The prepared message changed before sending.')
-  }
-  const contentDigest = input.contentSha256?.toLowerCase() ?? sha256Hex(effectiveContent)
-  const requestSha256 = sha256Hex(
-    JSON.stringify({
-      kind: 'sync_main',
-      sideChatId: input.sideChatId,
-      contentSha256: contentDigest,
-      imageIds: input.imageIds,
-      commentIds: input.commentIds,
-      skills: input.skills,
-      expectedCommentsRevision: input.expectedCommentsRevision,
-    }),
-  )
-  const mainMessageId = deterministicUuid('side-chat-main-msg', input.operationId)
-  const mainImageIds = input.imageIds.map((id) =>
-    deterministicUuid('side-chat-sync-image', input.operationId, id),
-  )
-  const existingOp = transaction
-    .select()
-    .from(sideChatOperations)
-    .where(eq(sideChatOperations.id, input.operationId))
-    .get()
-
-  if (existingOp) {
-    if (
-      existingOp.kind !== 'sync_main' ||
-      existingOp.sessionId !== input.sideChatId ||
-      existingOp.requestSha256 !== requestSha256
-    ) {
-      throw new SideChatPersistenceError('This sync operation ID belongs to a different request.')
-    }
-    const sideChatRow = transaction
-      .select({
-        title: sessions.title,
-        titleSource: sessions.titleSource,
-        parentSessionId: sessions.parentSessionId,
-        commentsRevision: sessions.commentsRevision,
-      })
-      .from(sessions)
-      .where(eq(sessions.id, input.sideChatId))
-      .get()
-    if (!sideChatRow?.parentSessionId) {
-      throw new SideChatPersistenceError('Side chat is no longer available.')
-    }
-    const cutoff = transaction
-      .select()
-      .from(conversationCutoffs)
-      .where(
-        and(
-          eq(conversationCutoffs.ownerKind, 'sync_main'),
-          eq(conversationCutoffs.ownerOperationId, input.operationId),
-        ),
-      )
-      .get()
-    if (!cutoff) {
-      throw new SideChatPersistenceError('Sync cutoff metadata is unavailable.')
-    }
-    const existingReceipt = existingOp.receiptJson
-      ? sideChatSyncMainReceiptSchema.parse(JSON.parse(existingOp.receiptJson))
-      : undefined
-    const mintedComments = transaction
-      .select({ id: anchoredComments.id })
-      .from(anchoredComments)
-      .where(
-        and(
-          eq(anchoredComments.sessionId, sideChatRow.parentSessionId),
-          existingReceipt?.disposition === 'sent'
-            ? or(
-                eq(anchoredComments.sentWithMessageId, mainMessageId),
-                eq(anchoredComments.pendingReceiptId, mainMessageId),
-              )
-            : or(
-                eq(anchoredComments.pendingReceiptId, mainMessageId),
-                eq(anchoredComments.sentWithMessageId, mainMessageId),
-              ),
-        ),
-      )
-      .orderBy(asc(anchoredComments.position))
-      .all()
-    const projectedTitle = projectSessionTitle(
-      sideChatRow.title,
-      sideChatRow.titleSource,
-      'side_chat',
-    )
-    const sideChatTitle = projectedTitle.title
-    return {
-      operationId: input.operationId,
-      sideChatId: input.sideChatId,
-      parentSessionId: sideChatRow.parentSessionId,
-      sideChatTitle,
-      cutoffId: cutoff.id,
-      maxMessageSequence: cutoff.maxMessageSequence,
-      originSideChat: originSideChatSchema.parse({
-        sideChatId: input.sideChatId,
-        cutoffId: cutoff.id,
-        sideChatTitle,
-        ...(projectedTitle.titlePlaceholderKind
-          ? { sideChatTitlePlaceholderKind: projectedTitle.titlePlaceholderKind }
-          : {}),
-      }),
-      mainMessageId,
-      mainImageIds,
-      mainCommentIds: mintedComments.map((row) => row.id),
-      consumedCommentsRevision: sideChatRow.commentsRevision,
-      ...(existingReceipt ? { existingReceipt } : {}),
-    }
-  }
-
-  assertSessionAvailable(transaction, input.sideChatId)
-  const sideChat = transaction
-    .select()
-    .from(sessions)
-    .where(eq(sessions.id, input.sideChatId))
-    .get()
-  if (!sideChat?.parentSessionId) {
-    throw new SideChatPersistenceError('Only side chats can sync back to a parent Session.')
-  }
-  assertSessionAvailable(transaction, sideChat.parentSessionId)
-  if (sideChat.commentsRevision !== input.expectedCommentsRevision) {
-    throw new SideChatPersistenceError('Comment drafts changed. Refresh and try again.')
-  }
-
-  if (new Set(input.commentIds).size !== input.commentIds.length) {
-    throw new SideChatPersistenceError('Selected Comment references are invalid.')
-  }
-
-  const DRAFT_PAGE_SIZE = SQLITE_IN_CHUNK_SIZE
-  const seenDraftIds = new Set<string>()
-  const draftsToMint: Array<typeof anchoredComments.$inferSelect> = []
-  let afterPosition = -1
-  while (true) {
-    const page = transaction
-      .select()
-      .from(anchoredComments)
-      .where(
-        and(
-          eq(anchoredComments.sessionId, input.sideChatId),
-          isNull(anchoredComments.sentWithMessageId),
-          isNull(anchoredComments.pendingReceiptId),
-          gt(anchoredComments.position, afterPosition),
-        ),
-      )
-      .orderBy(asc(anchoredComments.position))
-      .limit(DRAFT_PAGE_SIZE)
-      .all()
-    if (page.length === 0) break
-    for (const row of page) {
-      seenDraftIds.add(row.id)
-      draftsToMint.push(row)
-    }
-    if (page.length < DRAFT_PAGE_SIZE) break
-    afterPosition = page.at(-1)!.position
-  }
-  for (const commentId of input.commentIds) {
-    if (!seenDraftIds.has(commentId)) {
-      throw new SideChatPersistenceError('Selected Comment draft is no longer current.')
-    }
-  }
-
-  if (!effectiveContent.trim() && !input.imageIds.length && !draftsToMint.length) {
-    throw new SideChatPersistenceError(
-      'Write a message, add a Comment, or attach an image before sending to main.',
-    )
-  }
-
-  // Validate side-chat images first (throws if missing or unowned)
-  resolveImages(input.sideChatId, input.imageIds, imageOwnerKey)
-
-  // Capture side-chat own messages cutoff (side_chatId owns only its own conversationMessages, never parent's)
-  const cutoff = captureCutoffInTransaction(transaction, {
-    sourceSessionId: input.sideChatId,
-    ownerKind: 'sync_main',
-    ownerOperationId: input.operationId,
-  })
-  const cutoffRecord = transaction
-    .select()
-    .from(conversationCutoffs)
-    .where(eq(conversationCutoffs.id, cutoff.cutoffId))
-    .get()!
-
-  const now = new Date().toISOString()
-  let nextPosition =
-    (transaction
-      .select({ value: max(anchoredComments.position) })
-      .from(anchoredComments)
-      .where(eq(anchoredComments.sessionId, sideChat.parentSessionId))
-      .get()?.value ?? -1) + 1
-
-  const mintedCommentIds: string[] = []
-  for (const draft of draftsToMint) {
-    const parsedAnchor = storedCommentAnchor(JSON.parse(draft.anchorJson))
-    let targetAnchor: CommentAnchor
-    if (parsedAnchor.type === 'message') {
-      if (parsedAnchor.plan || parsedAnchor.report) {
-        throw new SideChatPersistenceError(
-          'Plan and report comment anchors cannot be synced from a side chat.',
-        )
-      }
-      if (parsedAnchor.textBasis !== MESSAGE_ANCHOR_TEXT_BASIS) {
-        throw new SideChatPersistenceError(
-          'Comment anchor uses an unsupported Markdown projection.',
-        )
-      }
-      try {
-        loadCutoffVisibleMessage(transaction, cutoffRecord, parsedAnchor.messageId)
-      } catch {
-        throw new SideChatPersistenceError('Comment anchor target is outside the side chat.')
-      }
-      const contentSha256 = readCutoffMessageSha256(
-        transaction,
-        parsedAnchor.messageId,
-        cutoff.sessionMutationSeq,
-      )
-      if (parsedAnchor.contentHash.toLowerCase() !== contentSha256.toLowerCase()) {
-        throw new SideChatPersistenceError('Comment anchor source content changed.')
-      }
-      const msgByteInfo = readFrozenMessageByteInfo(
-        transaction,
-        parsedAnchor.messageId,
-        cutoff.sessionMutationSeq,
-      )
-      if (msgByteInfo.totalBytes > CONVERSATION_MARKDOWN_BYTES) {
-        throw new SideChatPersistenceError(
-          'Comment anchor target exceeds Markdown anchor capacity.',
-        )
-      }
-      if (options?.resolveVisibleText) {
-        const raw = readCutoffMessageBoundedText(
-          transaction,
-          parsedAnchor.messageId,
-          msgByteInfo.revision,
-          msgByteInfo.totalBytes,
-        )
-        const projected = options.resolveVisibleText(raw)
-        if (
-          parsedAnchor.endOffset > projected.length ||
-          projected.slice(parsedAnchor.startOffset, parsedAnchor.endOffset) !== parsedAnchor.quote
-        ) {
-          throw new SideChatPersistenceError('Comment quote no longer matches its source message.')
-        }
-      }
-      targetAnchor = cutoffMessageCommentAnchorSchema.parse({
-        type: 'cutoff_message',
-        sourceSessionId: input.sideChatId,
-        cutoffId: cutoff.cutoffId,
-        messageId: parsedAnchor.messageId,
-        textBasis: parsedAnchor.textBasis,
-        quote: parsedAnchor.quote,
-        startOffset: parsedAnchor.startOffset,
-        endOffset: parsedAnchor.endOffset,
-        contentSha256,
-      })
-    } else {
-      targetAnchor = commentAnchorSchema.parse(parsedAnchor)
-    }
-
-    const mintedId = deterministicUuid('side-chat-sync-comment', input.operationId, draft.id)
-    mintedCommentIds.push(mintedId)
-    transaction
-      .insert(anchoredComments)
-      .values({
-        id: mintedId,
-        sessionId: sideChat.parentSessionId,
-        body: draft.body,
-        anchorJson: JSON.stringify(targetAnchor),
-        sentWithMessageId: null,
-        pendingReceiptId: mainMessageId,
-        returnOperationId: null,
-        answerKey: null,
-        position: nextPosition++,
-        draftRevision: draft.draftRevision,
-        createdAt: draft.createdAt,
-        updatedAt: now,
-      })
-      .run()
-    syncCommentSearchDocTx(transaction, mintedId)
-  }
-
-  // Side-chat draft comments remain intact until finalizeMainSyncBackReceipt commits the parent send or queue write.
-  const consumedCommentsRevision = sideChat.commentsRevision
-
-  // Zero-copy shared storageObjectId asset rows for parent Session
-  for (const [index, sourceImageId] of input.imageIds.entries()) {
-    const sourceAsset = transaction
-      .select()
-      .from(conversationImageAssets)
-      .where(eq(conversationImageAssets.id, sourceImageId))
-      .get()
-    if (!sourceAsset) {
-      throw new SideChatPersistenceError('Attached image is no longer available.')
-    }
-    const storageObjectId = sourceAsset.storageObjectId ?? sourceAsset.id
-    if (!sourceAsset.storageObjectId) {
-      transaction
-        .update(conversationImageAssets)
-        .set({ storageObjectId })
-        .where(eq(conversationImageAssets.id, sourceAsset.id))
-        .run()
-    }
-    const clonedId = mainImageIds[index]!
-    transaction
-      .insert(conversationImageAssets)
-      .values({
-        id: clonedId,
-        pendingReceiptId: mainMessageId,
-        ownerKey: imageOwnerKey ?? sourceAsset.ownerKey,
-        ownerSessionId: sideChat.parentSessionId,
-        name: sourceAsset.name,
-        bytes: sourceAsset.bytes,
-        ready: true,
-        committed: false,
-        mediaType: sourceAsset.mediaType,
-        width: sourceAsset.width,
-        height: sourceAsset.height,
-        sha256: sourceAsset.sha256,
-        thumbnailBytes: sourceAsset.thumbnailBytes,
-        storageObjectId,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .onConflictDoNothing()
-      .run()
-  }
-
-  transaction
-    .insert(sideChatOperations)
-    .values({
-      id: input.operationId,
-      kind: 'sync_main',
-      sessionId: input.sideChatId,
-      targetSessionId: sideChat.parentSessionId,
-      requestSha256,
-      receiptJson: null,
-      createdAt: now,
-    })
-    .run()
-
-  const projectedTitle = projectSessionTitle(sideChat.title, sideChat.titleSource, 'side_chat')
-  const sideChatTitle = projectedTitle.title
-  return {
-    operationId: input.operationId,
-    sideChatId: input.sideChatId,
-    parentSessionId: sideChat.parentSessionId,
-    sideChatTitle,
-    cutoffId: cutoff.cutoffId,
-    maxMessageSequence: cutoff.maxMessageSequence,
-    originSideChat: originSideChatSchema.parse({
-      sideChatId: input.sideChatId,
-      cutoffId: cutoff.cutoffId,
-      sideChatTitle,
-      ...(projectedTitle.titlePlaceholderKind
-        ? { sideChatTitlePlaceholderKind: projectedTitle.titlePlaceholderKind }
-        : {}),
-    }),
-    mainMessageId,
-    mainImageIds,
-    mainCommentIds: mintedCommentIds,
-    consumedCommentsRevision,
-  }
-}
-
-export function finalizeMainSyncBackReceipt(
-  database: PactDrizzleDatabase,
-  receipt: SideChatSyncMainReceipt,
-): SideChatSyncMainReceipt {
-  const validated = sideChatSyncMainReceiptSchema.parse(receipt)
-  const existing = database
-    .select()
-    .from(sideChatOperations)
-    .where(eq(sideChatOperations.id, validated.operationId))
-    .get()
-  if (!existing || existing.kind !== 'sync_main') {
-    throw new SideChatPersistenceError('Side-chat sync operation does not exist.')
-  }
-  if (existing.receiptJson) {
-    const prior = sideChatSyncMainReceiptSchema.parse(JSON.parse(existing.receiptJson))
-    if (
-      prior.disposition !== validated.disposition ||
-      prior.mainMessageId !== validated.mainMessageId ||
-      prior.queuedOperationId !== validated.queuedOperationId
-    ) {
-      throw new SideChatPersistenceError('Side-chat sync operation already settled differently.')
-    }
-    return prior
-  }
-  const mainMessageId = deterministicUuid('side-chat-main-msg', existing.id)
-  const mintedComments = database
-    .select({
-      id: anchoredComments.id,
-      draftRevision: anchoredComments.draftRevision,
-    })
-    .from(anchoredComments)
-    .where(
-      and(
-        eq(anchoredComments.sessionId, existing.targetSessionId),
-        validated.disposition === 'sent'
-          ? or(
-              eq(anchoredComments.sentWithMessageId, mainMessageId),
-              eq(anchoredComments.pendingReceiptId, mainMessageId),
-            )
-          : eq(anchoredComments.pendingReceiptId, mainMessageId),
-      ),
-    )
-    .all()
-  if (mintedComments.length > 0) {
-    const draftByMintedId = new Map<string, { id: string; draftRevision: number }>()
-    let afterDraftPos = -1
-    while (true) {
-      const page = database
-        .select({
-          id: anchoredComments.id,
-          draftRevision: anchoredComments.draftRevision,
-          position: anchoredComments.position,
-        })
-        .from(anchoredComments)
-        .where(
-          and(
-            eq(anchoredComments.sessionId, existing.sessionId),
-            isNull(anchoredComments.sentWithMessageId),
-            isNull(anchoredComments.pendingReceiptId),
-            gt(anchoredComments.position, afterDraftPos),
-          ),
-        )
-        .orderBy(asc(anchoredComments.position))
-        .limit(SQLITE_IN_CHUNK_SIZE)
-        .all()
-      if (page.length === 0) break
-      for (const row of page) {
-        draftByMintedId.set(deterministicUuid('side-chat-sync-comment', existing.id, row.id), {
-          id: row.id,
-          draftRevision: row.draftRevision,
-        })
-      }
-      if (page.length < SQLITE_IN_CHUNK_SIZE) break
-      afterDraftPos = page.at(-1)!.position
-    }
-    const consumedDraftIds: string[] = []
-    for (const minted of mintedComments) {
-      const sourceDraft = draftByMintedId.get(minted.id)
-      if (!sourceDraft || sourceDraft.draftRevision !== minted.draftRevision) {
-        throw new SideChatPersistenceError('Selected Comment draft is no longer current.')
-      }
-      consumedDraftIds.push(sourceDraft.id)
-    }
-    for (const chunk of chunkArray(consumedDraftIds)) {
-      database.delete(anchoredComments).where(inArray(anchoredComments.id, chunk)).run()
-      deleteCommentSearchDocsByIdsTx(database, chunk)
-    }
-    database
-      .update(sessions)
-      .set({
-        commentsRevision: sql`${sessions.commentsRevision} + 1`,
-        updatedAt: new Date().toISOString(),
-      })
-      .where(eq(sessions.id, existing.sessionId))
-      .run()
-  }
-  database
-    .update(sideChatOperations)
-    .set({ receiptJson: JSON.stringify(validated) })
-    .where(eq(sideChatOperations.id, validated.operationId))
-    .run()
-  return validated
 }
 
 function garbageCollectUnreferencedCutoffRevisions(
@@ -998,14 +499,6 @@ export function discardEmptySideChatInTransaction(
       .limit(1)
       .get() ||
     database
-      .select({ id: sideChatOperations.id })
-      .from(sideChatOperations)
-      .where(
-        and(eq(sideChatOperations.sessionId, sideChatId), eq(sideChatOperations.kind, 'sync_main')),
-      )
-      .limit(1)
-      .get() ||
-    database
       .select({ id: anchoredComments.id })
       .from(anchoredComments)
       .where(
@@ -1069,141 +562,6 @@ export function discardEmptySideChatInTransaction(
   return true
 }
 
-/** Roll back an unfinalized @Main sync-back preparation so rejected sends leave zero orphaned rows. */
-export function rollbackMainSyncBackInTransaction(
-  database: PactDrizzleDatabase,
-  operationId: string,
-): boolean {
-  const existing = database
-    .select()
-    .from(sideChatOperations)
-    .where(and(eq(sideChatOperations.id, operationId), eq(sideChatOperations.kind, 'sync_main')))
-    .get()
-  if (!existing || existing.receiptJson) return false
-
-  const mainMessageId = deterministicUuid('side-chat-main-msg', operationId)
-  const materialized = database
-    .select({ id: conversationMessages.id })
-    .from(conversationMessages)
-    .where(eq(conversationMessages.id, mainMessageId))
-    .get()
-  const queued = database
-    .select({ id: collaborationInputs.id })
-    .from(collaborationInputs)
-    .where(eq(collaborationInputs.id, mainMessageId))
-    .get()
-  if (materialized || queued) return false
-
-  const rolledBackCommentIds = database
-    .select({ id: anchoredComments.id })
-    .from(anchoredComments)
-    .where(
-      and(
-        eq(anchoredComments.sessionId, existing.targetSessionId),
-        eq(anchoredComments.pendingReceiptId, mainMessageId),
-        isNull(anchoredComments.sentWithMessageId),
-      ),
-    )
-    .all()
-    .map((row) => row.id)
-  database
-    .delete(anchoredComments)
-    .where(
-      and(
-        eq(anchoredComments.sessionId, existing.targetSessionId),
-        eq(anchoredComments.pendingReceiptId, mainMessageId),
-        isNull(anchoredComments.sentWithMessageId),
-      ),
-    )
-    .run()
-  deleteCommentSearchDocsByIdsTx(database, rolledBackCommentIds)
-  database
-    .delete(conversationImageAssets)
-    .where(
-      and(
-        eq(conversationImageAssets.ownerSessionId, existing.targetSessionId),
-        eq(conversationImageAssets.pendingReceiptId, mainMessageId),
-        eq(conversationImageAssets.committed, false),
-      ),
-    )
-    .run()
-  database
-    .delete(conversationCutoffs)
-    .where(
-      and(
-        eq(conversationCutoffs.ownerKind, 'sync_main'),
-        eq(conversationCutoffs.ownerOperationId, operationId),
-      ),
-    )
-    .run()
-  garbageCollectUnreferencedCutoffRevisions(database, existing.sessionId)
-  database
-    .delete(sideChatOperations)
-    .where(and(eq(sideChatOperations.id, operationId), isNull(sideChatOperations.receiptJson)))
-    .run()
-  return true
-}
-
-/** Reconcile incomplete @Main sync-back operations on startup (finalize committed sends/queues or roll back orphans). */
-export function recoverIncompleteSyncMainOperations(database: PactDrizzleDatabase): void {
-  const incomplete = database
-    .select()
-    .from(sideChatOperations)
-    .where(and(eq(sideChatOperations.kind, 'sync_main'), isNull(sideChatOperations.receiptJson)))
-    .all()
-
-  for (const op of incomplete) {
-    database.transaction((transaction) => {
-      const mainMessageId = deterministicUuid('side-chat-main-msg', op.id)
-      const cutoff = transaction
-        .select({ id: conversationCutoffs.id })
-        .from(conversationCutoffs)
-        .where(
-          and(
-            eq(conversationCutoffs.ownerKind, 'sync_main'),
-            eq(conversationCutoffs.ownerOperationId, op.id),
-          ),
-        )
-        .get()
-      const committedMessage = transaction
-        .select({ id: conversationMessages.id })
-        .from(conversationMessages)
-        .where(eq(conversationMessages.id, mainMessageId))
-        .get()
-      if (committedMessage && cutoff) {
-        finalizeMainSyncBackReceipt(transaction, {
-          operationId: op.id,
-          sideChatId: op.sessionId,
-          parentSessionId: op.targetSessionId,
-          cutoffId: cutoff.id,
-          disposition: 'sent',
-          mainMessageId: committedMessage.id,
-          queuedOperationId: null,
-        })
-        return
-      }
-      const queuedInput = transaction
-        .select({ id: collaborationInputs.id })
-        .from(collaborationInputs)
-        .where(eq(collaborationInputs.id, mainMessageId))
-        .get()
-      if (queuedInput && cutoff) {
-        finalizeMainSyncBackReceipt(transaction, {
-          operationId: op.id,
-          sideChatId: op.sessionId,
-          parentSessionId: op.targetSessionId,
-          cutoffId: cutoff.id,
-          disposition: 'queued',
-          mainMessageId: null,
-          queuedOperationId: queuedInput.id,
-        })
-        return
-      }
-      rollbackMainSyncBackInTransaction(transaction, op.id)
-    })
-  }
-}
-
 export function readCreateSideChatReceiptRecord(
   database: PactDrizzleDatabase,
   operationId: string,
@@ -1215,20 +573,6 @@ export function readCreateSideChatReceiptRecord(
     .get()
   return row?.receiptJson
     ? createSideChatReceiptSchema.parse(JSON.parse(row.receiptJson))
-    : undefined
-}
-
-export function readSyncMainReceiptRecord(
-  database: PactDrizzleDatabase,
-  operationId: string,
-): SideChatSyncMainReceipt | undefined {
-  const row = database
-    .select({ receiptJson: sideChatOperations.receiptJson })
-    .from(sideChatOperations)
-    .where(and(eq(sideChatOperations.id, operationId), eq(sideChatOperations.kind, 'sync_main')))
-    .get()
-  return row?.receiptJson
-    ? sideChatSyncMainReceiptSchema.parse(JSON.parse(row.receiptJson))
     : undefined
 }
 
@@ -1249,7 +593,7 @@ export interface SideChatAnchorCutoffInfo {
 
 export interface MessageOriginCutoffInfo {
   messageId: string
-  originSideChat: OriginSideChat
+  originCrossSession: OriginCrossSession & { cutoffId: string }
   maxMessageSequence: number
 }
 
@@ -1315,54 +659,50 @@ export function readMessageOriginCutoffs(
 ): MessageOriginCutoffInfo[] {
   const uniqueIds = [...new Set(messageIds)]
   if (!uniqueIds.length) return []
-  const parsed: Array<{ messageId: string; originSideChat: OriginSideChat }> = []
-  for (let start = 0; start < uniqueIds.length; start += 256) {
-    const chunk = uniqueIds.slice(start, start + 256)
+  const result: MessageOriginCutoffInfo[] = []
+  for (const chunk of chunkArray(uniqueIds)) {
     const rows = database
       .select({
         messageId: conversationMessages.id,
-        originSideChatJson: conversationMessages.originSideChatJson,
+        origin: conversationMessages.originCrossSessionJson,
+        maxMessageSequence: conversationCutoffs.maxMessageSequence,
       })
       .from(conversationMessages)
+      .innerJoin(
+        conversationCutoffs,
+        and(
+          eq(conversationCutoffs.ownerKind, 'sync_main'),
+          eq(
+            conversationCutoffs.id,
+            sql`json_extract(${conversationMessages.originCrossSessionJson}, '$.cutoffId')`,
+          ),
+          eq(
+            conversationCutoffs.sourceSessionId,
+            sql`json_extract(${conversationMessages.originCrossSessionJson}, '$.sourceSessionId')`,
+          ),
+          gte(conversationCutoffs.maxMessageSequence, 0),
+        ),
+      )
       .where(
         and(
           eq(conversationMessages.sessionId, sessionId),
           inArray(conversationMessages.id, chunk),
           historyAllowed(),
-          isNotNull(conversationMessages.originSideChatJson),
+          sql`json_extract(${conversationMessages.originCrossSessionJson}, '$.kind') = 'side_chat'`,
         ),
       )
       .all()
-    for (const row of rows) {
-      parsed.push({
-        messageId: row.messageId,
-        originSideChat: originSideChatSchema.parse(JSON.parse(row.originSideChatJson!)),
-      })
+    for (const { messageId, origin, maxMessageSequence } of rows) {
+      const parsed = originCrossSessionSchema.parse(JSON.parse(origin!))
+      if (parsed.kind === 'side_chat' && parsed.cutoffId)
+        result.push({
+          messageId,
+          originCrossSession: { ...parsed, cutoffId: parsed.cutoffId },
+          maxMessageSequence,
+        })
     }
   }
-  const cutoffIds = [...new Set(parsed.map((item) => item.originSideChat.cutoffId))]
-  if (!cutoffIds.length) return []
-  const cutoffs = new Map<string, number>()
-  for (let start = 0; start < cutoffIds.length; start += 256) {
-    const chunk = cutoffIds.slice(start, start + 256)
-    const rows = database
-      .select({
-        id: conversationCutoffs.id,
-        maxMessageSequence: conversationCutoffs.maxMessageSequence,
-      })
-      .from(conversationCutoffs)
-      .where(
-        and(inArray(conversationCutoffs.id, chunk), gte(conversationCutoffs.maxMessageSequence, 0)),
-      )
-      .all()
-    for (const row of rows) cutoffs.set(row.id, row.maxMessageSequence)
-  }
-  return parsed.flatMap((item) => {
-    const maxMessageSequence = cutoffs.get(item.originSideChat.cutoffId)
-    return maxMessageSequence === undefined
-      ? []
-      : [{ messageId: item.messageId, originSideChat: item.originSideChat, maxMessageSequence }]
-  })
+  return result
 }
 
 export function parseDeliveredCutoffIds(json: string | null | undefined): string[] {

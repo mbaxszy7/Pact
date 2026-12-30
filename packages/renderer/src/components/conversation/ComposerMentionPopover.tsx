@@ -778,22 +778,26 @@ export function ComposerMentionPopover(props: ComposerMentionPopoverProps): Reac
                         </span>
                       </>
                     ) : (
-                      <>
-                        <span className="flex min-w-0 flex-1 items-center gap-2">
-                          <Icon
-                            aria-hidden="true"
-                            className="size-3.5 shrink-0"
-                            strokeWidth={1.75}
-                          />
-                          <span className="font-medium text-primary">{option.label}</span>
-                          <span className="truncate text-caption text-tertiary">
+                      <span className="flex min-w-0 flex-1 items-start gap-2">
+                        <Icon
+                          aria-hidden="true"
+                          className="mt-0.5 size-3.5 shrink-0 text-focus"
+                          strokeWidth={1.85}
+                        />
+                        <span className="min-w-0 flex-1">
+                          <span className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono font-medium text-primary">
+                              {option.token}
+                            </span>
+                            <span className="whitespace-nowrap text-caption text-tertiary">
+                              {option.label}
+                            </span>
+                          </span>
+                          <span className="mt-0.5 block truncate text-caption text-secondary">
                             {option.description}
                           </span>
                         </span>
-                        <span className="shrink-0 font-mono text-caption text-tertiary">
-                          {option.token}
-                        </span>
-                      </>
+                      </span>
                     )}
                   </button>
                 )

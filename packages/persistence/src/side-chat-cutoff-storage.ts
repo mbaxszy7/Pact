@@ -6,12 +6,11 @@ import {
   COLLABORATION_PAGE_ITEMS,
   CUTOFF_INLINE_TAIL_MAX_BYTES,
   SIDE_CHAT_QUOTE_PREVIEW_MAX_CHARS,
-  originSideChatSchema,
+  originCrossSessionSchema,
   projectAssistantDisplayText,
   storedCommentAnchor,
-  type OriginSideChat,
+  type OriginCrossSession,
   type RuntimeAgentId,
-  type SideChatSyncMainReceipt,
 } from '@pact/contracts'
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
@@ -66,7 +65,7 @@ export interface CutoffCatalogItem {
   contentBytes: number
   preview: string
   hasComments: boolean
-  originSideChat?: OriginSideChat
+  originCrossSession?: OriginCrossSession
 }
 
 export interface CutoffSourcePage {
@@ -88,21 +87,6 @@ export interface CutoffInlineTailResult {
   text: string
   byteLength: number
   truncated: boolean
-}
-
-export interface PrepareMainSyncBackResult {
-  operationId: string
-  sideChatId: string
-  parentSessionId: string
-  sideChatTitle: string
-  cutoffId: string
-  maxMessageSequence: number
-  originSideChat: OriginSideChat
-  mainMessageId: string
-  mainImageIds: string[]
-  mainCommentIds: string[]
-  consumedCommentsRevision: number
-  existingReceipt?: SideChatSyncMainReceipt
 }
 
 export class SideChatPersistenceError extends Error {
@@ -138,23 +122,6 @@ export function allocateSessionMessageSequence(
     throw new SideChatPersistenceError('Session does not exist.')
   }
   return row.nextSequence - 1
-}
-
-export function hasSideChatDrafts(database: PactDrizzleDatabase, sideChatId: string): boolean {
-  return Boolean(
-    database
-      .select({ id: anchoredComments.id })
-      .from(anchoredComments)
-      .where(
-        and(
-          eq(anchoredComments.sessionId, sideChatId),
-          isNull(anchoredComments.sentWithMessageId),
-          isNull(anchoredComments.pendingReceiptId),
-        ),
-      )
-      .limit(1)
-      .get(),
-  )
 }
 
 export function sha256Hex(value: string): string {
@@ -749,53 +716,6 @@ function collectWindow(
   return Buffer.concat(chunks)
 }
 
-export function readCutoffMessageSha256(
-  database: PactDrizzleDatabase,
-  messageId: string,
-  cutoffSeq: number,
-): string {
-  const { totalBytes, revision } = readFrozenMessageByteInfo(database, messageId, cutoffSeq)
-  if (revision?.bodyInputId) {
-    const body = database
-      .select({ hash: conversationBodyInputs.hash })
-      .from(conversationBodyInputs)
-      .where(eq(conversationBodyInputs.id, revision.bodyInputId))
-      .get()
-    if (body?.hash) return body.hash
-  }
-  const digest = createHash('sha256')
-  const bytes =
-    !revision && totalBytes ? readBoundedMessageBytes(database, messageId, totalBytes) : undefined
-  if (bytes) return digest.update(bytes).digest('hex')
-  let offset = 0
-  while (offset < totalBytes) {
-    const chunk = readFrozenBufferWindow(database, messageId, revision, offset, totalBytes)
-    if (!chunk.length) break
-    digest.update(chunk)
-    offset += chunk.length
-  }
-  return digest.digest('hex')
-}
-
-export function readCutoffMessageBoundedText(
-  database: PactDrizzleDatabase,
-  messageId: string,
-  revision: CutoffRevisionMeta | undefined,
-  totalBytes: number,
-): string {
-  if (!revision && totalBytes <= CUTOFF_READ_BUFFER_BYTES && totalBytes > 0)
-    return readBoundedMessageBytes(database, messageId, totalBytes)!.toString('utf8')
-  const chunks: Buffer[] = []
-  let offset = 0
-  while (offset < totalBytes) {
-    const chunk = readFrozenBufferWindow(database, messageId, revision, offset, totalBytes)
-    if (!chunk.length) break
-    chunks.push(chunk)
-    offset += chunk.length
-  }
-  return Buffer.concat(chunks).toString('utf8')
-}
-
 export function fitTextToBudget(
   candidate: string,
   leadSkip: number,
@@ -837,7 +757,7 @@ type CutoffCandidateRow = {
   agentId: RuntimeAgentId | null
   state: 'complete' | 'streaming' | 'incomplete'
   isVisible: boolean
-  originSideChatJson: string | null
+  originCrossSessionJson: string | null
   contentBytes: number
   previewRaw: string
   hasComments: number
@@ -919,7 +839,7 @@ function listCutoffVisibleCandidates(
       agentId: conversationMessages.agentId,
       state: conversationMessages.state,
       isVisible: conversationMessages.isVisible,
-      originSideChatJson: conversationMessages.originSideChatJson,
+      originCrossSessionJson: conversationMessages.originCrossSessionJson,
       contentBytes: messageBytes,
       previewRaw: sql<string>`substr(${conversationMessages.content}, 1, 240)`,
       hasComments: sql<number>`EXISTS (SELECT 1 FROM anchored_comments c WHERE c.sent_with_message_id = "conversation_messages"."id" LIMIT 1)`,
@@ -997,7 +917,7 @@ function listCutoffVisibleCandidates(
           ? 'incomplete'
           : row.state,
       isVisible: true,
-      originSideChatJson: row.originSideChatJson,
+      originCrossSessionJson: row.originCrossSessionJson,
       contentBytes: revPreview ? revPreview.contentBytes : row.contentBytes,
       previewRaw: revPreview ? revPreview.previewRaw : row.previewRaw,
       hasComments: row.hasComments,
@@ -1022,7 +942,7 @@ function listCutoffVisibleCandidates(
       agentId: rev.agentId,
       state: rev.state === 'streaming' ? 'incomplete' : rev.state,
       isVisible: rev.isVisible,
-      originSideChatJson: null,
+      originCrossSessionJson: null,
       contentBytes: revPreview.contentBytes,
       previewRaw: revPreview.previewRaw,
       hasComments: hasComments ? 1 : 0,
@@ -1179,8 +1099,8 @@ export function readCutoffSource(
     )
 
     const pageItems: CutoffCatalogItem[] = candidates.map((row) => {
-      const originSideChat = row.originSideChatJson
-        ? originSideChatSchema.parse(JSON.parse(row.originSideChatJson))
+      const originCrossSession = row.originCrossSessionJson
+        ? originCrossSessionSchema.parse(JSON.parse(row.originCrossSessionJson))
         : undefined
       return {
         messageId: row.id,
@@ -1199,7 +1119,7 @@ export function readCutoffSource(
           240,
         ),
         hasComments: Boolean(row.hasComments),
-        ...(originSideChat ? { originSideChat } : {}),
+        ...(originCrossSession?.kind === 'side_chat' ? { originCrossSession } : {}),
       }
     })
 

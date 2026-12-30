@@ -109,8 +109,8 @@ export function readSessionHistory(
         : acceptedHistoryMessage(sql`m`)
     }`
   const origin = sql`(SELECT c.id FROM conversation_cutoffs c
-    WHERE c.id = json_extract(m.origin_side_chat_json, '$.cutoffId') AND c.owner_kind = 'sync_main'
-      AND c.source_session_id = json_extract(m.origin_side_chat_json, '$.sideChatId')
+    WHERE json_extract(m.origin_cross_session_json, '$.kind') = 'side_chat' AND c.id = json_extract(m.origin_cross_session_json, '$.cutoffId') AND c.owner_kind = 'sync_main'
+      AND c.source_session_id = json_extract(m.origin_cross_session_json, '$.sourceSessionId')
       AND c.max_message_sequence >= 0)`
   if (request.source === 'cutoff') {
     if (

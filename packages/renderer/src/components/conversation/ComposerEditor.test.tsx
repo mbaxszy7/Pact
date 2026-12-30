@@ -413,4 +413,73 @@ describe('native Composer editing boundary', () => {
     expect(value.editor.firstChild).toBe(initialNode)
     expect(initialNode?.textContent).toBe('hello world')
   })
+
+  it('renders @Main as an inline atomic pill only when allowMainMentions is enabled and deletes/restores atomically on Backspace + Undo', () => {
+    // Disabled by default (Main Chat) -> plain text only, no pill
+    const mainChat = mount({ text: '让@Main知晓', skills: [] })
+    expect(mainChat.editor.querySelector('[data-pact-main-mention="true"]')).toBeNull()
+
+    // Enabled (Side Chat) -> renders inline atomic @Main pill even in spaceless CJK
+    mainChat.rerender(
+      <ComposerEditor
+        value={{ text: '让@Main知晓', skills: [] }}
+        disabled={false}
+        allowPactCommands={false}
+        allowMainMentions
+        placeholder="Message"
+        onChange={mainChat.onChange}
+        onNotice={mainChat.onNotice}
+        onCursor={mainChat.onCursor}
+        onKeyDown={vi.fn<(event: KeyboardEvent) => void>()}
+        onSkillOpen={mainChat.onSkillOpen}
+        onFileMentionOpen={mainChat.onFileMentionOpen}
+        expanded={false}
+        editorRef={mainChat.ref}
+      />,
+    )
+    const pill = mainChat.editor.querySelector<HTMLElement>('[data-pact-main-mention="true"]')
+    expect(pill).not.toBeNull()
+    expect(pill?.textContent).toBe('@Main')
+
+    // Backspace from caret right after @Main deletes the entire @Main token atomically
+    mainChat.ref.current!.select(6, 6)
+    const bs = new InputEvent('beforeinput', {
+      inputType: 'deleteContentBackward',
+      bubbles: true,
+      cancelable: true,
+    })
+    Object.defineProperty(bs, 'getTargetRanges', { value: () => [] })
+    fireEvent(mainChat.editor, bs)
+    expect(mainChat.ref.current!.document().text).toBe('让知晓')
+    expect(mainChat.editor.querySelector('[data-pact-main-mention="true"]')).toBeNull()
+
+    // Undo restores the full @Main token and pill
+    fireEvent.keyDown(mainChat.editor, { key: 'z', ctrlKey: true })
+    expect(mainChat.ref.current!.document().text).toBe('让@Main知晓')
+    expect(mainChat.editor.querySelector('[data-pact-main-mention="true"]')).not.toBeNull()
+
+    // File mention `@main.ts ` and URL/email paths must never produce `@Main` pills or overlap file atoms
+    mainChat.rerender(
+      <ComposerEditor
+        value={{
+          text: '@main.ts a+b@Main.com @main/index.ts https://x.com/@main/a ',
+          skills: [],
+        }}
+        disabled={false}
+        allowPactCommands={false}
+        allowMainMentions
+        placeholder="Message"
+        onChange={mainChat.onChange}
+        onNotice={mainChat.onNotice}
+        onCursor={mainChat.onCursor}
+        onKeyDown={vi.fn<(event: KeyboardEvent) => void>()}
+        onSkillOpen={mainChat.onSkillOpen}
+        onFileMentionOpen={mainChat.onFileMentionOpen}
+        expanded={false}
+        editorRef={mainChat.ref}
+      />,
+    )
+    expect(mainChat.editor.querySelector('[data-pact-file-mention="main.ts"]')).not.toBeNull()
+    expect(mainChat.editor.querySelector('[data-pact-main-mention="true"]')).toBeNull()
+  })
 })

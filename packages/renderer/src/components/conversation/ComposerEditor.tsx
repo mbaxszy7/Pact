@@ -1,5 +1,5 @@
 /* oxlint-disable jsx-a11y/prefer-tag-over-role -- A rich editable combobox needs native DOM atoms, which input/select cannot contain. */
-import { BookOpen } from 'lucide-react'
+import { BookOpen, CornerUpLeft } from 'lucide-react'
 import {
   useCallback,
   useEffect,
@@ -28,10 +28,9 @@ import {
 } from './composer-capacity'
 import { composerClipboardDigest } from './composer-clipboard-digest'
 import {
+  collectNonSkillComposerAtoms,
   composerDifference,
-  composerPactCommand,
   composerListCommand,
-  extractComposerFileMentions,
   formatComposerLists,
   indexComposerLists,
   normalizeWorkspaceFilePath,
@@ -44,6 +43,15 @@ import {
   type ComposerReplacement,
   type ComposerListIndex,
 } from './composer-document'
+
+function composerAtomCanonicalText(atom: ComposerAtom): string {
+  if ('kind' in atom) {
+    if (atom.kind === 'file') return `@${atom.path}`
+    if (atom.kind === 'main') return atom.token
+    return `/${atom.name}`
+  }
+  return `/${atom.name}`
+}
 
 interface ComposerApplyOptions {
   preserveExternalFocus?: boolean | undefined
@@ -94,6 +102,7 @@ export function ComposerEditor({
   value,
   disabled,
   allowPactCommands = true,
+  allowMainMentions = false,
   placeholder,
   onChange,
   admitEdit,
@@ -112,6 +121,7 @@ export function ComposerEditor({
   value: ComposerDocument
   disabled: boolean
   allowPactCommands?: boolean | undefined
+  allowMainMentions?: boolean | undefined
   placeholder: string
   onChange: (value: ComposerDocument, cursor: number, composing: boolean) => boolean | void
   admitEdit?: ((nextChars: number) => boolean) | undefined
@@ -144,6 +154,7 @@ export function ComposerEditor({
     onNotice,
     disabled,
     allowPactCommands,
+    allowMainMentions,
     t,
   })
   const ownedAtoms = useRef(new Map<Node, ComposerAtom>())
@@ -171,6 +182,7 @@ export function ComposerEditor({
   const history = useRef<HistoryEntry[]>([])
   const historyIndex = useRef(0)
   const published = useRef<ComposerDocument | undefined>(undefined)
+  const publishedProject = useRef<typeof project | undefined>(undefined)
   const selectAfterCommit = useRef<ComposerRange | undefined>(undefined)
   const [historyRevision, setHistoryRevision] = useState(0)
   const [ownerId] = useState(() => crypto.randomUUID())
@@ -217,8 +229,7 @@ export function ComposerEditor({
       const marker = ownedMarkers.current.get(node)
       if (marker !== undefined) return marker.length
       const atom = ownedAtoms.current.get(node)
-      if (atom)
-        return ('kind' in atom && atom.kind === 'file' ? atom.path.length : atom.name.length) + 1
+      if (atom) return composerAtomCanonicalText(atom).length
       if (node instanceof Text) return node.data.length
       if (node instanceof HTMLBRElement) return isPlaceholderBreak(node) ? 0 : 1
       return (
@@ -381,22 +392,19 @@ export function ComposerEditor({
       ownedMarkers.current.clear()
       ownedRows.current.clear()
       ownedTailBreak.current = undefined
-      const pact = allowPactCommands ? composerPactCommand(documentValue) : undefined
-      const fileMentions = extractComposerFileMentions(documentValue.text, {
-        requireTrailingSpace: true,
+      const nonSkillAtoms = collectNonSkillComposerAtoms(documentValue, {
+        allowPactCommands,
+        allowMainMentions,
       })
-      const tokens: ComposerAtom[] = [
-        ...documentValue.skills,
-        ...(pact ? [pact] : []),
-        ...fileMentions,
-      ].toSorted((a, b) => a.start - b.start)
+      const tokens: ComposerAtom[] = [...documentValue.skills, ...nonSkillAtoms].toSorted(
+        (a, b) => a.start - b.start,
+      )
       let tokenAt = 0
       const append = (target: Node, start: number, end: number): void => {
         let cursor = start
         while (tokenAt < tokens.length && tokens[tokenAt]!.start < end) {
           const token = tokens[tokenAt++]!
-          const expectedText =
-            'kind' in token && token.kind === 'file' ? `@${token.path}` : `/${token.name}`
+          const expectedText = composerAtomCanonicalText(token)
           if (
             token.start < cursor ||
             token.end > end ||
@@ -414,7 +422,9 @@ export function ComposerEditor({
                 ? `universal:${token.scope}:${token.name}:${token.id}`
                 : token.kind === 'file'
                   ? `file:${token.path}`
-                  : `pact:${token.name}`
+                  : token.kind === 'main'
+                    ? `main:${token.token}`
+                    : `pact:${token.name}`
           const number = occurrences.get(identity) ?? 0
           occurrences.set(identity, number + 1)
           const key = `${identity}:${number}`
@@ -520,7 +530,7 @@ export function ComposerEditor({
         selectAfterCommit.current = atomsChanged ? range : undefined
       }
     },
-    [allowPactCommands, select, notifyEditingFailure],
+    [allowPactCommands, allowMainMentions, select, notifyEditingFailure],
   )
   const remember = useCallback(
     (
@@ -656,6 +666,7 @@ export function ComposerEditor({
         model.current,
         range,
         callbacks.current.allowPactCommands,
+        callbacks.current.allowMainMentions,
       )
       try {
         assertComposerReplacementCapacity(
@@ -767,7 +778,7 @@ export function ComposerEditor({
         const skill = ownedAtoms.current.get(node)
         if (skill) {
           const start = chars
-          appendText('kind' in skill && skill.kind === 'file' ? `@${skill.path}` : `/${skill.name}`)
+          appendText(composerAtomCanonicalText(skill))
           if ('agentId' in skill || 'origin' in skill) skills.push({ ...skill, start, end: chars })
           return
         }
@@ -890,6 +901,7 @@ export function ComposerEditor({
       onNotice,
       disabled,
       allowPactCommands,
+      allowMainMentions,
       t,
     }
   })
@@ -910,7 +922,12 @@ export function ComposerEditor({
       setHistoryRevision((revision) => revision + 1)
     }
     if (composing.current) return
-    if (published.current && sameComposerDocument(value, published.current)) return
+    if (
+      published.current &&
+      publishedProject.current === project &&
+      sameComposerDocument(value, published.current)
+    )
+      return
     editFailureNotified.current = false
     pendingFormatting.current = false
     beforeRange.current = undefined
@@ -918,6 +935,7 @@ export function ComposerEditor({
     history.current = []
     historyIndex.current = 0
     published.current = value
+    publishedProject.current = project
     project(value, document.activeElement === hostRef.current ? lastRange.current : undefined)
     setHistoryRevision((revision) => revision + 1)
   }, [value, project])
@@ -1025,6 +1043,7 @@ export function ComposerEditor({
           model.current,
           range,
           callbacks.current.allowPactCommands,
+          callbacks.current.allowMainMentions,
         )
         beforeRange.current = range
         if (event.cancelable) {
@@ -1060,13 +1079,10 @@ export function ComposerEditor({
         else {
           const edited = formatComposerLists(model.current, next.document, [next.edit], range)
           let repaint = edited.document.text !== next.document.text
-          const pact = callbacks.current.allowPactCommands
-            ? composerPactCommand(edited.document)
-            : undefined
-          const expectedNonSkillAtoms = [
-            ...(pact ? [pact] : []),
-            ...extractComposerFileMentions(edited.document.text, { requireTrailingSpace: true }),
-          ].toSorted((a, b) => a.start - b.start)
+          const expectedNonSkillAtoms = collectNonSkillComposerAtoms(edited.document, {
+            allowPactCommands: callbacks.current.allowPactCommands,
+            allowMainMentions: callbacks.current.allowMainMentions,
+          })
           const currentNonSkillAtoms: ComposerAtom[] = []
           for (const atom of ownedAtoms.current.values()) {
             if (!('agentId' in atom) && !('origin' in atom)) currentNonSkillAtoms.push(atom)
@@ -1080,9 +1096,8 @@ export function ComposerEditor({
               if (
                 cur.start !== exp.start ||
                 cur.end !== exp.end ||
-                cur.name !== exp.name ||
-                ('kind' in cur ? cur.kind : '') !== ('kind' in exp ? exp.kind : '') ||
-                ('path' in cur ? cur.path : '') !== ('path' in exp ? exp.path : '')
+                composerAtomCanonicalText(cur) !== composerAtomCanonicalText(exp) ||
+                ('kind' in cur ? cur.kind : '') !== ('kind' in exp ? exp.kind : '')
               ) {
                 repaint = true
                 break
@@ -1171,13 +1186,17 @@ export function ComposerEditor({
                 (entry) =>
                   entry.id === skill.id && entry.name === skill.name && entry.start === start,
               )
-            : 'kind' in skill && skill.kind === 'file'
-              ? extractComposerFileMentions(model.current.text, {
-                  requireTrailingSpace: true,
-                }).find((entry) => entry.path === skill.path && entry.start === start)
-              : callbacks.current.allowPactCommands
-                ? composerPactCommand(model.current)
-                : undefined
+            : collectNonSkillComposerAtoms(model.current, {
+                allowPactCommands: callbacks.current.allowPactCommands,
+                allowMainMentions: callbacks.current.allowMainMentions,
+              }).find(
+                (entry) =>
+                  'kind' in entry &&
+                  'kind' in skill &&
+                  entry.kind === skill.kind &&
+                  entry.start === start &&
+                  (entry.kind !== 'file' || (skill.kind === 'file' && entry.path === skill.path)),
+              )
         if (
           current &&
           current.start === start &&
@@ -1235,6 +1254,7 @@ export function ComposerEditor({
         model.current,
         selection(),
         callbacks.current.allowPactCommands,
+        callbacks.current.allowMainMentions,
       )
       if (range.start === range.end) return
       event.preventDefault()
@@ -1474,6 +1494,20 @@ export function ComposerEditor({
               </span>
               <span className="min-w-0 truncate">{atom.token.name}</span>
             </button>
+          ) : atom.token.kind === 'main' ? (
+            <span
+              contentEditable={false}
+              data-pact-main-mention="true"
+              title={t('conversation.role.main_chat')}
+              className="mx-0.5 inline-flex max-w-full items-baseline gap-1 rounded-md border border-focus/35 bg-accent-soft px-1.5 py-0.5 align-baseline text-caption font-medium leading-normal text-focus"
+            >
+              <CornerUpLeft
+                aria-hidden="true"
+                className="size-3 shrink-0 self-center"
+                strokeWidth={1.9}
+              />
+              <span>{atom.token.token}</span>
+            </span>
           ) : (
             <span
               contentEditable={false}

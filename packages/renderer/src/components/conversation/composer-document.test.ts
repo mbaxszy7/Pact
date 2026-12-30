@@ -9,7 +9,7 @@ import {
   editComposerDocument,
   extractBtwSideChatDraft,
   extractComposerFileMentions,
-  extractMainSyncDraft,
+  extractComposerMainMentions,
   formatWorkspaceFileMentionToken,
   indexComposerLists,
   normalizeWorkspaceFilePath,
@@ -18,6 +18,7 @@ import {
   wholeComposerAtoms,
   type ComposerDocument,
 } from './composer-document'
+import { mentionQueryAt } from './conversation-view-helpers'
 
 const document = (text: string): ComposerDocument => ({ text, skills: [] })
 function command(
@@ -194,7 +195,7 @@ describe('routing current and returned drafts', () => {
     ).toEqual(['claude'])
   })
 
-  it('extracts /btw and @Main drafts with shifted skill offsets and allows @Main only in side chats', () => {
+  it('extracts /btw drafts with shifted skill offsets and projects inline @Main atoms with CJK/email boundary guards', () => {
     expect(composerPactCommand(document('/btw quick question'))).toEqual({
       kind: 'pact',
       name: 'btw',
@@ -215,28 +216,63 @@ describe('routing current and returned drafts', () => {
       route: undefined,
     })
 
+    // @Main is purely an inline prompt mention, never a ComposerRoute override
     expect(resolveComposerRoute(document('@Main takeaway'), 'codex').route).toEqual({
       type: 'primary',
     })
-    expect(
-      resolveComposerRoute(document('@Main takeaway'), 'codex', { allowMainRoute: true }),
-    ).toEqual({
-      route: { type: 'main' },
-      targets: ['codex'],
-      sendRoute: undefined,
+
+    // Shared CJK-friendly leading/trailing boundaries for mentionQueryAt & extractComposerMainMentions
+    expect(mentionQueryAt('你总结一下上面的聊天，让@', 13)).toEqual({
+      start: 12,
+      end: 13,
+      query: '',
+      atLineStart: false,
+    })
+    expect(mentionQueryAt('foo@Main', 8)).toBeUndefined()
+    expect(mentionQueryAt('a+b@Main', 8)).toBeUndefined()
+    expect(mentionQueryAt('https://x.com/@main', 19)).toBeUndefined()
+    // Completed @Main followed by spaceless CJK or punctuation closes the mention popover
+    expect(mentionQueryAt('让@Main知晓', 8)).toBeUndefined()
+    expect(mentionQueryAt('让@Main知晓', 6)).toBeUndefined()
+    expect(mentionQueryAt('让@Main，请同步', 10)).toBeUndefined()
+    expect(mentionQueryAt('(@Main)', 7)).toBeUndefined()
+    expect(mentionQueryAt('Ask @Main.', 10)).toBeUndefined()
+    // File mention queries starting with @main remain active
+    expect(mentionQueryAt('check @main.ts', 14)).toEqual({
+      start: 6,
+      end: 14,
+      query: 'main.ts',
+      atLineStart: false,
     })
 
-    const mainSync = extractMainSyncDraft({
-      text: '@Main /lint fix warnings',
-      skills: [{ id: 'b'.repeat(64), agentId: 'claude', name: 'lint', start: 6, end: 11 }],
-      mention: { route: { type: 'main' }, token: '@Main', start: 0, end: 5 },
+    expect(extractComposerMainMentions('你总结一下上面的聊天，让@Main知晓')).toEqual([
+      { kind: 'main', token: '@Main', start: 12, end: 17 },
+    ])
+    expect(extractComposerMainMentions('Please summarize and let @Main know.')).toEqual([
+      { kind: 'main', token: '@Main', start: 25, end: 30 },
+    ])
+    expect(extractComposerMainMentions('Ask @Main. Next')).toEqual([
+      { kind: 'main', token: '@Main', start: 4, end: 9 },
+    ])
+    expect(extractComposerMainMentions('(@Main) 让@Main：看下')).toEqual([
+      { kind: 'main', token: '@Main', start: 1, end: 6 },
+      { kind: 'main', token: '@Main', start: 9, end: 14 },
+    ])
+    expect(
+      extractComposerMainMentions(
+        'foo@Main.com a+b@Main.com (@Main.com) @Mainland 123@Main @Main_2 @main.ts @Main.tsx @main/index.ts https://x.com/@main/a https://x.com/@main',
+      ),
+    ).toEqual([])
+
+    // Atomic range expansion includes @Main only when includeMainMentions is enabled (side chat)
+    const cjkDoc = document('让@Main知晓')
+    expect(wholeComposerAtoms(cjkDoc, { start: 3, end: 3 }, false, false)).toEqual({
+      start: 3,
+      end: 3,
     })
-    expect(mainSync).toEqual({
-      text: '/lint fix warnings',
-      skills: [{ id: 'b'.repeat(64), agentId: 'claude', name: 'lint', start: 0, end: 5 }],
-      returnedInputOperationId: undefined,
-      mention: undefined,
-      route: { type: 'main' },
+    expect(wholeComposerAtoms(cjkDoc, { start: 3, end: 3 }, false, true)).toEqual({
+      start: 1,
+      end: 6,
     })
   })
 

@@ -38,7 +38,6 @@ import {
   PACT_SKILL_WRITE_TOOL_NAMES,
   PACT_SKILL_READ_TOOL_NAMES,
   SESSION_CONTROL_READ_TOOL_NAMES,
-  SESSION_CONTROL_SIDE_CHAT_TOOL_NAMES,
   collaborationAskMode,
   collaborationOpenPlanPublishAllowed,
   collaborationPlanRetentionAllowed,
@@ -70,6 +69,7 @@ import {
   validateReadOnlyClaudeAgentInput,
 } from '../collaboration-prompt'
 import { cutoffSourceNavigator } from '../frozen-source-reader'
+import { hasUnsafeGlobTraversal } from '../local-read-glob'
 import { claudePromptContent, nativeImagePreparationBytes } from '../native-image-content'
 import { encodeNativeJsonFrame, freezeNativeJsonFrame } from '../native-json-encoder'
 import {
@@ -97,6 +97,7 @@ import {
 } from './types'
 
 export interface ClaudePermissionHandlerInput {
+  readonly isSideChat?: boolean | undefined
   readonly cwd: string
   readonly permissionMode?: SessionPermissionMode | undefined
   readonly readOnly?: boolean | undefined
@@ -106,7 +107,7 @@ export interface ClaudePermissionHandlerInput {
   readonly allowAskUserQuestion?: boolean | undefined
   readonly allowReadOnlySubagents?: boolean | undefined
   readonly allowDeferredToolSearch?: boolean | undefined
-  readonly allowLeadProgressTools?: boolean | undefined
+  readonly allowRootProgressTools?: boolean | undefined
   readonly isTurnEnded?: (() => boolean) | undefined
   readonly requestPermission?: NativePermissionRequester | undefined
   readonly requestUserInput?: NativeUserInputRequester | undefined
@@ -538,16 +539,23 @@ const CLAUDE_SESSION_PROGRESS_TOOLS = new Set([
   'TaskList',
 ])
 
-const CLAUDE_TMPDIR_AUTO_ALLOW_READ_TOOLS = new Set(['Read', 'Grep', 'Glob', 'LS'])
+const CLAUDE_LOCAL_READ_TOOLS = new Set(['Read', 'Grep', 'Glob', 'LS'])
 
-function isCanonicalPathInsideTmpdir(candidate: unknown, cwd: string): boolean {
+function isCanonicalReadInside(candidate: unknown, cwd: string, root: string): boolean {
   // Preserve raw path semantics (no `.trim()`) so validation matches exact SDK execution input.
-  if (typeof candidate !== 'string' || candidate.length === 0) return false
+  if (
+    typeof candidate !== 'string' ||
+    candidate.length === 0 ||
+    hasUnsafeWindowsUncOrDevicePrefix(candidate) ||
+    hasUnsafeWindowsUncOrDevicePrefix(cwd) ||
+    candidate.split(/[\\/]/u).includes('..')
+  )
+    return false
   try {
-    const canonicalTmp = realpathSync(tmpdir())
+    const canonicalRoot = realpathSync(root)
     const resolved = isAbsolute(candidate) ? candidate : resolvePath(cwd, candidate)
     const canonicalTarget = realpathSync(resolved)
-    const rel = relative(canonicalTmp, canonicalTarget)
+    const rel = relative(canonicalRoot, canonicalTarget)
     return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
   } catch {
     return false
@@ -581,22 +589,6 @@ function hasUnsafeWindowsUncOrDevicePrefix(value: unknown): boolean {
   return /^[\\/]{2}/u.test(trimmed) || /^[A-Za-z]:(?![\\/])/u.test(trimmed)
 }
 
-function hasUnsafeGlobTraversal(pattern: unknown): boolean {
-  if (typeof pattern !== 'string') return false
-  const trimmed = pattern.trim()
-  if (!trimmed) return false
-  if (
-    trimmed.startsWith('/') ||
-    trimmed.startsWith('\\') ||
-    trimmed.startsWith('~') ||
-    /^[A-Za-z]:/u.test(trimmed) ||
-    /(?:^|[\\/])\.\.(?:[\\/]|$)/u.test(trimmed)
-  ) {
-    return true
-  }
-  return false
-}
-
 export function permissionHandler(
   input: ClaudePermissionHandlerInput,
   providerSignal: AbortSignal,
@@ -608,6 +600,10 @@ export function permissionHandler(
 ): CanUseTool {
   const fullAccess = input.permissionMode === 'full'
   const { strictFrozenReadOnly, roleReadOnly } = resolveReadOnlyModeFlags(input)
+  const allowLocalReadsAndProgress =
+    input.permissionMode === 'ask' ||
+    input.permissionMode === 'native' ||
+    (roleReadOnly && !fullAccess)
   const pending = new Map<string, ReturnType<CanUseTool>>()
   return (toolName, toolInput, options) => {
     const signal = AbortSignal.any([providerSignal, options.signal])
@@ -688,14 +684,22 @@ export function permissionHandler(
       pending.set(key, task)
       return task
     }
+    if (
+      toolName === 'ToolSearch' &&
+      input.allowDeferredToolSearch === true &&
+      !options.agentID &&
+      !options.mcpServer &&
+      !options.blockedPath &&
+      !signal.aborted &&
+      !input.isTurnEnded?.()
+    ) {
+      return Promise.resolve({
+        behavior: 'allow' as const,
+        toolUseID: options.toolUseID,
+        updatedInput: toolInput,
+      })
+    }
     if (strictFrozenReadOnly) {
-      if (toolName === 'ToolSearch' && input.allowDeferredToolSearch === true && !options.agentID) {
-        return Promise.resolve({
-          behavior: 'allow' as const,
-          toolUseID: options.toolUseID,
-          updatedInput: toolInput,
-        })
-      }
       if (toolName === 'Agent' && input.allowReadOnlySubagents === true && !options.agentID) {
         if (signal.aborted || input.isTurnEnded?.()) {
           return Promise.resolve({
@@ -719,7 +723,7 @@ export function permissionHandler(
       }
       if (
         input.allowFullAccessLocalReadTools === true &&
-        CLAUDE_TMPDIR_AUTO_ALLOW_READ_TOOLS.has(toolName) &&
+        CLAUDE_LOCAL_READ_TOOLS.has(toolName) &&
         !options.mcpServer &&
         (!options.agentID || input.allowReadOnlySubagents === true) &&
         !signal.aborted &&
@@ -760,13 +764,6 @@ export function permissionHandler(
             'Read-only subagents may only use built-in read-only inspection tools (Read, Grep, Glob, LS, WebSearch, WebFetch).',
         })
       }
-      if (toolName === 'ToolSearch' && input.allowDeferredToolSearch === true && !options.agentID) {
-        return Promise.resolve({
-          behavior: 'allow' as const,
-          toolUseID: options.toolUseID,
-          updatedInput: toolInput,
-        })
-      }
       if (toolName === 'Agent') {
         if (input.allowReadOnlySubagents !== true || options.agentID) {
           return Promise.resolve({
@@ -794,41 +791,39 @@ export function permissionHandler(
           message: validation.reason,
         })
       }
-      if (
-        CLAUDE_TMPDIR_AUTO_ALLOW_READ_TOOLS.has(toolName) &&
-        !options.agentID &&
-        !options.mcpServer &&
-        !signal.aborted &&
-        !input.isTurnEnded?.()
-      ) {
-        const effectiveTarget = resolveClaudeReadToolEffectivePath(toolName, toolInput, input.cwd)
-        const globSafe =
-          (toolName !== 'Glob' || !hasUnsafeGlobTraversal(Reflect.get(toolInput, 'pattern'))) &&
-          (toolName !== 'Grep' || !hasUnsafeGlobTraversal(Reflect.get(toolInput, 'glob')))
-        const blockedPathOk =
-          options.blockedPath === undefined ||
-          isCanonicalPathInsideTmpdir(options.blockedPath, input.cwd)
-        if (
-          globSafe &&
-          effectiveTarget !== undefined &&
-          isCanonicalPathInsideTmpdir(effectiveTarget, input.cwd) &&
-          blockedPathOk
-        ) {
-          return Promise.resolve({
-            behavior: 'allow' as const,
-            toolUseID: options.toolUseID,
-            updatedInput: toolInput,
-          })
-        }
-      }
     }
     if (
-      input.allowLeadProgressTools === true &&
+      CLAUDE_LOCAL_READ_TOOLS.has(toolName) &&
+      !options.agentID &&
+      !options.mcpServer &&
+      allowLocalReadsAndProgress &&
+      !signal.aborted &&
+      !input.isTurnEnded?.()
+    ) {
+      const target = resolveClaudeReadToolEffectivePath(toolName, toolInput, input.cwd)
+      const glob =
+        toolName === 'Glob' ? toolInput.pattern : toolName === 'Grep' ? toolInput.glob : undefined
+      const inside = (root: string) =>
+        isCanonicalReadInside(target, input.cwd, root) &&
+        (options.blockedPath === undefined ||
+          isCanonicalReadInside(options.blockedPath, input.cwd, root))
+      if (
+        (glob === undefined || (typeof glob === 'string' && !hasUnsafeGlobTraversal(glob))) &&
+        (inside(input.cwd) || (roleReadOnly && !input.isSideChat && inside(tmpdir())))
+      )
+        return Promise.resolve({
+          behavior: 'allow' as const,
+          toolUseID: options.toolUseID,
+          updatedInput: toolInput,
+        })
+    }
+    if (
+      input.allowRootProgressTools === true &&
       CLAUDE_SESSION_PROGRESS_TOOLS.has(toolName) &&
       !options.agentID &&
       !options.mcpServer &&
       !options.blockedPath &&
-      !fullAccess &&
+      allowLocalReadsAndProgress &&
       !signal.aborted &&
       !input.isTurnEnded?.()
     ) {
@@ -1492,6 +1487,7 @@ export function buildClaudeAllowedToolsOption<TMcpServer>(input: {
   readonly skillProposalToolNames?: readonly string[] | undefined
   readonly sessionControlReadAllowed: boolean
   readonly sessionControlReadParentAllowed?: boolean | undefined
+  readonly sessionControlSendParentAllowed?: boolean | undefined
   readonly sessionControlEnterWorktreeAllowed?: boolean | undefined
   readonly sessionControlExitWorktreeAllowed?: boolean | undefined
   readonly sessionControlCreateOrMessageAllowed: boolean
@@ -1526,6 +1522,7 @@ export function buildClaudeAllowedToolsOption<TMcpServer>(input: {
     !input.taskControlToolNames?.length &&
     !input.sessionControlReadAllowed &&
     !input.sessionControlReadParentAllowed &&
+    !input.sessionControlSendParentAllowed &&
     !input.sessionControlEnterWorktreeAllowed &&
     !input.sessionControlExitWorktreeAllowed &&
     !input.sessionControlCreateOrMessageAllowed &&
@@ -1556,6 +1553,9 @@ export function buildClaudeAllowedToolsOption<TMcpServer>(input: {
       ...(input.sessionControlReadAllowed ? input.sessionControlReadToolNames : []),
       ...(input.sessionControlReadParentAllowed
         ? (input.sessionControlReadParentToolNames ?? [])
+        : []),
+      ...(input.sessionControlSendParentAllowed
+        ? [`mcp__${input.mcpServerName}__send_parent_message`]
         : []),
       ...(input.sessionControlEnterWorktreeAllowed
         ? [`mcp__${input.mcpServerName}__enter_worktree`]
@@ -1804,6 +1804,7 @@ export interface ClaudeTurnPolicy {
   readonly skillProposalToolNames?: readonly string[] | undefined
   readonly sessionControlReadAllowed: boolean
   readonly sessionControlReadParentAllowed: boolean
+  readonly sessionControlSendParentAllowed: boolean
   readonly sessionControlEnterWorktreeAllowed?: boolean | undefined
   readonly sessionControlExitWorktreeAllowed?: boolean | undefined
   readonly sessionControlCreateOrMessageAllowed: boolean
@@ -1899,15 +1900,18 @@ export function resolveClaudeTurnPolicy(
         mcpServerName === PACT_MCP_SERVER_NAMES.specialistDirect ||
         isSkillReviewTier(mcpServerName, input.host?.sessionControl)) &&
       Boolean(input.host?.sessionControl))
-  const sessionControlReadParentAllowed = Boolean(
+  const sideChatRoot = Boolean(
+    !roFlags.strictFrozenReadOnly &&
     input.isSideChat &&
     !input.delegationId &&
     (input.subagentDepth ?? 0) === 0 &&
     (mcpServerName === PACT_MCP_SERVER_NAMES.lead ||
-      mcpServerName === PACT_MCP_SERVER_NAMES.specialistSource ||
-      mcpServerName === PACT_MCP_SERVER_NAMES.specialistDirect) &&
-    input.host?.sessionControl?.canReadParentSession === true,
+      mcpServerName === PACT_MCP_SERVER_NAMES.specialistDirect),
   )
+  const sessionControlReadParentAllowed =
+    sideChatRoot && input.host?.sessionControl?.canReadParentSession === true
+  const sessionControlSendParentAllowed =
+    sideChatRoot && input.host?.sessionControl?.canSendParentMessage === true
   const canSwitchWorktree =
     isLeadServer &&
     !workflow &&
@@ -1964,6 +1968,7 @@ export function resolveClaudeTurnPolicy(
     delegateRoleAllowed,
     sessionControlReadAllowed,
     sessionControlReadParentAllowed,
+    sessionControlSendParentAllowed,
     sessionControlEnterWorktreeAllowed,
     sessionControlExitWorktreeAllowed,
     sessionControlCreateOrMessageAllowed,
@@ -1972,6 +1977,7 @@ export function resolveClaudeTurnPolicy(
     hasDeferredMcpTools:
       sessionControlReadAllowed ||
       sessionControlReadParentAllowed ||
+      sessionControlSendParentAllowed ||
       sessionControlEnterWorktreeAllowed ||
       sessionControlExitWorktreeAllowed ||
       sessionControlCreateOrMessageAllowed ||
@@ -2005,7 +2011,7 @@ export function resolveClaudeTurnPolicy(
       ...(input.host?.sessionControl?.skillsOnly ? [] : SESSION_CONTROL_READ_TOOL_NAMES),
       ...skillNames,
     ].map((name) => `mcp__${mcpServerName}__${name}`),
-    sessionControlReadParentToolNames: [...SESSION_CONTROL_SIDE_CHAT_TOOL_NAMES, ...skillNames].map(
+    sessionControlReadParentToolNames: ['read_parent_session', ...skillNames].map(
       (name) => `mcp__${mcpServerName}__${name}`,
     ),
     sessionControlCreateOrMessageToolNames: [

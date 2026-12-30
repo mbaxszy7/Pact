@@ -697,7 +697,9 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
       />,
     )
     fireEvent.click(screen.getByRole('button', { name: /Full access/, hidden: true }))
-    expect(screen.getByText(/Applies only to Writable roles in this session\./)).toBeTruthy()
+    expect(
+      screen.getByText(/Applies to Writable roles in this session and its side chats\./),
+    ).toBeTruthy()
   })
 
   it('4D: DefaultSessionSettingsView omits permissionMode instead of forging confirmedFullAccess when switched all-readonly', () => {

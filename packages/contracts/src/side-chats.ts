@@ -1,13 +1,10 @@
 import { z } from 'zod'
 
 import { MAX_COMMENT_QUOTE_LENGTH } from './anchored-comments.js'
-import { SIDE_CHAT_SYNC_INLINE_BYTES } from './channels.js'
 import { titlePlaceholderKindSchema } from './locale.js'
-import { composerSkillSelectionsSchema } from './skills.js'
-import { utf8ByteLength, jsonUtf8WithinBytes } from './utf8.js'
+import { jsonUtf8WithinBytes } from './utf8.js'
 
 export { utf8ByteLength } from './utf8.js'
-export { SIDE_CHAT_SYNC_INLINE_BYTES } from './channels.js'
 
 export const SIDE_CHAT_LIST_PAGE_ITEMS = 5
 export const SIDE_CHAT_LIST_PAGE_BYTES = 64 * 1024
@@ -32,14 +29,6 @@ const sideChatSessionStatusSchema = z.enum([
 
 export const sideChatOriginSchema = z.enum(['selection', 'btw'])
 export type SideChatOrigin = z.infer<typeof sideChatOriginSchema>
-
-export const originSideChatSchema = z.strictObject({
-  sideChatId: z.string().uuid(),
-  cutoffId: z.string().uuid(),
-  sideChatTitle: z.string().min(1).max(240),
-  sideChatTitlePlaceholderKind: titlePlaceholderKindSchema.optional(),
-})
-export type OriginSideChat = z.infer<typeof originSideChatSchema>
 
 export const sideChatAnchorSchema = z
   .strictObject({
@@ -140,83 +129,6 @@ export const listSideChatsPageSchema = z
     message: 'Side chat list page exceeds its byte budget.',
   })
 export type ListSideChatsPage = z.infer<typeof listSideChatsPageSchema>
-
-export const sideChatSyncMainInputSchema = z
-  .strictObject({
-    operationId: z.string().uuid(),
-    sideChatId: z.string().uuid(),
-    inputId: z.string().uuid().optional(),
-    contentSha256: z
-      .string()
-      .regex(/^[a-f\d]{64}$/iu)
-      .optional(),
-    content: z.string().trim(),
-    imageIds: z.array(z.string().uuid()).max(128).default([]),
-    commentIds: z.array(z.string().uuid()).default([]),
-    skills: composerSkillSelectionsSchema.default([]),
-    expectedCommentsRevision: z.number().int().nonnegative(),
-  })
-  .superRefine((input, context) => {
-    if (
-      !input.content &&
-      !input.inputId &&
-      !input.imageIds.length &&
-      input.commentIds.length === 0
-    ) {
-      context.addIssue({
-        code: 'custom',
-        message: 'A message, image, or Comment is required.',
-        path: ['content'],
-      })
-    }
-    if (input.inputId && input.content) {
-      context.addIssue({
-        code: 'custom',
-        message: 'Use either sealed input or inline content.',
-        path: ['inputId'],
-      })
-    }
-    if (input.inputId && !input.contentSha256) {
-      context.addIssue({
-        code: 'custom',
-        message: 'Sealed input requires its contentSha256 digest.',
-        path: ['contentSha256'],
-      })
-    }
-    if (input.contentSha256 && !input.inputId) {
-      context.addIssue({
-        code: 'custom',
-        message: 'Content digest requires a sealed inputId.',
-        path: ['contentSha256'],
-      })
-    }
-    if (!input.inputId && utf8ByteLength(input.content) > SIDE_CHAT_SYNC_INLINE_BYTES) {
-      context.addIssue({
-        code: 'custom',
-        message: 'Inline side-chat sync content exceeds the 64 KiB limit.',
-        path: ['content'],
-      })
-    }
-    if (new Set(input.commentIds).size !== input.commentIds.length) {
-      context.addIssue({
-        code: 'custom',
-        message: 'Comment IDs must be unique.',
-        path: ['commentIds'],
-      })
-    }
-  })
-export type SideChatSyncMainInput = z.infer<typeof sideChatSyncMainInputSchema>
-
-export const sideChatSyncMainReceiptSchema = z.strictObject({
-  operationId: z.string().uuid(),
-  sideChatId: z.string().uuid(),
-  parentSessionId: z.string().uuid(),
-  cutoffId: z.string().uuid(),
-  disposition: z.enum(['sent', 'queued']),
-  mainMessageId: z.string().uuid().nullable(),
-  queuedOperationId: z.string().uuid().nullable(),
-})
-export type SideChatSyncMainReceipt = z.infer<typeof sideChatSyncMainReceiptSchema>
 
 export const discardEmptySideChatInputSchema = z.strictObject({
   sideChatId: z.string().uuid(),

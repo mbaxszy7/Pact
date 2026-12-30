@@ -1,11 +1,18 @@
 /* oxlint-disable typescript/no-unsafe-type-assertion -- Minimal SDKMessage and host test doubles for projector unit tests. */
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk'
 
+import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 
 import type { AgentRunInput, NativePermissionRequester } from '@pact/agent-runtime'
 import type { ConversationPatch, NormalizedAgentEvent } from '@pact/contracts'
 
+import { PACT_MCP_SERVER_NAMES } from '@pact/contracts'
+
+import { isAgyCwdInteriorAllowedLocalRead } from './agy/role-readonly-guard'
+import { buildAgyTieredMcpServerName } from './agy/types'
 import { ClaudeAnswerAssembler } from './claude-answer-assembler'
 import { ClaudeMessageProjector, type ClaudeMessageProjectorHost } from './claude/message-projector'
 import { permissionHandler } from './claude/permissions-and-settings'
@@ -156,7 +163,7 @@ describe('RunOutputArchiver progress step streaming', () => {
 })
 
 describe('Claude permissionHandler progress bookkeeping allowlist', () => {
-  it('auto-allows the 5 progress tools only for active writable Lead Root turns and never bypasses readOnly, ended turns, subagents, MCP, or Task', async () => {
+  it('R13: auto-allows the 5 progress tools and ToolSearch for active non-frozen root turns (main, side chat, roleReadOnly) and never bypasses strictFrozenReadOnly, ended turns, subagents, MCP, or Task', async () => {
     const controller = new AbortController()
     const baseOptions = {
       signal: controller.signal,
@@ -165,13 +172,14 @@ describe('Claude permissionHandler progress bookkeeping allowlist', () => {
     }
     const requestPermission = vi.fn<NativePermissionRequester>(async () => 'decline')
 
-    // 1. Active writable Lead Root in ask mode -> auto-allows TodoWrite / TaskCreate / TaskUpdate / TaskGet / TaskList
-    const leadHandler = permissionHandler(
+    // 1. Active root turn (main or side chat) in ask mode -> auto-allows the 5 progress tools + ToolSearch
+    const rootHandler = permissionHandler(
       {
         cwd: '/tmp/project',
         permissionMode: 'ask',
         readOnly: false,
-        allowLeadProgressTools: true,
+        allowRootProgressTools: true,
+        allowDeferredToolSearch: true,
         isTurnEnded: () => false,
         requestPermission,
       },
@@ -179,8 +187,8 @@ describe('Claude permissionHandler progress bookkeeping allowlist', () => {
       new NativePermissionWait(),
     )
     const allowedResults = await Promise.all(
-      ['TodoWrite', 'TaskCreate', 'TaskUpdate', 'TaskGet', 'TaskList'].map((tool) =>
-        leadHandler(tool, { subject: 'Check' }, baseOptions),
+      ['TodoWrite', 'TaskCreate', 'TaskUpdate', 'TaskGet', 'TaskList', 'ToolSearch'].map((tool) =>
+        rootHandler(tool, { subject: 'Check' }, baseOptions),
       ),
     )
     for (const res of allowedResults) {
@@ -188,51 +196,71 @@ describe('Claude permissionHandler progress bookkeeping allowlist', () => {
     }
     expect(requestPermission).not.toHaveBeenCalled()
 
+    // 1b. Non-frozen roleReadOnly root turn (e.g. direct @advisor or read-only side chat) also auto-allows the 5 progress tools
+    const roleRoHandler = permissionHandler(
+      {
+        cwd: '/tmp/project',
+        permissionMode: 'ask',
+        roleReadOnly: true,
+        allowRootProgressTools: true,
+        allowDeferredToolSearch: true,
+        isTurnEnded: () => false,
+        requestPermission,
+      },
+      controller.signal,
+      new NativePermissionWait(),
+    )
+    expect((await roleRoHandler('TodoWrite', { todos: [] }, baseOptions))?.behavior).toBe('allow')
+    expect((await roleRoHandler('ToolSearch', { query: 'parent' }, baseOptions))?.behavior).toBe(
+      'allow',
+    )
+    expect(requestPermission).not.toHaveBeenCalled()
+
     // 2. Task / TaskOutput / TaskStop must NOT be auto-allowed
-    const taskRes = await leadHandler('Task', { prompt: 'subagent' }, baseOptions)
+    const taskRes = await rootHandler('Task', { prompt: 'subagent' }, baseOptions)
     expect(taskRes?.behavior).toBe('deny')
     expect(requestPermission).toHaveBeenCalledTimes(1)
 
     // 3. Subagent (agentID) and MCP server must NOT be auto-allowed
-    const subRes = await leadHandler('TodoWrite', { todos: [] }, { ...baseOptions, agentID: 'sub' })
+    const subRes = await rootHandler('TodoWrite', { todos: [] }, { ...baseOptions, agentID: 'sub' })
     expect(subRes?.behavior).toBe('deny')
-    const mcpRes = await leadHandler(
+    const mcpRes = await rootHandler(
       'TodoWrite',
       { todos: [] },
       { ...baseOptions, mcpServer: { name: 'other', type: 'stdio' } as never },
     )
     expect(mcpRes?.behavior).toBe('deny')
 
-    // 4. readOnly wall strictly denies even if allowLeadProgressTools is true
-    const roHandler = permissionHandler(
+    // 4. strictFrozenReadOnly wall strictly denies progress tools even if allowRootProgressTools is true
+    const frozenHandler = permissionHandler(
       {
         cwd: '/tmp/project',
         permissionMode: 'ask',
         readOnly: true,
-        allowLeadProgressTools: true,
+        allowRootProgressTools: true,
         isTurnEnded: () => false,
         requestPermission,
       },
       controller.signal,
       new NativePermissionWait(),
     )
-    expect((await roHandler('TodoWrite', { todos: [] }, baseOptions))?.behavior).toBe('deny')
+    expect((await frozenHandler('TodoWrite', { todos: [] }, baseOptions))?.behavior).toBe('deny')
 
-    // 5. allowLeadProgressTools=false (delegated specialist / Side Chat) & ended turn must NOT auto-allow
+    // 5. allowRootProgressTools=false (delegated specialist) & ended turn must NOT auto-allow
     requestPermission.mockClear()
-    const sideChatHandler = permissionHandler(
+    const delegatedHandler = permissionHandler(
       {
         cwd: '/tmp/project',
         permissionMode: 'ask',
         readOnly: false,
-        allowLeadProgressTools: false,
+        allowRootProgressTools: false,
         isTurnEnded: () => false,
         requestPermission,
       },
       controller.signal,
       new NativePermissionWait(),
     )
-    expect((await sideChatHandler('TaskCreate', { subject: 'X' }, baseOptions))?.behavior).toBe(
+    expect((await delegatedHandler('TaskCreate', { subject: 'X' }, baseOptions))?.behavior).toBe(
       'deny',
     )
     expect(requestPermission).toHaveBeenCalledTimes(1)
@@ -243,7 +271,7 @@ describe('Claude permissionHandler progress bookkeeping allowlist', () => {
         cwd: '/tmp/project',
         permissionMode: 'ask',
         readOnly: false,
-        allowLeadProgressTools: true,
+        allowRootProgressTools: true,
         isTurnEnded: () => true,
         requestPermission,
       },
@@ -252,6 +280,285 @@ describe('Claude permissionHandler progress bookkeeping allowlist', () => {
     )
     expect((await endedHandler('TaskCreate', { subject: 'X' }, baseOptions))?.behavior).toBe('deny')
     expect(requestPermission).toHaveBeenCalledTimes(1)
+  })
+
+  it('R13 & R09: auto-allows verified cwd-interior reads in Ask mode on Claude and Antigravity, blocks symlink/outside-cwd/tmp/run_command escapes, and enforces AGY <= 64-char send_parent_message tool name', async () => {
+    const projectDir = await mkdtemp(join(tmpdir(), 'pact-r13-project-'))
+    const outsideDir = await mkdtemp(join(tmpdir(), 'pact-r13-outside-'))
+    const insideFile = join(projectDir, 'index.ts')
+    const outsideFile = join(outsideDir, 'secret.txt')
+    const escapingLink = join(projectDir, 'escape-link.txt')
+    try {
+      await writeFile(insideFile, 'export const ok = true\n')
+      await writeFile(outsideFile, 'do not leak\n')
+      await symlink(outsideFile, escapingLink)
+
+      const controller = new AbortController()
+      const baseOptions = {
+        signal: controller.signal,
+        requestId: 'req-r13',
+        toolUseID: 'tool-r13',
+      }
+      const requestPermission = vi.fn<NativePermissionRequester>(async () => 'decline')
+      const handler = permissionHandler(
+        {
+          cwd: projectDir,
+          permissionMode: 'ask',
+          readOnly: false,
+          allowRootProgressTools: true,
+          allowDeferredToolSearch: true,
+          isTurnEnded: () => false,
+          requestPermission,
+        },
+        controller.signal,
+        new NativePermissionWait(),
+      )
+
+      // Claude: verified cwd-interior Read/Grep/Glob/LS auto-allow with 0 permission prompts
+      expect((await handler('Read', { file_path: insideFile }, baseOptions))?.behavior).toBe(
+        'allow',
+      )
+      expect(
+        (await handler('Grep', { path: projectDir, pattern: 'ok' }, baseOptions))?.behavior,
+      ).toBe('allow')
+      expect(requestPermission).not.toHaveBeenCalled()
+
+      // Claude: outside-cwd, symlink escaping cwd, and unrelated /tmp file must ask permission (not auto-allowed)
+      expect((await handler('Read', { file_path: outsideFile }, baseOptions))?.behavior).toBe(
+        'deny',
+      )
+      expect((await handler('Read', { file_path: escapingLink }, baseOptions))?.behavior).toBe(
+        'deny',
+      )
+      // F2: brace/comma/whitespace glob escapes must ask permission in Ask mode
+      const unsafeGlobs = [
+        '{*.ts,/etc/passwd}',
+        '{*.ts,~/.ssh/*}',
+        '{a, ../secret}',
+        'foo ../../bar',
+      ]
+      const unsafeResults = await Promise.all(
+        unsafeGlobs.flatMap((unsafeGlob, idx) => [
+          handler(
+            'Glob',
+            { path: projectDir, pattern: unsafeGlob },
+            { ...baseOptions, requestId: `req-glob-${idx}`, toolUseID: `tool-glob-${idx}` },
+          ),
+          handler(
+            'Grep',
+            { path: projectDir, pattern: 'ok', glob: unsafeGlob },
+            { ...baseOptions, requestId: `req-grep-${idx}`, toolUseID: `tool-grep-${idx}` },
+          ),
+        ]),
+      )
+      for (const res of unsafeResults) expect(res?.behavior).toBe('deny')
+      expect(requestPermission).toHaveBeenCalledTimes(10)
+
+      // F2: read-only side chat (isSideChat=true, roleReadOnly=true) must NOT silently read tmpdir() outside cwd
+      requestPermission.mockClear()
+      const sideChatReadOnlyHandler = permissionHandler(
+        {
+          cwd: projectDir,
+          permissionMode: 'ask',
+          readOnly: true,
+          roleReadOnly: true,
+          isSideChat: true,
+          allowRootProgressTools: true,
+          isTurnEnded: () => false,
+          requestPermission,
+        },
+        controller.signal,
+        new NativePermissionWait(),
+      )
+      expect(
+        (await sideChatReadOnlyHandler('Read', { file_path: insideFile }, baseOptions))?.behavior,
+      ).toBe('allow')
+      expect(requestPermission).not.toHaveBeenCalled()
+      expect(
+        (await sideChatReadOnlyHandler('Read', { file_path: outsideFile }, baseOptions))?.behavior,
+      ).toBe('deny')
+      expect(
+        (await sideChatReadOnlyHandler('Read', { file_path: escapingLink }, baseOptions))?.behavior,
+      ).toBe('deny')
+      expect(requestPermission).toHaveBeenCalledTimes(2)
+
+      // Main-chat read-only role (isSideChat=false, roleReadOnly=true) preserves tmpdir() read allowance
+      requestPermission.mockClear()
+      const mainChatReadOnlyHandler = permissionHandler(
+        {
+          cwd: projectDir,
+          permissionMode: 'ask',
+          readOnly: true,
+          roleReadOnly: true,
+          isSideChat: false,
+          allowRootProgressTools: true,
+          isTurnEnded: () => false,
+          requestPermission,
+        },
+        controller.signal,
+        new NativePermissionWait(),
+      )
+      expect(
+        (await mainChatReadOnlyHandler('Read', { file_path: outsideFile }, baseOptions))?.behavior,
+      ).toBe('allow')
+      expect(requestPermission).not.toHaveBeenCalled()
+
+      // F2: writable permissionMode='auto' escalations must NOT be silently auto-allowed for Read or TodoWrite
+      requestPermission.mockClear()
+      const autoHandler = permissionHandler(
+        {
+          cwd: projectDir,
+          permissionMode: 'auto',
+          readOnly: false,
+          allowRootProgressTools: true,
+          isTurnEnded: () => false,
+          requestPermission,
+        },
+        controller.signal,
+        new NativePermissionWait(),
+      )
+      expect((await autoHandler('Read', { file_path: insideFile }, baseOptions))?.behavior).toBe(
+        'deny',
+      )
+      expect((await autoHandler('TodoWrite', { todos: [] }, baseOptions))?.behavior).toBe('deny')
+      expect(requestPermission).toHaveBeenCalledTimes(2)
+
+      // Antigravity: verified cwd-interior built-in read_file auto-allows; nameless kind-only, escaping symlink, and run_command are rejected
+      const fp = { sha256: '0'.repeat(64), bytes: 16 } as never
+      const makeValidated = (name: string, args: Record<string, unknown>) =>
+        ({
+          explicitToolName: name,
+          explicitToolNameInvalid: false,
+          mcpWrapper: undefined,
+          argsEvidence: { kind: 'present' as const, args, fingerprint: fp },
+        }) as never
+
+      const appDataDirs = [join(outsideDir, 'agy-appdata')]
+      expect(
+        isAgyCwdInteriorAllowedLocalRead(
+          'read_file',
+          { kind: 'read', locations: [{ path: insideFile }] },
+          makeValidated('read_file', { Path: insideFile }),
+          { kind: 'present', args: { Path: insideFile }, fingerprint: fp },
+          projectDir,
+          appDataDirs,
+        ),
+      ).toBe(true)
+      // F1: AGY search/glob traversal patterns and Includes escapes must fail closed, while legitimate grep content regex stays allowed
+      expect(
+        isAgyCwdInteriorAllowedLocalRead(
+          'glob',
+          { kind: 'search', locations: [{ path: projectDir }] },
+          makeValidated('glob', { path: projectDir, pattern: '../../secret' }),
+          { kind: 'present', args: { path: projectDir, pattern: '../../secret' }, fingerprint: fp },
+          projectDir,
+          appDataDirs,
+        ),
+      ).toBe(false)
+      expect(
+        isAgyCwdInteriorAllowedLocalRead(
+          'find_by_name',
+          { kind: 'search', locations: [{ path: projectDir }] },
+          makeValidated('find_by_name', { SearchDirectory: projectDir, Pattern: '/etc/passwd' }),
+          {
+            kind: 'present',
+            args: { SearchDirectory: projectDir, Pattern: '/etc/passwd' },
+            fingerprint: fp,
+          },
+          projectDir,
+          appDataDirs,
+        ),
+      ).toBe(false)
+      expect(
+        isAgyCwdInteriorAllowedLocalRead(
+          'grep_search',
+          { kind: 'search', locations: [{ path: projectDir }] },
+          makeValidated('grep_search', {
+            SearchPath: projectDir,
+            Query: 'secret',
+            Includes: ['../../.env'],
+          }),
+          {
+            kind: 'present',
+            args: { SearchPath: projectDir, Query: 'secret', Includes: ['../../.env'] },
+            fingerprint: fp,
+          },
+          projectDir,
+          appDataDirs,
+        ),
+      ).toBe(false)
+      expect(
+        isAgyCwdInteriorAllowedLocalRead(
+          'search_files',
+          { kind: 'search', locations: [{ path: projectDir }] },
+          makeValidated('search_files', { path: projectDir, glob: '{*.ts,/etc/passwd}' }),
+          {
+            kind: 'present',
+            args: { path: projectDir, glob: '{*.ts,/etc/passwd}' },
+            fingerprint: fp,
+          },
+          projectDir,
+          appDataDirs,
+        ),
+      ).toBe(false)
+      expect(
+        isAgyCwdInteriorAllowedLocalRead(
+          'grep_search',
+          { kind: 'search', locations: [{ path: projectDir }] },
+          makeValidated('grep_search', {
+            SearchPath: projectDir,
+            Query: '../foo',
+            Includes: ['src/*.ts'],
+          }),
+          {
+            kind: 'present',
+            args: { SearchPath: projectDir, Query: '../foo', Includes: ['src/*.ts'] },
+            fingerprint: fp,
+          },
+          projectDir,
+          appDataDirs,
+        ),
+      ).toBe(true)
+      expect(
+        isAgyCwdInteriorAllowedLocalRead(
+          '',
+          { kind: 'read', locations: [{ path: insideFile }] },
+          makeValidated('', { Path: insideFile }),
+          { kind: 'present', args: { Path: insideFile }, fingerprint: fp },
+          projectDir,
+          appDataDirs,
+        ),
+      ).toBe(false)
+      expect(
+        isAgyCwdInteriorAllowedLocalRead(
+          'read_file',
+          { kind: 'read', locations: [{ path: escapingLink }] },
+          makeValidated('read_file', { Path: escapingLink }),
+          { kind: 'present', args: { Path: escapingLink }, fingerprint: fp },
+          projectDir,
+          appDataDirs,
+        ),
+      ).toBe(false)
+      expect(
+        isAgyCwdInteriorAllowedLocalRead(
+          'run_command',
+          { kind: 'execute', locations: [{ path: projectDir }] },
+          makeValidated('run_command', { CommandLine: 'rg foo' }),
+          { kind: 'present', args: { CommandLine: 'rg foo' }, fingerprint: fp },
+          projectDir,
+          appDataDirs,
+        ),
+      ).toBe(false)
+
+      // R09: AGY MCP tool name length stays strictly <= 64 chars across all tiers
+      for (const tier of Object.values(PACT_MCP_SERVER_NAMES)) {
+        const serverName = buildAgyTieredMcpServerName(tier, '11111111-1111-4111-8111-111111111111')
+        expect(`mcp_${serverName}_send_parent_message`.length).toBeLessThanOrEqual(64)
+      }
+    } finally {
+      await rm(projectDir, { recursive: true, force: true })
+      await rm(outsideDir, { recursive: true, force: true })
+    }
   })
 })
 

@@ -118,7 +118,6 @@ export function useSkillComposer(input: {
   route?: ComposerDocument['route']
   mention?: ComposerDocument['mention']
   returnedInputOperationId?: ComposerDocument['returnedInputOperationId']
-  mainTargetAgentId?: RuntimeAgentId | undefined
   disabled: boolean
   recoveryGeneration?: number | undefined
 }) {
@@ -196,7 +195,6 @@ export function useSkillComposer(input: {
     { ...input, skills: input.selections },
     activePrimary,
     {
-      allowMainRoute: isSideChat,
       secondaryAgentId: activeSecondary,
       roles: input.session.settings.roles,
     },
@@ -232,14 +230,12 @@ export function useSkillComposer(input: {
         },
         activePrimary,
         {
-          allowMainRoute: false,
           secondaryAgentId: activeSecondary,
           roles: input.session.settings.roles,
         },
       ).targets
     : undefined
-  const effectiveTargets: Agent[] =
-    route.type === 'main' ? [input.mainTargetAgentId ?? activePrimary] : (btwTargets ?? targets)
+  const effectiveTargets: Agent[] = btwTargets ?? targets
   const names = [
     ...new Set([
       ...prefix.skills.map((entry) => entry.name),
@@ -384,19 +380,16 @@ export function useSkillComposer(input: {
     })
   }
   const targetLabel = (target: Agent): string =>
-    route.type === 'main'
-      ? t('conversation.skill.target_main', { agent: agentName(target) })
-      : route.type === 'primary'
-        ? t('conversation.skill.target_lead', { agent: agentName(target) })
-        : route.type === 'role'
-          ? `@${route.roleSlug} (${agentName(target)})`
-          : route.type === 'agent'
-            ? t('conversation.skill.target_selected', { target, agent: agentName(target) })
-            : agentName(target)
-  const inactiveTarget =
-    !input.returnedInputOperationId && route.type !== 'main'
-      ? effectiveTargets.find((target) => !configuredAgents.includes(target))
-      : undefined
+    route.type === 'primary'
+      ? t('conversation.skill.target_lead', { agent: agentName(target) })
+      : route.type === 'role'
+        ? `@${route.roleSlug} (${agentName(target)})`
+        : route.type === 'agent'
+          ? t('conversation.skill.target_selected', { target, agent: agentName(target) })
+          : agentName(target)
+  const inactiveTarget = !input.returnedInputOperationId
+    ? effectiveTargets.find((target) => !configuredAgents.includes(target))
+    : undefined
   const inactiveTargetWarning = inactiveTarget
     ? t(
         isSideChat

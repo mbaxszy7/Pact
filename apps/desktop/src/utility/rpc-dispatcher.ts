@@ -1157,16 +1157,6 @@ export function dispatchUtilityRpcRequest(
         conversation.discardEmptySideChat(request.input),
       )
       return
-    case 'side-chat.sync-main.request':
-      replyAsync('side-chat.sync-main.response', request.requestId, () =>
-        conversation.syncSideChatToMain(request.input, request.ownerKey),
-      )
-      return
-    case 'side-chat.sync-main-receipt.request':
-      replyAsync('side-chat.sync-main-receipt.response', request.requestId, () =>
-        conversation.readSyncSideChatReceipt(request.input),
-      )
-      return
 
     // ── Terminals ─────────────────────────────────────────────────────────
     case 'terminal.list.request':

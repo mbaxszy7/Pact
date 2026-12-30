@@ -24,6 +24,7 @@ import {
   type SessionWorkspaceRootResolver,
 } from '../session-workspace/session-workspace-root'
 import { WorktreeOperations } from '../session-worktree/worktree-operations'
+import { NativeInputWithheldError } from './agent-execution-error'
 import { AgyAcpConnectionPool } from './agy-acp/connection-pool'
 import { ConversationAdmissionGate } from './conversation-admission-gate'
 import { ConversationRuntimeCore } from './conversation-runtime-core'
@@ -754,5 +755,76 @@ describe('Phase 0 admission checkout isolation and pool/adapter cwd retirement',
     expect(core.adapters.size).toBe(12)
     expect(core.adapters.has(`${freshSessionId}:codex`)).toBe(true)
     expect(core.adapters.has(`${sPoisonId}:codex`)).toBe(true)
+  })
+
+  it('F3: blocks AGY full-access pool acquisition and leaves zero pool residue when parent downgrades before acquire completes', async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), 'pact-f3-pool-race-')))
+    const processFactory = vi.fn<() => ChildProcessWithoutNullStreams>(() => fakeAcpChild())
+    const pool = new AgyAcpConnectionPool({
+      executablePath: '/usr/bin/agy',
+      processFactory,
+    })
+    cleanups.push(async () => {
+      await pool.dispose()
+      await rm(dir, { recursive: true, force: true })
+    })
+
+    // 1. Fresh acquisition: parent downgrades before pool.acquire checks assertFullAccessAllowed -> never spawns or adds entry
+    let parentFullAccess = false
+    await expect(
+      pool.acquire({
+        runId: 'side-run-1',
+        cwd: dir,
+        permissionScope: 'full',
+        permissionMode: 'full',
+        readOnly: false,
+        sessionId: 'side-chat-1',
+        assertFullAccessAllowed: () => {
+          if (!parentFullAccess)
+            throw new NativeInputWithheldError('Side chat permission changed before dispatch.')
+        },
+      }),
+    ).rejects.toBeInstanceOf(NativeInputWithheldError)
+    expect(processFactory).not.toHaveBeenCalled()
+    expect(pool.poolSnapshot()).toEqual([])
+
+    // 2. Existing full-access entry drained by parent downgrade: late side-chat acquire must NOT resurrect drainingFullAccess or fullAccessSessions
+    parentFullAccess = true
+    const parentLease = await pool.acquire({
+      runId: 'parent-run-1',
+      cwd: dir,
+      permissionScope: 'full',
+      permissionMode: 'full',
+      readOnly: false,
+      sessionId: 'parent-session-1',
+    })
+    expect(processFactory).toHaveBeenCalledTimes(1)
+
+    // Parent downgrades while holding an active lease -> entry enters drainingFullAccess with 0 fullAccessSessions
+    parentFullAccess = false
+    await pool.retireFullAccess({ sessionId: 'parent-session-1', canonicalCwd: dir })
+
+    // Side chat attempts to acquire the draining full entry after downgrade -> withheld, no session resurrection
+    await expect(
+      pool.acquire({
+        runId: 'side-run-2',
+        cwd: dir,
+        permissionScope: 'full',
+        permissionMode: 'full',
+        readOnly: false,
+        sessionId: 'side-chat-2',
+        assertFullAccessAllowed: () => {
+          if (!parentFullAccess)
+            throw new NativeInputWithheldError('Side chat permission changed before dispatch.')
+        },
+      }),
+    ).rejects.toBeInstanceOf(NativeInputWithheldError)
+    expect(pool.poolSnapshot()[0]?.fullAccessSessions).toBe(0)
+
+    // Once parent lease releases, the draining full-access process closes cleanly with zero residue
+    parentLease.release()
+    await vi.waitFor(() => {
+      expect(pool.poolSnapshot()).toEqual([])
+    })
   })
 })

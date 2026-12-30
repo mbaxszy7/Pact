@@ -25,7 +25,6 @@ import {
   NATIVE_PERMISSION_REQUESTS,
   nativePermissionRequestSchema,
   originCrossSessionSchema,
-  originSideChatSchema,
   runProgressStepsSchema,
   type OriginCrossSession,
   composerSkillSelectionsSchema,
@@ -60,7 +59,7 @@ import {
   agentRunActivities,
   type anchoredComments,
 } from '../schema/index.js'
-import { projectSessionTitle, type ProjectedSessionTitle } from '../session-projection.js'
+import { type ProjectedSessionTitle } from '../session-projection.js'
 import {
   INLINE_CONTENT_BYTES,
   publicRunColumns,
@@ -70,7 +69,7 @@ import {
 
 // Both queries alias messages as m. The timeline materializes this cheap check before
 // applying the correlated lookups to its bounded candidate window.
-export const maybeAutomaticWorkflowHandoffSql = sql`(m.is_visible = 1 AND m.run_id IS NOT NULL AND m.origin_side_chat_json IS NULL
+export const maybeAutomaticWorkflowHandoffSql = sql`(m.is_visible = 1 AND m.run_id IS NOT NULL
   AND m.origin_cross_session_json IS NULL AND m.skill_invocation_json IS NULL
   AND m.terminal_attachments_json IS NULL AND m.conversation_attachments_json IS NULL
   AND length(CAST(m.content AS BLOB)) <= ${INLINE_CONTENT_BYTES})`
@@ -606,34 +605,11 @@ export function listPageBudget(page: ConversationPage) {
   }
 }
 
-export function toOriginSideChat(
-  row: {
-    originSideChatJson?: string | null
-  },
-  liveSideChatTitles?: ReadonlyMap<string, ProjectedSessionTitle>,
-): Pick<ConversationMessage, 'originSideChat'> {
-  if (!row.originSideChatJson) return {}
-  const parsed = originSideChatSchema.parse(JSON.parse(row.originSideChatJson))
-  const liveTitle = liveSideChatTitles?.get(parsed.sideChatId)
-  if (!liveTitle) {
-    return { originSideChat: parsed }
-  }
-  const next = {
-    sideChatId: parsed.sideChatId,
-    cutoffId: parsed.cutoffId,
-    sideChatTitle: liveTitle.title,
-    ...(liveTitle.titlePlaceholderKind
-      ? { sideChatTitlePlaceholderKind: liveTitle.titlePlaceholderKind }
-      : {}),
-  }
-  return { originSideChat: next }
-}
-
 export function toOriginCrossSession(
   row: {
     originCrossSessionJson?: string | null
   },
-  liveCrossSessionSources?: ReadonlyMap<string, { readonly title: string }>,
+  liveCrossSessionSources?: ReadonlyMap<string, ProjectedSessionTitle>,
 ): Pick<ConversationMessage, 'originCrossSession'> {
   if (!row.originCrossSessionJson) return {}
   let parsedJson: unknown
@@ -659,6 +635,11 @@ export function toOriginCrossSession(
   const next: OriginCrossSession = {
     ...parsed.data,
     sourceSessionTitle: live.title,
+  }
+  if (next.kind === 'side_chat') {
+    if (live.titlePlaceholderKind)
+      next.sourceSessionTitlePlaceholderKind = live.titlePlaceholderKind
+    else delete next.sourceSessionTitlePlaceholderKind
   }
   delete next.sourceDeleted
   return { originCrossSession: next }
@@ -807,37 +788,6 @@ export function toNativeContext(row: typeof nativeAgentContexts.$inferSelect): N
       ? { rebuiltThroughSequence: row.rebuiltThroughSequence }
       : {}),
   }
-}
-
-export function liveOriginSideChatTitles(
-  repo: { readonly database: PactDrizzleDatabase },
-  rows: ReadonlyArray<{ originSideChatJson?: string | null }>,
-): Map<string, ProjectedSessionTitle> {
-  const ids = new Set<string>()
-  for (const row of rows) {
-    if (!row.originSideChatJson) continue
-    const parsed = originSideChatSchema.safeParse(JSON.parse(row.originSideChatJson))
-    if (parsed.success) ids.add(parsed.data.sideChatId)
-  }
-  const titles = new Map<string, ProjectedSessionTitle>()
-  if (ids.size === 0) return titles
-  const uniqueIds = [...ids]
-  for (let start = 0; start < uniqueIds.length; start += 200) {
-    const chunk = uniqueIds.slice(start, start + 200)
-    const fetched = repo.database
-      .select({
-        id: sessions.id,
-        title: sessions.title,
-        titleSource: sessions.titleSource,
-      })
-      .from(sessions)
-      .where(inArray(sessions.id, chunk))
-      .all()
-    for (const entry of fetched) {
-      titles.set(entry.id, projectSessionTitle(entry.title, entry.titleSource, 'side_chat'))
-    }
-  }
-  return titles
 }
 
 export function liveProtectiveCheckpointIds(

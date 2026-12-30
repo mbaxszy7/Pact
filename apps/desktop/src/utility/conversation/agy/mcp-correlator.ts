@@ -62,6 +62,7 @@ const SESSION_CONTROL_WRITE_MCP_TOOLS = new Set<string>([
   'exit_worktree',
   'create_session',
   'send_session_message',
+  'send_parent_message',
   'organize_session',
   'propose_lead_session_action',
 ])

@@ -5,11 +5,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   IPC_CHANNELS,
   IPC_TRAFFIC_UNIT,
-  SIDE_CHAT_SYNC_INLINE_BYTES,
   type CreateSideChatReceipt,
   type DesktopBridge,
   type ListSideChatsPage,
-  type SideChatSyncMainReceipt,
 } from '@pact/contracts'
 import {
   LogicalIpcTrafficCollector,
@@ -311,16 +309,6 @@ describe('Side-chat DesktopBridge Zod validation at named seams', () => {
       attentionCount: 0,
       unreadCount: 0,
     }
-    const syncOpId = randomUUID()
-    const syncReceipt: SideChatSyncMainReceipt = {
-      operationId: syncOpId,
-      sideChatId,
-      parentSessionId,
-      cutoffId: randomUUID(),
-      disposition: 'sent',
-      mainMessageId: randomUUID(),
-      queuedOperationId: null,
-    }
 
     harness.invoke.mockImplementation(async (channel) => {
       switch (channel) {
@@ -332,10 +320,6 @@ describe('Side-chat DesktopBridge Zod validation at named seams', () => {
           return { ok: true, value: listPage }
         case IPC_CHANNELS.sideChatDiscardEmpty:
           return { ok: true, value: { discarded: true } }
-        case IPC_CHANNELS.sideChatSyncMain:
-          return { ok: true, value: syncReceipt }
-        case IPC_CHANNELS.sideChatSyncMainReceipt:
-          return { ok: true, value: null }
         default:
           return { ok: true, value: { ready: true } }
       }
@@ -378,35 +362,6 @@ describe('Side-chat DesktopBridge Zod validation at named seams', () => {
       sideChatId,
     })
 
-    await expect(
-      bridge.syncSideChatToMain({
-        operationId: syncOpId,
-        sideChatId,
-        content: '@Main Summarize key findings',
-        imageIds: [],
-        commentIds: [],
-        skills: [],
-        expectedCommentsRevision: 0,
-      }),
-    ).resolves.toEqual({ ok: true, value: syncReceipt })
-    expect(harness.invoke).toHaveBeenLastCalledWith(IPC_CHANNELS.sideChatSyncMain, {
-      operationId: syncOpId,
-      sideChatId,
-      content: '@Main Summarize key findings',
-      imageIds: [],
-      commentIds: [],
-      skills: [],
-      expectedCommentsRevision: 0,
-    })
-
-    await expect(bridge.readSyncSideChatReceipt({ operationId: syncOpId })).resolves.toEqual({
-      ok: true,
-      value: null,
-    })
-    expect(harness.invoke).toHaveBeenLastCalledWith(IPC_CHANNELS.sideChatSyncMainReceipt, {
-      operationId: syncOpId,
-    })
-
     await bridge.setConversationInterest([parentSessionId, sideChatId], 3)
     expect(harness.invoke).toHaveBeenLastCalledWith(IPC_CHANNELS.conversationInterest, {
       sessionIds: [parentSessionId, sideChatId],
@@ -416,21 +371,7 @@ describe('Side-chat DesktopBridge Zod validation at named seams', () => {
 
   it('enforces local pre-IPC size guardrails, preserves default arguments, and forwards Main validation results without Zod', async () => {
     const { bridge } = await load(false)
-    const sideChatId = randomUUID()
-    const opId = randomUUID()
 
-    // Local pre-IPC size guardrails stop oversized text before structured-clone IPC.
-    await expect(
-      bridge.syncSideChatToMain({
-        operationId: opId,
-        sideChatId,
-        content: 'a'.repeat(SIDE_CHAT_SYNC_INLINE_BYTES + 1),
-        imageIds: [],
-        commentIds: [],
-        skills: [],
-        expectedCommentsRevision: 0,
-      }),
-    ).rejects.toThrow(/64 KiB/u)
     await expect(
       bridge.writeConversationInput({
         type: 'append',

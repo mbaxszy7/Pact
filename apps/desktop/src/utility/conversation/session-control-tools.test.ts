@@ -3275,9 +3275,42 @@ describe('SessionControlToolBroker (Step 3 read-only terminal MCP tools)', () =>
       }),
     )
 
-    // Retired side-chat turn fails closed with unauthorized_caller.
+    // Main-session Lead port MUST NOT expose read_parent_session or send_parent_message.
+    expect(mainLeadPort.canSendParentMessage).toBeFalsy()
+    expect(mainLeadPort.sendParentMessage).toBeUndefined()
+
+    // Both side-chat Lead and side-chat direct @advisor expose send_parent_message (R09).
+    expect(sideLeadPort.canSendParentMessage).toBe(true)
+    expect(typeof sideLeadPort.sendParentMessage).toBe('function')
+    expect(sideAdvisorPort.canSendParentMessage).toBe(true)
+    expect(typeof sideAdvisorPort.sendParentMessage).toBe('function')
+
+    // Delegated subagent inside a side chat MUST NOT receive a side-chat parent port.
+    expect(
+      broker.createPortForRun({
+        sessionId: sideCreated.sideChat.id,
+        runId: randomUUID(),
+        roleId: BUILTIN_ADVISOR_ROLE_ID,
+        subagentDepth: 1,
+        delegationId: randomUUID(),
+        isSideChat: true,
+        hasReviewTool: false,
+        isTurnActive: () => true,
+      }),
+    ).toBeUndefined()
+
+    // Retired side-chat turn fails closed with unauthorized_caller for both parent tools.
     active = false
     expect(await sideLeadPort.readParentSession!({})).toMatchObject({
+      ok: false,
+      code: 'unauthorized_caller',
+    })
+    expect(
+      await sideLeadPort.sendParentMessage!(
+        { message: 'Late takeaway' },
+        { nativeCallId: `call-${randomUUID()}` },
+      ),
+    ).toMatchObject({
       ok: false,
       code: 'unauthorized_caller',
     })

@@ -313,11 +313,6 @@ const routes: Readonly<Partial<Record<string, RpcHandler>>> = {
     'Invalid side chat discard input.',
     (client, input) => client.discardEmptySideChat(input),
   ),
-  'side-chat.sync-main-receipt.request': rule(
-    readSideChatReceiptInputSchema,
-    'Invalid side chat sync receipt input.',
-    (client, input) => client.readSyncSideChatReceipt(input),
-  ),
   'workspace-changes.read.request': rule(
     workspaceChangesReadInputSchema,
     'Invalid workspace changes read input.',

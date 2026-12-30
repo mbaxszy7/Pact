@@ -359,7 +359,6 @@ export function useConversation(
   const {
     restoringInput,
     send,
-    syncToMain,
     saveCommentDraft,
     removeCommentDraft,
     undoWorkspaceChanges,
@@ -572,7 +571,6 @@ export function useConversation(
     seedComposerDraft,
     evictWarmWindows,
     clearSubmittedComposerDraft,
-    syncToMain,
     loading: Boolean(
       sessionId &&
       visible &&

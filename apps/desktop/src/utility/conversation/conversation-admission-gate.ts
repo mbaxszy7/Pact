@@ -243,7 +243,7 @@ function isLiveBackgroundObservation(
  * Single authoritative source of truth for Conversation admission, capacity,
  * background-work blocking and quit-sealing.
  *
- * Shared directly by `send`, `sessionIssues`, `actOnCollaboration`, `syncSideChatToMain`,
+ * Shared directly by `send`, `sessionIssues`, `actOnCollaboration`,
  * `forkSession`, `archive`, and `quit` so predicates never drift across callers.
  */
 export class ConversationAdmissionGate {
@@ -450,7 +450,6 @@ export class ConversationAdmissionGate {
       | 'sourceMessageId'
       | 'collaboration'
       | 'collaborationActionReceiptId'
-      | 'originSideChat'
       | 'originCrossSession'
       | 'resendFreshFromRunId'
     > = {},
@@ -462,7 +461,6 @@ export class ConversationAdmissionGate {
       options.sourceMessageId ||
       options.collaboration ||
       options.collaborationActionReceiptId ||
-      options.originSideChat ||
       options.originCrossSession ||
       input.resendFreshFromRunId ||
       options.resendFreshFromRunId
@@ -504,13 +502,10 @@ export class ConversationAdmissionGate {
     content: string,
     waitingForWork: boolean,
     blockedByTaskOrBackground: boolean,
-    originSideChat?: SendOptions['originSideChat'],
     resendFreshFromRunId?: string,
   ): { readonly supersedesUnstartedWrite: boolean; readonly waitingForWork: boolean } {
     const supersedesUnstartedWrite =
-      !originSideChat &&
-      !resendFreshFromRunId &&
-      this.canSupersedeUnstartedWrite({ ...input, content })
+      !resendFreshFromRunId && this.canSupersedeUnstartedWrite({ ...input, content })
     const bypass =
       waitingForWork &&
       supersedesUnstartedWrite &&
@@ -950,9 +945,7 @@ export class ConversationAdmissionGate {
         effort: role.effort ?? undefined,
         permissionMode: resumeParent
           ? delegationPermissionMode(role.permissionMode, resumeParent.permissionMode)
-          : session.parentSessionId && role.roleCapability === 'read_only'
-            ? 'ask'
-            : role.permissionMode,
+          : role.permissionMode,
         speed: role.speed,
       },
     }
@@ -1235,7 +1228,6 @@ export class ConversationAdmissionGate {
       !options.sourceMessageId &&
       !options.collaborationActionReceiptId &&
       !options.collaboration &&
-      !options.originSideChat &&
       !options.originCrossSession &&
       !options.resendFreshFromRunId
     )

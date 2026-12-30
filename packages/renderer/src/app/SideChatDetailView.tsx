@@ -7,7 +7,6 @@ import {
   type CollaborationSession,
   type RuntimeAgentId,
   type RuntimePreparation,
-  type SideChatSyncMainReceipt,
 } from '@pact/contracts'
 
 import type { ArchiveRestoreAction } from '../components/conversation/ComposerIsland'
@@ -49,8 +48,6 @@ export interface SideChatDetailViewProps {
   sideChatConversation: ConversationFlow
   sideChatVisible: boolean
   sideChatHandoffKey: string | undefined
-  mainTargetAgentId: RuntimeAgentId | undefined
-  mainActionsEnabled: boolean
   preparation: RuntimePreparation | undefined
   readyAgentSet: Set<RuntimeAgentId>
   remoteAgentReadinessKnown?: boolean | undefined
@@ -64,7 +61,6 @@ export interface SideChatDetailViewProps {
   nativePresentationSuspended: boolean
   platform: string | undefined
   messageNavigation: MessageNavigationState | undefined
-  onViewMainMessage: (receipt: SideChatSyncMainReceipt) => void
   onOpenComment: (comment: AnchoredComment) => void
   onNotice: (message: string) => void
   onOpenSkillDocument: (
@@ -102,8 +98,6 @@ export function SideChatDetailView({
   sideChatConversation,
   sideChatVisible,
   sideChatHandoffKey,
-  mainTargetAgentId,
-  mainActionsEnabled,
   preparation,
   readyAgentSet,
   remoteAgentReadinessKnown,
@@ -117,7 +111,6 @@ export function SideChatDetailView({
   nativePresentationSuspended,
   platform,
   messageNavigation,
-  onViewMainMessage,
   onOpenComment,
   onNotice,
   onOpenSkillDocument,
@@ -146,23 +139,6 @@ export function SideChatDetailView({
     sideChatConversation.snapshot?.session.id === sideSession.id
       ? sideChatConversation.snapshot
       : undefined
-  const sideChatInTakeoverOrRecovering =
-    sideSession.activity.state === 'recovering' ||
-    Boolean(sideSnapshot?.runs.some((run) => run.status === 'recovering')) ||
-    (sideSnapshot?.pendingNativeInteractions?.length ?? 0) > 0 ||
-    Boolean(
-      sideSnapshot?.rebuildOperations?.some((entry) =>
-        ['preparing', 'creating', 'seeding', 'unconfirmed'].includes(entry.operation.stage),
-      ),
-    ) ||
-    (sideSnapshot?.sessionIssues?.inputGate ?? 'open') === 'read_only' ||
-    Boolean(
-      sideSnapshot?.nativeContexts.some(
-        (ctx) =>
-          (ctx.permissionRequests?.length ?? 0) > 0 ||
-          ['waiting_user', 'checking', 'rebuilding'].includes(ctx.continuationState ?? ''),
-      ),
-    )
   const sideBaseRequiredAgents = requiredAgentsForSession(
     sideSession,
     sideSnapshot?.sessionIssues,
@@ -227,12 +203,6 @@ export function SideChatDetailView({
       : Boolean(preparation) &&
         sideComposerTargetAgents.some((agentId) => unavailableAgentSet.has(agentId)))
   const effectiveSideWorktree = sideSnapshot?.session.worktree ?? sideSession.worktree
-  const sideChatMainSyncEnabled =
-    lockedSettingsLoaded &&
-    !sideChatSettingsLoading &&
-    mainActionsEnabled &&
-    sideSession.status !== 'archived' &&
-    !sideChatInTakeoverOrRecovering
 
   return (
     <ConversationErrorBoundary key={sideChatId}>
@@ -311,9 +281,6 @@ export function SideChatDetailView({
               sideChatConversation.clearSubmittedComposerDraft(sideChatId, expectedRevision)
             }
             handoffArriveKey={sideChatId === activeSideChatId ? sideChatHandoffKey : undefined}
-            mainTargetAgentId={mainTargetAgentId}
-            onSyncToMain={sideChatConversation.syncToMain}
-            onViewMainMessage={onViewMainMessage}
             onComposerMentionChange={(value) => sideChatConversation.setComposerMention(value)}
             loading={sideChatConversation.loading}
             sending={sideChatConversation.sending}
@@ -336,7 +303,6 @@ export function SideChatDetailView({
               ) : undefined
             }
             runtimeRecoveryAuthAgentIds={sideChatRuntimeRecoveryAuthAgentIds}
-            mainSyncEnabled={sideChatMainSyncEnabled}
             sideChatSettingsState={
               sideChatSettingsLoading ? 'loading' : sideChatSettingsError ? 'error' : undefined
             }

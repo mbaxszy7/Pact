@@ -168,7 +168,6 @@ export const REMOTE_SEND_TIMEOUT_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = 
   'workspace-hunk.reject.request',
   'workspace-changes.undo.request',
   'collaboration.action.request',
-  'side-chat.sync-main.request',
 ])
 
 /**
@@ -213,7 +212,6 @@ const REMOTE_MUTATION_METHOD_LIST = [
   'conversation.breaker.respond.request',
   'side-chat.create.request',
   'side-chat.discard-empty.request',
-  'side-chat.sync-main.request',
   'session-checkpoints.restore.request',
   'session-checkpoints.restore-and-fork.request',
   'session-worktree.bind.request',

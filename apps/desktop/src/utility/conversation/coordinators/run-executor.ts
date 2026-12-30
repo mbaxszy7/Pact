@@ -1178,6 +1178,7 @@ export class RunExecutor {
     const { owner, stillOwned, currentControl, hasRunBackground, dispatch } = observation
     const { archiver, generation } = owner
     let resumingReview = false
+    let isSideChat = false
     const interactionOwner = (strictFrozenReadOnly?: boolean) => ({
       id: run.id,
       sessionId: run.sessionId,
@@ -1235,7 +1236,7 @@ export class RunExecutor {
         })
       }
       const runSession = this.core.sessions.find(run.sessionId)
-      const isSideChat = Boolean(runSession?.parentSessionId)
+      isSideChat = Boolean(runSession?.parentSessionId)
       const authorizedCutoffIds =
         skipChatHandoff || delegatedWorkflow
           ? []
@@ -1321,8 +1322,7 @@ export class RunExecutor {
       const delegatedParentStrictFrozen =
         delegatedParentRun?.runPurpose === 'delegation_synthesis' &&
         this.core.conversations.delegationResumeFacts(delegatedParentRun.id).strictFrozenResume
-      const frozenWorkflowOrSideChat =
-        (isSideChat && effectiveTurnWriteAccess === 'read_only') ||
+      const isFrozenWorkflow =
         isDirectFrozenWorkflow ||
         Boolean(
           delegatedWorkflow &&
@@ -1331,12 +1331,12 @@ export class RunExecutor {
       const frozenByScope =
         delegatedParentStrictFrozen ||
         execution.strictFrozenResume ||
-        frozenWorkflowOrSideChat ||
+        isFrozenWorkflow ||
         Boolean(run.delegationId && effectiveRoleId === LEAD_ROLE_ID)
       const historyFrozenByScope =
         delegatedParentStrictFrozen ||
         Boolean(execution.workflowOrSideChatFrozenResume) ||
-        frozenWorkflowOrSideChat ||
+        isFrozenWorkflow ||
         Boolean(run.delegationId && effectiveRoleId === LEAD_ROLE_ID)
       // A write lease or pending input limits execution without narrowing main-chat history.
       // Live Claude background handoffs and synthesis downgrades must keep strictFrozenReadOnly + blocking hooks because the resident Query may be startupWriteCapable.
@@ -1349,7 +1349,7 @@ export class RunExecutor {
         writableSynthesis && effectiveTurnWriteAccess === 'read_only'
       const runAccessReason = (): NonNullable<DiagnosticEvent['runAccess']>['reason'] => {
         if (effectiveTurnWriteAccess === 'write') return 'writable'
-        if (frozenWorkflowOrSideChat || execution.workflowOrSideChatFrozenResume)
+        if (isFrozenWorkflow || execution.workflowOrSideChatFrozenResume)
           return 'workflow_or_side_chat'
         if (delegatedParentStrictFrozen) return 'parent_readonly'
         if (execution.freezeReason === 'pending_writer') return 'pending_write_delegation'
@@ -1606,7 +1606,19 @@ export class RunExecutor {
         strictFrozenReadOnly,
         forbidWriteRolesForLead,
       })
-      const ports = observation.ports(effectiveRoleId)
+      const assertPermissionCurrent =
+        isSideChat && !strictFrozenReadOnly && !consumedDelivery
+          ? () => {
+              const current = this.core.sessions.find(run.sessionId)
+              if (
+                !current?.parentSessionId ||
+                current.status === 'archived' ||
+                current.settings.lead.permissionMode !== run.permissionMode
+              )
+                throw new NativeInputWithheldError('Side chat permission changed before dispatch.')
+            }
+          : undefined
+      const ports = observation.ports(effectiveRoleId, assertPermissionCurrent)
       if (ports.lifecycle && isPersistentCodexLead) {
         ports.lifecycle.readDeliveredInstructionsSha256 = (nativeSessionId, bindingGen) =>
           this.core.conversations.getDeliveredInstructionsSha256(run.sessionId, effectiveRoleId, {
@@ -1881,7 +1893,7 @@ export class RunExecutor {
       const formal = stage === 'code_review' || stage === 'plan_review'
       if (
         effectiveTurnWriteAccess === 'read_only' &&
-        !isSideChat &&
+        (!isSideChat || !strictFrozenReadOnly) &&
         runProject?.kind === 'git' &&
         !this.readOnlyGitSnapshots.has(run.id)
       ) {
@@ -1949,6 +1961,7 @@ export class RunExecutor {
         await this.core.freshness.begin(run, cwd, auditEntry, formal, signal)
       signal.throwIfAborted()
       assertFreshAtDispatch?.()
+      assertPermissionCurrent?.()
       if (!runInput.consumedSuccessor)
         this.core.publish(this.core.conversations.recordNativeEffects(run.id, 'pending'))
       if (expectedBackgroundHandoff && !inheritedWrite) {
@@ -1964,6 +1977,9 @@ export class RunExecutor {
         agentId: run.agentId,
         runAccess,
       })
+      // A withheld prompt does not rule out effects inherited from an earlier turn.
+      if (auditEntry && (expectedBackgroundHandoff || inheritedWrite))
+        auditEntry.backgroundHandoff = true
       dispatch.enteredNativeAdapter = true
       execution.enteredNativeAdapter = true
 
@@ -2170,6 +2186,17 @@ export class RunExecutor {
       if (failure.kind === 'response_too_large') archiver.markAborted(error)
       const saved = this.core.conversations.findRun(run.id)
       if (
+        !dispatch.enteredNativeAdapter &&
+        !dispatch.runDeliveryPossible &&
+        !inheritedWrite &&
+        !hasRunBackground() &&
+        saved?.dispatchPhase === 'not_sent' &&
+        saved.nativeEffectsState === 'not_dispatched' &&
+        !saved.nativeTurnId &&
+        !saved.nativeOutcome
+      )
+        this.readOnlyGitSnapshots.delete(run.id)
+      if (
         !userStopCancelError &&
         (!dispatch.enteredNativeAdapter ||
           saved?.dispatchPhase === 'not_sent' ||
@@ -2274,22 +2301,6 @@ export class RunExecutor {
         const ownPendingInteraction = this.core.interactions
           .pendingNativeInteractions(run.sessionId)
           .some((item) => item.request.operationId === run.id)
-        const provenUnsentWithheld =
-          error instanceof NativeInputWithheldError &&
-          (!dispatch.runDeliveryPossible || saved.dispatchPhase === 'rejected') &&
-          !saved.nativeTurnId &&
-          !saved.nativeOutcome &&
-          !ownPendingInteraction
-        const withheldSettled =
-          provenUnsentWithheld &&
-          !hasRunBackground() &&
-          (saved.nativeEffectsState === undefined ||
-            ['not_dispatched', 'settled'].includes(saved.nativeEffectsState))
-        if (withheldSettled)
-          observation.restorePreDispatchBinding(this.core.conversations.findRun(run.id)!, true)
-        const currentContext = isEphemeralCold
-          ? undefined
-          : this.core.conversations.nativeContext(run.sessionId, run.agentId, run.roleId)
         const inheritedBackground = Boolean(
           (inheritedWrite &&
             this.core.conversations.writes.owner(run.id)?.token === inheritedWrite.token) ||
@@ -2323,6 +2334,12 @@ export class RunExecutor {
         const provenUnsent =
           preDispatchProvenUnsent &&
           (!refreshedEffectsState || ['not_dispatched', 'settled'].includes(refreshedEffectsState))
+        const withheldSettled = error instanceof NativeInputWithheldError && provenUnsent
+        if (withheldSettled)
+          observation.restorePreDispatchBinding(this.core.conversations.findRun(run.id)!, true)
+        const currentContext = isEphemeralCold
+          ? undefined
+          : this.core.conversations.nativeContext(run.sessionId, run.agentId, run.roleId)
         const awaitingDelayedPhysicalSettlement = Boolean(
           !provenUnsent &&
           (!dispatch.runDeliveryPossible || saved.dispatchPhase === 'rejected') &&
@@ -2384,7 +2401,7 @@ export class RunExecutor {
         ) {
           this.core.delegations.deferUnsentHandoff(saved, failure.message)
         } else if (
-          (handoffUnavailable || withheldInput) &&
+          (handoffUnavailable || withheldInput || (withheldSettled && isSideChat)) &&
           run.runPurpose !== 'delegation_synthesis'
         ) {
           const returnedPatch = this.core.conversations.returnUnsentRunInput(run.sessionId, run.id)

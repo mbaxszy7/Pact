@@ -59,7 +59,6 @@ import {
   sessionWorktreeInspectExitInputSchema,
   sessionWorktreeBindInputSchema,
   sessionWorktreeRecreateInputSchema,
-  sideChatSyncMainInputSchema,
   listUniversalSkillsInputSchema,
   readSkillChangeProposalInputSchema,
   resolveSkillChangeProposalInputSchema,
@@ -1411,30 +1410,6 @@ export class RemoteRpcExecutor {
           active.hostRequestId,
           'remote:' + quota.connOwnerKey,
         )
-      }
-      case 'side-chat.sync-main.request': {
-        const parsed = sideChatSyncMainInputSchema.safeParse(inputRaw)
-        if (!parsed.success) return invalid('Invalid side chat sync input.')
-        const inlinePayloadBytes = Buffer.byteLength(JSON.stringify(parsed.data), 'utf8')
-        if (inlinePayloadBytes > REMOTE_SEND_INLINE_PAYLOAD_LIMIT_BYTES) {
-          return invalid('Side chat sync payload exceeds inline size limit.')
-        }
-        if (
-          quota.uploadedBytes + quota.pendingBytes + inlinePayloadBytes >
-          REMOTE_HOST_MAX_UPLOAD_BYTES
-        ) {
-          return forbidden('Remote connection upload quota (64 MiB) exceeded.')
-        }
-        quota.pendingBytes += inlinePayloadBytes
-        try {
-          const res = await this.utilityClient.syncSideChatToMain(parsed.data, quota.connOwnerKey)
-          if (res.ok) {
-            reclaimCommittedSendQuota(quota, parsed.data)
-          }
-          return res
-        } finally {
-          quota.pendingBytes -= inlinePayloadBytes
-        }
       }
       case 'project-file.read.request': {
         const parsed = projectFileReadInputSchema.safeParse(inputRaw)

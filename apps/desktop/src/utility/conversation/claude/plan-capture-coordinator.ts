@@ -95,6 +95,7 @@ export interface ClaudePlanCaptureHost {
   readonly delegateRoleAllowed: boolean
   readonly sessionControlReadAllowed?: boolean | undefined
   readonly sessionControlReadParentAllowed?: boolean | undefined
+  readonly sessionControlSendParentAllowed?: boolean | undefined
   readonly sessionControlEnterWorktreeAllowed?: boolean | undefined
   readonly sessionControlExitWorktreeAllowed?: boolean | undefined
   readonly sessionControlCreateOrMessageAllowed?: boolean | undefined
@@ -1249,6 +1250,7 @@ export class ClaudePlanCaptureCoordinator {
       delegateRoleAllowed,
       sessionControlReadAllowed,
       sessionControlReadParentAllowed,
+      sessionControlSendParentAllowed,
       sessionControlCreateOrMessageAllowed,
       sessionControlOrganizeAllowed,
       sessionControlProposeLeadHandoffAllowed,
@@ -1272,6 +1274,7 @@ export class ClaudePlanCaptureCoordinator {
         delegateRoleAllowed ||
         sessionControlReadAllowed ||
         sessionControlReadParentAllowed ||
+        sessionControlSendParentAllowed ||
         this.host.sessionControlEnterWorktreeAllowed ||
         this.host.sessionControlExitWorktreeAllowed ||
         sessionControlCreateOrMessageAllowed ||
@@ -1381,7 +1384,7 @@ export class ClaudePlanCaptureCoordinator {
                   }
                 }
                 const sessionControlMatch =
-                  /^mcp__(pact_[a-z0-9_]+)__(present_code_trail|list_active_tasks|list_task_results|read_task_result|cancel_task|list_pact_skills|read_pact_skill|check_pact_skill|save_pact_skill|delete_pact_skill|list_sessions|read_session|read_parent_session|read_pact_logs|list_terminals|read_terminal|enter_worktree|exit_worktree|create_session|send_session_message|organize_session|propose_lead_session_action)$/u.exec(
+                  /^mcp__(pact_[a-z0-9_]+)__(present_code_trail|list_active_tasks|list_task_results|read_task_result|cancel_task|list_pact_skills|read_pact_skill|check_pact_skill|save_pact_skill|delete_pact_skill|list_sessions|read_session|read_parent_session|send_parent_message|read_pact_logs|list_terminals|read_terminal|enter_worktree|exit_worktree|create_session|send_session_message|organize_session|propose_lead_session_action)$/u.exec(
                     hook.tool_name,
                   )
                 if (sessionControlMatch) {
@@ -1389,6 +1392,7 @@ export class ClaudePlanCaptureCoordinator {
                   const matchedTool = sessionControlMatch[2]!
                   const taskTool = isTaskTool(matchedTool)
                   const proposal = isPactSkillWriteTool(matchedTool)
+                  const parentSend = matchedTool === 'send_parent_message'
                   const isWriteTool =
                     proposal ||
                     taskTool ||
@@ -1439,29 +1443,41 @@ export class ClaudePlanCaptureCoordinator {
                                 )
                               : matchedTool === 'read_parent_session'
                                 ? Boolean(sessionControlReadParentAllowed)
-                                : isProposeLeadHandoff
-                                  ? Boolean(sessionControlProposeLeadHandoffAllowed)
-                                  : matchedTool === 'organize_session'
-                                    ? Boolean(sessionControlOrganizeAllowed)
-                                    : matchedTool === 'enter_worktree'
-                                      ? Boolean(this.host.sessionControlEnterWorktreeAllowed)
-                                      : matchedTool === 'exit_worktree'
-                                        ? Boolean(this.host.sessionControlExitWorktreeAllowed)
-                                        : Boolean(sessionControlCreateOrMessageAllowed)
-                  const tierMatches = isWriteTool
-                    ? peerServerName === PACT_MCP_SERVER_NAMES.lead &&
-                      matchedServer === PACT_MCP_SERVER_NAMES.lead
-                    : isProposeLeadHandoff
-                      ? peerServerName === PACT_MCP_SERVER_NAMES.specialistDirect &&
-                        matchedServer === PACT_MCP_SERVER_NAMES.specialistDirect
-                      : matchedServer === peerServerName
+                                : parentSend
+                                  ? Boolean(
+                                      sessionControlSendParentAllowed &&
+                                      !strictFrozenReadOnly &&
+                                      this.host.input.isSideChat &&
+                                      !this.host.input.delegationId &&
+                                      (this.host.input.subagentDepth ?? 0) === 0,
+                                    )
+                                  : isProposeLeadHandoff
+                                    ? Boolean(sessionControlProposeLeadHandoffAllowed)
+                                    : matchedTool === 'organize_session'
+                                      ? Boolean(sessionControlOrganizeAllowed)
+                                      : matchedTool === 'enter_worktree'
+                                        ? Boolean(this.host.sessionControlEnterWorktreeAllowed)
+                                        : matchedTool === 'exit_worktree'
+                                          ? Boolean(this.host.sessionControlExitWorktreeAllowed)
+                                          : Boolean(sessionControlCreateOrMessageAllowed)
+                  const tierMatches = parentSend
+                    ? matchedServer === peerServerName &&
+                      (peerServerName === PACT_MCP_SERVER_NAMES.lead ||
+                        peerServerName === PACT_MCP_SERVER_NAMES.specialistDirect)
+                    : isWriteTool
+                      ? peerServerName === PACT_MCP_SERVER_NAMES.lead &&
+                        matchedServer === PACT_MCP_SERVER_NAMES.lead
+                      : isProposeLeadHandoff
+                        ? peerServerName === PACT_MCP_SERVER_NAMES.specialistDirect &&
+                          matchedServer === PACT_MCP_SERVER_NAMES.specialistDirect
+                        : matchedServer === peerServerName
                   const toolUseId =
                     typeof hook.tool_use_id === 'string' && hook.tool_use_id.trim().length > 0
                       ? hook.tool_use_id.trim().slice(0, 200)
                       : undefined
                   if (
                     Boolean(hook.agent_id) ||
-                    ((taskTool || proposal || matchedTool === 'present_code_trail') &&
+                    ((taskTool || proposal || parentSend || matchedTool === 'present_code_trail') &&
                       (typeof hook.tool_use_id !== 'string' || hook.tool_use_id.length > 200)) ||
                     !toolEnabled ||
                     !tierMatches ||
@@ -1578,6 +1594,8 @@ export class ClaudePlanCaptureCoordinator {
                       allowSessionControlRead: Boolean(sessionControlReadAllowed) && !hook.agent_id,
                       allowSessionControlReadParent:
                         Boolean(sessionControlReadParentAllowed) && !hook.agent_id,
+                      allowSessionControlSendParent:
+                        Boolean(sessionControlSendParentAllowed) && !hook.agent_id,
                       allowSessionControlCreateOrMessage:
                         Boolean(sessionControlCreateOrMessageAllowed) && !hook.agent_id,
                       allowSessionControlOrganize:
@@ -1693,6 +1711,8 @@ export class ClaudePlanCaptureCoordinator {
                           Boolean(sessionControlReadAllowed) && !hook.agent_id,
                         allowSessionControlReadParent:
                           Boolean(sessionControlReadParentAllowed) && !hook.agent_id,
+                        allowSessionControlSendParent:
+                          Boolean(sessionControlSendParentAllowed) && !hook.agent_id,
                         allowSessionControlCreateOrMessage:
                           Boolean(sessionControlCreateOrMessageAllowed) && !hook.agent_id,
                         allowSessionControlOrganize:

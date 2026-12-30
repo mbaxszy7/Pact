@@ -827,7 +827,7 @@ describe('useWorkspaceSearchNavigation & useWorkspacePanels search seams', () =>
     Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1440 })
   })
 
-  it('dismisses expanded panels & plan overlay on >=1100px desktop main-canvas jumps while preserving viewSyncedMainMessage side-by-side', async () => {
+  it('dismisses expanded panels & plan overlay on >=1100px desktop main-canvas jumps', async () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1440 })
     const reportAnchor = { runId: RUN_ID, target: { type: 'summary' as const } }
     Object.defineProperty(window, 'pact', {
@@ -930,22 +930,6 @@ describe('useWorkspaceSearchNavigation & useWorkspacePanels search seams', () =>
     })
     expect(result.current.overlayCloseToken).toBe(3)
     expect(result.current.messageNavigation?.report).toEqual(reportAnchor)
-
-    // 4. viewSyncedMainMessage on 1440px preserves side-by-side Side Chat without closing it
-    setSideChatsOpen.mockClear()
-    act(() => {
-      result.current.viewSyncedMainMessage({
-        operationId: crypto.randomUUID(),
-        sideChatId: SIDE_B,
-        parentSessionId: ROOT_A,
-        cutoffId: crypto.randomUUID(),
-        mainMessageId: MSG_ID,
-        queuedOperationId: null,
-        disposition: 'sent',
-      })
-    })
-    expect(setSideChatsOpen).not.toHaveBeenCalled()
-    expect(result.current.overlayCloseToken).toBe(3)
   })
 
   it('fences stale comment resolution and cancels stale <1100px 160ms timers across sequential search hits', async () => {

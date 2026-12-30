@@ -10,7 +10,6 @@ import type {
   SessionLeadModelSaveInput,
   SessionPermissionSaveInput,
   SessionSpeedSaveInput,
-  SideChatSyncMainReceipt,
   ComposerSkillSelection,
   TerminalSummary,
 } from '@pact/contracts'
@@ -50,7 +49,6 @@ import {
   composerHasContent,
   extractComposerFileMentions,
   normalizeWorkspaceFilePath,
-  resolveComposerRoute,
   type ComposerDocument,
 } from './composer-document'
 import { CommentDraftChips, CommentEditorCard, ComposerIsland } from './ComposerIsland'
@@ -198,21 +196,17 @@ export interface ConversationViewProps {
   composerRevision?: number | undefined
   onClearSubmittedDraft?: ((expectedRevision: number) => void) | undefined
   handoffArriveKey?: string | number | undefined
-  mainTargetAgentId?: RuntimeAgentId | undefined
   onOpenBtwSideChat?: ((draft: ComposerDocument) => Promise<boolean>) | undefined
   onAskInSideChat?: ((selection: MessageTextSelection) => void) | undefined
   onOpenSideChat?: ((sideChatId: string) => void) | undefined
   onOpenSession?: ((sessionId: string, projectId?: string) => void) | undefined
   resolveSideChatTitle?: ((sideChatId: string, fallbackTitle: string) => string) | undefined
-  onSyncToMain?: ConversationFlow['syncToMain'] | undefined
-  onViewMainMessage?: ((receipt: SideChatSyncMainReceipt) => void) | undefined
   onComposerMentionChange: (value: ConversationComposerMention | undefined) => void
   loading: boolean
   sending: boolean
   stopping: boolean
   agentActionsEnabled: boolean
   sendTargetBlocked?: boolean | undefined
-  mainSyncEnabled?: boolean | undefined
   sideChatSettingsState?: 'loading' | 'error' | undefined
   error?: string | undefined
   onSend: ConversationFlow['send']
@@ -344,21 +338,17 @@ export function ConversationView({
   composerRevision = 0,
   onClearSubmittedDraft,
   handoffArriveKey,
-  mainTargetAgentId,
   onOpenBtwSideChat,
   onAskInSideChat,
   onOpenSideChat,
   onOpenSession,
   resolveSideChatTitle,
-  onSyncToMain,
-  onViewMainMessage,
   onComposerMentionChange,
   loading,
   sending,
   stopping: stopRequested,
   agentActionsEnabled,
   sendTargetBlocked,
-  mainSyncEnabled,
   sideChatSettingsState,
   error,
   onSend,
@@ -831,11 +821,7 @@ export function ConversationView({
     !isRunGroupedInFanoutBatch(snapshot, activeRun),
   )
 
-  const effectiveMainSyncEnabled = !archived && (mainSyncEnabled ?? agentActionsEnabled)
-  const anyComposerActionEnabled =
-    agentActionsEnabled || (isSideChat && effectiveMainSyncEnabled && Boolean(onSyncToMain))
-  const composerDisabled =
-    !anyComposerActionEnabled || recoveryLocked || Boolean(history.restoringInput)
+  const composerDisabled = !agentActionsEnabled || recoveryLocked || Boolean(history.restoringInput)
   const composerContentReady = useMemo(() => composerHasContent(composer), [composer])
   const composerPrefix = parseComposerCommandPrefix(composer, composerSkills)
   const isBtwReady = !isSideChat && Boolean(composerPrefix.btw && !composerPrefix.error)
@@ -845,24 +831,7 @@ export function ConversationView({
     return [session.settings.lead.agentId, advisorAgentId]
   }, [session.settings])
   const restoredDraftOriginId = composerReturnedInputOperationId ?? composerQueueReturnOperationId
-  const resolvedComposerRoute = resolveComposerRoute(
-    {
-      text: composer,
-      skills: composerSkills,
-      mention: composerMention,
-      route: composerRoute,
-      returnedInputOperationId: restoredDraftOriginId,
-    },
-    activePair[0],
-    {
-      allowMainRoute: isSideChat,
-      secondaryAgentId: activePair[1],
-      roles: session.settings.roles,
-    },
-  ).route
-  const isMainRoute = isSideChat && resolvedComposerRoute.type === 'main'
-  const skillComposerDisabled =
-    composerDisabled || inputTakeover || (!agentActionsEnabled && !isMainRoute)
+  const skillComposerDisabled = composerDisabled || inputTakeover
   const skillComposer = useSkillComposer({
     session,
     text: composer,
@@ -870,7 +839,6 @@ export function ConversationView({
     route: composerRoute,
     mention: composerMention,
     returnedInputOperationId: restoredDraftOriginId,
-    mainTargetAgentId,
     disabled: skillComposerDisabled,
     recoveryGeneration,
   })
@@ -906,7 +874,6 @@ export function ConversationView({
     skillComposer.checking ||
     sending ||
     history.draftsLoading
-  const mainSyncComposerBlocked = !effectiveMainSyncEnabled || sharedComposerBlocked
   const commonComposerBlocked = !agentActionsEnabled || sharedComposerBlocked
   const sendGateBlocked =
     inputGate === 'send_blocked' && (!activeRun?.collaboration || backgroundCheckNeeded)
@@ -1032,14 +999,13 @@ export function ConversationView({
     [session.settings.roles, isSideChat, t],
   )
   const filteredMentionOptions = availableMentionOptions.filter((option) => {
-    const allowed = option.token === '@Main' ? effectiveMainSyncEnabled : agentActionsEnabled
-    if (!allowed) return false
-    if (option.token === '@Main' && mainTargetAgentId && disabledAgentSet.has(mainTargetAgentId)) {
-      return false
-    }
+    if (!agentActionsEnabled) return false
     if (option.agentId && disabledAgentSet.has(option.agentId)) return false
     const queryText = (mentionQuery?.query ?? '').toLowerCase()
-    if (!queryText) return mentionQuery?.atLineStart || !composerMention
+    if (!queryText) {
+      if (option.kind === 'main') return true
+      return mentionQuery?.atLineStart || !composerMention
+    }
     return (
       option.token.slice(1).toLowerCase().startsWith(queryText) ||
       option.label.toLowerCase().includes(queryText)
@@ -1429,8 +1395,6 @@ export function ConversationView({
 
   const {
     btwSubmitting,
-    lastMainSync,
-    setLastMainSync,
     replacement,
     replacementTask,
     replacementBusy,
@@ -1468,7 +1432,6 @@ export function ConversationView({
     activePair,
     defaultRecipient,
     disabledAgentSet,
-    mainTargetAgentId,
     unfinishedTask,
     composer,
     composerSkills,
@@ -1485,7 +1448,6 @@ export function ConversationView({
     disabled,
     resendFreshBlocked,
     commonComposerBlocked,
-    mainSyncComposerBlocked,
     sending,
     responseInProgress,
     backgroundWorking,
@@ -1517,7 +1479,6 @@ export function ConversationView({
     onResetMentionMode: resetMentionMode,
     onClearSubmittedDraft,
     onOpenBtwSideChat,
-    onSyncToMain,
     onSend,
     onNotice,
     t,
@@ -1964,12 +1925,10 @@ export function ConversationView({
           responseInProgress={responseInProgress}
           continuationBlocked={continuationBlocked}
           agentActionsEnabled={agentActionsEnabled}
-          effectiveMainSyncEnabled={effectiveMainSyncEnabled}
           sideChatSettingsState={sideChatSettingsState}
           composerDisabled={composerDisabled}
           disabled={composerSendDisabled}
           commonComposerBlocked={commonComposerBlocked}
-          mainSyncComposerBlocked={mainSyncComposerBlocked}
           recoveryLocked={recoveryLocked}
           sending={sending}
           stopping={stopping}
@@ -1979,7 +1938,6 @@ export function ConversationView({
           hasDraft={hasDraft || Boolean(readOnlyThreadControl.quoteChip)}
           isBtwReady={isBtwReady}
           btwSubmitting={btwSubmitting}
-          isMainRoute={isMainRoute}
           hasUnfinishedTask={Boolean(unfinishedTask)}
           hasReplacement={Boolean(replacement)}
           queueEnabled={queueEnabled}
@@ -2011,7 +1969,6 @@ export function ConversationView({
           pactCommandHint={pactCommandHint}
           readOnlyThreadControl={readOnlyThreadControl}
           handoffArriveKey={handoffArriveKey}
-          lastMainSync={lastMainSync}
           draftComments={draftComments}
           commentEditorView={commentEditorView}
           commentDraftsView={commentDraftsView}
@@ -2100,9 +2057,6 @@ export function ConversationView({
           onActiveMentionIndexChange={setActiveMentionIndex}
           onSubmit={submit}
           onOpenBtwSideChat={onOpenBtwSideChat}
-          onSyncToMain={onSyncToMain}
-          onViewMainMessage={onViewMainMessage}
-          onDismissMainSync={() => setLastMainSync(undefined)}
           onSaveSessionPermission={onSaveSessionPermission}
           onSaveSessionSpeed={onSaveSessionSpeed}
           onSaveSessionLeadModel={onSaveSessionLeadModel}

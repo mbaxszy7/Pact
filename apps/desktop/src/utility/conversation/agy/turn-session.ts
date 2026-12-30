@@ -656,7 +656,21 @@ export class AgyTurnSession {
                 emergency: isEmergency,
               }),
             )
-            cleanupFailure ??= retainedScope.dispose()
+            const revoked =
+              permissionScope === 'full' && inputWithheldError && !rootFirstByteWritten
+                ? lease
+                : undefined
+            const releaseFailure = retainedScope.dispose()
+            cleanupFailure ??= releaseFailure
+            if (revoked)
+              await this.runtime.pool
+                .retireFullAccess({
+                  sessionId: input.sessionId,
+                  canonicalCwd: revoked.canonicalCwd,
+                })
+                .catch((error) => {
+                  cleanupFailure ??= error
+                })
           }
           await this.kernel
             .settle({ retainBackgroundObservation: retainBackground })
@@ -794,6 +808,10 @@ export class AgyTurnSession {
         backgroundOperation: input.backgroundOperation,
         cwd: input.cwd,
         permissionScope,
+        assertFullAccessAllowed:
+          permissionScope === 'full' && input.host?.lifecycle?.assertPermissionCurrent
+            ? () => input.host?.lifecycle?.assertPermissionCurrent?.()
+            : undefined,
         permissionMode: effectivePermissionMode,
         readOnly: effectiveReadOnly,
         sessionId: input.sessionId,
@@ -2416,6 +2434,7 @@ export class AgyTurnSession {
         }
       }
     } catch (error) {
+      if (error instanceof NativeInputWithheldError) inputWithheldError = error
       rootTerminal = true
       if (activeRun) {
         activeRun.rootTerminal = true

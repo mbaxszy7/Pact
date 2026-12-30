@@ -187,7 +187,7 @@ it('hides Pact slash options and rejects /plan, /build, /review, and /btw in a s
   expect(hook.result.current.pactOptions).toEqual([])
 })
 
-it('keeps main-chat /btw handoff unblocked and routes side-chat @Main validation to mainTargetAgentId', () => {
+it('keeps main-chat /btw handoff unblocked and validates side-chat skills against side-chat recipient even when @Main is mentioned', () => {
   vi.stubGlobal('pact', composerBridgeFixture())
   const claudeSkill: SkillSelection = {
     id: 'b'.repeat(64),
@@ -220,18 +220,16 @@ it('keeps main-chat /btw handoff unblocked and routes side-chat @Main validation
     start: 6,
     end: 11,
   }
+  // Side chat Lead is codex; mentioning @Main does not switch skill validation away from side-chat Lead.
   const mainHook = renderHook(() =>
     useSkillComposer({
       session: sideChatSession,
       text: '@Main /lint fix warnings',
       selections: [codexSkill],
-      mainTargetAgentId: 'claude',
       disabled: false,
     }),
   )
-  expect(mainHook.result.current.warning).toBe(
-    '/lint belongs to Codex. It does not match the main chat target (Claude Code).',
-  )
+  expect(mainHook.result.current.warning).toBeUndefined()
 })
 
 it('orders skill catalog groups by Lead + active roles and rejects retired agent mentions', () => {

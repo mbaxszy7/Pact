@@ -33,8 +33,6 @@ import {
   type CreateSideChatInput,
   type CreateSideChatReceipt,
   type RuntimeAgentId,
-  type SideChatSyncMainInput,
-  type SideChatSyncMainReceipt,
   type WorkspaceStateSyncEvent,
   type WorkspaceStateSyncFile,
 } from '@pact/contracts'
@@ -74,23 +72,17 @@ import {
   captureCutoffInTransaction,
   createSideChatInTransaction,
   discardEmptySideChatInTransaction,
-  finalizeMainSyncBackReceipt,
   mergeDeliveredCutoffIds,
   parseDeliveredCutoffIds,
-  prepareMainSyncBackInTransaction,
   readCreateSideChatReceiptRecord,
   readMessageOriginCutoffs,
   readSideChatAnchorCutoff,
   readCutoffSource as readSideChatCutoffSource,
-  readSyncMainReceiptRecord,
-  rollbackMainSyncBackInTransaction,
-  hasSideChatDrafts as sessionHasSideChatDrafts,
   type CapturedCutoffRecord,
   type CutoffCatalogItem,
   type CutoffInlineTailResult,
   type CutoffSourcePage,
   type MessageOriginCutoffInfo,
-  type PrepareMainSyncBackResult,
   type SideChatAnchorCutoffInfo,
 } from '../side-chat-persistence.js'
 import { toComment, validBodyText } from './helpers.js'
@@ -631,54 +623,6 @@ export function readCreateSideChatReceipt(
   operationId: string,
 ): CreateSideChatReceipt | undefined {
   return readCreateSideChatReceiptRecord(repo.database, operationId)
-}
-
-export function prepareMainSyncBack(
-  repo: ConversationRepositoryHost,
-  input: SideChatSyncMainInput,
-  imageOwnerKey?: string,
-  resolvedContent?: string,
-  options?: { resolveVisibleText?: (content: string) => string },
-): PrepareMainSyncBackResult {
-  return repo.database.transaction((transaction) =>
-    prepareMainSyncBackInTransaction(
-      transaction,
-      input,
-      (sessionId, ids, ownerKey) => resolveMessageImages(repo, sessionId, ids, ownerKey),
-      imageOwnerKey,
-      resolvedContent,
-      options,
-    ),
-  )
-}
-
-export function hasSideChatDrafts(repo: ConversationRepositoryHost, sideChatId: string): boolean {
-  return sessionHasSideChatDrafts(repo.database, sideChatId)
-}
-
-export function completeMainSyncBackReceipt(
-  repo: ConversationRepositoryHost,
-  receipt: SideChatSyncMainReceipt,
-): SideChatSyncMainReceipt {
-  return repo.database.transaction((transaction) =>
-    finalizeMainSyncBackReceipt(transaction, receipt),
-  )
-}
-
-export function readSyncSideChatReceipt(
-  repo: ConversationRepositoryHost,
-  operationId: string,
-): SideChatSyncMainReceipt | undefined {
-  return readSyncMainReceiptRecord(repo.database, operationId)
-}
-
-export function rollbackMainSyncBack(
-  repo: ConversationRepositoryHost,
-  operationId: string,
-): boolean {
-  return repo.database.transaction((transaction) =>
-    rollbackMainSyncBackInTransaction(transaction, operationId),
-  )
 }
 
 export function deliveredCutoffIds(

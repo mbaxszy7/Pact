@@ -64,7 +64,6 @@ export const REMOTE_MUTATION_BRIDGE_METHODS = new Set<string>([
   'removeCommentDraft',
   'createSideChat',
   'discardEmptySideChat',
-  'syncSideChatToMain',
   'undoWorkspaceChanges',
   'setCodeReviewDecision',
   'clearCodeReviewDecisions',

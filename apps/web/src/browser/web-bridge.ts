@@ -557,8 +557,6 @@ export function createWebBridge(options: {
     readCreateSideChatReceipt: (input) => worker.call('readCreateSideChatReceipt', input),
     listSideChats: (input) => worker.call('listSideChats', input),
     discardEmptySideChat: (input) => worker.call('discardEmptySideChat', input),
-    syncSideChatToMain: (input) => worker.call('syncSideChatToMain', input),
-    readSyncSideChatReceipt: (input) => worker.call('readSyncSideChatReceipt', input),
     writeConversationImage: (input) => worker.call('writeConversationImage', input),
     async chooseConversationImages(input): Promise<RpcResult<ConversationImage[]>> {
       // Open file picker synchronously within user gesture in parallel with target capture.

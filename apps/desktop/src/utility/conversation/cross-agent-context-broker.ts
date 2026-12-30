@@ -1465,7 +1465,7 @@ export class CrossAgentContextBroker {
     const origins = this.deps.conversations.messageOriginCutoffs(run.sessionId, candidateMessageIds)
     const unique = new Set<string>()
     for (const entry of origins) {
-      if (entry.maxMessageSequence >= 0) unique.add(entry.originSideChat.cutoffId)
+      if (entry.maxMessageSequence >= 0) unique.add(entry.originCrossSession.cutoffId)
     }
     return [...unique]
   }

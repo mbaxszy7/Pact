@@ -43,6 +43,7 @@ import { windowFromPage } from './conversation-window'
 import { ConversationView } from './ConversationView'
 import { CurrentPlanPanel, type CurrentPlanDocument } from './CurrentPlanPanel'
 import { focusProjectionRange } from './message-selection'
+import { CrossSessionOriginBadge } from './SessionControlReceiptRow'
 import {
   useConversationPlanPreview,
   type ConversationMessageNavigation,
@@ -3154,7 +3155,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     expect(base.onSend).not.toHaveBeenCalled()
   })
 
-  it('orders @Main below active member mentions and @all in side-chat autocomplete and switches Send to Send to main', async () => {
+  it('offers @Main anywhere in side-chat autocomplete (including CJK), renders an inline @Main pill, and sends normally to the side-chat agent', async () => {
     const parentId = crypto.randomUUID()
     const base = fixture()
     base.session = {
@@ -3167,17 +3168,6 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
       },
     }
     base.snapshot!.messages = []
-    const onSyncToMain = vi
-      .fn<NonNullable<ComponentProps<typeof ConversationView>['onSyncToMain']>>()
-      .mockResolvedValue({
-        operationId: crypto.randomUUID(),
-        sideChatId: base.session.id,
-        parentSessionId: parentId,
-        cutoffId: crypto.randomUUID(),
-        disposition: 'sent',
-        mainMessageId: crypto.randomUUID(),
-        queuedOperationId: null,
-      })
 
     function SideChatHarness() {
       const [composer, setComposer] = useState('')
@@ -3197,71 +3187,69 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
             setRoute(doc.route)
           }}
           onComposerMentionChange={setMention}
-          onSyncToMain={onSyncToMain}
         />
       )
     }
 
     render(<SideChatHarness />)
 
-    // Side-chat empty state copy uses primary agent name and @Main guidance.
+    // Side-chat empty state copy uses primary agent name and natural @Main guidance.
     expect(screen.getByRole('heading', { level: 2, name: 'Ask Claude Code' })).toBeTruthy()
     expect(
-      screen.getByText('Ask about the main chat, or type @Main to send a takeaway back.'),
+      screen.getByText(
+        'Ask about the main chat, or mention @Main anywhere to ask the agent to send a takeaway back.',
+      ),
     ).toBeTruthy()
 
-    // Typing "@" opens the mention listbox with @Main immediately below @claude.
+    // Typing CJK + "@" mid-sentence opens the mention listbox with @Main first.
     const editor = screen.getByRole('combobox', { name: 'Message' })
     act(() => editor.focus())
-    const typeAt = new InputEvent('beforeinput', {
+    const typeCjkAt = new InputEvent('beforeinput', {
       inputType: 'insertText',
-      data: '@',
+      data: '总结结论并让@',
       bubbles: true,
       cancelable: true,
     })
-    Object.defineProperty(typeAt, 'getTargetRanges', { value: () => [] })
-    fireEvent(editor, typeAt)
+    Object.defineProperty(typeCjkAt, 'getTargetRanges', { value: () => [] })
+    fireEvent(editor, typeCjkAt)
 
     const listbox = await screen.findByRole('listbox', { name: 'Roles, terminals, and files' })
     const options = within(listbox).getAllByRole('option')
     expect(options.map((option) => option.textContent)).toEqual([
-      expect.stringContaining('@advisor'),
       expect.stringContaining('@Main'),
+      expect.stringContaining('@advisor'),
       expect.stringContaining('Files'),
     ])
 
-    // Choosing @Main switches Send button to "Send to main".
-    fireEvent.click(options[1]!)
-    const sendMainButton = await screen.findByRole<HTMLButtonElement>('button', {
-      name: 'Send to main',
-    })
-    expect(sendMainButton.title).toBe('Send to main')
+    // Choosing @Main renders an inline atomic pill and keeps the normal Send message button.
+    fireEvent.click(options[0]!)
+    await waitFor(() =>
+      expect(editor.querySelector('[data-pact-main-mention="true"]')).toBeTruthy(),
+    )
+    expect(screen.queryByRole('button', { name: 'Send to main' })).toBeNull()
+    const sendButton = screen.getByRole<HTMLButtonElement>('button', { name: 'Send message' })
 
-    // Submitting with empty takeaway notifies instead of syncing.
-    fireEvent.click(sendMainButton)
-    expect(base.onNotice).toHaveBeenCalledWith('Write a message before sending to the main chat.')
-    expect(onSyncToMain).not.toHaveBeenCalled()
-
-    // Appending takeaway text and submitting calls onSyncToMain with stripped content.
-    const typeBody = new InputEvent('beforeinput', {
+    const typeTail = new InputEvent('beforeinput', {
       inputType: 'insertText',
-      data: 'Use token bucket rate limiting',
+      data: '知晓',
       bubbles: true,
       cancelable: true,
     })
-    Object.defineProperty(typeBody, 'getTargetRanges', { value: () => [] })
-    fireEvent(editor, typeBody)
-    fireEvent.click(screen.getByRole('button', { name: 'Send to main' }))
-    await waitFor(() => expect(onSyncToMain).toHaveBeenCalledTimes(1))
-    expect(onSyncToMain).toHaveBeenCalledWith('Use token bucket rate limiting', [], [])
-    expect(base.onSend).not.toHaveBeenCalled()
+    Object.defineProperty(typeTail, 'getTargetRanges', { value: () => [] })
+    fireEvent(editor, typeTail)
+
+    fireEvent.click(sendButton)
+    await waitFor(() => expect(base.onSend).toHaveBeenCalledTimes(1))
+    expect(vi.mocked(base.onSend).mock.calls[0]?.[0]).toBe('总结结论并让@Main 知晓')
   })
 
-  it('shows a live From side chat badge tooltip via resolveSideChatTitle and opens the side chat on click', () => {
+  it('shows a live From side chat badge tooltip via originCrossSession.kind=side_chat, opens the side chat on click, and renders Sent to main chat receipt', () => {
     const base = fixture()
     const sideChatId = crypto.randomUUID()
     const cutoffId = crypto.randomUUID()
     const onOpenSideChat = vi.fn<(id: string) => void>()
+    const assistantMsgId = crypto.randomUUID()
+    const assistantRunId = crypto.randomUUID()
     base.snapshot!.messages = [
       {
         id: crypto.randomUUID(),
@@ -3271,13 +3259,58 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
         contentRevision: 0,
         state: 'complete',
         sequence: 1,
-        originSideChat: {
-          sideChatId,
+        originCrossSession: {
+          kind: 'side_chat',
           cutoffId,
-          sideChatTitle: 'Original side chat title',
+          sourceSessionId: sideChatId,
+          sourceProjectId: base.session.projectId,
+          sourceProjectName: 'Project',
+          sourceSessionTitle: 'Original side chat title',
+          sourceRunId: assistantRunId,
+          actionId: crypto.randomUUID(),
+          crossProject: false,
+          hopDepth: 1,
+          sourcePermissionMode: 'ask',
         },
         createdAt: base.session.createdAt,
         updatedAt: base.session.updatedAt,
+      },
+      {
+        id: assistantMsgId,
+        sessionId: base.session.id,
+        runId: assistantRunId,
+        role: 'assistant',
+        agentId: 'claude',
+        content: 'Done.',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 2,
+        createdAt: base.session.createdAt,
+        updatedAt: base.session.updatedAt,
+      },
+    ]
+    base.snapshot!.sessionControlActions = [
+      {
+        id: crypto.randomUUID(),
+        sourceSessionId: sideChatId,
+        sourceRunId: assistantRunId,
+        sourceMessageId: assistantMsgId,
+        kind: 'send_session_message',
+        status: 'completed',
+        targetProjectId: base.session.projectId,
+        targetProjectName: 'Project',
+        targetSessionId: base.session.id,
+        targetSessionTitle: base.session.title,
+        crossProject: false,
+        hopDepth: 1,
+        deliveredMessageId: base.snapshot!.messages[0]!.id,
+        summary: {
+          toParentMainChat: true,
+          cutoffId,
+          messagePreview: 'Synced takeaway from side chat',
+          deliveryStatus: 'dispatched',
+        },
+        createdAt: base.session.createdAt,
       },
     ]
 
@@ -3291,10 +3324,15 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
       />,
     )
 
+    // Generic cross-session chip is suppressed; clickable From side chat badge renders instead.
+    expect(screen.queryByText(/From Original side chat title/u)).toBeNull()
     const badge = screen.getByRole('button', { name: 'From side chat' })
     expect(badge.getAttribute('title')).toBe('Open side chat: Live updated side chat')
     fireEvent.click(badge)
     expect(onOpenSideChat).toHaveBeenCalledWith(sideChatId)
+
+    // Side-chat send_parent_message receipt renders "Sent to main chat".
+    expect(screen.getByText('Sent to main chat')).toBeTruthy()
 
     view.rerender(
       <ConversationView
@@ -3727,7 +3765,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     expect(screen.queryByText(/Included .* earlier message/u)).toBeNull()
   })
 
-  it('gates Side Chat ordinary Send and @Main sync independently in both directions via button and Enter key', async () => {
+  it('gates Side Chat sends uniformly on agentActionsEnabled even when @Main is mentioned', async () => {
     const base = fixture()
     base.session = {
       ...base.session,
@@ -3742,94 +3780,36 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     const onSend = vi
       .fn<ComponentProps<typeof ConversationView>['onSend']>()
       .mockResolvedValue(true)
-    const onSyncToMain = vi
-      .fn<NonNullable<ComponentProps<typeof ConversationView>['onSyncToMain']>>()
-      .mockResolvedValue({
-        operationId: crypto.randomUUID(),
-        sideChatId: base.session.id,
-        parentSessionId: base.session.parentSessionId!,
-        cutoffId: crypto.randomUUID(),
-        disposition: 'sent',
-        mainMessageId: crypto.randomUUID(),
-        queuedOperationId: null,
-      })
 
-    // Direction 1: agentActionsEnabled=false, mainSyncEnabled=true
     const view = render(
       <ConversationView
         {...base}
         agentActionsEnabled={false}
-        mainSyncEnabled={true}
-        mainTargetAgentId="claude"
         onSend={onSend}
-        onSyncToMain={onSyncToMain}
-        composer="@agy Follow up inside offline side chat"
+        composer="@Main Summarize takeaway for main chat"
       />,
     )
 
     const editor = screen.getByRole('combobox', { name: 'Message' })
-    const normalSend = screen.getByRole<HTMLButtonElement>('button', { name: 'Send message' })
-    expect(normalSend.disabled).toBe(true)
-    fireEvent.click(normalSend)
+    const blockedSend = screen.getByRole<HTMLButtonElement>('button', { name: 'Send message' })
+    expect(blockedSend.disabled).toBe(true)
+    fireEvent.click(blockedSend)
     fireEvent.keyDown(editor, { key: 'Enter' })
     expect(onSend).not.toHaveBeenCalled()
 
     view.rerender(
       <ConversationView
         {...base}
-        agentActionsEnabled={false}
-        mainSyncEnabled={true}
-        mainTargetAgentId="claude"
-        onSend={onSend}
-        onSyncToMain={onSyncToMain}
-        composer="@Main Sync verified takeaway to ready parent"
-      />,
-    )
-    const sendToMain = screen.getByRole<HTMLButtonElement>('button', { name: 'Send to main' })
-    expect(sendToMain.disabled).toBe(false)
-    fireEvent.click(sendToMain)
-    await waitFor(() => expect(onSyncToMain).toHaveBeenCalledTimes(1))
-    expect(onSyncToMain).toHaveBeenCalledWith('Sync verified takeaway to ready parent', [], [])
-    fireEvent.keyDown(screen.getByRole('combobox', { name: 'Message' }), { key: 'Enter' })
-    await waitFor(() => expect(onSyncToMain).toHaveBeenCalledTimes(2))
-
-    // Direction 2: agentActionsEnabled=true, mainSyncEnabled=false (parent switched to offline codex while side chat locked ready claude+agy!)
-    view.rerender(
-      <ConversationView
-        {...base}
         agentActionsEnabled={true}
-        mainSyncEnabled={false}
-        mainTargetAgentId="codex"
         onSend={onSend}
-        onSyncToMain={onSyncToMain}
-        composer="@Main Blocked sync to offline parent"
+        composer="@Main Summarize takeaway for main chat"
       />,
     )
-    const blockedMainBtn = screen.getByRole<HTMLButtonElement>('button', { name: 'Send to main' })
-    expect(blockedMainBtn.disabled).toBe(true)
-    fireEvent.click(blockedMainBtn)
-    fireEvent.keyDown(screen.getByRole('combobox', { name: 'Message' }), { key: 'Enter' })
-    expect(onSyncToMain).toHaveBeenCalledTimes(2)
-
-    view.rerender(
-      <ConversationView
-        {...base}
-        agentActionsEnabled={true}
-        mainSyncEnabled={false}
-        mainTargetAgentId="codex"
-        onSend={onSend}
-        onSyncToMain={onSyncToMain}
-        composer="@advisor Ask ready Chief Advisor in side chat"
-      />,
-    )
-    const enabledNormalBtn = screen.getByRole<HTMLButtonElement>('button', {
-      name: 'Send message',
-    })
-    expect(enabledNormalBtn.disabled).toBe(false)
-    fireEvent.click(enabledNormalBtn)
+    const enabledSend = screen.getByRole<HTMLButtonElement>('button', { name: 'Send message' })
+    expect(enabledSend.disabled).toBe(false)
+    fireEvent.click(enabledSend)
     await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1))
-    fireEvent.keyDown(screen.getByRole('combobox', { name: 'Message' }), { key: 'Enter' })
-    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(2))
+    expect(onSend.mock.calls[0]?.[0]).toBe('@Main Summarize takeaway for main chat')
   })
 
   it('keeps the existing Stop action available for a queued approved edit without a Run', () => {
@@ -9120,4 +9100,138 @@ describe('virtual scroll state machine review regression guards (F1/F3)', () => 
       unmount()
     },
   )
+
+  it('closes mention popover and skips searchWorkspaceFiles when typing spaceless CJK after @Main in side chat', async () => {
+    const searchWorkspaceFiles = vi.fn<NonNullable<DesktopBridge['searchWorkspaceFiles']>>(
+      async (input) => ({
+        ok: true,
+        value: { query: input.query, hits: [], truncated: false, indexedFileCount: 0 },
+      }),
+    )
+    vi.stubGlobal('pact', {
+      ...composerBridgeFixture(),
+      searchWorkspaceFiles,
+    })
+    const baseProps = fixture()
+    baseProps.session.parentSessionId = 'parent-session-id'
+    function Harness(): React.JSX.Element {
+      const [composer, setComposer] = useState('让知晓')
+      const [composerSkills, setComposerSkills] = useState(baseProps.composerSkills)
+      const [composerMention, setComposerMention] = useState(baseProps.composerMention)
+      return (
+        <LocaleProvider>
+          <ConversationView
+            {...baseProps}
+            composer={composer}
+            composerSkills={composerSkills}
+            composerMention={composerMention}
+            onComposerChange={setComposer}
+            onComposerSkillsChange={setComposerSkills}
+            onComposerMentionChange={setComposerMention}
+            onComposerDocumentChange={(doc) => {
+              setComposer(doc.text)
+              setComposerSkills(doc.skills)
+              setComposerMention(doc.mention)
+            }}
+          />
+        </LocaleProvider>
+      )
+    }
+    render(<Harness />)
+    const editor = screen.getByRole('combobox', { name: 'Message' })
+    editor.focus()
+    // Place caret between "让" and "知晓" and type "@" to open the mention popover
+    const textNode = editor.firstChild!
+    const range = document.createRange()
+    range.setStart(textNode, 1)
+    range.setEnd(textNode, 1)
+    const selection = window.getSelection()!
+    selection.removeAllRanges()
+    selection.addRange(range)
+    const typeAt = new InputEvent('beforeinput', {
+      inputType: 'insertText',
+      data: '@',
+      bubbles: true,
+      cancelable: true,
+    })
+    Object.defineProperty(typeAt, 'getTargetRanges', { value: () => [] })
+    fireEvent(editor, typeAt)
+
+    const listbox = await screen.findByRole('listbox', { name: 'Roles, terminals, and files' })
+    fireEvent.mouseDown(within(listbox).getByRole('option', { name: /@Main/u }))
+    fireEvent.click(within(listbox).getByRole('option', { name: /@Main/u }))
+
+    await waitFor(() => {
+      expect(screen.queryByRole('listbox', { name: 'Roles, terminals, and files' })).toBeNull()
+    })
+    expect(editor.textContent).toBe('让@Main知晓')
+
+    // Continue typing spaceless CJK right after @Main -> popover stays closed & searchWorkspaceFiles stays uncalled
+    const insertEvent = new InputEvent('beforeinput', {
+      inputType: 'insertText',
+      data: '总结',
+      bubbles: true,
+      cancelable: true,
+    })
+    Object.defineProperty(insertEvent, 'getTargetRanges', { value: () => [] })
+    fireEvent(editor, insertEvent)
+    expect(editor.textContent).toBe('让@Main总结知晓')
+    expect(screen.queryByRole('listbox', { name: 'Roles, terminals, and files' })).toBeNull()
+    expect(searchWorkspaceFiles).not.toHaveBeenCalled()
+  })
+
+  it('localizes New side chat placeholder in zh-Hans CrossSessionOriginBadge and omits Open action when disabled', async () => {
+    const zhSnapshot = {
+      requested: { preference: 'zh-Hans' as const, revision: 1 },
+      effective: {
+        locale: 'zh-Hans' as const,
+        systemLocale: 'zh-Hans' as const,
+        direction: 'ltr' as const,
+        revision: 1,
+      },
+    }
+    vi.stubGlobal('pact', {
+      ...composerBridgeFixture(),
+      initialLocale: 'zh-Hans',
+      getLocaleSettings: vi.fn<DesktopBridge['getLocaleSettings']>(async () => ({
+        ok: true,
+        value: zhSnapshot,
+      })),
+      updateLocaleSettings: vi.fn<DesktopBridge['updateLocaleSettings']>(async () => ({
+        ok: true,
+        value: zhSnapshot,
+      })),
+      onLocaleChanged: vi.fn<DesktopBridge['onLocaleChanged']>(() => () => undefined),
+    })
+    const origin = {
+      kind: 'side_chat' as const,
+      sourceSessionId: 'side-1',
+      sourceSessionTitle: 'New side chat',
+      sourceSessionTitlePlaceholderKind: 'side_chat' as const,
+      sourceProjectId: 'proj-1',
+      sourceProjectName: 'Pact',
+      sourceRunId: 'run-1',
+      actionId: 'act-1',
+      crossProject: false,
+      hopDepth: 1,
+      cutoffId: 'cutoff-1',
+    }
+    const { rerender } = render(
+      <LocaleProvider>
+        <CrossSessionOriginBadge origin={origin} onOpenSideChat={vi.fn<(id: string) => void>()} />
+      </LocaleProvider>,
+    )
+    const clickable = await screen.findByRole('button', { name: '来自侧边对话' })
+    expect(clickable.getAttribute('title')).toBe('打开侧边对话：新侧边对话')
+    expect(clickable.getAttribute('title')).not.toContain('New side chat')
+
+    rerender(
+      <LocaleProvider>
+        <CrossSessionOriginBadge origin={origin} />
+      </LocaleProvider>,
+    )
+    const disabledBtn = screen.getByRole<HTMLButtonElement>('button', { name: '来自侧边对话' })
+    expect(disabledBtn.disabled).toBe(true)
+    expect(disabledBtn.getAttribute('title')).toBe('新侧边对话')
+  })
 })

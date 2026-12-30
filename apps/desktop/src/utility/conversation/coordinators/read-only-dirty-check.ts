@@ -2006,6 +2006,7 @@ export function setBoundedMapEntry<K, V>(
 }
 
 export interface ReadOnlyGitAuditEntry {
+  backgroundHandoff?: boolean
   readonly cwd: string
   readonly canonicalCwd: string
   baseline?: ReadOnlyGitSnapshotResult | undefined
@@ -2136,7 +2137,16 @@ export async function finalizeReadOnlyGitSnapshotEntry<TPatch>(options: {
   readonly conversations: Parameters<typeof persistReadOnlyGitAuditOutcome<TPatch>>[0] & {
     findRun(
       runId: string,
-    ): Pick<AgentRun, 'nativeEffectsState' | 'dispatchPhase' | 'nativeEffectsReason'> | undefined
+    ):
+      | Pick<
+          AgentRun,
+          | 'nativeEffectsState'
+          | 'dispatchPhase'
+          | 'nativeEffectsReason'
+          | 'nativeTurnId'
+          | 'nativeOutcome'
+        >
+      | undefined
   }
   readonly publishIfOpen: (patch: TPatch) => void
   readonly run: AgentRun
@@ -2153,10 +2163,16 @@ export async function finalizeReadOnlyGitSnapshotEntry<TPatch>(options: {
   const latestRun = options.conversations.findRun(options.run.id)
   if (
     latestRun &&
-    latestRun.nativeEffectsState === 'not_dispatched' &&
-    (latestRun.dispatchPhase === 'rejected' || latestRun.dispatchPhase === 'not_sent') &&
-    (latestRun.nativeEffectsReason === 'native_turn_not_started' ||
-      latestRun.nativeEffectsReason === 'workflow_input_withheld')
+    !entry.backgroundHandoff &&
+    !latestRun.nativeTurnId &&
+    !latestRun.nativeOutcome &&
+    ((latestRun.nativeEffectsState === 'not_dispatched' &&
+      (latestRun.dispatchPhase === 'rejected' || latestRun.dispatchPhase === 'not_sent') &&
+      (latestRun.nativeEffectsReason === 'native_turn_not_started' ||
+        latestRun.nativeEffectsReason === 'workflow_input_withheld')) ||
+      (latestRun.dispatchPhase === 'rejected' &&
+        latestRun.nativeEffectsState === 'settled' &&
+        latestRun.nativeEffectsReason === 'workflow_input_withheld'))
   ) {
     options.snapshots.delete(options.run.id)
     return

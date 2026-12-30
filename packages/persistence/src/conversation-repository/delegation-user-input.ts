@@ -102,7 +102,6 @@ function pendingMainInputExistsSql(sessionId: string | SQL) {
     SELECT 1 FROM collaboration_inputs i
     WHERE i.session_id = ${sessionId} AND i.state IN ('accepted','blocked')
       AND i.queue_state IN ('queued','paused','dispatching','unknown')
-      AND json_extract(i.metadata_json,'$.originSideChat') IS NULL
       AND json_extract(i.metadata_json,'$.originCrossSession') IS NULL
       AND json_extract(i.metadata_json,'$.replyToDecision') IS NULL
       AND coalesce(json_extract(i.metadata_json,'$.replyIntentBasis.kind'),'') <> 'ask_only'
@@ -238,7 +237,7 @@ export function areInterveningMainInputsHandledByCurrentLeadTx(
     FROM (
       SELECT id, run_id, is_visible, state, route_kind, route_pending_agent_id FROM conversation_messages
       WHERE session_id=${sessionId} AND role='user' AND sequence>${lead.rootSequence}
-        AND id<>${rootUserMessageId} AND origin_side_chat_json IS NULL
+        AND id<>${rootUserMessageId}
         AND origin_cross_session_json IS NULL AND source_message_id IS NULL
       ORDER BY sequence ASC LIMIT 65
     ) m LEFT JOIN agent_runs r ON r.id=m.run_id AND r.session_id=${sessionId}
@@ -294,7 +293,7 @@ export function supersedingUserInputQuery(sessionId: string, parentRunId: string
         JOIN agent_runs r ON r.id = m.run_id AND r.user_message_id = m.id
         WHERE parent.id = ${parentRunId} AND parent.session_id = s.id
           AND r.session_id = s.id AND r.rowid > parent.rowid AND m.is_visible = 1
-          AND m.origin_side_chat_json IS NULL AND m.origin_cross_session_json IS NULL
+          AND m.origin_cross_session_json IS NULL
           AND m.source_message_id IS NULL AND r.delegation_id IS NULL
           AND (r.collaboration_task_id IS NULL OR coalesce(r.collaboration_stage,'') NOT IN ('reply','plan_review','code_review'))
           AND r.reexecuted_from_run_id IS NULL

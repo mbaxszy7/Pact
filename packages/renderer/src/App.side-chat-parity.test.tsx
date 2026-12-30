@@ -19,7 +19,6 @@ import {
   type SessionSettings,
   type SessionSettingsEditorState,
   type SideChatSummary,
-  type SideChatSyncMainReceipt,
 } from '@pact/contracts'
 
 import type { ConversationViewProjection } from './components/conversation/conversation-window'
@@ -43,8 +42,7 @@ const conversationState = vi.hoisted(() => ({
   mainSnapshot: undefined as ConversationViewProjection | undefined,
   sideSnapshot: undefined as ConversationViewProjection | undefined,
   sideComposer: '',
-  sendMock: vi.fn<() => Promise<boolean>>().mockResolvedValue(true),
-  syncToMainMock: vi.fn<() => Promise<SideChatSyncMainReceipt | undefined>>(),
+  sendMock: vi.fn<(...args: unknown[]) => Promise<boolean>>().mockResolvedValue(true),
 }))
 
 vi.mock('@tanstack/react-virtual', async (importOriginal) => {
@@ -106,7 +104,6 @@ vi.mock('./components/conversation/useConversation', () => ({
       composerRevision: 1,
       clearSubmittedComposerDraft: vi.fn<() => void>(),
       seedComposerDraft: vi.fn<() => boolean>(() => true),
-      syncToMain: conversationState.syncToMainMock,
       send: conversationState.sendMock,
       saveCommentDraft: vi.fn<() => Promise<boolean>>().mockResolvedValue(true),
       removeCommentDraft: vi.fn<() => Promise<boolean>>().mockResolvedValue(true),
@@ -132,6 +129,7 @@ vi.mock('./components/conversation/useConversation', () => ({
             }
           : undefined,
         retryRead: vi.fn<() => void>(),
+        protectReading: vi.fn<() => void>(),
         draftsLoading: false,
         restoringInput: false,
       },
@@ -168,7 +166,6 @@ beforeEach(() => {
   conversationState.sideSnapshot = undefined
   conversationState.sideComposer = ''
   conversationState.sendMock.mockClear()
-  conversationState.syncToMainMock.mockReset()
   Object.defineProperty(HTMLElement.prototype, 'showPopover', {
     configurable: true,
     value: vi.fn<(this: HTMLElement) => void>(function (this: HTMLElement) {
@@ -671,20 +668,10 @@ describe('App 3-agent active-pair & Side Chat parity', () => {
       nativeContexts: [],
       sessionIssues: { sessionId: sideChatId, inputGate: 'open', agents: [] },
     }
-    conversationState.sideComposer = '@Main Sync takeaway to ready parent'
+    conversationState.sideComposer = 'Summarize and let @Main know'
 
     let capturedProjectId = ''
     let capturedParentId = ''
-    conversationState.syncToMainMock.mockImplementation(async () => ({
-      operationId: crypto.randomUUID(),
-      sideChatId,
-      parentSessionId: capturedParentId,
-      cutoffId: crypto.randomUUID(),
-      disposition: 'sent',
-      mainMessageId: crypto.randomUUID(),
-      queuedOperationId: null,
-    }))
-
     const { projectId, mainSessionId } = setupAppFixture({
       preparation: {
         firstUse: false,
@@ -758,22 +745,19 @@ describe('App 3-agent active-pair & Side Chat parity', () => {
     capturedProjectId = projectId
     capturedParentId = mainSessionId
 
+    // Side chat Lead (claude) is ready even while locked 3rd CLI (agy) is offline; @Main sends normally to side-chat Lead.
     expect(await screen.findByRole('button', { name: 'Open Session Main Session' })).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: 'Open Session Main Session' }))
     fireEvent.click(await screen.findByRole('button', { name: 'Open side chats' }))
     fireEvent.click(await screen.findByText('Offline Agy Side Chat'))
 
-    const sendToMain = await screen.findByRole<HTMLButtonElement>('button', {
-      name: 'Send to main',
+    const sendButton = await screen.findByRole<HTMLButtonElement>('button', {
+      name: 'Send message',
     })
-    await waitFor(() => expect(sendToMain.disabled).toBe(false))
-    fireEvent.click(sendToMain)
-    await waitFor(() => expect(conversationState.syncToMainMock).toHaveBeenCalledTimes(1))
-    expect(conversationState.syncToMainMock).toHaveBeenCalledWith(
-      'Sync takeaway to ready parent',
-      [],
-      [],
-    )
+    await waitFor(() => expect(sendButton.disabled).toBe(false))
+    fireEvent.click(sendButton)
+    await waitFor(() => expect(conversationState.sendMock).toHaveBeenCalledTimes(1))
+    expect(conversationState.sendMock.mock.calls[0]?.[0]).toBe('Summarize and let @Main know')
   })
 
   it('includes retired members with abandon === true warnings in requiredAgentsForSession and renders neutral empty copy for cold-opened Side Chats before settings resolve', async () => {

@@ -187,9 +187,10 @@ test('Ask in side chat opens a locked draft with a pre-attached quote chip and d
     ).toBeVisible()
     await expect(activeStage.getByRole('heading', { name: 'Ask Codex', exact: true })).toBeVisible()
     await expect(
-      activeStage.getByText('Ask about the main chat, or type @Main to send a takeaway back.', {
-        exact: true,
-      }),
+      activeStage.getByText(
+        'Ask about the main chat, or mention @Main anywhere to ask the agent to send a takeaway back.',
+        { exact: true },
+      ),
     ).toBeVisible()
     await expect(activeStage.getByLabel('Attached Comment drafts')).toContainText(
       'Main chat · “typed IPC”',
@@ -346,7 +347,7 @@ test('updates side chat unread state, live preview, From side chat tooltip, and 
     const sideChatsPanel = window.getByRole('region', { name: 'Side chats', exact: true })
     const activeStage = sideChatsPanel.locator('[data-stage-state="active"]')
 
-    // Start a side chat and send a takeaway to main while its title is still "New side chat".
+    // Start a side chat and send a natural @Main request while its title is still "New side chat".
     await window.getByRole('button', { name: 'Side chats', exact: true }).click()
     await activeStage.getByRole('button', { name: 'New side chat', exact: true }).click()
     await expect(
@@ -355,12 +356,17 @@ test('updates side chat unread state, live preview, From side chat tooltip, and 
 
     const sideComposer = activeStage.getByRole('combobox', { name: 'Message' })
     await sideComposer.click()
-    await sideComposer.fill('@Main Initial takeaway before title update')
-    await activeStage.getByRole('button', { name: 'Send to main', exact: true }).click()
+    await sideComposer.fill(
+      'Summarize and let @Main know [pact-test:send-parent] [pact-test:no-title]',
+    )
+    await activeStage.getByRole('button', { name: 'Send message', exact: true }).click()
 
+    await expect(activeStage.getByText('Sent to main chat', { exact: true })).toBeVisible({
+      timeout: 20_000,
+    })
     const fromBadge = mainWorkspace.getByRole('button', { name: 'From side chat', exact: true })
-    await expect(fromBadge).toBeVisible()
-    await expect(fromBadge).toHaveAttribute('title', 'Open side chat: New side chat')
+    await expect(fromBadge).toBeVisible({ timeout: 20_000 })
+    await expect(fromBadge).toHaveAttribute('title', /^Open side chat: Summarize and let @Main/u)
     await expect(mainWorkspace.getByText('Background result complete.')).toBeVisible({
       timeout: 20_000,
     })
@@ -532,10 +538,10 @@ test('updates side chat unread state, live preview, From side chat tooltip, and 
   }
 })
 
-test('places @Main below @claude in side chat autocomplete and syncs takeaways back to main chat', async () => {
+test('offers inline @Main anywhere (including CJK), sends via send_parent_message with receipts and live parent permission inheritance', async () => {
   const fixture = await createRuntimeFixture({
     mode: 'deterministic',
-    codexAppServer: 'complete',
+    codexAppServer: 'scheduling',
   })
   let app: ElectronApplication | undefined
 
@@ -554,62 +560,89 @@ test('places @Main below @claude in side chat autocomplete and syncs takeaways b
     const sideChatsPanel = window.getByRole('region', { name: 'Side chats', exact: true })
     const activeStage = sideChatsPanel.locator('[data-stage-state="active"]')
 
+    // Negative check in Main Chat: "@" does not offer @Main and "@Main" stays plain text.
+    const mainComposer = mainWorkspace.getByRole('combobox', { name: 'Message' })
+    await mainComposer.click()
+    await window.keyboard.type('@')
+    const mainRecipients = mainWorkspace.getByRole('listbox', {
+      name: 'Roles, terminals, and files',
+    })
+    await expect(mainRecipients).toBeVisible()
+    const mainOptionTexts = await mainRecipients.getByRole('option').allInnerTexts()
+    expect(mainOptionTexts.some((text) => text.includes('@Main'))).toBe(false)
+    await window.keyboard.type('Main ')
+    await expect(mainComposer.locator('[data-pact-main-mention="true"]')).toHaveCount(0)
+    await mainComposer.fill('')
+
     await window.getByRole('button', { name: 'Side chats', exact: true }).click()
     await activeStage.getByRole('button', { name: 'New side chat', exact: true }).click()
     await expect(
       activeStage.getByRole('heading', { name: 'New side chat', exact: true }),
     ).toBeVisible()
 
+    // Mid-sentence spaceless CJK ("总结一下结论，让|知晓") opens mention popover with @Main first,
+    // inserts @Main without forcing a space, and stays closed while continuing spaceless CJK typing.
     const sideComposer = activeStage.getByRole('combobox', { name: 'Message' })
     await sideComposer.click()
-    await sideComposer.fill('@')
+    await window.keyboard.type('总结一下结论，让知晓')
+    await window.keyboard.press('ArrowLeft')
+    await window.keyboard.press('ArrowLeft')
+    await window.keyboard.type('@')
 
     const recipients = activeStage.getByRole('listbox', { name: 'Roles, terminals, and files' })
     await expect(recipients).toBeVisible()
     const optionTexts = await recipients.getByRole('option').allInnerTexts()
-    const advisorIndex = optionTexts.findIndex((text) => text.includes('@advisor'))
     const mainIndex = optionTexts.findIndex((text) => text.includes('@Main'))
-    expect(advisorIndex).toBeGreaterThanOrEqual(0)
+    const advisorIndex = optionTexts.findIndex((text) => text.includes('@advisor'))
+    expect(mainIndex).toBe(0)
+    expect(advisorIndex).toBe(1)
     expect(optionTexts.some((text) => text.includes('@all'))).toBe(false)
-    expect(mainIndex).toBe(advisorIndex + 1)
 
-    const advisorOption = recipients.getByRole('option', { name: /@advisor/u })
-    const mainOption = recipients.getByRole('option', { name: /^Main chat/u })
-    const advisorBounds = await advisorOption.boundingBox()
-    const mainBounds = await mainOption.boundingBox()
-    expect(advisorBounds).not.toBeNull()
-    expect(mainBounds).not.toBeNull()
-    expect(mainBounds!.y).toBeGreaterThan(advisorBounds!.y)
-
-    await mainOption.click()
+    await recipients.getByRole('option', { name: /@Main/u }).click()
     await expect(recipients).toBeHidden()
-    await expect(sideComposer).toHaveText('@Main ')
+    await expect(sideComposer.locator('[data-pact-main-mention="true"]')).toHaveText('@Main')
 
-    const sendToMainButton = activeStage.getByRole('button', {
-      name: 'Send to main',
-      exact: true,
-    })
-    await expect(sendToMainButton).toBeVisible()
-    await expect(sendToMainButton).toBeEnabled()
+    // Continue typing spaceless CJK right after @Main -> mention listbox must remain closed.
+    await window.keyboard.type('最新进展')
+    await expect(recipients).toBeHidden()
 
-    await window.keyboard.insertText('Keep the IPC boundary strict.')
-    await sendToMainButton.click()
-
-    const syncBar = activeStage.locator('.pact-side-chat-sync-bar')
-    await expect(syncBar).toBeVisible()
-    await expect(syncBar).toContainText('Sent to main chat')
-    const viewButton = syncBar.getByRole('button', { name: 'View', exact: true })
-    await expect(viewButton).toBeVisible()
-    await expect(sideComposer).toBeEmpty()
-
-    await expect(mainWorkspace.getByText('Keep the IPC boundary strict.')).toBeVisible()
+    // Send button stays normal "Send message" (never hijacked into "Send to main").
     await expect(
-      mainWorkspace.getByRole('button', { name: 'From side chat', exact: true }),
-    ).toBeVisible()
-    await expect(mainWorkspace.getByText('Bounded lifecycle response.')).toBeVisible()
+      activeStage.getByRole('button', { name: 'Send to main', exact: true }),
+    ).toHaveCount(0)
+    const sendButton = activeStage.getByRole('button', { name: 'Send message', exact: true })
+    await expect(sendButton).toBeVisible()
+    await expect(sendButton).toBeEnabled()
 
-    await viewButton.click()
-    await expect(mainWorkspace.getByText('Keep the IPC boundary strict.')).toBeVisible()
+    await window.keyboard.press('End')
+    await window.keyboard.type(' [pact-test:send-parent]')
+    await sendButton.click()
+
+    await expect(sideComposer).toBeEmpty()
+    // Side chat renders the Sent to main chat receipt card (and no legacy sync bar).
+    await expect(activeStage.locator('.pact-side-chat-sync-bar')).toHaveCount(0)
+    const receipt = activeStage.locator(
+      '[data-pact-session-control-receipt="send_session_message"]',
+    )
+    await expect(receipt).toBeVisible({ timeout: 20_000 })
+    await expect(receipt).toContainText('Sent to main chat')
+
+    // Main chat receives the delivered takeaway tagged From side chat (originCrossSession.kind='side_chat').
+    await expect(mainWorkspace.getByText('Keep the IPC boundary strict.')).toBeVisible({
+      timeout: 20_000,
+    })
+    const fromBadge = mainWorkspace.getByRole('button', { name: 'From side chat', exact: true })
+    await expect(fromBadge).toBeVisible()
+
+    // Clicking From side chat reopens the closed side chat drawer.
+    await activeStage.getByRole('button', { name: 'Close side chats', exact: true }).click()
+    await expect(sideChatsPanel).toHaveCount(0)
+    await fromBadge.click()
+    await expect(
+      sideChatsPanel
+        .locator('[data-stage-state="active"]')
+        .getByRole('heading', { name: /总结一下结论/u }),
+    ).toBeVisible()
 
     const [sideChat] = readSideChatRows(fixture, seeded.sessionId)
     expect(sideChat).toBeDefined()
@@ -619,10 +652,12 @@ test('places @Main below @claude in side chat autocomplete and syncs takeaways b
       const syncedMessage = mainConversation.messages.find(
         (message) => message.role === 'user' && message.content === 'Keep the IPC boundary strict.',
       )
-      expect(syncedMessage?.originSideChat).toMatchObject({
-        sideChatId: sideChat!.id,
-        sideChatTitle: 'New side chat',
+      expect(syncedMessage?.originCrossSession).toMatchObject({
+        kind: 'side_chat',
+        sourceSessionId: sideChat!.id,
       })
+      expect(syncedMessage?.originCrossSession?.sourceSessionTitle).toContain('总结一下结论')
+      expect(syncedMessage?.originCrossSession?.cutoffId).toBeTruthy()
     } finally {
       db.close()
     }
@@ -631,7 +666,38 @@ test('places @Main below @claude in side chat autocomplete and syncs takeaways b
         (cutoff) => cutoff.ownerKind === 'sync_main' && cutoff.sourceSessionId === sideChat!.id,
       ),
     ).toBe(true)
-    expect((await fixture.readCodexFacts()).modelStarts).toHaveLength(1)
+
+    // Live parent permission inheritance: toggling Main Chat to Full access updates side chat live!
+    const permTrigger = mainWorkspace.getByRole('button', {
+      name: /permissions for the next task/iu,
+    })
+    await permTrigger.click()
+    await window.getByRole('button', { name: /^Full access/u }).click()
+    await expect(window.getByText(/this session and its side chats/iu)).toBeVisible()
+    await window.getByRole('button', { name: 'Enable Full access', exact: true }).click()
+    await expect
+      .poll(() => {
+        const checkDb = ReadonlyFixtureDatabase.open(fixture)
+        try {
+          return checkDb.sessionRepository.find(sideChat!.id)?.settings.lead.permissionMode
+        } finally {
+          checkDb.close()
+        }
+      })
+      .toBe('full')
+
+    await permTrigger.click()
+    await window.getByRole('button', { name: /^Native settings/u }).click()
+    await expect
+      .poll(() => {
+        const checkDb = ReadonlyFixtureDatabase.open(fixture)
+        try {
+          return checkDb.sessionRepository.find(sideChat!.id)?.settings.lead.permissionMode
+        } finally {
+          checkDb.close()
+        }
+      })
+      .toBe('native')
   } finally {
     try {
       if (app) await quitPact(app)

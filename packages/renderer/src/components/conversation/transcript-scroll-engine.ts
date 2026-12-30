@@ -216,7 +216,7 @@ export function estimateTranscriptRowHeight(
     !message.images?.length &&
     !message.terminalAttachments?.length &&
     !message.conversationAttachments?.length &&
-    !message.originSideChat
+    message.originCrossSession?.kind !== 'side_chat'
   ) {
     return 44
   }

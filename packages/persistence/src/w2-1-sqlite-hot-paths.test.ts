@@ -31,15 +31,8 @@ import {
   searchBackfillState,
   sessions,
 } from './schema/index.js'
-import {
-  readCutoffMessageBoundedText,
-  readCutoffMessageSha256,
-  readFrozenMessageByteInfo,
-} from './side-chat-cutoff-storage.js'
-import {
-  SideChatPersistenceError,
-  preserveMessagesBeforeCutoffMutation,
-} from './side-chat-persistence.js'
+import { readFrozenMessageByteInfo } from './side-chat-cutoff-storage.js'
+import { preserveMessagesBeforeCutoffMutation } from './side-chat-persistence.js'
 
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
 const DEFAULT_SETTINGS: DefaultSessionSettings = {
@@ -879,7 +872,6 @@ describe('W2.1 streaming fast path, batched sealAnswerBody, bounded large reads,
 
     // >256 KiB message with leading UTF-8 BOM (\uFEFF) and multi-byte Unicode.
     const bigBody = `\uFEFF${'中文🚀ASCII-'.repeat(25_000)}`
-    const expectedHash = sha256(bigBody)
     const expectedBytes = Buffer.byteLength(bigBody, 'utf8')
 
     const started = db.conversationRepository.beginRun({
@@ -922,44 +914,11 @@ describe('W2.1 streaming fast path, batched sealAnswerBody, bounded large reads,
       )
       .get()!
 
-    // Direct bounded cutoff SHA-256 and bounded text read must match exact byte content including BOM.
+    // Direct frozen message byte info must match exact byte content including BOM.
     const byteInfo = readFrozenMessageByteInfo(db.drizzle, answerMsg.id, 0)
     expect(byteInfo.totalBytes).toBe(expectedBytes)
-    expect(readCutoffMessageSha256(db.drizzle, answerMsg.id, 0)).toBe(expectedHash)
-    expect(readCutoffMessageBoundedText(db.drizzle, answerMsg.id, undefined, expectedBytes)).toBe(
-      bigBody,
-    )
 
-    // <= 128 KiB (CUTOFF_READ_BUFFER_BYTES) message exercises the readCutoffMessageBoundedText
-    // single-read fast path (side-chat-cutoff-storage.ts:776), zero-byte edge, and mismatch fail-closed.
-    const smallBomBody = `\uFEFF${'中文🚀ASCII-'.repeat(6_000)}` // ~96 KiB <= 131,072 B
-    const smallBomBytes = Buffer.byteLength(smallBomBody, 'utf8')
-    expect(smallBomBytes).toBeGreaterThan(64 * 1024)
-    expect(smallBomBytes).toBeLessThanOrEqual(128 * 1024)
-    const smallMsgId = randomUUID()
-    db.drizzle
-      .insert(conversationMessages)
-      .values({
-        id: smallMsgId,
-        sessionId,
-        role: 'user',
-        content: smallBomBody,
-        state: 'complete',
-        isVisible: true,
-        sequence: answerMsg.sequence + 1,
-        createdAt: '2026-12-28T00:00:00.000Z',
-        updatedAt: '2026-12-28T00:00:00.000Z',
-      })
-      .run()
-    expect(readCutoffMessageBoundedText(db.drizzle, smallMsgId, undefined, smallBomBytes)).toBe(
-      smallBomBody,
-    )
-    expect(readCutoffMessageBoundedText(db.drizzle, smallMsgId, undefined, 0)).toBe('')
-    expect(() =>
-      readCutoffMessageBoundedText(db.drizzle, smallMsgId, undefined, smallBomBytes - 1),
-    ).toThrow(SideChatPersistenceError)
-
-    // Copy-on-write cutoff freeze path (>64 KiB -> immutable 8 KiB segments) preserves exact hash.
+    // Copy-on-write cutoff freeze path (>64 KiB -> immutable 8 KiB segments) preserves exact byte length.
     const cutoffId = randomUUID()
     db.drizzle.transaction((tx) => {
       tx.insert(conversationCutoffs)
@@ -978,7 +937,6 @@ describe('W2.1 streaming fast path, batched sealAnswerBody, bounded large reads,
     const frozen = readFrozenMessageByteInfo(db.drizzle, answerMsg.id, 1)
     expect(frozen.revision?.bodyInputId).toBeTruthy()
     expect(frozen.totalBytes).toBe(expectedBytes)
-    expect(readCutoffMessageSha256(db.drizzle, answerMsg.id, 1)).toBe(expectedHash)
 
     // Workflow handoff read (workflow=true) over the >128 KiB message genuinely executes readHandoffSource
     // CAST(content AS BLOB) + ignoreBOM:true (NOT readBoundedPreview) and returns full exact content.

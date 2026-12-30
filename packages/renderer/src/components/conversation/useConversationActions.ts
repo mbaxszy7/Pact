@@ -34,11 +34,8 @@ import {
   formatDecisionAnswers,
   hasDecisionAnswers,
   INLINE_INPUT_BYTES,
-  MAX_PENDING_SYNC_MAIN_SESSIONS,
   releasePreparedInput,
   sameDecision,
-  sameSyncMainPayload,
-  sha256Hex,
   toWireConversationAttachmentDraft,
   toWireTerminalAttachmentDraft,
   uploadLargeConversationInput,
@@ -46,11 +43,9 @@ import {
   type CommentDraftSaveOutcome,
   type ComposerConversationAttachmentDraft,
   type ComposerTerminalAttachmentDraft,
-  type ConversationComposerDraft,
   type ConversationComposerMention,
   type DecisionReplyContext,
   type PendingSubmission,
-  type PendingSyncMain,
   type ReturnedInputRead,
 } from './conversation-draft-helpers'
 
@@ -150,26 +145,19 @@ export function useConversationActions(host: ConversationActionsHost) {
   const composerMention = composerDraft?.mention
   const restoringInput = composerState.restoringInput
   const windowState = projectionState.window
-  const { draftHasMore, draftHasEarlier, draftsReadyRevision } = projectionState
+  const { draftsReadyRevision } = projectionState
 
   const queueOperation = useRef<
     { sessionId: string; operationId: string; controller: AbortController } | undefined
   >(undefined)
   const returnAttempt = useRef<string | undefined>(undefined)
-  const pendingSyncMainRef = useRef(new Map<string, PendingSyncMain>())
-  const pendingSyncInFlightRef = useRef(new Set<string>())
   const disposedRef = useRef(false)
   useEffect(() => {
     disposedRef.current = false
-    const pendingSync = pendingSyncMainRef.current
-    const inFlight = pendingSyncInFlightRef.current
     return () => {
       disposedRef.current = true
       queueOperation.current?.controller.abort()
       queueOperation.current = undefined
-      for (const entry of pendingSync.values()) entry.inputPreparation?.abort()
-      pendingSync.clear()
-      inFlight.clear()
     }
   }, [])
 
@@ -180,9 +168,6 @@ export function useConversationActions(host: ConversationActionsHost) {
     prevScopeKeyRef.current = activeScopeKey
     queueOperation.current?.controller.abort()
     queueOperation.current = undefined
-    for (const entry of pendingSyncMainRef.current.values()) {
-      entry.inputPreparation?.abort()
-    }
   }, [activeScopeKey])
 
   const send = async (
@@ -679,441 +664,6 @@ export function useConversationActions(host: ConversationActionsHost) {
         }
         composerStore.updateSessionOperations(sessionId, (current) =>
           current.sendingOperationId === operationId
-            ? { ...current, sendingOperationId: undefined }
-            : current,
-        )
-      })
-    }
-  }
-
-  const finalizeSyncedSideChatDraft = (
-    ownerSessionId: string,
-    draftRevision: number,
-    consumedImageIds: readonly string[],
-    consumedCommentCount: number,
-    options?: {
-      operationId?: string | undefined
-      expectedDocument?: ConversationComposerDraft | undefined
-    },
-  ): void => {
-    composerStore.clearSubmittedDraft(ownerSessionId, draftRevision, consumedImageIds, options)
-    if (consumedCommentCount > 0 && composerStore.getActiveSessionId() === ownerSessionId) {
-      void refetchConversation({ cancelRefetch: false })
-      projection.bumpDraftReloadToken()
-    }
-  }
-
-  const syncToMain = async (
-    composerSnapshot: string,
-    commentIds: string[],
-    skills?: ComposerSkillSelection[],
-  ): Promise<import('@pact/contracts').SideChatSyncMainReceipt | undefined> => {
-    const originScopeKey = composerStore.getActiveScopeKey()
-    const syncKey = sessionId ? `${originScopeKey}\0${sessionId}` : ''
-    if (
-      disposedRef.current ||
-      composerStore.isDisposed() ||
-      !sessionId ||
-      sending ||
-      composerStore.getReturnOperation()?.sessionId === sessionId ||
-      pendingSyncInFlightRef.current.has(syncKey)
-    )
-      return undefined
-    const ownerSessionId = sessionId
-    const draft = composerStore.getLatestDraft(ownerSessionId)
-    const expectedRevision = draft?.revision ?? 0
-    const images = draft?.images ?? []
-    if (images.some((image) => image.status !== 'ready' || !image.image)) {
-      onNotice(t('conversation.actions.wait_images'))
-      return undefined
-    }
-    const imageIds = images.map((entry) => entry.image!.id)
-    const content = composerSnapshot.trim()
-    const hasDraftComments = commentIds.length > 0 || draftHasMore || draftHasEarlier
-    if (content.length === 0 && imageIds.length === 0 && !hasDraftComments) {
-      onNotice(t('conversation.composer.write_before_main'))
-      return undefined
-    }
-    const currentRevision = projection.getWindow()?.view.commentsRevision
-    if (currentRevision === undefined) return undefined
-    if (draftsReadyRevision !== currentRevision) {
-      composerStore.updateSessionOperations(ownerSessionId, (current) => ({
-        ...current,
-        error: t('conversation.review_fix.drafts_loading'),
-      }))
-      return undefined
-    }
-    const normalizedSkills = [...(skills ?? [])]
-    const currentPayload: Omit<
-      PendingSyncMain,
-      'operationId' | 'phase' | 'inputPreparation' | 'inputId' | 'contentSha256' | 'sourceDocument'
-    > = {
-      content,
-      imageIds: [...imageIds],
-      commentIds: [...commentIds],
-      skills: normalizedSkills,
-      expectedRevision,
-      expectedCommentsRevision: currentRevision,
-    }
-    let preserved = pendingSyncMainRef.current.get(syncKey)
-    if (preserved && preserved.phase === 'preparing') {
-      pendingSyncMainRef.current.delete(syncKey)
-      composerStore.releaseSubmittedDraft(preserved.operationId)
-      if (preserved.inputId) releasePreparedInput(ownerSessionId, preserved.inputId)
-      preserved = undefined
-    }
-    let activeOperationId = preserved?.operationId ?? crypto.randomUUID()
-    let reusedEntry: PendingSyncMain | undefined
-    let pendingEntry: PendingSyncMain | undefined
-    let preparedInputId: string | undefined
-    let preparedContentSha256: string | undefined
-    let keepRemoteInput = false
-    pendingSyncInFlightRef.current.add(syncKey)
-    composerStore.updateSessionOperations(ownerSessionId, (current) => ({
-      ...current,
-      sendingOperationId: activeOperationId,
-      error: undefined,
-    }))
-    try {
-      if (preserved) {
-        const verifiedPrevious = await window.pact
-          .readSyncSideChatReceipt({ operationId: preserved.operationId })
-          .catch(() => undefined)
-        if (disposedRef.current || composerStore.isDisposed()) return undefined
-        if (verifiedPrevious?.ok && verifiedPrevious.value) {
-          if (pendingSyncMainRef.current.get(syncKey) === preserved) {
-            pendingSyncMainRef.current.delete(syncKey)
-          }
-          if (preserved.inputId && composerStore.getActiveScopeKey() === originScopeKey) {
-            releasePreparedInput(ownerSessionId, preserved.inputId)
-          }
-          composerStore.runInScope(originScopeKey, () => {
-            finalizeSyncedSideChatDraft(
-              ownerSessionId,
-              preserved.expectedRevision,
-              preserved.imageIds,
-              composerStore.getActiveScopeKey() === originScopeKey
-                ? Math.max(1, preserved.commentIds.length)
-                : 0,
-              {
-                operationId: preserved.operationId,
-                expectedDocument: preserved.sourceDocument,
-              },
-            )
-          })
-          if (
-            sameSyncMainPayload(preserved, currentPayload) &&
-            expectedRevision === preserved.expectedRevision &&
-            (!preserved.sourceDocument || draft === preserved.sourceDocument)
-          ) {
-            return verifiedPrevious.value
-          }
-          if (composerStore.getActiveScopeKey() === originScopeKey) {
-            onNotice(t('conversation.actions.sync_already_sent'))
-          }
-          return undefined
-        }
-        // Once dispatched, both a transport error and ok(null) leave the prior operation
-        // unconfirmed (receiptJson stays null during server-side preparation). Never drop
-        // it or mint a second operationId while its outcome is still unknown.
-        if (!sameSyncMainPayload(preserved, currentPayload)) {
-          const unresolvedMessage = !verifiedPrevious?.ok
-            ? (verifiedPrevious?.error?.message ?? t('conversation.actions.sync_verify_failed'))
-            : t('conversation.actions.sync_unconfirmed')
-          if (composerStore.getActiveScopeKey() === originScopeKey) onErrorNotice(unresolvedMessage)
-          composerStore.runInScope(originScopeKey, () => {
-            composerStore.updateSessionOperations(ownerSessionId, (current) => ({
-              ...current,
-              error: unresolvedMessage,
-            }))
-          })
-          return undefined
-        }
-        reusedEntry = preserved
-        activeOperationId = preserved.operationId
-        preparedInputId = preserved.inputId
-        preparedContentSha256 = preserved.contentSha256
-      }
-      if (
-        !reusedEntry &&
-        !pendingSyncMainRef.current.has(syncKey) &&
-        pendingSyncMainRef.current.size >= MAX_PENDING_SYNC_MAIN_SESSIONS
-      ) {
-        const scopePrefix = `${originScopeKey}\0`
-        for (const [candidateKey, candidateEntry] of pendingSyncMainRef.current.entries()) {
-          if (!candidateKey.startsWith(scopePrefix)) continue
-          const candidateSessionId = candidateKey.slice(scopePrefix.length)
-          // oxlint-disable-next-line no-await-in-loop -- Settle one confirmed completed pending sync-back before admitting another.
-          const candidateStatus = await window.pact
-            .readSyncSideChatReceipt({ operationId: candidateEntry.operationId })
-            .catch(() => undefined)
-          if (disposedRef.current || composerStore.isDisposed()) return undefined
-          if (!candidateStatus?.ok) continue
-          if (candidateStatus.value) {
-            if (pendingSyncMainRef.current.get(candidateKey) === candidateEntry) {
-              pendingSyncMainRef.current.delete(candidateKey)
-            }
-            if (candidateEntry.inputId && composerStore.getActiveScopeKey() === originScopeKey) {
-              releasePreparedInput(candidateSessionId, candidateEntry.inputId)
-            }
-            composerStore.runInScope(originScopeKey, () => {
-              finalizeSyncedSideChatDraft(
-                candidateSessionId,
-                candidateEntry.expectedRevision,
-                candidateEntry.imageIds,
-                composerStore.getActiveScopeKey() === originScopeKey
-                  ? Math.max(1, candidateEntry.commentIds.length)
-                  : 0,
-                {
-                  operationId: candidateEntry.operationId,
-                  expectedDocument: candidateEntry.sourceDocument,
-                },
-              )
-            })
-            break
-          }
-          if (candidateEntry.phase !== 'dispatched') {
-            if (pendingSyncMainRef.current.get(candidateKey) === candidateEntry) {
-              pendingSyncMainRef.current.delete(candidateKey)
-            }
-            if (candidateEntry.inputId && composerStore.getActiveScopeKey() === originScopeKey) {
-              releasePreparedInput(candidateSessionId, candidateEntry.inputId)
-            }
-            composerStore.runInScope(originScopeKey, () => {
-              composerStore.releaseSubmittedDraft(candidateEntry.operationId)
-            })
-            break
-          }
-        }
-        if (pendingSyncMainRef.current.size >= MAX_PENDING_SYNC_MAIN_SESSIONS) {
-          const capacityMessage = t('conversation.actions.sync_capacity')
-          if (composerStore.getActiveScopeKey() === originScopeKey) onErrorNotice(capacityMessage)
-          composerStore.runInScope(originScopeKey, () => {
-            composerStore.updateSessionOperations(ownerSessionId, (current) => ({
-              ...current,
-              error: capacityMessage,
-            }))
-          })
-          return undefined
-        }
-      }
-      if (disposedRef.current || composerStore.isDisposed()) return undefined
-      if (reusedEntry) {
-        pendingEntry = reusedEntry
-      } else {
-        const sourceDocument = draft ?? { text: composerSnapshot }
-        if (
-          !composerStore.pinSubmittedDraft(
-            ownerSessionId,
-            activeOperationId,
-            sourceDocument,
-            currentPayload.imageIds,
-            {
-              content: currentPayload.content,
-              commentIds: currentPayload.commentIds,
-              skills: currentPayload.skills,
-              expectedRevision: currentPayload.expectedRevision,
-              expectedCommentsRevision: currentPayload.expectedCommentsRevision,
-            },
-          )
-        ) {
-          return undefined
-        }
-        pendingEntry = {
-          ...currentPayload,
-          operationId: activeOperationId,
-          phase: 'preparing',
-          sourceDocument,
-          ...(preparedInputId ? { inputId: preparedInputId } : {}),
-          ...(preparedContentSha256 ? { contentSha256: preparedContentSha256 } : {}),
-        }
-        pendingSyncMainRef.current.set(syncKey, pendingEntry)
-      }
-
-      const syncMetadata = {
-        operationId: pendingEntry.operationId,
-        sideChatId: ownerSessionId,
-        imageIds: pendingEntry.imageIds,
-        commentIds: pendingEntry.commentIds,
-        skills: pendingEntry.skills,
-        expectedCommentsRevision: pendingEntry.expectedCommentsRevision,
-      }
-      const encodedContentBytes = bodyTextEncoder.encode(pendingEntry.content).byteLength
-      const inlineBytes =
-        bodyTextEncoder.encode(JSON.stringify({ ...syncMetadata, content: '' })).byteLength +
-        encodedContentBytes
-      const needsSealedInput =
-        pendingEntry.content.length > 0 &&
-        (encodedContentBytes > INLINE_INPUT_BYTES || inlineBytes > INLINE_INPUT_BYTES)
-      if (needsSealedInput && (!preparedInputId || !preparedContentSha256)) {
-        const controller = new AbortController()
-        pendingEntry.inputPreparation = controller
-        try {
-          preparedInputId = await uploadLargeConversationInput({
-            sessionId: ownerSessionId,
-            clientMessageId: pendingEntry.operationId,
-            content: pendingEntry.content,
-            controller,
-            cancelErrorMessage: t('conversation.actions.send_cancelled_timeout'),
-            startErrorMessage: t('conversation.actions.send_start_failed'),
-            appendErrorMessage: t('conversation.actions.send_append_failed'),
-            sealErrorMessage: t('conversation.actions.send_seal_failed'),
-            cancelledCheckErrorMessage: t('conversation.actions.send_cancelled'),
-            onInputId: (id) => {
-              preparedInputId = id
-              if (pendingEntry) pendingEntry.inputId = id
-            },
-            isCurrent: () =>
-              !disposedRef.current &&
-              !composerStore.isDisposed() &&
-              composerStore.getActiveScopeKey() === originScopeKey &&
-              pendingSyncMainRef.current.get(syncKey) === pendingEntry,
-            canReleasePreparedInput: () => composerStore.getActiveScopeKey() === originScopeKey,
-          })
-        } finally {
-          pendingEntry.inputPreparation = undefined
-        }
-        preparedContentSha256 = await sha256Hex(pendingEntry.content)
-        pendingEntry.contentSha256 = preparedContentSha256
-        if (
-          disposedRef.current ||
-          composerStore.isDisposed() ||
-          composerStore.getActiveScopeKey() !== originScopeKey ||
-          controller.signal.aborted ||
-          pendingSyncMainRef.current.get(syncKey) !== pendingEntry
-        ) {
-          throw new Error(t('conversation.actions.send_cancelled'))
-        }
-      }
-
-      if (
-        disposedRef.current ||
-        composerStore.isDisposed() ||
-        composerStore.getActiveScopeKey() !== originScopeKey ||
-        pendingSyncMainRef.current.get(syncKey) !== pendingEntry
-      ) {
-        return undefined
-      }
-      pendingEntry.phase = 'dispatched'
-      keepRemoteInput = Boolean(preparedInputId)
-      const result = await window.pact.syncSideChatToMain({
-        ...syncMetadata,
-        ...(preparedInputId && preparedContentSha256
-          ? { content: '', inputId: preparedInputId, contentSha256: preparedContentSha256 }
-          : { content: pendingEntry.content }),
-      })
-      const sameScope = composerStore.getActiveScopeKey() === originScopeKey
-      let receipt: import('@pact/contracts').SideChatSyncMainReceipt | undefined
-      let uncertainOutcome = false
-      if (result.ok) {
-        receipt = result.value
-      } else if (
-        sameScope &&
-        (result.error.code === 'TIMEOUT' || result.error.code === 'UNCERTAIN')
-      ) {
-        const verified = await window.pact
-          .readSyncSideChatReceipt({ operationId: pendingEntry.operationId })
-          .catch(() => undefined)
-        if (verified?.ok && verified.value) {
-          receipt = verified.value
-        } else {
-          uncertainOutcome = true
-        }
-      } else if (result.error.code === 'TIMEOUT' || result.error.code === 'UNCERTAIN') {
-        uncertainOutcome = true
-      }
-      if (!receipt) {
-        const entry = pendingEntry
-        if (!uncertainOutcome && pendingSyncMainRef.current.get(syncKey) === entry) {
-          pendingSyncMainRef.current.delete(syncKey)
-          composerStore.runInScope(originScopeKey, () => {
-            composerStore.releaseSubmittedDraft(entry.operationId)
-          })
-          keepRemoteInput = false
-        }
-        if (sameScope && !result.ok && isRemoteConnectionFailure(result.error)) {
-          onRemoteConnectionBlocked?.()
-        }
-        const message = result.ok
-          ? t('conversation.actions.sync_failed')
-          : localizeError(result.error)
-        composerStore.runInScope(originScopeKey, () => {
-          composerStore.updateSessionOperations(ownerSessionId, (current) => ({
-            ...current,
-            error: message,
-          }))
-        })
-        return undefined
-      }
-      const settledEntry = pendingEntry
-      if (pendingSyncMainRef.current.get(syncKey) === settledEntry) {
-        pendingSyncMainRef.current.delete(syncKey)
-      }
-      keepRemoteInput = false
-      composerStore.runInScope(originScopeKey, () => {
-        finalizeSyncedSideChatDraft(
-          ownerSessionId,
-          settledEntry.expectedRevision,
-          settledEntry.imageIds,
-          sameScope && hasDraftComments ? Math.max(1, settledEntry.commentIds.length) : 0,
-          {
-            operationId: settledEntry.operationId,
-            expectedDocument: settledEntry.sourceDocument,
-          },
-        )
-      })
-      return receipt
-    } catch (error) {
-      const failedEntry = pendingEntry
-      const uncertainError =
-        failedEntry?.phase === 'dispatched' &&
-        error instanceof RpcError &&
-        (error.code === 'TIMEOUT' || error.code === 'UNCERTAIN')
-      if (!uncertainError) {
-        if (failedEntry && pendingSyncMainRef.current.get(syncKey) === failedEntry) {
-          pendingSyncMainRef.current.delete(syncKey)
-          composerStore.runInScope(originScopeKey, () => {
-            composerStore.releaseSubmittedDraft(failedEntry.operationId)
-          })
-        }
-        keepRemoteInput = false
-      }
-      if (
-        composerStore.getActiveScopeKey() === originScopeKey &&
-        isRemoteConnectionFailure(error)
-      ) {
-        onRemoteConnectionBlocked?.()
-      }
-      const message = formatLocalizedError(
-        error,
-        tKeyRef.current,
-        t('conversation.actions.sync_failed'),
-      )
-      composerStore.runInScope(originScopeKey, () => {
-        composerStore.updateSessionOperations(ownerSessionId, (current) => ({
-          ...current,
-          error: message,
-        }))
-      })
-      return undefined
-    } finally {
-      pendingSyncInFlightRef.current.delete(syncKey)
-      if (
-        preparedInputId &&
-        !keepRemoteInput &&
-        composerStore.getActiveScopeKey() === originScopeKey
-      ) {
-        void window.pact
-          .writeConversationInput({
-            type: 'release',
-            sessionId: ownerSessionId,
-            inputId: preparedInputId,
-          })
-          .catch(() => undefined)
-      }
-      composerStore.runInScope(originScopeKey, () => {
-        composerStore.updateSessionOperations(ownerSessionId, (current) =>
-          current.sendingOperationId === activeOperationId
             ? { ...current, sendingOperationId: undefined }
             : current,
         )
@@ -2113,10 +1663,7 @@ export function useConversationActions(host: ConversationActionsHost) {
     dispatchQueuedInput?: ConversationStopInput['dispatchQueuedInput'],
   ): Promise<boolean> => {
     if (!sessionId || stopping) return false
-    const preparing =
-      composerStore.getPendingSubmission(sessionId)?.inputPreparation ??
-      pendingSyncMainRef.current.get(`${composerStore.getActiveScopeKey()}\0${sessionId}`)
-        ?.inputPreparation
+    const preparing = composerStore.getPendingSubmission(sessionId)?.inputPreparation
     if (preparing && !background) {
       preparing.abort()
       return true
@@ -2192,7 +1739,6 @@ export function useConversationActions(host: ConversationActionsHost) {
   return {
     restoringInput,
     send,
-    syncToMain,
     saveCommentDraft,
     removeCommentDraft,
     undoWorkspaceChanges,

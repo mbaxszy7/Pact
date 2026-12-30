@@ -23,7 +23,6 @@ import {
   type NativeBackgroundReport,
   type NormalizedAgentEvent,
   type OriginCrossSession,
-  type OriginSideChat,
   type RoleCapability,
   type RolePersistence,
   type SessionRole,
@@ -395,9 +394,7 @@ export interface BeginRunInput {
   preserveDraftComments?: boolean
   suggestedTitle?: string
   handoffSourceRefs?: HandoffSourceRef[]
-  originSideChat?: OriginSideChat | undefined
   originCrossSession?: OriginCrossSession | undefined
-  syncMainOperationId?: string | undefined
 }
 
 export interface BeginRunResult {

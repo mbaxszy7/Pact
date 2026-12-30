@@ -487,7 +487,7 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
     )
   })
 
-  describe('Antigravity Main & Side Chat title and @Main routing', () => {
+  describe('Antigravity Main & Side Chat title, live permission inheritance, and Full access retirement', () => {
     let f: Awaited<ReturnType<typeof createOrchestrationFixture>>
 
     beforeEach(async () => {
@@ -497,7 +497,7 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
       })
     })
 
-    it('publishes Antigravity titles on Main & Side Chats, resolves @Main queue anchor when parent only ran agy, and routes cross-pair @Main', async () => {
+    it('R01 & R02: publishes Antigravity titles on Main & Side Chats, inherits parent Full access live on existing side chats, and cascades Full access retirement to child side chats', async () => {
       // 1. Main session title adopted from agy's session.title.updated!
       harness.emitTitleByAgent.set('agy', 'Antigravity Main Investigation')
       expect((await f.sendMessage(f.sessionId, 'Investigate ACP framing')).ok).toBe(true)
@@ -505,7 +505,7 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
       expect(f.db.sessionRepository.find(f.sessionId)?.title).toBe('Antigravity Main Investigation')
       expect(f.db.sessionRepository.find(f.sessionId)?.titleSource).toBe('agent')
 
-      // 2. Create Side Chat, emit Side Chat title via agy's publish_session_title!
+      // 2. Create Side Chat while parent is in Ask mode; emit Side Chat title via publish_session_title!
       const createdSide = await f.flow.createSideChat({
         parentSessionId: f.sessionId,
         operationId: randomUUID(),
@@ -521,62 +521,34 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
       await f.waitForIdle()
       expect(f.db.sessionRepository.find(sideChatId)?.title).toBe('Focused ACP Side Branch')
       expect(f.db.sessionRepository.find(sideChatId)?.titleSource).toBe('agent')
+      expect(harness.runs.at(-1)?.input.permissionMode).toBe('ask')
 
-      // 3. Start a slow agy run on Parent (where parent's ONLY runs are 'agy'), enable queue, and sync @Main from Side Chat!
-      f.flow.setConversationQueueEnabled({
+      // 3. Upgrade Parent to Full access; existing Side Chat immediately runs with Full access!
+      const parentBeforeFull = f.db.sessionRepository.find(f.sessionId)!
+      f.db.sessionRepository.savePermission({
         sessionId: f.sessionId,
-        enabled: true,
-        expectedRevision: 0,
-        operationId: randomUUID(),
+        agentId: 'agy',
+        mode: 'full',
+        expectedRevision: parentBeforeFull.settingsRevision,
+        confirmedFullAccess: true,
       })
-      const waitEntered = Promise.withResolvers<void>()
-      harness.waitEntered = () => waitEntered.resolve()
-      harness.waitOnAgent = 'agy'
-      expect((await f.sendMessage(f.sessionId, 'Long running parent agy turn')).ok).toBe(true)
-      await waitEntered.promise
-      expect(harness.releaseWait).toBeTypeOf('function')
-
-      const sideDrafts = f.db.conversationRepository.readPage({
-        scope: 'drafts',
-        sessionId: sideChatId,
-      })
-      if (sideDrafts.scope !== 'drafts') throw new Error('Expected side drafts')
-      const syncedWhileBusy = await f.flow.syncSideChatToMain({
-        sideChatId,
-        operationId: randomUUID(),
-        content: '@Main Bring back side-chat finding while agy runs',
-        imageIds: [],
-        commentIds: [],
-        skills: [],
-        expectedCommentsRevision: sideDrafts.commentsRevision,
-      })
-      expect(syncedWhileBusy.ok).toBe(true)
-      harness.releaseWait?.()
+      await f.flow.reconcileSessionSettingsChanged(f.sessionId)
+      expect((await f.sendMessage(sideChatId, 'Follow up under parent Full access')).ok).toBe(true)
       await f.waitForIdle()
+      expect(harness.runs.at(-1)?.input.sessionId).toBe(sideChatId)
+      expect(harness.runs.at(-1)?.input.permissionMode).toBe('full')
 
-      // 4. Swap Parent Lead to claude while Side Chat stays locked to agy, and verify cross-pair @Main routes to Parent's Lead ('claude')!
-      const latestParent = f.db.sessionRepository.find(f.sessionId)!
-      f.db.sessionRepository.saveSettings(f.sessionId, {
-        lead: { agentId: 'claude', model: null, effort: null },
-        roles: latestParent.settings.roles,
+      // 4. Downgrade Parent back to Ask; reconcileSessionSettingsChanged MUST retire child side chat Full access!
+      const parentBeforeAsk = f.db.sessionRepository.find(f.sessionId)!
+      f.db.sessionRepository.savePermission({
+        sessionId: f.sessionId,
+        agentId: 'agy',
+        mode: 'ask',
+        expectedRevision: parentBeforeAsk.settingsRevision,
+        confirmedFullAccess: false,
       })
-      const sideDrafts2 = f.db.conversationRepository.readPage({
-        scope: 'drafts',
-        sessionId: sideChatId,
-      })
-      if (sideDrafts2.scope !== 'drafts') throw new Error('Expected side drafts')
-      const crossPairSync = await f.flow.syncSideChatToMain({
-        sideChatId,
-        operationId: randomUUID(),
-        content: '@Main Apply side-chat conclusion to Claude main pair',
-        imageIds: [],
-        commentIds: [],
-        skills: [],
-        expectedCommentsRevision: sideDrafts2.commentsRevision,
-      })
-      expect(crossPairSync.ok).toBe(true)
-      await f.waitForIdle()
-      expect(harness.runs.at(-1)?.agentId).toBe('claude')
+      await f.flow.reconcileSessionSettingsChanged(f.sessionId)
+      expect(harness.retiredFullAccess.some((entry) => entry.sessionId === sideChatId)).toBe(true)
     })
   })
 
@@ -1529,8 +1501,7 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
         throw new Error('Expected sharedPool to be an AgyAcpConnectionPool instance')
       }
 
-      // 3. Downgrading Full access on Main Session retires ONLY Main Session's Full-access lease
-      // (preserving child Side Chat whose own locked settings.permissionModes.agy === 'full'!).
+      // 3. Downgrading Full access on Main Session cascades retirement to child Side Chat too (R02)!
       const poolRetireSpy = vi.spyOn(sharedPool, 'retireFullAccess')
       const poolDisposeSpy = vi.spyOn(sharedPool, 'dispose')
 
@@ -1543,11 +1514,13 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
         confirmedFullAccess: false,
       })
       await f.flow.reconcileSessionSettingsChanged(f.sessionId)
-      expect(harness.retiredFullAccess.map((r) => r.sessionId)).toEqual([f.sessionId])
+      expect(new Set(harness.retiredFullAccess.map((r) => r.sessionId))).toEqual(
+        new Set([f.sessionId, sideSessionId]),
+      )
       expect(poolRetireSpy).toHaveBeenCalledWith(
         expect.objectContaining({ sessionId: f.sessionId }),
       )
-      expect(poolRetireSpy).not.toHaveBeenCalledWith(
+      expect(poolRetireSpy).toHaveBeenCalledWith(
         expect.objectContaining({ sessionId: sideSessionId }),
       )
 

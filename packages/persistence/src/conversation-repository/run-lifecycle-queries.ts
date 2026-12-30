@@ -25,7 +25,6 @@ import {
   LEAD_ROLE_ID,
   MAX_COMMENTS_PER_MESSAGE,
   originCrossSessionSchema,
-  originSideChatSchema,
   pactCommandRouteAllowed,
   parseComposerCommandPrefix,
   resolveRoleExecutionPolicy,
@@ -74,10 +73,7 @@ import {
   supersedePendingLeadHandoffProposalsTx,
 } from '../session-control-queries.js'
 import { buildResetRoleNativeContextValues } from '../session-repository/session-role-queries.js'
-import {
-  allocateSessionMessageSequence,
-  finalizeMainSyncBackReceipt,
-} from '../side-chat-persistence.js'
+import { allocateSessionMessageSequence } from '../side-chat-persistence.js'
 import { assertSessionAvailable } from '../workspace-archive-repository.js'
 import { buildWorkspaceChangeSetSummary } from '../workspace-changes-repository.js'
 import {
@@ -207,9 +203,6 @@ export function beginRun(
     : undefined
   const receivedMeta = receipt ? storedReceivedMetadata(receipt.json) : undefined
   if (receivedMeta) assertQueuedUniversalSkills(receivedMeta, input.skillInvocation)
-  const effectiveOriginSideChat = input.originSideChat
-    ? originSideChatSchema.parse(input.originSideChat)
-    : receivedMeta?.originSideChat
   const effectiveOriginCrossSession = input.originCrossSession
     ? originCrossSessionSchema.parse(input.originCrossSession)
     : receivedMeta?.originCrossSession
@@ -238,11 +231,6 @@ export function beginRun(
   const effectiveResumeFromRunId = input.receivedInputId
     ? receivedMeta?.resumeFromRunId
     : input.resumeFromRunId
-  if (effectiveOriginSideChat && effectiveOriginCrossSession) {
-    throw new RunOperationConflictError(
-      'A message cannot carry both side-chat and cross-session origin metadata.',
-    )
-  }
   const commandPrefix: ComposerCommandPrefix = effectiveOriginCrossSession
     ? { skills: [], argumentsStart: 0 }
     : parseComposerCommandPrefix(input.content, input.skills)
@@ -271,7 +259,7 @@ export function beginRun(
   let replacedTaskRunId: string | undefined
   let carryoverDividerId: string | undefined
   let supersededHandoffRunIds: string[] = []
-  const isExternalOrigin = Boolean(effectiveOriginSideChat || effectiveOriginCrossSession)
+  const isExternalOrigin = Boolean(effectiveOriginCrossSession)
   if (
     effectiveResumeFromRunId &&
     (input.collaboration ||
@@ -609,13 +597,11 @@ export function beginRun(
       replyDecisionStage,
     })
     const isStrictFrozenRun =
-      (session.parentSessionId !== null && runTurnWriteAccess === 'read_only') ||
       Boolean(
         input.collaboration &&
         (isAskOnlyReceived ||
           !['implement', 'repair', 'collaborate'].includes(input.collaboration.stage)),
-      ) ||
-      Boolean(input.delegationId && runRoleId === LEAD_ROLE_ID)
+      ) || Boolean(input.delegationId && runRoleId === LEAD_ROLE_ID)
     if (
       independentReview &&
       (runRoleId === LEAD_ROLE_ID ||
@@ -971,9 +957,6 @@ export function beginRun(
           : null,
         routePendingAgentId: route.type === 'all' ? route.secondAgentId : null,
         sourceMessageId: input.sourceMessageId ?? null,
-        originSideChatJson: effectiveOriginSideChat
-          ? JSON.stringify(effectiveOriginSideChat)
-          : null,
         originCrossSessionJson: effectiveOriginCrossSession
           ? JSON.stringify(effectiveOriginCrossSession)
           : null,
@@ -1475,17 +1458,6 @@ export function beginRun(
       .run()
     if (input.suggestedTitle) syncSessionSearchDocTx(transaction, input.sessionId)
     syncMessageSearchDocTx(transaction, userMessageId)
-    if (input.syncMainOperationId && effectiveOriginSideChat) {
-      finalizeMainSyncBackReceipt(transaction, {
-        operationId: input.syncMainOperationId,
-        sideChatId: effectiveOriginSideChat.sideChatId,
-        parentSessionId: input.sessionId,
-        cutoffId: effectiveOriginSideChat.cutoffId,
-        disposition: 'sent',
-        mainMessageId: userMessageId,
-        queuedOperationId: null,
-      })
-    }
     appendAgentEvent(transaction, {
       sessionId: input.sessionId,
       runId,
@@ -1667,11 +1639,6 @@ export function beginRoutedContinuation(
       input.turnWriteAccess === 'read_only' || continuationCapability === 'read_only'
         ? 'read_only'
         : (input.turnWriteAccess ?? 'write')
-    const continuationSession = transaction
-      .select({ parentSessionId: sessions.parentSessionId })
-      .from(sessions)
-      .where(eq(sessions.id, input.sessionId))
-      .get()
     const continuationSettings = repo.runSettingsAt(
       input.sessionId,
       input.agentId,
@@ -1704,10 +1671,7 @@ export function beginRoutedContinuation(
         nativeEffectsState: 'not_dispatched',
         attemptCount: 1,
         settingsRevision: input.settingsRevision,
-        permissionMode:
-          continuationSession?.parentSessionId !== null && continuationWriteAccess === 'read_only'
-            ? 'ask'
-            : continuationSettings.permissionMode,
+        permissionMode: continuationSettings.permissionMode,
         speed: continuationSettings.speed,
         model: input.model,
         effort: input.effort,

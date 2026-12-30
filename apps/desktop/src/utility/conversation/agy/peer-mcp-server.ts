@@ -32,6 +32,7 @@ import {
   readSessionToolInputSchema,
   readTerminalToolInputSchema,
   sendSessionMessageToolInputSchema,
+  sendParentMessageToolInputSchema,
   buildBoundedNativePlanId,
   buildDelegateRoleToolDescription,
   formatStagedDelegationRejection,
@@ -212,6 +213,12 @@ export class AgyRunMcpServer {
       subagentDepth === 0 &&
       !config.delegationId
     const isMainLeadRoot = this.isLeadRoot && !config.isSideChat
+    const sideChatRoot =
+      config.isSideChat &&
+      subagentDepth === 0 &&
+      !config.delegationId &&
+      (this.serverTier === PACT_MCP_SERVER_NAMES.lead ||
+        this.serverTier === PACT_MCP_SERVER_NAMES.specialistDirect)
     const isDirectSpecialist =
       this.serverTier === PACT_MCP_SERVER_NAMES.specialistDirect &&
       roleId !== LEAD_ROLE_ID &&
@@ -275,11 +282,7 @@ export class AgyRunMcpServer {
           !config.delegationId &&
           subagentDepth === 0 &&
           isSkillReviewTier(this.serverTier, config.sessionControl)) ||
-        (config.isSideChat &&
-          subagentDepth === 0 &&
-          !config.delegationId &&
-          config.sessionControl?.canReadParentSession === true &&
-          this.serverTier !== PACT_MCP_SERVER_NAMES.specialistReview)) &&
+        (sideChatRoot && config.sessionControl?.canReadParentSession === true)) &&
       hasPactSkillTools(config.sessionControl)
     )
       for (const name of PACT_SKILL_READ_TOOL_NAMES) this.allowedToolNames.add(name)
@@ -296,13 +299,11 @@ export class AgyRunMcpServer {
       this.allowedToolNames.add('list_terminals')
       this.allowedToolNames.add('read_terminal')
     }
-    if (
-      config.isSideChat &&
-      subagentDepth === 0 &&
-      !config.delegationId &&
-      config.sessionControl?.canReadParentSession === true
-    ) {
-      this.allowedToolNames.add('read_parent_session')
+    if (sideChatRoot) {
+      if (config.sessionControl?.canReadParentSession)
+        this.allowedToolNames.add('read_parent_session')
+      if (config.sessionControl?.canSendParentMessage && config.sessionControl.sendParentMessage)
+        this.allowedToolNames.add('send_parent_message')
     }
     if (isMainLeadRoot && !config.workflow && !config.authorization) {
       if (canUseWorktree(config.sessionControl)) this.allowedToolNames.add('enter_worktree')
@@ -593,6 +594,12 @@ export class AgyRunMcpServer {
     if (this.allowedToolNames.has('read_session')) {
       contracts.push(
         `${prefix}read_session({ sessionId: uuid, limit?: integer(1..30), includePlan?: boolean })`,
+      )
+    }
+    if (this.allowedToolNames.has('send_parent_message')) {
+      contracts.push(
+        prefix +
+          'send_parent_message({ message: string(1..8000) }) — Relay a self-contained message to @Main only when the user requests it.',
       )
     }
     if (this.allowedToolNames.has('read_parent_session')) {
@@ -966,6 +973,12 @@ export class AgyRunMcpServer {
         inputSchema: readSessionToolInputSchema.toJSONSchema(),
       })
     }
+    if (this.allowedToolNames.has('send_parent_message'))
+      tools.push({
+        name: 'send_parent_message',
+        description: 'Send a self-contained message to the parent main chat only on user request.',
+        inputSchema: sendParentMessageToolInputSchema.toJSONSchema(),
+      })
     if (this.allowedToolNames.has('read_parent_session')) {
       tools.push({
         name: 'read_parent_session',
@@ -1736,28 +1749,33 @@ export class AgyRunMcpServer {
       toolName === 'exit_worktree' ||
       toolName === 'create_session' ||
       toolName === 'send_session_message' ||
+      toolName === 'send_parent_message' ||
       toolName === 'organize_session'
     ) {
       const port = this.config.sessionControl
-      const allowed = isPactSkillWriteTool(toolName)
-        ? hasPactSkillWriteTools(port)
-        : toolName === 'enter_worktree'
-          ? canUseWorktree(port)
-          : toolName === 'exit_worktree'
-            ? canUseExitWorktree(port)
-            : toolName === 'organize_session'
-              ? Boolean(port?.canOrganize && typeof port.organizeSession === 'function')
-              : Boolean(
-                  port?.canCreateOrMessage &&
-                  (toolName === 'create_session'
-                    ? typeof port.createSession === 'function'
-                    : typeof port.sendSessionMessage === 'function'),
-                )
+      const parentSend = toolName === 'send_parent_message'
+      const allowed = parentSend
+        ? port?.canSendParentMessage && !!port.sendParentMessage
+        : isPactSkillWriteTool(toolName)
+          ? hasPactSkillWriteTools(port)
+          : toolName === 'enter_worktree'
+            ? canUseWorktree(port)
+            : toolName === 'exit_worktree'
+              ? canUseExitWorktree(port)
+              : toolName === 'organize_session'
+                ? Boolean(port?.canOrganize && typeof port.organizeSession === 'function')
+                : Boolean(
+                    port?.canCreateOrMessage &&
+                    (toolName === 'create_session'
+                      ? typeof port.createSession === 'function'
+                      : typeof port.sendSessionMessage === 'function'),
+                  )
       if (
         !port ||
         !allowed ||
-        !this.isLeadRoot ||
-        this.config.isSideChat ||
+        (parentSend
+          ? !this.config.isSideChat || (this.config.subagentDepth ?? 0) !== 0
+          : !this.isLeadRoot || this.config.isSideChat) ||
         Boolean(this.config.delegationId)
       ) {
         return rejectClaimedTool(`${toolName} is restricted to the active Lead root turn.`)
@@ -1776,20 +1794,26 @@ export class AgyRunMcpServer {
         callAbort.abort()
       })
       try {
-        const result = isPactSkillWriteTool(toolName)
-          ? await invokeSkillProposal(port, toolName, rawArgs, nativeCallId, callAbort.signal)
-          : toolName === 'enter_worktree'
-            ? await port.enterWorktree!(rawArgs, { nativeCallId, signal: callAbort.signal })
-            : toolName === 'exit_worktree'
-              ? await port.exitWorktree!(rawArgs, { nativeCallId, signal: callAbort.signal })
-              : toolName === 'create_session'
-                ? await port.createSession!(rawArgs, { nativeCallId, signal: callAbort.signal })
-                : toolName === 'send_session_message'
-                  ? await port.sendSessionMessage!(rawArgs, {
-                      nativeCallId,
-                      signal: callAbort.signal,
-                    })
-                  : await port.organizeSession!(rawArgs, { nativeCallId, signal: callAbort.signal })
+        const result =
+          toolName === 'send_parent_message'
+            ? await port.sendParentMessage!(rawArgs, { nativeCallId, signal: callAbort.signal })
+            : isPactSkillWriteTool(toolName)
+              ? await invokeSkillProposal(port, toolName, rawArgs, nativeCallId, callAbort.signal)
+              : toolName === 'enter_worktree'
+                ? await port.enterWorktree!(rawArgs, { nativeCallId, signal: callAbort.signal })
+                : toolName === 'exit_worktree'
+                  ? await port.exitWorktree!(rawArgs, { nativeCallId, signal: callAbort.signal })
+                  : toolName === 'create_session'
+                    ? await port.createSession!(rawArgs, { nativeCallId, signal: callAbort.signal })
+                    : toolName === 'send_session_message'
+                      ? await port.sendSessionMessage!(rawArgs, {
+                          nativeCallId,
+                          signal: callAbort.signal,
+                        })
+                      : await port.organizeSession!(rawArgs, {
+                          nativeCallId,
+                          signal: callAbort.signal,
+                        })
         if (
           callAbort.signal.aborted ||
           !this.correlator.isOwnerCallAlive(liveClaim.ownerKey) ||

@@ -106,7 +106,6 @@ export {
   type CutoffInlineTailResult,
   type CutoffSourcePage,
   type MessageOriginCutoffInfo,
-  type PrepareMainSyncBackResult,
   type SideChatAnchorCutoffInfo,
 } from './side-chat-persistence.js'
 export {

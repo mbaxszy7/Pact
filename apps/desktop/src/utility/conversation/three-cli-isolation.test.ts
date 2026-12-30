@@ -9055,7 +9055,8 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       ),
     ).not.toThrow()
 
-    // R5-2A-5: Writable Side Chat keeps strictFrozenReadOnly=false; read-only Side Chat freezes!
+    // R03: Ordinary Side Chat turns (writable or read-only) never force strictFrozenReadOnly;
+    // ordinary read-only Side Chat turns use roleReadOnly to preserve live inherited parent permissions.
     expect(
       resolveReadOnlyModeFlags({
         turnWriteAccess: 'write',
@@ -9067,7 +9068,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         turnWriteAccess: 'read_only',
         isSideChat: true,
       }),
-    ).toEqual({ strictFrozenReadOnly: true, roleReadOnly: false, effectiveReadOnly: true })
+    ).toEqual({ strictFrozenReadOnly: false, roleReadOnly: true, effectiveReadOnly: true })
 
     // R5-2A-8: Non-file MCP query tools with generic `{ source, to }` stay non-move; nameless move stays move!
     expect(

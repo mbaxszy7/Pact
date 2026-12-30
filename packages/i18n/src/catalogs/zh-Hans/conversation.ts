@@ -31,7 +31,7 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.role.all_agents': '全部 Agent',
   'conversation.role.main_chat': '主对话',
   'conversation.role.side_chat': '侧边对话',
-  'conversation.role.send_to_main_desc': '发送到主对话',
+  'conversation.role.mention_main_desc': '提及主对话，让助手整理并发送消息到主对话',
 
   // Comment source labels
   'conversation.comment_source.plan_version': '方案 v{version}',
@@ -102,7 +102,8 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.empty.side_chat_generic': '在此侧边对话中提问',
   'conversation.empty.ask_agent': '向 {agent} 提问',
   'conversation.empty.start_lead': '与主 Agent 开始对话',
-  'conversation.empty.side_chat_hint': '可针对主对话继续追问，或输入 @Main 将结论发回主对话。',
+  'conversation.empty.side_chat_hint':
+    '可针对主对话深入追问，或在任意位置提及 @Main 让助手整理结论发回主对话。',
   'conversation.empty.main_hint': '提出问题、描述需要修改的内容，或输入 @ 提及特定角色。',
   'conversation.remote.version_mismatch_title': '远程主机「{host}」上的 Pact 版本与本机不一致',
   'conversation.remote.version_mismatch_title_generic': '远程主机上的 Pact 版本与本机不一致',
@@ -505,7 +506,6 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.composer.btw_clear_saved': '请先发送或清除已保存的消息，再使用 /btw 发起侧边对话。',
   'conversation.composer.btw_remove_attachments':
     '请先移除附带的图片或评论草稿，再使用 /btw 发起侧边对话。',
-  'conversation.composer.write_before_main': '发送到主对话前，请先输入消息内容。',
   'conversation.composer.queue_full': '已有一条消息在排队。请先编辑或移除它，再排队新消息。',
   'conversation.composer.send_answers_before_command': '请先发送问题回复，再启动其他 Pact 命令。',
   'conversation.composer.worktree_recovery_aria': 'Worktree 恢复',
@@ -536,10 +536,6 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.composer.restoring': '恢复中…',
   'conversation.composer.restore_returned': '恢复退回的消息',
   'conversation.composer.dismiss_returned': '忽略',
-  'conversation.composer.sent_to_main': '已发送到主对话',
-  'conversation.composer.sent_to_main_queued': '已发送到主对话（排队中）',
-  'conversation.composer.view': '查看',
-  'conversation.composer.dismiss_main_sync_aria': '关闭主对话同步提示',
   'conversation.composer.selected_findings_aria': '已选中的待修复审查问题',
   'conversation.composer.clear_selected_findings_aria': '清除已选中的审查问题',
   'conversation.composer.restoring_unsent': '正在恢复未发送的消息…',
@@ -556,7 +552,6 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
     '@{role} 正在后台修改文件 · 当前可对话与运行命令，完成后自动恢复改文件',
   'conversation.composer.write_lease_current_background':
     '后台任务正在修改文件 · 当前可对话与运行命令，完成后自动恢复改文件',
-  'conversation.composer.placeholder_main_only': '输入 @Main 发送到主对话',
   'conversation.composer.placeholder_paused': 'Agent 操作已暂停',
   'conversation.composer.message_aria': '消息',
   'conversation.composer.native_skills_aria': '原生 Skill',
@@ -571,7 +566,6 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.composer.capability_edit': '可编辑',
   'conversation.composer.add_images_aria': '添加图片',
   'conversation.composer.add_images_title': '添加图片 · 也支持粘贴或拖放',
-  'conversation.composer.send_to_main': '发送到主对话',
   'conversation.composer.send_repair_with': '由 {role} {action}',
   'conversation.composer.send_message': '发送消息',
   'conversation.composer.sending': '发送中…',
@@ -599,7 +593,6 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.skill.pact_review_desc': '审查代码并处理问题反馈',
   'conversation.skill.pact_btw_desc': '在新侧边对话中提出旁路问题',
   'conversation.skill.range_of': '第 {start}–{end} 项，共 {total} 项',
-  'conversation.skill.target_main': '主对话目标（{agent}）',
   'conversation.skill.target_lead': '主 Agent（{agent}）',
   'conversation.skill.target_selected': '所选 Agent @{target}（{agent}）',
   'conversation.skill.not_configured_session': '{agent} 未在此会话中配置。',
@@ -731,7 +724,7 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.permission.confirm_full_title': '为 {role} 开启完全访问？',
   'conversation.permission.confirm_full_desc':
     '允许在未经提前询问的情况下修改文件及访问项目外网络。内置安全限制、方案确认与提问交互仍然生效。',
-  'conversation.permission.confirm_full_scope': '仅对当前会话中的 {role} 生效。',
+  'conversation.permission.confirm_full_scope': '对当前会话及其侧边对话中的 {role} 生效。',
   'conversation.permission.enable_full_aria': '开启完全访问',
   'conversation.permission.enable': '开启',
   'conversation.permission.applies_next': '将在下次任务生效。{scope}',
@@ -1250,13 +1243,6 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.actions.policy_update_failed': '会话策略未能更新，请重试。',
   'conversation.actions.restore_receipt_unavailable': '原恢复凭证不可用，已保留你的当前草稿。',
   'conversation.actions.recovery_still_available': '输入恢复仍然可用。',
-  'conversation.actions.sync_already_sent':
-    '你的上一条消息已发送到主对话。如需发送新的修改内容，请再次发送。',
-  'conversation.actions.sync_verify_failed': '无法验证上一条消息是否已完成发送，请重试。',
-  'conversation.actions.sync_unconfirmed':
-    '上一条发往主对话的消息尚未完成确认。请稍候或重试该消息，再发送其他内容。',
-  'conversation.actions.sync_capacity': '待验证的侧边对话消息过多。请重试或等待其中一条完成。',
-  'conversation.actions.sync_failed': '消息未能发送到主对话。',
   'conversation.actions.comments_refresh_failed': '无法刷新评论草稿，你的输入已保留。',
   'conversation.actions.comments_refreshed_add':
     '评论草稿已刷新。你的输入已保留，请核对后重新添加。',
@@ -1468,6 +1454,7 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.cross_session.deleted_title': '原会话已删除',
   'conversation.cross_session.open_source_title': '打开 {title}',
   'conversation.session_control.verb.send': '已发送给',
+  'conversation.session_control.verb.send_main_chat': '已发送至主对话',
   'conversation.session_control.verb.create': '已创建会话',
   'conversation.session_control.verb.organize': '已整理',
   'conversation.session_control.verb.enter_worktree': '已切入 Worktree',

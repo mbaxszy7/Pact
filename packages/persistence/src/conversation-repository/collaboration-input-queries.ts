@@ -18,7 +18,6 @@ import {
   LEAD_ROLE_ID,
   MAX_COMMENTS_PER_MESSAGE,
   originCrossSessionSchema,
-  originSideChatSchema,
   pactCommandRouteAllowed,
   parseComposerCommandPrefix,
   resolveRoleExecutionPolicy,
@@ -31,7 +30,6 @@ import {
   type ConversationAttachmentSnapshot,
   type ConversationPatch,
   type OriginCrossSession,
-  type OriginSideChat,
   type RuntimeAgentId,
   type TerminalAttachmentSnapshot,
 } from '@pact/contracts'
@@ -55,10 +53,6 @@ import {
   workflowTurns,
 } from '../schema/index.js'
 import { handOffLeadHandoffProposalTx } from '../session-control-queries.js'
-import {
-  finalizeMainSyncBackReceipt,
-  recoverIncompleteSyncMainOperations,
-} from '../side-chat-persistence.js'
 import { assertSessionAvailable } from '../workspace-archive-repository.js'
 import {
   reconcileCollaborationActionReceipts,
@@ -373,7 +367,6 @@ export function receiveCollaborationInput(
   waitingForWork = false,
   anchorRunId?: string,
   options?: {
-    originSideChat?: OriginSideChat
     originCrossSession?: OriginCrossSession
     initialQueueState?: 'queued' | 'paused'
     initialQueueReason?: string
@@ -383,7 +376,6 @@ export function receiveCollaborationInput(
     writeLeaseWait?: import('@pact/contracts').CollaborationReceivedMetadata['writeLeaseWait']
     allowBackgroundWait?: boolean
     allowFinalizationWait?: boolean
-    syncMainOperationId?: string
     targetRoleId?: string
     targetRoleSlug?: string
     terminalAttachments?: TerminalAttachmentSnapshot[]
@@ -392,18 +384,10 @@ export function receiveCollaborationInput(
 ): ConversationPatch {
   return repo.database.transaction(() => {
     assertSessionAvailable(repo.database, input.sessionId)
-    const originSideChat = options?.originSideChat
-      ? originSideChatSchema.parse(options.originSideChat)
-      : undefined
     const originCrossSession = options?.originCrossSession
       ? originCrossSessionSchema.parse(options.originCrossSession)
       : undefined
-    if (originSideChat && originCrossSession) {
-      throw new RunOperationConflictError(
-        'A message cannot carry both side-chat and cross-session origin metadata.',
-      )
-    }
-    const isExternalOrigin = Boolean(originSideChat || originCrossSession)
+    const isExternalOrigin = Boolean(originCrossSession)
     const initialQueueState = options?.initialQueueState ?? 'queued'
     const initialQueueReason =
       initialQueueState === 'paused' ? (options?.initialQueueReason?.slice(0, 512) ?? null) : null
@@ -758,7 +742,6 @@ export function receiveCollaborationInput(
       input.independentReview &&
       (workflowCommand ||
         inTaskReview ||
-        originSideChat ||
         originCrossSession ||
         input.replyToDecision ||
         input.replaceTask ||
@@ -774,7 +757,6 @@ export function receiveCollaborationInput(
       if (
         workflowCommand ||
         inTaskReview ||
-        originSideChat ||
         originCrossSession ||
         input.replyToDecision ||
         input.replaceTask ||
@@ -890,7 +872,6 @@ export function receiveCollaborationInput(
         ...(frozenPlanReviewerRoleId ? { planReviewerRoleId: frozenPlanReviewerRoleId } : {}),
         replyToDecision: input.replyToDecision,
         replaceTask: input.replaceTask,
-        ...(originSideChat ? { originSideChat } : {}),
         ...(originCrossSession ? { originCrossSession } : {}),
         ...(initialQueueReasonCode ? { pauseReasonCode: initialQueueReasonCode } : {}),
         ...(initialQueueReasonKey ? { pauseReasonKey: initialQueueReasonKey } : {}),
@@ -996,17 +977,6 @@ export function receiveCollaborationInput(
       })
       .where(eq(sessions.id, input.sessionId))
       .run()
-    if (options?.syncMainOperationId && originSideChat) {
-      finalizeMainSyncBackReceipt(repo.database, {
-        operationId: options.syncMainOperationId,
-        sideChatId: originSideChat.sideChatId,
-        parentSessionId: input.sessionId,
-        cutoffId: originSideChat.cutoffId,
-        disposition: 'queued',
-        mainMessageId: null,
-        queuedOperationId: input.clientMessageId,
-      })
-    }
     if (input.queueReturnOperationId) {
       repo.requireInstalledQueueReturn(input.sessionId, input.queueReturnOperationId)
       repo.consumeQueuedReturn(input.sessionId, input.queueReturnOperationId)
@@ -1516,5 +1486,4 @@ export function recoverCollaborationTasks(repo: ConversationRepositoryHost): voi
     )
     .run()
   recoverUnsentPlanQuestions(repo)
-  recoverIncompleteSyncMainOperations(repo.database)
 }

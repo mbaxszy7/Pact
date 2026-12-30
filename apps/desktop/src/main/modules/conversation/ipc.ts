@@ -54,8 +54,6 @@ import {
   readSideChatReceiptInputSchema,
   sessionForkInputSchema,
   sessionUsageGetInputSchema,
-  sideChatSyncMainInputSchema,
-  utf8ByteLength,
   IPC_CHANNELS,
 } from '@pact/contracts'
 import { createNativeTranslator } from '@pact/i18n/native'
@@ -943,37 +941,6 @@ export function registerConversationIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sideChatSyncMain, (event, rawInput: unknown) => {
-    trust.assertTrustedMainFrame(event)
-    const input = sideChatSyncMainInputSchema.safeParse(rawInput)
-    const withinBudget =
-      input.success &&
-      (input.data.inputId !== undefined ||
-        utf8ByteLength(input.data.content) <= CONVERSATION_INPUT_WRITE_BYTES) &&
-      Buffer.byteLength(JSON.stringify(input.data), 'utf8') <= 128 * 1024
-    const ownerKey = withinBudget ? inputOwner(event.sender) : undefined
-    return input.success && withinBudget && ownerKey
-      ? utilityClient.syncSideChatToMain(input.data, ownerKey)
-      : Promise.resolve({
-          ok: false as const,
-          error: { code: 'VALIDATION' as const, message: 'Enter a valid message for main chat.' },
-        })
-  })
-
-  ipcMain.handle(IPC_CHANNELS.sideChatSyncMainReceipt, (event, rawInput: unknown) => {
-    trust.assertTrustedMainFrame(event)
-    const input = readSideChatReceiptInputSchema.safeParse(rawInput)
-    return input.success
-      ? utilityClient.readSyncSideChatReceipt(input.data)
-      : Promise.resolve({
-          ok: false as const,
-          error: {
-            code: 'VALIDATION' as const,
-            message: 'Choose a valid side chat sync operation.',
-          },
-        })
-  })
-
   // The local and remote transports validate patch DTOs before notifying subscribers.
   const unsubscribe = utilityClient.subscribeConversation((payload, progress) => {
     let backgroundPayload: ConversationPatch | undefined
@@ -1064,8 +1031,6 @@ export function registerConversationIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.sideChatCreateReceipt)
     ipcMain.removeHandler(IPC_CHANNELS.sideChatList)
     ipcMain.removeHandler(IPC_CHANNELS.sideChatDiscardEmpty)
-    ipcMain.removeHandler(IPC_CHANNELS.sideChatSyncMain)
-    ipcMain.removeHandler(IPC_CHANNELS.sideChatSyncMainReceipt)
     unsubscribe()
     unsubscribeCatalogPush()
     unsubscribeRuntimePreparationInvalidated()

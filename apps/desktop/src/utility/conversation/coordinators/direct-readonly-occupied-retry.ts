@@ -129,8 +129,10 @@ export function buildRunSessionControlPort(params: {
         replyIntentKind: params.replyIntentKind,
         isReviewCommand: params.hasReviewOrInputCmd,
       }),
+    strictFrozenReadOnly: params.strictFrozenReadOnly,
     sourcePermissionMode: run.permissionMode,
     sourceReadOnly:
+      core.conversations.readRunTriggerOriginReadOnly(run.id) ||
       isLeadSessionControlReadOnlySource({
         effectiveTurnWriteAccess: params.effectiveTurnWriteAccess,
         effectiveRoleCapability: params.effectiveRoleCapability,
@@ -139,7 +141,7 @@ export function buildRunSessionControlPort(params: {
         isSideChat,
         strictFrozenReadOnly: params.strictFrozenReadOnly,
         roles: params.roles,
-      }) || core.conversations.readRunTriggerOriginReadOnly(run.id),
+      }),
     contextMode: run.contextMode,
     runSignal: params.signal,
     isTurnActive: params.isTurnActive,
@@ -326,7 +328,7 @@ export async function tryPrepareDirectReadOnlyOccupiedFreshRetry(
           handoff.sourceRefs.map((ref) => ref.id),
         )
         .filter((entry) => entry.maxMessageSequence >= 0)
-        .map((entry) => entry.originSideChat.cutoffId)
+        .map((entry) => entry.originCrossSession.cutoffId)
     : []
   const preCommitCutoffIds = [
     ...new Set([

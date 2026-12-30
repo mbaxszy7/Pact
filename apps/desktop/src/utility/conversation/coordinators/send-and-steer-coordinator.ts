@@ -57,7 +57,6 @@ import type {
   PreparingSend,
   ResolvedSessionRoleConfig,
   SendOptions,
-  SendSyncOptions,
 } from '../conversation-types'
 
 import { buildAgentDisabledError } from '../../runtime-preparation/readiness-cache-store'
@@ -160,14 +159,11 @@ export class SendAndSteerCoordinator {
   async sendWithOptions(
     rawInput: ConversationSendInput,
     ownerKey?: string,
-    syncOptions?: SendSyncOptions,
   ): Promise<RpcResult<ConversationPatch>> {
     let releaseImages: (() => void) | undefined
     const leaveUser = this.core.triage.enterUser(rawInput.sessionId)
-    const stopWatch = syncOptions?.initialWaitContext
-      ? undefined
-      : this.core.beginStopEpochWatch(rawInput.sessionId)
-    const baselineStopEpoch = syncOptions?.initialWaitContext?.stopEpoch ?? stopWatch!.epoch
+    const stopWatch = this.core.beginStopEpochWatch(rawInput.sessionId)
+    const baselineStopEpoch = stopWatch.epoch
     try {
       this.core.sessionWorktrees?.assertSessionWorkspaceAdmissibleSync(rawInput.sessionId, true)
       const replayedResend = resolvePendingOrCommittedResend(
@@ -189,12 +185,8 @@ export class SendAndSteerCoordinator {
         includeEndingForeground: true,
       })
       const initialFinalizingWorkspaceRun = this.core.gate.initialFinalizer(input.sessionId)
-      const initialWaitAnchorRunId =
-        syncOptions?.initialWaitContext?.anchorRunId ??
-        initialActiveRun?.id ??
-        initialBackgroundOwner?.run.id
+      const initialWaitAnchorRunId = initialActiveRun?.id ?? initialBackgroundOwner?.run.id
       const initialStopObserved =
-        Boolean(syncOptions?.initialWaitContext?.stopObserved) ||
         Boolean(initialBackgroundOwner?.stopping) ||
         this.core.gate.hasForegroundStop(input.sessionId)
       let waitingForWork =
@@ -267,7 +259,6 @@ export class SendAndSteerCoordinator {
         content,
         waitingForWork,
         Boolean(task || initialBackgroundOwner || initialFinalizingWorkspaceRun),
-        syncOptions?.originSideChat,
         resolvedResend?.resendFreshFromRunId,
       )
       waitingForWork = sup.waitingForWork
@@ -369,7 +360,7 @@ export class SendAndSteerCoordinator {
       const directAgent =
         explicitRole?.agentId ?? (route?.type === 'agent' ? route.agentId : undefined)
       const directWriter =
-        task || prefix.pact || syncOptions?.originSideChat
+        task || prefix.pact
           ? undefined
           : this.core.writes.directWriter(targetSession, directAgent, explicitRole?.id)
       const resolvedTerminalAttachments = resolvedResend?.terminalAttachments.length
@@ -442,7 +433,6 @@ export class SendAndSteerCoordinator {
         !explicitRole &&
         !parallelReadOnlyRoles.length &&
         immediateAgentId === targetSession.settings.lead.agentId &&
-        !syncOptions?.originSideChat &&
         !input.replyToDecision &&
         !input.askOnly &&
         !resolvedResend,
@@ -478,17 +468,11 @@ export class SendAndSteerCoordinator {
       })
       if (admission.kind === 'blocked') return this.core.gate.rejectSend(input.sessionId, admission)
       const enqueueOptions: SendOptions = {
-        frozenUniversal: resolvedResend
-          ? resolvedResend.frozenUniversal
-          : syncOptions?.frozenUniversal,
+        frozenUniversal: resolvedResend?.frozenUniversal,
         writerTarget: directWriter,
         allowDelegatedReaders,
         ...(ownerKey ? { imageOwnerKey: ownerKey } : {}),
         ...(targetSession ? { expectedSettingsRevision: targetSession.settingsRevision } : {}),
-        ...(syncOptions?.originSideChat ? { originSideChat: syncOptions.originSideChat } : {}),
-        ...(syncOptions?.syncMainOperationId
-          ? { syncMainOperationId: syncOptions.syncMainOperationId }
-          : {}),
         ...(resolvedTerminalAttachments?.length ? { resolvedTerminalAttachments } : {}),
         ...(resolvedConversationAttachments?.length ? { resolvedConversationAttachments } : {}),
         ...(resolvedResend
@@ -651,13 +635,6 @@ export class SendAndSteerCoordinator {
           throw new RunOperationConflictError(
             'Wait for the current execution to start before queuing a message.',
           )
-        if (syncOptions?.originSideChat) {
-          const gateFailure = this.core.sideChats.checkSideChatSyncGateFailure(
-            syncOptions.originSideChat.sideChatId,
-            input.sessionId,
-          )
-          if (gateFailure) return gateFailure
-        }
         const { id: queuedTargetRoleId, slug: queuedTargetRoleSlug } = this.core.gate.queuedTarget({
           input,
           task,
@@ -713,10 +690,6 @@ export class SendAndSteerCoordinator {
               queuedTargetRoleId,
               actor,
             ),
-            ...(syncOptions?.originSideChat ? { originSideChat: syncOptions.originSideChat } : {}),
-            ...(syncOptions?.syncMainOperationId
-              ? { syncMainOperationId: syncOptions.syncMainOperationId }
-              : {}),
             ...(leaseWait || queuedForBackground || pauseForStop || pauseForAbnormal
               ? { allowBackgroundWait: true }
               : {}),
@@ -785,7 +758,7 @@ export class SendAndSteerCoordinator {
       return this.core.sendFailure(error)
     } finally {
       leaveUser()
-      stopWatch?.release()
+      stopWatch.release()
       releaseImages?.()
     }
   }
@@ -1633,11 +1606,6 @@ export class SendAndSteerCoordinator {
       validatePrompt(roleConfig)
       if (this.core.disposed) return this.core.shuttingDown()
       if (controller.signal.aborted) return timedOut
-      const sideChatId = options.originSideChat?.sideChatId
-      if (sideChatId) {
-        const gate = this.core.sideChats.checkSideChatSyncGateFailure(sideChatId, input.sessionId)
-        if (gate) return gate
-      }
       let effectiveSettingsRevision = context.value.session.settingsRevision
       let effectiveSessionSettings = context.value.session.settings
       let effectiveRoleConfig = roleConfig
@@ -1948,11 +1916,7 @@ export class SendAndSteerCoordinator {
         route,
         ...(options.sourceMessageId ? { sourceMessageId: options.sourceMessageId } : {}),
         ...(options.preserveDraftComments ? { preserveDraftComments: true } : {}),
-        ...(options.originSideChat ? { originSideChat: options.originSideChat } : {}),
         ...(options.originCrossSession ? { originCrossSession: options.originCrossSession } : {}),
-        ...(options.syncMainOperationId
-          ? { syncMainOperationId: options.syncMainOperationId }
-          : {}),
         handoffSourceRefs: handoff.sourceRefs,
         ...(context.value.session.titleSource === 'placeholder' && input.content.trim()
           ? {

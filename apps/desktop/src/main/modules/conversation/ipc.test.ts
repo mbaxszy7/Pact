@@ -526,15 +526,6 @@ describe('Conversation interest IPC owner', () => {
       attentionCount: 0,
       unreadCount: 0,
     }
-    const syncReceipt = {
-      operationId,
-      sideChatId,
-      parentSessionId,
-      cutoffId: randomUUID(),
-      disposition: 'sent' as const,
-      mainMessageId: randomUUID(),
-      queuedOperationId: null,
-    }
 
     const createSpy = vi
       .spyOn(f.client, 'createSideChat')
@@ -548,12 +539,6 @@ describe('Conversation interest IPC owner', () => {
     const discardSpy = vi
       .spyOn(f.client, 'discardEmptySideChat')
       .mockResolvedValue({ ok: true, value: { discarded: true } })
-    const syncSpy = vi
-      .spyOn(f.client, 'syncSideChatToMain')
-      .mockResolvedValue({ ok: true, value: syncReceipt })
-    const readSyncSpy = vi
-      .spyOn(f.client, 'readSyncSideChatReceipt')
-      .mockResolvedValue({ ok: true, value: syncReceipt })
 
     const cases = [
       {
@@ -595,41 +580,6 @@ describe('Conversation interest IPC owner', () => {
         invalid: [{ sideChatId: 'bad-id' }, { sideChatId, force: true }],
         expected: { ok: true, value: { discarded: true } },
       },
-      {
-        channel: IPC_CHANNELS.sideChatSyncMain,
-        spy: syncSpy,
-        valid: {
-          operationId,
-          sideChatId,
-          content: '@Main takeaway',
-          expectedCommentsRevision: 0,
-        },
-        invalid: [
-          { operationId, sideChatId, content: '   ', expectedCommentsRevision: 0 },
-          {
-            operationId,
-            sideChatId,
-            inputId: randomUUID(),
-            content: 'cannot mix sealed and inline',
-            contentSha256: 'a'.repeat(64),
-            expectedCommentsRevision: 0,
-          },
-          {
-            operationId,
-            sideChatId,
-            content: 'x'.repeat(65 * 1024),
-            expectedCommentsRevision: 0,
-          },
-        ],
-        expected: { ok: true, value: syncReceipt },
-      },
-      {
-        channel: IPC_CHANNELS.sideChatSyncMainReceipt,
-        spy: readSyncSpy,
-        valid: { operationId },
-        invalid: [{ operationId: 'bad-id' }, { operationId, extra: true }],
-        expected: { ok: true, value: syncReceipt },
-      },
     ] as const
 
     for (const entry of cases) {
@@ -654,8 +604,6 @@ describe('Conversation interest IPC owner', () => {
       ).toThrow('Rejected IPC request from an unregistered or inactive window.')
       expect(entry.spy).toHaveBeenCalledTimes(1)
     }
-
-    expect(syncSpy.mock.calls[0]![1]).toMatch(/^[a-f\d-]{36}$/iu)
 
     f.dispose()
     for (const entry of cases) {
@@ -1226,7 +1174,6 @@ describe('Conversation interest IPC owner', () => {
     const sender = f.viewer()
     const event = { sender, senderFrame: sender.mainFrame }
     const parentSessionId = randomUUID()
-    const sideChatId = randomUUID()
     const opId = randomUUID()
     const invoke = (channel: string, raw: unknown) => {
       const handler = harness.handlers.get(channel)
@@ -1253,54 +1200,6 @@ describe('Conversation interest IPC owner', () => {
     ).resolves.toMatchObject({ ok: false, error: { code: 'VALIDATION' } })
     await expect(
       invoke(IPC_CHANNELS.sideChatDiscardEmpty, { sideChatId: 'not-a-uuid' }),
-    ).resolves.toMatchObject({ ok: false, error: { code: 'VALIDATION' } })
-    for (const invalidSync of [
-      {
-        operationId: opId,
-        sideChatId,
-        content: '   ',
-        imageIds: [],
-        commentIds: [],
-        skills: [],
-        expectedCommentsRevision: 0,
-      },
-      {
-        operationId: opId,
-        sideChatId,
-        content: 'a'.repeat(64 * 1024 + 1),
-        imageIds: [],
-        commentIds: [],
-        skills: [],
-        expectedCommentsRevision: 0,
-      },
-      {
-        operationId: opId,
-        sideChatId,
-        inputId: randomUUID(),
-        content: '',
-        imageIds: [],
-        commentIds: [],
-        skills: [],
-        expectedCommentsRevision: 0,
-      },
-      {
-        operationId: opId,
-        sideChatId,
-        content: 'dup comments',
-        imageIds: [],
-        commentIds: [opId, opId],
-        skills: [],
-        expectedCommentsRevision: 0,
-      },
-    ]) {
-      // oxlint-disable-next-line no-await-in-loop -- Verify each invalid side-chat sync payload at Main boundary.
-      await expect(invoke(IPC_CHANNELS.sideChatSyncMain, invalidSync)).resolves.toMatchObject({
-        ok: false,
-        error: { code: 'VALIDATION' },
-      })
-    }
-    await expect(
-      invoke(IPC_CHANNELS.sideChatSyncMainReceipt, { operationId: 'bad-id' }),
     ).resolves.toMatchObject({ ok: false, error: { code: 'VALIDATION' } })
   })
 })

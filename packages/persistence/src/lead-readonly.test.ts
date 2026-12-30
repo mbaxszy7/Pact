@@ -3267,10 +3267,17 @@ describe('Delegation decision and delivery boundaries', () => {
     const { db, repo, sessionId, lead, delegationId, next } = await pendingWriter()
     const side = repo.beginRun({
       ...next,
-      originSideChat: {
-        sideChatId: randomUUID(),
+      originCrossSession: {
+        kind: 'side_chat',
         cutoffId: randomUUID(),
-        sideChatTitle: 'Side chat',
+        sourceSessionId: randomUUID(),
+        sourceProjectId: randomUUID(),
+        sourceSessionTitle: 'Side chat',
+        sourceProjectName: 'Project',
+        sourceRunId: null,
+        actionId: randomUUID(),
+        crossProject: false,
+        hopDepth: 1,
       },
     })
     expect(side.supersededDelegations).toBeUndefined()
@@ -6479,7 +6486,7 @@ describe('Lead Read-only Mode: contracts, baseline constraints, persistence guar
     expect(cancAfter.repoModifiedPaths).toEqual(['dirty.log'])
     expect(cancAfter.repoModifiedCount).toBe(1)
 
-    //    (e) Writable Side Chat inherits parent `permissionMode: 'full'`; read-only Side Chat freezes to `'ask'`.
+    //    (e) Side Chat dynamically inherits parent `permissionMode: 'full'` across Lead and direct read-only roles, and follows parent downgrade to `'ask'`.
     const envSc = await openMemoryDb({
       leadAgentId: 'claude',
       advisorAgentId: 'codex',
@@ -6511,7 +6518,25 @@ describe('Lead Read-only Mode: contracts, baseline constraints, persistence guar
       roleCapability: 'read_only',
       turnWriteAccess: 'read_only',
     })
-    expect(scReadOnly.permissionMode).toBe('ask')
+    expect(scReadOnly.permissionMode).toBe('full')
+    expect(scReadOnly.turnWriteAccess).toBe('read_only')
+    completeRun(envSc.db, sc.sideChat.id, scReadOnly.id, 'codex', 'Done')
+    const parentSession = envSc.db.sessionRepository.find(envSc.sessionId)!
+    envSc.db.sessionRepository.savePermission({
+      sessionId: envSc.sessionId,
+      agentId: 'claude',
+      mode: 'ask',
+      expectedRevision: parentSession.settingsRevision,
+      confirmedFullAccess: false,
+    })
+    const scAfterDowngrade = beginLeadRun(envSc.db, sc.sideChat.id, 'After parent downgrade', {
+      settingsRevision: scSession.settingsRevision,
+      expectedCommentsRevision: 2,
+      roleId: LEAD_ROLE_ID,
+      roleCapability: 'write',
+      turnWriteAccess: 'write',
+    })
+    expect(scAfterDowngrade.permissionMode).toBe('ask')
   }, 20_000)
 
   it('R7-1B regressions: breaker pause/retry lifecycle, /plan restart clarification approval gate, fan-out unknown recovery unblock, and atomic direct read-only audit', async () => {

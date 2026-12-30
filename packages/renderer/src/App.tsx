@@ -2050,8 +2050,6 @@ function App(): React.JSX.Element {
                   sideChatConversation={sideChatFlow.conversation}
                   sideChatVisible={sideChatFlow.sideChatVisible}
                   sideChatHandoffKey={sideChatFlow.sideChatHandoffKey}
-                  mainTargetAgentId={sideChatFlow.mainTargetAgentId}
-                  mainActionsEnabled={mainActionsEnabled}
                   preparation={preparation}
                   readyAgentSet={effectiveReadyAgentSet}
                   isRemoteActive={remoteControl.isRemoteActive}
@@ -2067,7 +2065,6 @@ function App(): React.JSX.Element {
                   }
                   platform={runtime.appInfo?.platform}
                   messageNavigation={panels.messageNavigation}
-                  onViewMainMessage={panels.viewSyncedMainMessage}
                   onOpenComment={panels.openSentComment}
                   onNotice={notifications.showToast}
                   onOpenSkillDocument={panels.openSideChatSkillDocument}

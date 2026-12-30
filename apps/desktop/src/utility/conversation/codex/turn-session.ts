@@ -116,6 +116,7 @@ export function codexSessionControlMask(
     scPort?.canOrganize && lead && !isSideChat ? '1' : '0',
     scPort?.canProposeLeadHandoff && !lead && !isSideChat ? '1' : '0',
     scPort?.canReadParentSession && isSideChat && root ? '1' : '0',
+    scPort?.canSendParentMessage && isSideChat && root ? '1' : '0',
     scPort?.canExitWorktree && lead && !isSideChat && root ? '1' : '0',
     root && hasPactSkillTools(scPort) ? '1' : '',
     root && lead && !isSideChat && hasPactSkillWriteTools(scPort) ? 'w' : '',
@@ -791,9 +792,9 @@ export class CodexTurnSession {
                     mcpServerName === PACT_MCP_SERVER_NAMES.specialistDirect ||
                     isSkillReviewTier(mcpServerName, scPort))) ||
                   (isSideChat &&
-                    input.host?.sessionControl?.canReadParentSession === true &&
+                    (scPort?.canReadParentSession === true ||
+                      scPort?.canSendParentMessage === true) &&
                     (mcpServerName === PACT_MCP_SERVER_NAMES.lead ||
-                      mcpServerName === PACT_MCP_SERVER_NAMES.specialistSource ||
                       mcpServerName === PACT_MCP_SERVER_NAMES.specialistDirect)))))
               ? input.host?.sessionControl
               : undefined,

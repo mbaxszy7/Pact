@@ -36,7 +36,7 @@ export const enConversationCatalog = {
   'conversation.role.all_agents': 'All Agents',
   'conversation.role.main_chat': 'Main chat',
   'conversation.role.side_chat': 'Side chat',
-  'conversation.role.send_to_main_desc': 'Send to the main chat',
+  'conversation.role.mention_main_desc': 'Mention main chat so the agent can send a takeaway',
 
   // Comment source labels
   'conversation.comment_source.plan_version': 'Plan v{version}',
@@ -114,7 +114,7 @@ export const enConversationCatalog = {
   'conversation.empty.ask_agent': 'Ask {agent}',
   'conversation.empty.start_lead': 'Start with Lead',
   'conversation.empty.side_chat_hint':
-    'Ask about the main chat, or type @Main to send a takeaway back.',
+    'Ask about the main chat, or mention @Main anywhere to ask the agent to send a takeaway back.',
   'conversation.empty.main_hint': 'Ask a question, describe a change, or type @ to mention a role.',
   'conversation.remote.version_mismatch_title': 'Pact on “{host}” is on a different version',
   'conversation.remote.version_mismatch_title_generic':
@@ -560,7 +560,6 @@ export const enConversationCatalog = {
     'Send or clear the saved message before starting a /btw side chat.',
   'conversation.composer.btw_remove_attachments':
     'Remove attached images or draft comments before starting a /btw side chat.',
-  'conversation.composer.write_before_main': 'Write a message before sending to the main chat.',
   'conversation.composer.queue_full':
     'One message is already queued. Edit or remove it before queuing another.',
   'conversation.composer.send_answers_before_command':
@@ -596,10 +595,6 @@ export const enConversationCatalog = {
   'conversation.composer.restoring': 'Restoring…',
   'conversation.composer.restore_returned': 'Restore returned message',
   'conversation.composer.dismiss_returned': 'Dismiss',
-  'conversation.composer.sent_to_main': 'Sent to main chat',
-  'conversation.composer.sent_to_main_queued': 'Sent to main chat (queued)',
-  'conversation.composer.view': 'View',
-  'conversation.composer.dismiss_main_sync_aria': 'Dismiss main chat notification',
   'conversation.composer.selected_findings_aria': 'Selected review findings to repair',
   'conversation.composer.clear_selected_findings_aria': 'Clear selected review findings',
   'conversation.composer.restoring_unsent': 'Restoring unsent message…',
@@ -618,7 +613,6 @@ export const enConversationCatalog = {
     '@{role} is editing files · Chat and commands work; file edits resume when done',
   'conversation.composer.write_lease_current_background':
     'Background work is editing files · Chat and commands work; file edits resume when done',
-  'conversation.composer.placeholder_main_only': 'Mention @Main to send to main chat',
   'conversation.composer.placeholder_paused': 'Agent actions are paused',
   'conversation.composer.message_aria': 'Message',
   'conversation.composer.native_skills_aria': 'Native Skills',
@@ -633,7 +627,6 @@ export const enConversationCatalog = {
   'conversation.composer.capability_edit': 'Edit',
   'conversation.composer.add_images_aria': 'Add images',
   'conversation.composer.add_images_title': 'Add images · paste or drop also works',
-  'conversation.composer.send_to_main': 'Send to main',
   'conversation.composer.send_repair_with': '{action} with {role}',
   'conversation.composer.send_message': 'Send message',
   'conversation.composer.sending': 'Sending…',
@@ -672,7 +665,6 @@ export const enConversationCatalog = {
   'conversation.skill.pact_review_desc': 'Review code and handle feedback',
   'conversation.skill.pact_btw_desc': 'Ask a side question in a new side chat',
   'conversation.skill.range_of': '{start}–{end} of {total}',
-  'conversation.skill.target_main': 'the main chat target ({agent})',
   'conversation.skill.target_lead': 'your Lead Agent ({agent})',
   'conversation.skill.target_selected': 'your selected Agent @{target} ({agent})',
   'conversation.skill.not_configured_session': '{agent} is not configured in this session.',
@@ -820,7 +812,8 @@ export const enConversationCatalog = {
   'conversation.permission.confirm_full_title': 'Enable Full access for {role}?',
   'conversation.permission.confirm_full_desc':
     'Allow file edits and network access beyond this project without asking first. Built-in safety limits and plan or question prompts still apply.',
-  'conversation.permission.confirm_full_scope': 'Applies only to {role} in this session.',
+  'conversation.permission.confirm_full_scope':
+    'Applies to {role} in this session and its side chats.',
   'conversation.permission.enable_full_aria': 'Enable Full access',
   'conversation.permission.enable': 'Enable',
   'conversation.permission.applies_next': 'Applies to the next task. {scope}',
@@ -1401,15 +1394,6 @@ export const enConversationCatalog = {
   'conversation.actions.restore_receipt_unavailable':
     'The original restoration receipt is unavailable. Your current draft was kept.',
   'conversation.actions.recovery_still_available': 'Input recovery is still available.',
-  'conversation.actions.sync_already_sent':
-    'Your previous message was already sent to the main chat. Send again if you also want to send your edits.',
-  'conversation.actions.sync_verify_failed':
-    'Could not verify whether your previous message finished sending. Try again.',
-  'conversation.actions.sync_unconfirmed':
-    'Your previous message to the main chat has not finished confirming yet. Wait a moment or retry sending it before sending a different message.',
-  'conversation.actions.sync_capacity':
-    'Too many side chats have unconfirmed messages waiting for verification. Retry or wait for one to finish.',
-  'conversation.actions.sync_failed': 'The message could not be sent to the main chat.',
   'conversation.actions.comments_refresh_failed':
     'Comment drafts could not be refreshed. Your input is kept.',
   'conversation.actions.comments_refreshed_add':
@@ -1641,6 +1625,7 @@ export const enConversationCatalog = {
   'conversation.cross_session.deleted_title': 'Original session was deleted',
   'conversation.cross_session.open_source_title': 'Open {title}',
   'conversation.session_control.verb.send': 'Sent to',
+  'conversation.session_control.verb.send_main_chat': 'Sent to main chat',
   'conversation.session_control.verb.create': 'Created session',
   'conversation.session_control.verb.organize': 'Organized',
   'conversation.session_control.verb.enter_worktree': 'Switched to worktree',

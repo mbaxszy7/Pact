@@ -186,8 +186,6 @@ export const IPC_CHANNELS = {
   sideChatCreateReceipt: 'pact:side-chat:create-receipt',
   sideChatDiscardEmpty: 'pact:side-chat:discard-empty',
   sideChatList: 'pact:side-chat:list',
-  sideChatSyncMain: 'pact:side-chat:sync-main',
-  sideChatSyncMainReceipt: 'pact:side-chat:sync-main-receipt',
   terminalList: 'pact:terminal:list',
   terminalCreate: 'pact:terminal:create',
   terminalSubscribe: 'pact:terminal:subscribe',
@@ -322,8 +320,6 @@ export const IPC_UUID_PATTERN =
   /^(?:[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/iu
 
 export const CONVERSATION_INPUT_PART_CHARS = 8192
-
-export const SIDE_CHAT_SYNC_INLINE_BYTES = 64 * 1024
 
 export const CONVERSATION_INPUT_WRITE_BYTES = 64 * 1024
 

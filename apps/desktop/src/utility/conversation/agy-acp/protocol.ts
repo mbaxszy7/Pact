@@ -512,6 +512,7 @@ export interface AgyPoolLease {
 }
 
 export interface AgyPoolAcquireInput {
+  readonly assertFullAccessAllowed?: (() => void) | undefined
   readonly runId?: string
   readonly backgroundOperation?: boolean | undefined
   cwd: string

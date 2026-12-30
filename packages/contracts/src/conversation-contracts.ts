@@ -109,7 +109,7 @@ import {
   sessionWorktreeArchiveDispositionSchema,
   sessionWorktreeSummarySchema,
 } from './session-worktrees.js'
-import { CONVERSATION_ACTIVE_SESSIONS_PER_VIEWER, originSideChatSchema } from './side-chats.js'
+import { CONVERSATION_ACTIVE_SESSIONS_PER_VIEWER } from './side-chats.js'
 import {
   skillChangeProposalsSchema,
   composerSkillSelectionsSchema,
@@ -528,7 +528,6 @@ const conversationMessageBaseSchema = z.strictObject({
   route: conversationMessageRouteSchema.optional(),
   pendingAgentId: runtimeAgentIdSchema.optional(),
   sourceMessageId: z.string().uuid().optional(),
-  originSideChat: originSideChatSchema.optional(),
   originCrossSession: originCrossSessionSchema.optional(),
   workspaceRestore: workspaceRestoreMessageMetaSchema.optional(),
   workflowHandoff: workflowHandoffMessageMetaSchema.optional(),
@@ -554,9 +553,8 @@ const hasValidWorkflowHandoffRole = (message: {
 }): boolean => !message.workflowHandoff || message.role === 'user'
 const hasValidCrossSessionOrigin = (message: {
   role: 'user' | 'assistant' | 'system'
-  originSideChat?: unknown
   originCrossSession?: unknown
-}): boolean => !message.originCrossSession || (message.role === 'user' && !message.originSideChat)
+}): boolean => !message.originCrossSession || message.role === 'user'
 const hasValidTerminalAttachmentsRole = (message: {
   role: 'user' | 'assistant' | 'system'
   terminalAttachments?: readonly unknown[] | undefined
@@ -569,10 +567,7 @@ export const conversationMessageSchema = conversationMessageBaseSchema
   .refine(hasValidWorkspaceRestoreRole, 'Only system messages can carry workspaceRestore metadata.')
   .refine(hasValidSystemKindRole, 'Only system messages can carry systemKind metadata.')
   .refine(hasValidWorkflowHandoffRole, 'Only user messages can carry workflowHandoff metadata.')
-  .refine(
-    hasValidCrossSessionOrigin,
-    'Only user messages without originSideChat can carry originCrossSession metadata.',
-  )
+  .refine(hasValidCrossSessionOrigin, 'Only user messages can carry originCrossSession metadata.')
   .refine(
     hasValidTerminalAttachmentsRole,
     'Only user messages can carry terminalAttachments metadata.',
@@ -586,10 +581,7 @@ const conversationMessageMetadataSchema = conversationMessageBaseSchema
   .refine(hasValidWorkspaceRestoreRole, 'Only system messages can carry workspaceRestore metadata.')
   .refine(hasValidSystemKindRole, 'Only system messages can carry systemKind metadata.')
   .refine(hasValidWorkflowHandoffRole, 'Only user messages can carry workflowHandoff metadata.')
-  .refine(
-    hasValidCrossSessionOrigin,
-    'Only user messages without originSideChat can carry originCrossSession metadata.',
-  )
+  .refine(hasValidCrossSessionOrigin, 'Only user messages can carry originCrossSession metadata.')
   .refine(
     hasValidTerminalAttachmentsRole,
     'Only user messages can carry terminalAttachments metadata.',
@@ -2102,7 +2094,6 @@ export const collaborationReceivedMetadataSchema = z.strictObject({
   replaceTask: conversationSendInputSchema.shape.replaceTask,
   batchId: conversationSendInputSchema.shape.batchId,
   freezeDrafts: conversationSendInputSchema.shape.freezeDrafts,
-  originSideChat: originSideChatSchema.optional(),
   originCrossSession: originCrossSessionSchema.optional(),
   pauseReasonCode: z.enum(['cross_session_permission']).optional(),
   pauseReasonKey: errorMessageKeySchema.optional(),

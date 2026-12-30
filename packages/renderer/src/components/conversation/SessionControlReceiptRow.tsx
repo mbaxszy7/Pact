@@ -2,6 +2,7 @@ import {
   ArrowUpRight,
   ChevronRight,
   Clock,
+  CornerUpLeft,
   Folder,
   GitBranch,
   MessageSquarePlus,
@@ -9,10 +10,14 @@ import {
 } from 'lucide-react'
 import { useState } from 'react'
 
-import type { SessionControlActionSummary, SessionControlOrganizeChange } from '@pact/contracts'
+import type {
+  ConversationMessage,
+  SessionControlActionSummary,
+  SessionControlOrganizeChange,
+} from '@pact/contracts'
 import type { I18nRuntime } from '@pact/i18n'
 
-import { useI18n } from '../../i18n/LocaleProvider'
+import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
 import { formatMessageDateTime, formatMessageTime } from './conversation-view-helpers'
 
 function formatOrganizeChangesSummary(
@@ -271,7 +276,12 @@ function SessionControlReceiptRow({
     )
   }
 
-  const canOpenTarget = Boolean(!action.targetDeleted && action.targetSessionId && onOpenSession)
+  const isToParentMainChat = Boolean(
+    action.kind === 'send_session_message' && action.summary.toParentMainChat,
+  )
+  const canOpenTarget = Boolean(
+    !isToParentMainChat && !action.targetDeleted && action.targetSessionId && onOpenSession,
+  )
   const isEnterWorktree = action.kind === 'enter_worktree'
   const isExitWorktree = action.kind === 'exit_worktree'
   const isWorktreeTransition = isEnterWorktree || isExitWorktree
@@ -284,7 +294,9 @@ function SessionControlReceiptRow({
           ? t('conversation.session_control.verb.create')
           : action.kind === 'organize_session'
             ? t('conversation.session_control.verb.organize')
-            : t('conversation.session_control.verb.send')
+            : isToParentMainChat
+              ? t('conversation.session_control.verb.send_main_chat')
+              : t('conversation.session_control.verb.send')
 
   const isPaused = action.status === 'queued_paused'
   const targetDisplayLabel = isEnterWorktree
@@ -371,7 +383,7 @@ function SessionControlReceiptRow({
             <span className="whitespace-nowrap text-secondary">{verb}</span>
           </button>
 
-          {canOpenTarget ? (
+          {isToParentMainChat ? null : canOpenTarget ? (
             <button
               type="button"
               onClick={() => onOpenSession?.(action.targetSessionId!, action.targetProjectId)}
@@ -577,5 +589,73 @@ export function SessionControlReceiptList({
         />
       ))}
     </section>
+  )
+}
+
+export function CrossSessionOriginBadge({
+  origin,
+  onOpenSession,
+  onOpenSideChat,
+  resolveSideChatTitle,
+}: {
+  origin: NonNullable<ConversationMessage['originCrossSession']>
+  onOpenSession?: ((sessionId: string, projectId?: string) => void) | undefined
+  onOpenSideChat?: ((sideChatId: string) => void) | undefined
+  resolveSideChatTitle?: ((sideChatId: string, fallbackTitle: string) => string) | undefined
+}): React.JSX.Element {
+  const { t } = useI18n()
+  const fallbackTitle = resolveDisplayTitle(
+    origin.sourceSessionTitle,
+    origin.sourceSessionTitlePlaceholderKind,
+    t,
+  )
+  if (origin.kind === 'side_chat') {
+    const disabled = origin.sourceDeleted || !onOpenSideChat
+    const resolvedSideChatTitle =
+      resolveSideChatTitle?.(origin.sourceSessionId, fallbackTitle) ?? fallbackTitle
+    const title = origin.sourceDeleted
+      ? t('conversation.cross_session.deleted_title')
+      : onOpenSideChat
+        ? t('conversation.message.open_side_chat_title', {
+            title: resolvedSideChatTitle,
+          })
+        : resolvedSideChatTitle
+    return (
+      <button
+        type="button"
+        disabled={disabled}
+        className={`pact-side-chat-from-badge inline-flex items-center gap-1 rounded-pill border border-border bg-surface-raised/90 px-2 py-0.5 text-caption font-medium leading-none transition-colors ${disabled ? 'text-tertiary' : 'pact-pressable cursor-pointer text-secondary hover:border-border-strong hover:text-primary focus-visible:outline-2 focus-visible:outline-focus'}`}
+        title={title}
+        onClick={() => onOpenSideChat?.(origin.sourceSessionId)}
+      >
+        <CornerUpLeft aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.75} />
+        {t('conversation.message.from_side_chat')}
+      </button>
+    )
+  }
+  const sourceDisplay =
+    origin.crossProject && origin.sourceProjectName
+      ? `${origin.sourceProjectName} / ${fallbackTitle}`
+      : fallbackTitle
+  const label = t('conversation.cross_session.from', { source: sourceDisplay })
+  return !origin.sourceDeleted && onOpenSession ? (
+    <button
+      type="button"
+      data-pact-cross-session-chip
+      className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded py-0.5 text-caption font-medium text-xmsg-chip-fg transition-colors hover:underline focus-visible:outline-2 focus-visible:outline-focus"
+      title={t('conversation.cross_session.open_source_title', { title: sourceDisplay })}
+      onClick={() => onOpenSession(origin.sourceSessionId, origin.sourceProjectId)}
+    >
+      <ArrowUpRight aria-hidden="true" className="size-3 shrink-0" strokeWidth={2} />
+      <span className="truncate">{label}</span>
+    </button>
+  ) : (
+    <span
+      data-pact-cross-session-chip
+      title={origin.sourceDeleted ? t('conversation.cross_session.deleted_title') : undefined}
+      className="inline-flex max-w-full items-center py-0.5 text-caption font-medium text-tertiary"
+    >
+      <span className="truncate">{label}</span>
+    </span>
   )
 }

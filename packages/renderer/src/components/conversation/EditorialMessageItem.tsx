@@ -4,7 +4,6 @@ import {
   ChevronDown,
   Copy,
   CornerDownRight,
-  CornerUpLeft,
   LoaderCircle,
   RefreshCw,
   RotateCcw,
@@ -97,7 +96,7 @@ import {
 import { PreStartDelegationRow } from './PreStartDelegationRow'
 import { ArchivedRunProgressSteps } from './RunProgressChecklist'
 import { SentComments } from './SentComments'
-import { SessionControlReceiptList } from './SessionControlReceiptRow'
+import { CrossSessionOriginBadge, SessionControlReceiptList } from './SessionControlReceiptRow'
 import { SkillProposalList } from './SkillProposalCard'
 import { SentTerminalAttachmentCards } from './TerminalAttachments'
 
@@ -1197,9 +1196,10 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
     (!hasVisibleAssistantProse || hasLiveWorkLogDetail || canHostMildLoopBreaker),
   )
   const hasLiveBottomRow = Boolean(showLiveWorkLog || pendingPeerAgentId)
-  const showUserSideChatBadge = Boolean(
-    !isSideChat && isUser && message.originSideChat && onOpenSideChat,
-  )
+  const sideChatOrigin =
+    !isSideChat && isUser && message.originCrossSession?.kind === 'side_chat'
+      ? message.originCrossSession
+      : undefined
   const isDirectResumedRun = Boolean(messageRun?.resumeFromRunId && !messageRun.delegationId)
   const isCleanBriefMessage =
     !isDirectResumedRun &&
@@ -1232,7 +1232,10 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
       messageRun.failureKind === 'native_session_occupied') &&
     isConfirmedUnstartedRunFields(messageRun, true),
   )
-  const crossSessionOrigin = !isSideChat && isUser ? message.originCrossSession : undefined
+  const crossSessionOrigin =
+    !isSideChat && isUser && message.originCrossSession?.kind !== 'side_chat'
+      ? message.originCrossSession
+      : undefined
   const runSessionControlActions = !isUser
     ? ownsRunActivity && activityRunId
       ? (snapshot?.sessionControlActions ?? []).filter(
@@ -1264,7 +1267,7 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
     !message.images?.length &&
     !message.terminalAttachments?.length &&
     !message.conversationAttachments?.length &&
-    !message.originSideChat
+    message.originCrossSession?.kind !== 'side_chat'
       ? message.workflowHandoff
       : undefined
   if (workflowHandoff) {
@@ -1444,7 +1447,7 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
         <div className="group/message flex min-w-0 flex-col">
           <div
             data-pact-message-bubble
-            data-pact-cross-session-origin={crossSessionOrigin?.kind}
+            data-pact-cross-session-origin={message.originCrossSession?.kind}
             className={
               isUser
                 ? crossSessionOrigin
@@ -1458,56 +1461,16 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
                 <span className="sr-only">{t('conversation.role.you')}</span>
                 {crossSessionOrigin ||
                 replyRecipientBadge ||
-                showUserSideChatBadge ||
+                sideChatOrigin ||
                 showUserCleanBriefBadge ||
                 showUserResumedReviewBadge ? (
                   <div className="mb-1.5 flex min-w-0 flex-wrap items-center gap-1.5 text-caption">
-                    {crossSessionOrigin
-                      ? (() => {
-                          const sourceDisplay =
-                            crossSessionOrigin.crossProject && crossSessionOrigin.sourceProjectName
-                              ? `${crossSessionOrigin.sourceProjectName} / ${crossSessionOrigin.sourceSessionTitle}`
-                              : crossSessionOrigin.sourceSessionTitle
-                          const label = t('conversation.cross_session.from', {
-                            source: sourceDisplay,
-                          })
-                          return !crossSessionOrigin.sourceDeleted && onOpenSession ? (
-                            <button
-                              type="button"
-                              data-pact-cross-session-chip
-                              className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded py-0.5 text-caption font-medium text-xmsg-chip-fg transition-colors hover:underline focus-visible:outline-2 focus-visible:outline-focus"
-                              title={t('conversation.cross_session.open_source_title', {
-                                title: sourceDisplay,
-                              })}
-                              onClick={() =>
-                                onOpenSession(
-                                  crossSessionOrigin.sourceSessionId,
-                                  crossSessionOrigin.sourceProjectId,
-                                )
-                              }
-                            >
-                              <ArrowUpRight
-                                aria-hidden="true"
-                                className="size-3 shrink-0"
-                                strokeWidth={2}
-                              />
-                              <span className="truncate">{label}</span>
-                            </button>
-                          ) : (
-                            <span
-                              data-pact-cross-session-chip
-                              title={
-                                crossSessionOrigin.sourceDeleted
-                                  ? t('conversation.cross_session.deleted_title')
-                                  : undefined
-                              }
-                              className="inline-flex max-w-full items-center py-0.5 text-caption font-medium text-tertiary"
-                            >
-                              <span className="truncate">{label}</span>
-                            </span>
-                          )
-                        })()
-                      : null}
+                    {crossSessionOrigin ? (
+                      <CrossSessionOriginBadge
+                        origin={crossSessionOrigin}
+                        onOpenSession={onOpenSession}
+                      />
+                    ) : null}
                     {replyRecipientBadge ? (
                       <span
                         className="rounded-md bg-accent-soft px-1.5 py-0.5 font-mono text-[11px] font-medium text-focus"
@@ -1532,27 +1495,12 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
                         {t('conversation.context_mode.clean_on')}
                       </span>
                     ) : null}
-                    {showUserSideChatBadge && message.originSideChat && onOpenSideChat ? (
-                      <button
-                        type="button"
-                        className="pact-side-chat-from-badge pact-pressable inline-flex cursor-pointer items-center gap-1 rounded-pill border border-border bg-surface-raised/90 px-2 py-0.5 text-caption font-medium leading-none text-secondary transition-colors hover:border-border-strong hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
-                        title={t('conversation.message.open_side_chat_title', {
-                          title: resolveSideChatTitle
-                            ? resolveSideChatTitle(
-                                message.originSideChat.sideChatId,
-                                message.originSideChat.sideChatTitle,
-                              )
-                            : message.originSideChat.sideChatTitle,
-                        })}
-                        onClick={() => onOpenSideChat(message.originSideChat!.sideChatId)}
-                      >
-                        <CornerUpLeft
-                          aria-hidden="true"
-                          className="size-3 shrink-0"
-                          strokeWidth={1.75}
-                        />
-                        {t('conversation.message.from_side_chat')}
-                      </button>
+                    {sideChatOrigin ? (
+                      <CrossSessionOriginBadge
+                        origin={sideChatOrigin}
+                        onOpenSideChat={onOpenSideChat}
+                        resolveSideChatTitle={resolveSideChatTitle}
+                      />
                     ) : null}
                   </div>
                 ) : null}

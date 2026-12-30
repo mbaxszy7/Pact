@@ -168,8 +168,6 @@ import {
   type SessionWorktreeMutationResult,
   type SessionWorktreeRecreateInput,
   type SetSessionGroupInput,
-  type SideChatSyncMainInput,
-  type SideChatSyncMainReceipt,
   type ApproveUniversalSkillInput,
   type CreateBlankUniversalSkillInput,
   type ReadSkillChangeProposalInput,
@@ -578,13 +576,6 @@ export interface UtilityProcessClient extends Partial<CodeIntelligenceClientMeth
   discardEmptySideChat(
     input: DiscardEmptySideChatInput,
   ): Promise<RpcResult<DiscardEmptySideChatResult>>
-  syncSideChatToMain(
-    input: SideChatSyncMainInput,
-    ownerKey?: string,
-  ): Promise<RpcResult<SideChatSyncMainReceipt>>
-  readSyncSideChatReceipt(
-    input: ReadSideChatReceiptInput,
-  ): Promise<RpcResult<SideChatSyncMainReceipt | null>>
   subscribeConversation(listener: (patch: ConversationPatch, progress: boolean) => void): () => void
   subscribeSessionNotifications?(listener: (event: SessionNotificationEvent) => void): () => void
   subscribeSessionCatalogPush?(listener: (event: SessionCatalogPushEvent) => void): () => void
@@ -1843,31 +1834,6 @@ class ElectronUtilityProcessClient
       'side-chat.discard-empty.response',
       WORKSPACE_OPERATION_TIMEOUT_MS,
       'Unexpected side chat discard response.',
-    )
-  }
-  syncSideChatToMain(
-    input: SideChatSyncMainInput,
-    ownerKey?: string,
-  ): Promise<RpcResult<SideChatSyncMainReceipt>> {
-    return this.transport.callUncertain(
-      {
-        type: 'side-chat.sync-main.request',
-        input,
-        ...(ownerKey ? { ownerKey } : {}),
-      },
-      'side-chat.sync-main.response',
-      CONVERSATION_SEND_TIMEOUT_MS,
-      'Unexpected side chat sync response.',
-    )
-  }
-  readSyncSideChatReceipt(
-    input: ReadSideChatReceiptInput,
-  ): Promise<RpcResult<SideChatSyncMainReceipt | null>> {
-    return this.transport.callResult(
-      { type: 'side-chat.sync-main-receipt.request', input },
-      'side-chat.sync-main-receipt.response',
-      WORKSPACE_OPERATION_TIMEOUT_MS,
-      'Unexpected side chat sync receipt response.',
     )
   }
 

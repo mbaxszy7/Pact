@@ -1558,6 +1558,9 @@ const scheduleReply=async(prefix,readSource,callTask)=>{
   const [,action,arg]=prefix.match(/\[pact-test:([a-z-]+)(?::([a-z0-9,-]+))?\]/u)??[]
   note('instruction',{action,arg})
   if(action==='pong')return {text:'Cross-session target replied.'}
+  if(action==='send-parent'){
+    return {tool:'send_parent_message',args:{message:'Keep the IPC boundary strict.'+(arg?' ['+arg+']':'')},text:'Sent takeaway to main chat.'}
+  }
   if(action==='send-session'){
     return {tool:'send_session_message',args:{targetSessionId:arg,message:'Cross-session ping [pact-test:pong]'},text:'Dispatched cross-session ping.'}
   }
@@ -1906,7 +1909,7 @@ for (;;) {
       for (const entry of toolCalls) {
         const own=pactServer(),id=randomUUID(),name='mcp__'+own+'__'+entry.tool
         send({type:'assistant',session_id:sessionId,uuid:randomUUID(),parent_tool_use_id:null,user_message_uuid:message.uuid,message:{id:randomUUID(),role:'assistant',type:'message',model:'claude-fixture',content:[{type:'tool_use',id,name,input:entry.args}],stop_reason:'tool_use',stop_sequence:null,usage:{input_tokens:0,output_tokens:0}}})
-        const isHookAdmitted = entry.tool==='send_session_message'||entry.tool==='create_session'||entry.tool==='organize_session'
+        const isHookAdmitted = entry.tool==='send_session_message'||entry.tool==='send_parent_message'||entry.tool==='create_session'||entry.tool==='organize_session'
         if(isHookAdmitted){
           const cwd=realpathSync(process.cwd())
           for(const group of sdkHooks.PreToolUse??[]){
@@ -2017,7 +2020,7 @@ for await (const line of lines) {
     const finish = approvalComplete; approvalComplete = undefined
     finish?.()
   }
-  else if (request.method === 'initialize') send({ id: request.id, result: ['scheduling','delegation'].includes(scenario) ? { userAgent: 'pact/0.180.0' } : {} })
+  else if (request.method === 'initialize') send({ id: request.id, result: ['scheduling','delegation','background_stream'].includes(scenario) ? { userAgent: 'pact/0.180.0' } : {} })
   else if(request.method==='turn/interrupt' && scenario==='scheduling' && pendingStop){
     const stopped=pendingStop
     if(stopped.threadId!==request.params.threadId||stopped.turnId!==request.params.turnId)throw Error('Wrong stop target')
@@ -2178,7 +2181,8 @@ for await (const line of lines) {
         send({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: 'fixture-message', text } } })
         send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } })
       }
-      if (sessionTitles) {
+      const turnInputText = request.params.input.filter((item) => item.type === 'text').map((item) => item.text).join('\\n')
+      if (sessionTitles && !turnInputText.includes('[pact-test:no-title]')) {
         const entry = Object.entries(native(threadId).config).find(([name,value])=>/^mcp_servers\\.pact_(?:lead|specialist_|peer)/u.test(name)&&value&&typeof value==='object'&&value.enabled!==false&&typeof value.url==='string')
         const key = entry?.[0]
         const args = {title:'Title from the authorized Turn'}
@@ -2215,7 +2219,7 @@ for await (const line of lines) {
         if(report.fileChange){const filePath=join(request.params.cwd??process.cwd(),report.fileChange.name);writeFileSync(filePath,report.fileChange.content);send({method:'item/completed',params:{threadId,turnId,item:{id:'fc-'+turnId,type:'fileChange',status:'completed',changes:[{path:filePath,kind:{type:'add'},diff:'@@ -0,0 +1,1 @@\\n+'+report.fileChange.content.trim()}]}}})}
         const toolCalls = report.tools ?? (report.tool ? [{ tool: report.tool, args: report.args }] : [])
         for (const [toolIndex, entry] of toolCalls.entries()) {
-          const meta=entry.tool==='delegate_role'||entry.tool==='send_session_message'||entry.tool==='create_session'?{threadId,'x-codex-turn-metadata':{thread_id:threadId,turn_id:turnId}}:undefined
+          const meta=entry.tool==='delegate_role'||entry.tool==='send_session_message'||entry.tool==='send_parent_message'||entry.tool==='create_session'?{threadId,toolCallId:randomUUID(),'x-codex-turn-metadata':{thread_id:threadId,turn_id:turnId}}:undefined
           let result=await call(entry.tool,entry.args,meta)
           if(entry.tool==='delegate_role'&&result.isError){
             for(let attempt=0;attempt<12&&result.isError;attempt++){
@@ -2270,23 +2274,33 @@ for await (const line of lines) {
         pendingStop = {threadId,turnId,text,timer,stream}
         send({method:'item/agentMessage/delta',params:{threadId,turnId,itemId:'fixture-message',delta:text}})
       } else if (scenario === 'background_stream') {
-        send({ method: 'item/reasoning/summaryTextDelta', params: { threadId, turnId, itemId: 'fixture-reasoning', delta: 'Reviewing current request.' } })
-        let part=0,body=''
-        const timer=setInterval(()=>{
-          const delta='Part '+(++part)+' saved. '
-          body+=delta
-          send({method:'item/agentMessage/delta',params:{threadId,turnId,itemId:'fixture-message',delta}})
-          if(part===60){
-            clearInterval(timer)
-            native(threadId).status='idle'
-            native(threadId).turns.push({id:turnId,status:'completed',startedAt:1,completedAt:2,durationMs:1,error:null})
-            const text=body+'\\n\\nBackground result complete.'
-            native(threadId).items.push({turnId,item:{type:'userMessage',id:'fixture-user-'+turnId,clientId:request.params.clientUserMessageId,content:[]}},{turnId,item:{type:'agentMessage',id:'fixture-message',text}})
-            persist()
-            send({method:'item/completed',params:{threadId,turnId,item:{type:'agentMessage',id:'fixture-message',text}}})
-            send({method:'turn/completed',params:{threadId,turn:{id:turnId,status:'completed'}}})
-          }
-        },80)
+        if (turnInputText.includes('[pact-test:send-parent]') && !turnInputText.includes('Initial takeaway before title update')) {
+          const own = Object.entries(native(threadId).config).find(([name,value])=>/^mcp_servers\\.pact_(?:lead|specialist_|peer)/u.test(name)&&value&&typeof value==='object'&&value.enabled!==false&&typeof value.url==='string')
+          const args = {message:'Initial takeaway before title update'}
+          const meta = {threadId,toolCallId:randomUUID(),'x-codex-turn-metadata':{thread_id:threadId,turn_id:turnId}}
+          const rpc = await fetch(own[1].url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name:'send_parent_message',arguments:args,_meta:meta}}),signal:AbortSignal.timeout(5000)}).then(response=>response.json())
+          send({method:'item/completed',params:{threadId,turnId,item:{id:'parent-'+turnId,type:'mcpToolCall',server:own[0].slice('mcp_servers.'.length),tool:'send_parent_message',arguments:args,result:rpc.result,error:null,status:'completed'}}})
+          text = 'Sent initial takeaway to main chat.'
+          complete()
+        } else {
+          send({ method: 'item/reasoning/summaryTextDelta', params: { threadId, turnId, itemId: 'fixture-reasoning', delta: 'Reviewing current request.' } })
+          let part=0,body=''
+          const timer=setInterval(()=>{
+            const delta='Part '+(++part)+' saved. '
+            body+=delta
+            send({method:'item/agentMessage/delta',params:{threadId,turnId,itemId:'fixture-message',delta}})
+            if(part===60){
+              clearInterval(timer)
+              native(threadId).status='idle'
+              native(threadId).turns.push({id:turnId,status:'completed',startedAt:1,completedAt:2,durationMs:1,error:null})
+              const text=body+'\\n\\nBackground result complete.'
+              native(threadId).items.push({turnId,item:{type:'userMessage',id:'fixture-user-'+turnId,clientId:request.params.clientUserMessageId,content:[]}},{turnId,item:{type:'agentMessage',id:'fixture-message',text}})
+              persist()
+              send({method:'item/completed',params:{threadId,turnId,item:{type:'agentMessage',id:'fixture-message',text}}})
+              send({method:'turn/completed',params:{threadId,turn:{id:turnId,status:'completed'}}})
+            }
+          },80)
+        }
       } else if (scenario === 'shutdown_pending_delta') {
         send({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: 'fixture-message', delta: 'Saved by the graceful shutdown flush.' } })
       } else if (scenario === 'retry_progress') {

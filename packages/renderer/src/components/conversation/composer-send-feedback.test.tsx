@@ -114,11 +114,9 @@ function makeComposerProps(
     responseInProgress: false,
     continuationBlocked: false,
     agentActionsEnabled: true,
-    effectiveMainSyncEnabled: false,
     composerDisabled: false,
     disabled: false,
     commonComposerBlocked: false,
-    mainSyncComposerBlocked: false,
     recoveryLocked: false,
     sending: false,
     stopping: false,
@@ -128,7 +126,6 @@ function makeComposerProps(
     hasDraft: true,
     isBtwReady: false,
     btwSubmitting: false,
-    isMainRoute: false,
     hasUnfinishedTask: false,
     hasReplacement: false,
     queueEnabled: true,
@@ -155,7 +152,6 @@ function makeComposerProps(
     editorValue: { text: 'Hello Pact', skills: [] },
     pactCommandHint: undefined,
     handoffArriveKey: undefined,
-    lastMainSync: undefined,
     draftComments: [],
     commentEditorView: undefined,
     commentDraftsView: undefined,
@@ -223,9 +219,6 @@ function makeComposerProps(
     onActiveMentionIndexChange: noopMock(),
     onSubmit,
     onOpenBtwSideChat: undefined,
-    onSyncToMain: undefined,
-    onViewMainMessage: undefined,
-    onDismissMainSync: noopMock(),
     onSaveSessionPermission: undefined,
     onSaveSessionSpeed: undefined,
     onOpenSessionSettings: noopMock(),
@@ -318,22 +311,21 @@ describe('Module 2 Frontend: Composer 150ms anti-flicker spinner & double-submit
       // In-place icon swap only — no extra visible text injected inside the icon button!
       expect(spinningBtn.textContent).toBe('')
 
-      // When isMainRoute is true (renders CornerUpLeft rather than spinner), data-sending-spinner MUST NOT be set.
+      // Side chat keeps the normal Send button (and spinner semantics) even when mentioning @Main.
       view.rerender(
         <LocaleProvider>
           <ComposerIsland
             {...props}
             isSideChat
-            isMainRoute
-            effectiveMainSyncEnabled
+            composer="Summarize and let @Main know"
             sending
             disabled
           />
         </LocaleProvider>,
       )
       expect(
-        screen.getByRole('button', { name: 'Send to main' }).getAttribute('data-sending-spinner'),
-      ).toBeNull()
+        screen.getByRole('button', { name: 'Sending…' }).getAttribute('data-sending-spinner'),
+      ).toBe('true')
 
       // Switching session.id clears spinner immediately and restarts cleanly without timer leak!
       const session2 = makeSession('33333333-3333-4333-8333-333333333333')

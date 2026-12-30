@@ -34,11 +34,14 @@ const textMessage = z.strictObject({
   content: z.string(),
   images: conversationImagesSchema.optional(),
 })
-export const handoffCrossSessionOriginSchema = z.strictObject({
-  kind: z.enum(['sent', 'created_starter', 'caller_reply']),
-  sourceSessionId: id,
-  hopDepth: z.number().int().min(1).max(SESSION_CONTROL_MAX_HOP_DEPTH),
-})
+export const handoffCrossSessionOriginSchema = z
+  .strictObject({
+    kind: originCrossSessionSchema.shape.kind,
+    cutoffId: id.optional(),
+    sourceSessionId: id,
+    hopDepth: z.number().int().min(1).max(SESSION_CONTROL_MAX_HOP_DEPTH),
+  })
+  .refine((origin) => (origin.kind === 'side_chat' ? !!origin.cutoffId : !('cutoffId' in origin)))
 export type HandoffCrossSessionOrigin = z.infer<typeof handoffCrossSessionOriginSchema>
 const basisMessage = textMessage.extend({
   document: collaborationDocumentSchema.optional(),
