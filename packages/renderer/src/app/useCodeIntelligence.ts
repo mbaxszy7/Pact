@@ -63,12 +63,13 @@ const BUILTIN_EXTENSIONS: ReadonlyArray<{
   { serverId: 'angular', exts: ['.html'] },
   { serverId: 'vue', exts: ['.vue'] },
   { serverId: 'python', exts: ['.py', '.pyi'] },
+  { serverId: 'java', exts: ['.java'] },
   { serverId: 'go', exts: ['.go'] },
   { serverId: 'rust', exts: ['.rs'] },
   { serverId: 'cpp', exts: ['.c', '.h', '.cpp', '.cc', '.cxx', '.hpp', '.hh', '.hxx'] },
 ]
 
-function mergeStatuses(
+export function mergeCodeServerStatuses(
   current: readonly CodeServerStatus[],
   incoming: readonly CodeServerStatus[],
 ): CodeServerStatus[] {
@@ -83,11 +84,22 @@ function mergeStatuses(
       next.displayName === next.serverId && prev.displayName !== prev.serverId
         ? prev.displayName
         : next.displayName
+    // Authoritatively take engineKind & compatibilityIssue from `next` (clearing stale compatibilityIssue
+    // when a newer push transitions to healthy/ready without one) while preserving push-omitted host paths.
+    const merged: CodeServerStatus = {
+      ...(prev.executablePath !== undefined ? { executablePath: prev.executablePath } : {}),
+      ...(prev.nodeExecutablePath !== undefined
+        ? { nodeExecutablePath: prev.nodeExecutablePath }
+        : {}),
+      ...(prev.trustedWorkspace !== undefined ? { trustedWorkspace: prev.trustedWorkspace } : {}),
+      ...next,
+      displayName,
+    }
     if (next.phase === 'idle' && !next.serverGeneration) {
-      const { serverGeneration: _oldGen, ...withoutGen } = { ...prev, ...next, displayName }
+      const { serverGeneration: _oldGen, ...withoutGen } = merged
       map.set(next.serverId, withoutGen)
     } else {
-      map.set(next.serverId, { ...prev, ...next, displayName })
+      map.set(next.serverId, merged)
     }
   }
   return [...map.values()]
@@ -153,6 +165,14 @@ export function useCodeIntelligence({
   const revisionRef = useRef(0)
   const revisionInitializedRef = useRef(false)
   const statusSeqRef = useRef(0)
+  const reprobeInFlightRef = useRef(0)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
   const attachScopeKey = `${activeHostKey}:${sessionId}:${workspaceIdentity}:${recoveryGeneration}`
   const leaseId =
     enabled && sessionId && !remoteDisconnected && leaseState?.scopeKey === attachScopeKey
@@ -250,7 +270,7 @@ export function useCodeIntelligence({
         }
       }
       if (event.statuses && event.statuses.length > 0) {
-        setStatuses((prev) => mergeStatuses(prev, event.statuses!))
+        setStatuses((prev) => mergeCodeServerStatuses(prev, event.statuses!))
       }
       if (event.settingsRevision !== undefined && event.settingsRevision >= revisionRef.current) {
         applyRevision(event.settingsRevision)
@@ -312,23 +332,31 @@ export function useCodeIntelligence({
       readonly testHandshake?: boolean | undefined
     }): Promise<ReprobeCodeIntelligenceServerResult | undefined> => {
       if (!sessionId) return undefined
+      const reqSeq = ++statusSeqRef.current
+      const startSessionId = sessionId
+      reprobeInFlightRef.current += 1
       setReprobing(true)
       try {
         const res = await window.pact.reprobeCodeIntelligenceServer?.({
-          sessionId,
+          sessionId: startSessionId,
           ...(options?.serverId ? { serverId: options.serverId } : {}),
           ...(options?.refreshPath ? { refreshPath: true } : {}),
           ...(options?.restart ? { restart: true } : {}),
           ...(options?.testHandshake ? { testHandshake: true } : {}),
         })
-        if (res?.ok) {
+        if (res?.ok && reqSeq === statusSeqRef.current) {
           setStatuses(res.value.statuses)
-          setSyncNonce((n) => n + 1)
+          if (options?.restart || options?.refreshPath) {
+            setSyncNonce((n) => n + 1)
+          }
           return res.value
         }
         return undefined
       } finally {
-        setReprobing(false)
+        reprobeInFlightRef.current = Math.max(0, reprobeInFlightRef.current - 1)
+        if (mountedRef.current && reprobeInFlightRef.current === 0) {
+          setReprobing(false)
+        }
       }
     },
     [sessionId],

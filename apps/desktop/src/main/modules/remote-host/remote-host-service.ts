@@ -327,8 +327,10 @@ export class RemoteHostService {
     this.unsubscribeCatalogPush =
       typeof rawCatalogUnsub === 'function' ? rawCatalogUnsub : undefined
     const rawCodeUnsub = this.utilityClient.subscribeCodeIntelligenceChanged?.((event) => {
-      const statuses = event.statuses?.map(
-        ({ serverId, displayName, phase, availability, serverGeneration }) => ({
+      // Remote v7 accepts at most 23 statuses and strictly validates each field.
+      const statuses = event.statuses
+        ?.filter(({ serverId }, _, all) => all.length <= 23 || serverId !== 'java')
+        .map(({ serverId, displayName, phase, availability, serverGeneration }) => ({
           serverId,
           displayName: codeBuiltinServerIdSchema.safeParse(serverId).success
             ? displayName
@@ -336,8 +338,7 @@ export class RemoteHostService {
           phase,
           availability,
           serverGeneration,
-        }),
-      )
+        }))
       const safe = { ...event, statuses }
       for (const peer of this.peers.values()) {
         if (peer.confirmed && !peer.pendingDeactivation)

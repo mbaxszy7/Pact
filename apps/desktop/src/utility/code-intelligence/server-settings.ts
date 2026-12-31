@@ -138,7 +138,9 @@ export async function configure(
       if (executablePath || nodeExecutablePath || trustedWorkspace !== undefined)
         value.approvedSha256Fingerprint =
           value.enabled !== false &&
-          (value.executablePath || value.nodeExecutablePath || value.trustedWorkspace)
+          (value.executablePath ||
+            value.nodeExecutablePath ||
+            (serverId !== 'typescript' && value.trustedWorkspace))
             ? await approve(serverId)
             : undefined
       break

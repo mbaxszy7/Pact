@@ -159,7 +159,13 @@ export class CodeIntelligenceService {
   }
   private async statuses(scope: WorkspaceScope, remote: boolean, signal: AbortSignal) {
     const settings = this.settings()
-    const key = JSON.stringify([scope.workspaceGeneration, settings.revision, remote])
+    const key = JSON.stringify([
+      scope.workspaceGeneration,
+      settings.revision,
+      this.discovery.revision,
+      this.discovery.configRevision(scope),
+      remote,
+    ])
     const current = this.probes.get(key)
     if (current) return until(current, signal)
     if (this.probes.size >= 2) throw new Error('Discovery busy')
@@ -177,30 +183,51 @@ export class CodeIntelligenceService {
     signal: AbortSignal,
     settings: CodeIntelligenceSettings,
   ) {
+    const revision = this.discovery.revision
+    const configRevision = this.discovery.configRevision(scope)
     const statuses: CodeServerStatus[] = []
     for (const descriptor of descriptors(settings, scope.projectId)) {
       signal.throwIfAborted()
+      const running = this.pool.active(scope, descriptor.id)
       // oxlint-disable-next-line no-await-in-loop -- Keep only one executable verification in memory per probe.
-      const { status } = await this.discovery.discover(descriptor, scope, settings, signal)
-      const running = [...this.pool.servers].find(
-        (server) =>
-          server.scope.workspaceGeneration === scope.workspaceGeneration &&
-          server.launch.serverId === descriptor.id,
-      )
-      if (running && status.availability === 'approval_invalidated')
-        void running.close().catch(() => undefined)
-      if (running) {
-        status.phase = running.phase
-        status.serverGeneration = running.generation
+      const { status, launch } = await this.discovery.discover(descriptor, scope, settings, signal)
+      const revoked = status.availability === 'approval_invalidated'
+      if (
+        revision === this.discovery.revision &&
+        (revoked ||
+          (!remote &&
+            running &&
+            !running.lifetime.signal.aborted &&
+            (descriptor.id !== 'typescript' ||
+              configRevision === this.discovery.configRevision(scope)) &&
+            running.launch.runtimeFingerprint !== launch?.runtimeFingerprint)) &&
+        settings.revision === this.settings().revision
+      ) {
+        // Retire stale launches without waiting for shutdown or starting work from a status read.
+        void this.pool
+          .stop(
+            (candidate, id) =>
+              candidate.workspaceGeneration === scope.workspaceGeneration && id === descriptor.id,
+          )
+          .catch(() => undefined)
+      }
+      const active = !revoked && this.pool.active(scope, descriptor.id)
+      if (active) {
+        status.phase = active.phase
+        status.serverGeneration = active.generation
       }
       if (remote) {
         delete status.executablePath
         delete status.nodeExecutablePath
+        delete status.engineKind
+        delete status.compatibilityIssue
         if (descriptor.custom) status.displayName = descriptor.id
       }
       statuses.push(status)
     }
-    return statuses
+    return remote && statuses.length > 23
+      ? statuses.filter((status) => status.serverId !== 'java')
+      : statuses
   }
   async releaseOwnerLeases(caller: Caller) {
     for (const [controller, owner] of this.pendingOwners)
@@ -274,12 +301,13 @@ export class CodeIntelligenceService {
       const result = await configure(this.db, this.manager, this.discovery, input, signal)
       if (!result) return null
       const { saved, scope } = result
+      this.discovery.invalidateConfig()
       const id = input.action === 'upsert_custom_server' ? input.server.id : input.serverId
       this.notify({ type: 'code-intelligence.changed', settingsRevision: saved.revision })
       await this.pool.stop(
-        (s) =>
-          s.launch.serverId === id &&
-          (input.action !== 'set_project_override' || s.scope.projectId === input.projectId),
+        (candidate, serverId) =>
+          serverId === id &&
+          (input.action !== 'set_project_override' || candidate.projectId === input.projectId),
       )
       const context = scope ?? this.leases.values().next().value?.scope
       return {
@@ -296,8 +324,13 @@ export class CodeIntelligenceService {
         ({ statuses }) => ({ statuses, handshake: undefined }),
       )
     }
-    return this.run(20000, async (signal) => {
+    const timeout =
+      (input.testHandshake || input.restart) && (!input.serverId || input.serverId === 'java')
+        ? 30000
+        : 20000
+    return this.run(timeout, async (signal) => {
       const scope = await this.scope(input, caller, signal)
+      this.discovery.invalidateConfig(scope)
       if (input.refreshPath) await this.discovery.refresh(signal)
       const selected = descriptors(this.settings(), scope.projectId).filter(
         (d) => !input.serverId || d.id === input.serverId,
@@ -305,9 +338,9 @@ export class CodeIntelligenceService {
       const restart = selected.filter((d) => input.restart && this.pool.find(scope, d.id))
       if (input.restart)
         await this.pool.stop(
-          (server) =>
-            server.scope.workspaceGeneration === scope.workspaceGeneration &&
-            restart.some((d) => d.id === server.launch.serverId),
+          (candidate, id) =>
+            candidate.workspaceGeneration === scope.workspaceGeneration &&
+            selected.some((d) => d.id === id),
         )
       const probe = selected.find((d) => d.id === input.serverId)
       const handshake =
@@ -389,6 +422,7 @@ export class CodeIntelligenceService {
       (signal) =>
         this.serialize(lease, signal, async () => {
           const scope = await this.scope(input, caller, signal)
+          this.discovery.invalidateConfigOnSync(scope, input.documents)
           const result: SyncCodeIntelligenceDocumentsResult = { synced: [], unsupported: [] }
           try {
             const keep = new Set(
@@ -691,6 +725,7 @@ export class CodeIntelligenceService {
     await until(
       Promise.all([
         this.pool.dispose(at),
+        this.discovery.dispose(at),
         this.search.dispose(at),
         Promise.allSettled(this.active),
       ]),

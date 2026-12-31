@@ -49,6 +49,20 @@ export interface ActiveCodeIntelligenceBinding {
     readonly line?: number | undefined
     readonly column?: number | undefined
   }) => void
+  readonly onNavigateSameFile?: (jump: {
+    readonly fromLine: number
+    readonly fromColumn: number
+    readonly toLine: number
+    readonly toColumn: number
+  }) => void
+}
+
+interface SameFileJumpCandidate {
+  readonly modelUri: string
+  readonly fromLine: number
+  readonly fromColumn: number
+  readonly targetLines: ReadonlySet<number>
+  readonly at: number
 }
 
 interface PeekPoolEntry {
@@ -63,6 +77,7 @@ const MAX_PEEK_MODELS = 16
 const SUPPORTED_LANGUAGES = '*'
 const activeBindingsByModelUri = new Map<string, ActiveCodeIntelligenceBinding>()
 const activeBindingsByAuthority = new Map<string, ActiveCodeIntelligenceBinding>()
+const sameFileJumpCandidatesByModelUri = new Map<string, SameFileJumpCandidate>()
 const peekModelPool = new Map<string, PeekPoolEntry>()
 const retiredPeekModels = new Set<PeekPoolEntry>()
 const peekModelInFlight = new Map<string, Promise<PeekPoolEntry>>()
@@ -528,12 +543,38 @@ function installGlobalCodeIntelligenceProviders(): void {
     }
   }
 
+  function recordSameFileJumpCandidate(
+    binding: ActiveCodeIntelligenceBinding,
+    modelUri: string,
+    position: monaco.Position,
+    targets: readonly CodeTarget[],
+  ): void {
+    const targetLines = new Set<number>()
+    for (const target of targets) {
+      if (target.kind === 'workspace' && target.relativePath === binding.relativePath) {
+        targetLines.add(target.selectionRange.start.line + 1)
+        targetLines.add(target.range.start.line + 1)
+      }
+    }
+    if (targetLines.size > 0) {
+      sameFileJumpCandidatesByModelUri.set(modelUri, {
+        modelUri,
+        fromLine: position.lineNumber,
+        fromColumn: position.column,
+        targetLines,
+        at: Date.now(),
+      })
+    }
+  }
+
   monaco.languages.registerDefinitionProvider(SUPPORTED_LANGUAGES, {
     async provideDefinition(model, position, token) {
       const binding = activeBindingsByModelUri.get(model.uri.toString())
       if (!binding) return null
       const targets = await queryLocations('definition', model, position, token)
-      return targets?.length ? toLocationLinks(binding, model.uri, targets) : null
+      if (!targets?.length) return null
+      recordSameFileJumpCandidate(binding, model.uri.toString(), position, targets)
+      return toLocationLinks(binding, model.uri, targets)
     },
   })
 
@@ -542,7 +583,9 @@ function installGlobalCodeIntelligenceProviders(): void {
       const binding = activeBindingsByModelUri.get(model.uri.toString())
       if (!binding) return null
       const targets = await queryLocations('typeDefinition', model, position, token)
-      return targets?.length ? toLocationLinks(binding, model.uri, targets) : null
+      if (!targets?.length) return null
+      recordSameFileJumpCandidate(binding, model.uri.toString(), position, targets)
+      return toLocationLinks(binding, model.uri, targets)
     },
   })
 
@@ -551,7 +594,9 @@ function installGlobalCodeIntelligenceProviders(): void {
       const binding = activeBindingsByModelUri.get(model.uri.toString())
       if (!binding) return null
       const targets = await queryLocations('implementation', model, position, token)
-      return targets?.length ? toLocationLinks(binding, model.uri, targets) : null
+      if (!targets?.length) return null
+      recordSameFileJumpCandidate(binding, model.uri.toString(), position, targets)
+      return toLocationLinks(binding, model.uri, targets)
     },
   })
 
@@ -575,6 +620,10 @@ function installGlobalCodeIntelligenceProviders(): void {
  * Binds an active Code Lens Monaco editor model to the live Code Intelligence lease.
  * Returns a cleanup callback that unregisters the model URI immediately on unmount or model swap.
  */
+export function clearSameFileJumpCandidates(): void {
+  sameFileJumpCandidatesByModelUri.clear()
+}
+
 export function bindEditorCodeIntelligence(
   editor: monaco.editor.ICodeEditor | undefined,
   binding: Omit<ActiveCodeIntelligenceBinding, 'authority'> | undefined,
@@ -589,6 +638,7 @@ export function bindEditorCodeIntelligence(
   const unregister = (): void => {
     if (currentUri && activeBindingsByModelUri.get(currentUri) === currentBinding) {
       activeBindingsByModelUri.delete(currentUri)
+      sameFileJumpCandidatesByModelUri.delete(currentUri)
     }
     if (currentAuthority && activeBindingsByAuthority.get(currentAuthority) === currentBinding) {
       activeBindingsByAuthority.delete(currentAuthority)
@@ -616,8 +666,33 @@ export function bindEditorCodeIntelligence(
   const modelListener = editor.onDidChangeModel(() => {
     registerCurrentModel()
   })
+  const cursorListener = editor.onDidChangeCursorPosition?.((event) => {
+    if (!currentUri || !currentBinding?.onNavigateSameFile) return
+    const candidate = sameFileJumpCandidatesByModelUri.get(currentUri)
+    if (!candidate) return
+    if (Date.now() - candidate.at > 2500) {
+      sameFileJumpCandidatesByModelUri.delete(currentUri)
+      return
+    }
+    if (
+      candidate.targetLines.has(event.position.lineNumber) &&
+      event.position.lineNumber !== candidate.fromLine &&
+      (event.source === 'api' ||
+        event.source === 'mouse' ||
+        event.reason === monaco.editor.CursorChangeReason.Explicit)
+    ) {
+      sameFileJumpCandidatesByModelUri.delete(currentUri)
+      currentBinding.onNavigateSameFile({
+        fromLine: candidate.fromLine,
+        fromColumn: candidate.fromColumn,
+        toLine: event.position.lineNumber,
+        toColumn: event.position.column,
+      })
+    }
+  })
 
   return () => {
+    cursorListener?.dispose()
     modelListener.dispose()
     unregister()
   }

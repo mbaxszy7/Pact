@@ -62,6 +62,7 @@ export async function prepareCodeIntelligenceResources(arch, platform) {
     tsc: await binary(join(lib, tsc), platform, arch),
     rg: await binary(join(bin, rg), platform, arch),
     declarations: {},
+    legacy: {},
   }
   await rm(root, { recursive: true, force: true })
   await mkdir(join(root, 'typescript/lib'), { recursive: true })
@@ -75,7 +76,43 @@ export async function prepareCodeIntelligenceResources(arch, platform) {
     // oxlint-disable-next-line no-await-in-loop -- Finish copying these exact bytes before reading the next library.
     await writeFile(join(root, 'typescript/lib', file), bytes)
   }
+  const server = installed(
+    'typescript-language-server/package.json',
+    'typescript-language-server',
+    '4.4.1',
+  )
+  const sdk = installed('typescript-legacy/package.json', 'typescript-legacy', '5.9.3')
+  const legacyRoot = join(root, 'typescript-legacy')
+  await mkdir(join(legacyRoot, 'server'), { recursive: true })
+  await mkdir(join(legacyRoot, 'typescript/lib'), { recursive: true })
+  const libs = (await readdir(join(sdk, 'lib')))
+    .filter((name) => /^lib.*\.d\.ts$/u.test(name))
+    .toSorted()
+  if (!libs.includes('lib.d.ts') || libs.length > 256) throw new Error('Invalid legacy libraries')
+  const resources = [
+    [
+      'disable-ts-plugins.cjs',
+      join(dirname(fileURLToPath(import.meta.url)), 'disable-ts-plugins.cjs'),
+    ],
+    ['server/cli.mjs', join(server, 'lib/cli.mjs')],
+    ['server/package.json', join(server, 'package.json')],
+    // The unmodified CLI reads ../package.json relative to server/cli.mjs.
+    ['package.json', join(server, 'package.json')],
+    ['typescript/package.json', join(sdk, 'package.json')],
+    ...['tsserver.js', '_tsserver.js', 'typescript.js', 'watchGuard.js', ...libs].map((name) => [
+      'typescript/lib/' + name,
+      join(sdk, 'lib', name),
+    ]),
+  ]
+  for (const [name, source] of resources) {
+    // oxlint-disable-next-line no-await-in-loop -- Copy and pin one SDK file at a time.
+    const data = await readFile(source)
+    manifest.legacy[name] = digest(data)
+    // oxlint-disable-next-line no-await-in-loop -- Write the same bytes that were hashed.
+    await writeFile(join(legacyRoot, name), data)
+  }
   const json = JSON.stringify(manifest)
+  if (Buffer.byteLength(json) > 65536) throw new Error('Code intelligence manifest too large')
   await writeFile(join(root, 'manifest.json'), json)
   // This separate pin is included in the integrity-protected app.asar.
   await writeFile(join(out, 'code-intelligence.sha256'), digest(json))
@@ -89,6 +126,8 @@ export async function inspectCodeIntelligenceResources(
   { postSign = false } = {},
 ) {
   const root = join(nativeDir, 'code-intelligence')
+  if (!(await lstat(root)).isDirectory() || !(await lstat(join(root, 'manifest.json'))).isFile())
+    throw new Error('Unexpected code intelligence resource')
   const json = await readFile(join(root, 'manifest.json'))
   if (digest(json) !== (await readFile(join(out, 'code-intelligence.sha256'), 'utf8')))
     throw new Error('Code intelligence manifest mismatch')
@@ -107,7 +146,16 @@ export async function inspectCodeIntelligenceResources(
     ['ripgrep/rg' + suffix, 'rg'],
   ])
   for (const file of Object.keys(manifest.declarations)) files.set('typescript/lib/' + file, 'lib')
-  const directories = new Set(['typescript', 'typescript/lib', 'ripgrep'])
+  for (const file of Object.keys(manifest.legacy)) files.set('typescript-legacy/' + file, 'legacy')
+  const directories = new Set([
+    'typescript',
+    'typescript/lib',
+    'ripgrep',
+    'typescript-legacy',
+    'typescript-legacy/server',
+    'typescript-legacy/typescript',
+    'typescript-legacy/typescript/lib',
+  ])
   for (const entry of await readdir(root, { recursive: true })) {
     const name = entry.replaceAll('\\', '/')
     const file = join(root, entry)
@@ -117,7 +165,11 @@ export async function inspectCodeIntelligenceResources(
     if (!stat.isFile() || !files.has(name)) throw new Error('Unexpected code intelligence resource')
     const key = files.get(name)
     files.delete(name)
-    if (key === 'lib') {
+    if (key === 'legacy') {
+      // oxlint-disable-next-line no-await-in-loop -- Check one SDK file at a time.
+      if (digest(await readFile(file)) !== manifest.legacy[name.slice('typescript-legacy/'.length)])
+        throw new Error('Legacy TypeScript resource mismatch')
+    } else if (key === 'lib') {
       if (
         // oxlint-disable-next-line no-await-in-loop -- Verify one library buffer at a time.
         digest(await readFile(file)) !== manifest.declarations[name.slice('typescript/lib/'.length)]

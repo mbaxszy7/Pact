@@ -96,6 +96,20 @@ export const builtins: Descriptor[] = [
       hxx: 'cpp',
     },
   },
+  {
+    id: 'java',
+    displayName: 'Java',
+    command: 'jdtls',
+    args: [],
+    languages: { java: 'java' },
+    trust: true,
+    settings: {
+      java: {
+        autobuild: { enabled: false },
+        import: { generatesMetadataFilesAtProjectRoot: false },
+      },
+    },
+  },
 ]
 export function descriptors(settings: CodeIntelligenceSettings, projectId?: string): Descriptor[] {
   const custom = settings.customServers.filter(

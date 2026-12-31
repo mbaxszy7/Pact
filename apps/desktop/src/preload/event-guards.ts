@@ -214,6 +214,10 @@ const codeStatus = fields<CodeServerStatus>({
     'approval_invalidated',
     'blocked_by_policy',
   ),
+  engineKind: optional(oneOf('tsgo', 'ts-legacy')),
+  compatibilityIssue: optional(
+    oneOf('node_missing', 'node_incompatible', 'jdk_missing', 'jdk_incompatible'),
+  ),
   trustedWorkspace: optional(booleanValue),
   serverGeneration: optional(codeText),
   executablePath: (v) => v === undefined,
@@ -226,7 +230,7 @@ export const codeIntelligenceChanged = fields<CodeIntelligenceChanged>({
   workspaceGeneration: optional(codeText),
   settingsRevision: optional(count),
   statuses: optional(
-    (value) => Array.isArray(value) && value.length <= 23 && value.every(codeStatus),
+    (value) => Array.isArray(value) && value.length <= 24 && value.every(codeStatus),
   ),
 })
 export const runtimePreparationInvalidatedEvent = fields<RuntimePreparationInvalidatedEvent>({

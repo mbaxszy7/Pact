@@ -55,6 +55,7 @@ const LANGUAGE_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   html: 'HTML',
   vue: 'Vue',
   python: 'Python',
+  java: 'Java',
   go: 'Go',
   rust: 'Rust',
   cpp: 'C++',

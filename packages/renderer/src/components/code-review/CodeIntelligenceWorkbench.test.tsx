@@ -13,7 +13,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { CodeIntelligenceChanged, CodeServerStatus, DesktopBridge } from '@pact/contracts'
 
-import { matchServerIdForPath, useCodeIntelligence } from '../../app/useCodeIntelligence'
+import {
+  matchServerIdForPath,
+  mergeCodeServerStatuses,
+  useCodeIntelligence,
+} from '../../app/useCodeIntelligence'
+import { useCodeReviewWorkbench } from '../../app/useCodeReviewWorkbench'
 import { LocaleProvider } from '../../i18n/LocaleProvider'
 import { CodeLensLanguageServicesModal } from './CodeLensLanguageServicesModal'
 import { buildHighlightedSearchPreview, CodeReviewExplorerRail } from './CodeReviewExplorerRail'
@@ -23,6 +28,7 @@ import {
   resolveCodeReviewStageState,
 } from './CodeReviewRichPreviewStage'
 import { CodeReviewStatusBar } from './CodeReviewStatusBar'
+import { CodeReviewWalkthroughBar } from './CodeReviewWalkthroughBar'
 
 const SESSION_ID = '11111111-1111-4111-8111-111111111111'
 const PROJECT_ID = '22222222-2222-4222-8222-222222222222'
@@ -370,7 +376,11 @@ describe('Code Lens IDE read-only UI (Stage 2B)', () => {
     expect(testBtn).not.toBeNull()
     fireEvent.click(testBtn)
     await waitFor(() => {
-      expect(onReprobe).toHaveBeenCalledWith({ serverId: 'go', testHandshake: true })
+      expect(onReprobe).toHaveBeenCalledWith({
+        serverId: 'go',
+        refreshPath: true,
+        testHandshake: true,
+      })
     })
 
     // Switch to Custom LSP tab and open add form.
@@ -971,5 +981,278 @@ describe('Code Lens IDE read-only UI (Stage 2B)', () => {
       </LocaleProvider>,
     )
     expect(statusRender.container.querySelector('[data-pact-code-status-flyout]')).toBeNull()
+  })
+
+  it('CodeReviewWalkthroughBar exposes Language Services… in display options popover and invokes callback', () => {
+    const onOpenLanguageServices = vi.fn<() => void>()
+    const noop = vi.fn<() => void>()
+    const { container } = render(
+      <LocaleProvider>
+        <CodeReviewWalkthroughBar
+          activePath="src/app.ts"
+          isChangedFile={false}
+          fileAccepted={false}
+          currentHunkIndex={0}
+          totalHunks={0}
+          viewMode="file"
+          renderSideBySide={false}
+          foldUnchanged={false}
+          rejecting={false}
+          onPrevHunk={noop}
+          onNextHunk={noop}
+          onAcceptFile={noop}
+          onRejectFile={noop}
+          onViewModeChange={noop}
+          onToggleSplit={noop}
+          onToggleFold={noop}
+          onRefresh={noop}
+          onOpenLanguageServices={onOpenLanguageServices}
+        />
+      </LocaleProvider>,
+    )
+
+    fireEvent.click(container.querySelector('[data-pact-cr-view-options-btn]')!)
+    const menuBtn = container.querySelector('[data-pact-cr-open-language-services]')
+    expect(menuBtn).not.toBeNull()
+    fireEvent.click(menuBtn!)
+    expect(onOpenLanguageServices).toHaveBeenCalledTimes(1)
+  })
+
+  it('CodeLensLanguageServicesModal auto-reprobes on open and window focus, hides install banner when detected, and exposes Re-detect + TS 5.9 badge + Java card', async () => {
+    const onReprobe = vi.fn<
+      (options?: {
+        readonly serverId?: string | undefined
+        readonly refreshPath?: boolean | undefined
+        readonly restart?: boolean | undefined
+        readonly testHandshake?: boolean | undefined
+      }) => Promise<undefined>
+    >(async () => undefined)
+    const onConfigure = vi.fn<() => Promise<{ ok: boolean }>>(async () => ({ ok: true }))
+
+    const statuses: CodeServerStatus[] = [
+      makeServerStatus({ serverId: 'typescript', engineKind: 'ts-legacy' }),
+      makeServerStatus({
+        serverId: 'angular',
+        displayName: 'Angular',
+        availability: 'dependencies_missing',
+        phase: 'idle',
+        executablePath: '/opt/homebrew/bin/ngserver',
+        nodeExecutablePath: '/opt/homebrew/bin/node',
+      }),
+      makeServerStatus({
+        serverId: 'python',
+        displayName: 'Python',
+        availability: 'missing',
+        phase: 'idle',
+      }),
+      makeServerStatus({
+        serverId: 'java',
+        displayName: 'Java',
+        availability: 'missing',
+        phase: 'idle',
+        compatibilityIssue: 'jdk_missing',
+      }),
+    ]
+
+    const { container } = render(
+      <LocaleProvider>
+        <CodeLensLanguageServicesModal
+          open
+          sessionId={SESSION_ID}
+          projectId={PROJECT_ID}
+          isRemote={false}
+          platform="darwin"
+          statuses={statuses}
+          customServers={[]}
+          reprobing={false}
+          onClose={vi.fn<() => void>()}
+          onReprobe={onReprobe}
+          onConfigure={onConfigure}
+        />
+      </LocaleProvider>,
+    )
+
+    // Auto-reprobes on modal open with refreshPath: true
+    expect(onReprobe).toHaveBeenCalledWith({ refreshPath: true })
+    // TypeScript shows Built-in · TS 5.9 badge
+    expect(
+      container.querySelector('[data-pact-lsp-engine-badge="ts-legacy"]')?.textContent,
+    ).toContain('TS 5.9')
+    // Angular has executablePath detected -> install banner hidden, contextual hint + Re-detect visible!
+    expect(container.querySelector('[data-pact-lsp-install-banner="angular"]')).toBeNull()
+    expect(container.querySelector('[data-pact-lsp-compat-hint="angular"]')).not.toBeNull()
+    expect(
+      container.querySelector<HTMLInputElement>('[data-pact-lsp-exec-input="angular"]')?.value,
+    ).toBe('/opt/homebrew/bin/ngserver')
+    // Python shows npm install -g pyright, Java shows brew install jdtls + jdk_missing hint
+    expect(
+      container.querySelector('[data-pact-lsp-install-banner="python"]')?.textContent,
+    ).toContain('npm install -g pyright')
+    expect(container.querySelector('[data-pact-lsp-install-banner="java"]')?.textContent).toContain(
+      'brew install jdtls',
+    )
+    expect(container.querySelector('[data-pact-lsp-compat-hint="java"]')).not.toBeNull()
+
+    // Per-card Re-detect triggers targeted refreshPath: true
+    onReprobe.mockClear()
+    fireEvent.click(container.querySelector('[data-pact-lsp-redetect="angular"]')!)
+    expect(onReprobe).toHaveBeenCalledWith({ serverId: 'angular', refreshPath: true })
+  })
+
+  it('CodeLensLanguageServicesModal keeps TypeScript Node recovery controls visible on approval_invalidated without compatibilityIssue, and mergeCodeServerStatuses clears stale compatibilityIssue', async () => {
+    const onConfigure = vi.fn<() => Promise<{ ok: boolean }>>(async () => ({ ok: true }))
+    const { container } = render(
+      <LocaleProvider>
+        <CodeLensLanguageServicesModal
+          open
+          sessionId={SESSION_ID}
+          projectId={PROJECT_ID}
+          isRemote={false}
+          platform="darwin"
+          statuses={[
+            makeServerStatus({
+              serverId: 'typescript',
+              availability: 'approval_invalidated',
+              phase: 'idle',
+            }),
+          ]}
+          customServers={[]}
+          reprobing={false}
+          onClose={vi.fn<() => void>()}
+          onReprobe={vi.fn<() => Promise<undefined>>(async () => undefined)}
+          onConfigure={onConfigure}
+        />
+      </LocaleProvider>,
+    )
+
+    // Recovery Node input & Save button must be rendered so user can clear/re-approve stale pin!
+    expect(container.querySelector('[data-pact-lsp-node-input="typescript"]')).not.toBeNull()
+    fireEvent.click(container.querySelector('[data-pact-lsp-save="typescript"]')!)
+    await waitFor(() => {
+      expect(onConfigure).toHaveBeenCalledWith({
+        action: 'set_builtin_override',
+        serverId: 'typescript',
+        clearNodeExecutablePath: true,
+      })
+    })
+
+    // mergeCodeServerStatuses clears stale compatibilityIssue on newer ready push while preserving host paths
+    const merged = mergeCodeServerStatuses(
+      [
+        makeServerStatus({
+          serverId: 'typescript',
+          availability: 'builtin',
+          phase: 'idle',
+          engineKind: 'tsgo',
+          compatibilityIssue: 'node_missing',
+          executablePath: '/bundled/tsc',
+        }),
+      ],
+      [
+        makeServerStatus({
+          serverId: 'typescript',
+          availability: 'builtin',
+          phase: 'ready',
+          engineKind: 'ts-legacy',
+          serverGeneration: 'gen-2',
+        }),
+      ],
+    )
+    expect(merged[0]?.engineKind).toBe('ts-legacy')
+    expect(merged[0]?.compatibilityIssue).toBeUndefined()
+    expect(merged[0]?.executablePath).toBe('/bundled/tsc')
+  })
+
+  it('useCodeReviewWorkbench tracks VS Code 1:1 origin-line anchors, >=10 line jumps, intra-file jumps, and bidirectional workspace <-> dependency navigation', () => {
+    const { result } = renderHook(
+      () =>
+        useCodeReviewWorkbench({
+          sessionId: SESSION_ID,
+          projectId: PROJECT_ID,
+          activeHostKey: 'local',
+          enabled: true,
+          draftComments: [],
+          commentsRevision: 0,
+          onNotice: vi.fn<() => void>(),
+          onToast: vi.fn<() => void>(),
+        }),
+      { wrapper: LocaleProvider },
+    )
+
+    // Open File A at line 1, scroll down to line 26, record origin, then jump to File B line 4
+    act(() => {
+      result.current.openFile('src/a.ts', { line: 1, pushHistory: true })
+    })
+    act(() => {
+      result.current.recordNavigationOrigin?.({
+        kind: 'workspace',
+        path: 'src/a.ts',
+        line: 26,
+        column: 48,
+      })
+      result.current.openFile('src/b.ts', { line: 4, column: 3, pushHistory: true })
+    })
+    // From File B line 4, jump to external dependency tab (primeng/api/index.d.ts line 1)
+    act(() => {
+      result.current.recordNavigationOrigin?.({
+        kind: 'workspace',
+        path: 'src/b.ts',
+        line: 4,
+        column: 25,
+      })
+      result.current.pushNavigationEntry?.({
+        kind: 'dependency',
+        tabId: 'dep:primeng',
+        targetId: 'primeng',
+        displayName: 'index.d.ts',
+        packageLabel: 'primeng/api',
+        languageId: 'typescript',
+        line: 1,
+        column: 18,
+      })
+    })
+
+    expect(result.current.canGoBack).toBe(true)
+    expect(result.current.canGoForward).toBe(false)
+
+    // Back 1: primeng -> src/b.ts line 4
+    let back1: ReturnType<typeof result.current.goBack> = undefined
+    act(() => {
+      back1 = result.current.goBack()
+    })
+    expect(back1).toMatchObject({ kind: 'workspace', path: 'src/b.ts', line: 4, column: 25 })
+    expect(result.current.activePath).toBe('src/b.ts')
+    expect(result.current.activeLocation?.lineStart).toBe(4)
+
+    // Back 2: src/b.ts -> src/a.ts origin line 26 (appended because |26 - 1| >= 10!)
+    let back2: ReturnType<typeof result.current.goBack> = undefined
+    act(() => {
+      back2 = result.current.goBack()
+    })
+    expect(back2).toMatchObject({ kind: 'workspace', path: 'src/a.ts', line: 26, column: 48 })
+    expect(result.current.activePath).toBe('src/a.ts')
+    expect(result.current.activeLocation?.lineStart).toBe(26)
+
+    // Back 3: src/a.ts line 26 -> src/a.ts initial line 1
+    let back3: ReturnType<typeof result.current.goBack> = undefined
+    act(() => {
+      back3 = result.current.goBack()
+    })
+    expect(back3).toMatchObject({ kind: 'workspace', path: 'src/a.ts', line: 1 })
+
+    // Forward all the way back to external dependency tab!
+    let fwd3: ReturnType<typeof result.current.goForward> = undefined
+    act(() => {
+      result.current.goForward()
+      result.current.goForward()
+      fwd3 = result.current.goForward()
+    })
+    expect(fwd3).toMatchObject({
+      kind: 'dependency',
+      tabId: 'dep:primeng',
+      targetId: 'primeng',
+      line: 1,
+    })
+    expect(result.current.canGoForward).toBe(false)
   })
 })

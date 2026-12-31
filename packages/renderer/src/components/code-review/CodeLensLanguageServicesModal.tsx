@@ -11,7 +11,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 import type {
   CodeBuiltinServerId,
@@ -30,6 +30,7 @@ export interface CodeLensLanguageServicesModalProps {
   readonly sessionId: string
   readonly projectId: string
   readonly isRemote: boolean
+  readonly platform?: string | undefined
   readonly focusServerId?: string | undefined
   readonly statuses: readonly CodeServerStatus[]
   readonly customServers: readonly CustomCodeServer[]
@@ -46,7 +47,16 @@ export interface CodeLensLanguageServicesModalProps {
   ) => Promise<{ ok: boolean; message?: string | undefined }>
 }
 
-const BUILTIN_IDS = new Set<string>(['typescript', 'angular', 'vue', 'python', 'go', 'rust', 'cpp'])
+const BUILTIN_IDS = new Set<string>([
+  'typescript',
+  'angular',
+  'vue',
+  'python',
+  'java',
+  'go',
+  'rust',
+  'cpp',
+])
 
 function isBuiltinServerId(id: string | undefined): id is CodeBuiltinServerId {
   return id !== undefined && BUILTIN_IDS.has(id)
@@ -71,17 +81,31 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   )
 }
 
-const INSTALL_COMMANDS: Partial<Record<CodeBuiltinServerId, string>> = {
-  angular: 'npm install -g @angular/language-server',
-  vue: 'npm install -g @vue/language-server@2.2.12',
-  python: 'brew install astral-sh/tap/ty',
-  go: 'go install golang.org/x/tools/gopls@latest',
-  rust: 'rustup component add rust-analyzer',
-  cpp: 'brew install llvm',
+function getInstallCommand(serverId: CodeBuiltinServerId, isWindows: boolean): string | undefined {
+  switch (serverId) {
+    case 'angular':
+      return 'npm install -g @angular/language-server'
+    case 'vue':
+      return 'npm install -g @vue/language-server@2.2.12'
+    case 'python':
+      return 'npm install -g pyright'
+    case 'java':
+      return isWindows ? 'scoop install jdtls' : 'brew install jdtls'
+    case 'go':
+      return 'go install golang.org/x/tools/gopls@latest'
+    case 'rust':
+      return 'rustup component add rust-analyzer'
+    case 'cpp':
+      return isWindows ? 'winget install LLVM.LLVM' : 'brew install llvm'
+    default:
+      return undefined
+  }
 }
 
-const TRUST_REQUIRED_BUILTINS = new Set<string>(['angular', 'vue', 'rust'])
-const NODE_BASED_BUILTINS = new Set<string>(['angular', 'vue'])
+const TRUST_REQUIRED_BUILTINS = new Set<string>(['angular', 'vue', 'rust', 'java'])
+const NODE_BASED_BUILTINS = new Set<string>(['angular', 'vue', 'python'])
+
+const AUTO_REPROBE_THROTTLE_MS = 1500
 
 interface CustomDraft {
   id: string
@@ -114,6 +138,7 @@ export function CodeLensLanguageServicesModal({
   sessionId,
   projectId,
   isRemote,
+  platform,
   focusServerId,
   statuses,
   customServers,
@@ -123,6 +148,9 @@ export function CodeLensLanguageServicesModal({
   onConfigure,
 }: CodeLensLanguageServicesModalProps): React.JSX.Element | null {
   const { t } = useI18n()
+  const isWindows = platform
+    ? platform === 'win32'
+    : typeof navigator !== 'undefined' && /win/iu.test(navigator.platform)
   const [tab, setTab] = useState<'builtin' | 'custom'>(() =>
     focusServerId && !isBuiltinServerId(focusServerId) ? 'custom' : 'builtin',
   )
@@ -133,10 +161,26 @@ export function CodeLensLanguageServicesModal({
   )
   const [errorMessage, setErrorMessage] = useState<string | undefined>(undefined)
   const [builtinDrafts, setBuiltinDrafts] = useState<
-    Record<string, { executablePath: string; nodeExecutablePath: string; projectOnly: boolean }>
+    Record<
+      string,
+      {
+        executablePath: string
+        nodeExecutablePath: string
+        projectOnly: boolean
+        execDirty?: boolean | undefined
+        nodeDirty?: boolean | undefined
+      }
+    >
   >({})
   const [addingCustom, setAddingCustom] = useState(false)
   const [customDraft, setCustomDraft] = useState<CustomDraft>(EMPTY_CUSTOM_DRAFT)
+  const lastAutoReprobeAtRef = useRef(0)
+  const reprobingRef = useRef(reprobing)
+  const onReprobeRef = useRef(onReprobe)
+  useEffect(() => {
+    reprobingRef.current = reprobing
+    onReprobeRef.current = onReprobe
+  }, [onReprobe, reprobing])
 
   useEffect(() => {
     if (!open) return undefined
@@ -151,6 +195,60 @@ export function CodeLensLanguageServicesModal({
     return () => window.removeEventListener('keydown', onKeyDown, true)
   }, [onClose, open])
 
+  // Auto-detect newly installed language servers when opening modal or returning from Terminal
+  useEffect(() => {
+    if (!open || isRemote) return undefined
+    const triggerAutoReprobe = (force: boolean): void => {
+      if (reprobingRef.current) return
+      const now = Date.now()
+      if (!force && now - lastAutoReprobeAtRef.current < AUTO_REPROBE_THROTTLE_MS) return
+      lastAutoReprobeAtRef.current = now
+      void onReprobeRef.current({ refreshPath: true })
+    }
+    triggerAutoReprobe(true)
+    const onWindowFocus = (): void => {
+      triggerAutoReprobe(false)
+    }
+    const onVisibilityChange = (): void => {
+      if (document.visibilityState === 'visible') {
+        triggerAutoReprobe(false)
+      }
+    }
+    window.addEventListener('focus', onWindowFocus)
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      window.removeEventListener('focus', onWindowFocus)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+  }, [isRemote, open])
+
+  const handleRedetectServer = useCallback(
+    async (serverId: string): Promise<void> => {
+      setBuiltinDrafts((prev) => {
+        if (!(serverId in prev)) return prev
+        const next = { ...prev }
+        delete next[serverId]
+        return next
+      })
+      lastAutoReprobeAtRef.current = Date.now()
+      await onReprobe({ serverId, refreshPath: true })
+    },
+    [onReprobe],
+  )
+
+  const handleTestHandshake = useCallback(
+    async (serverId: string): Promise<void> => {
+      setHandshakeState((prev) => ({ ...prev, [serverId]: 'testing' }))
+      lastAutoReprobeAtRef.current = Date.now()
+      const res = await onReprobe({ serverId, refreshPath: true, testHandshake: true })
+      setHandshakeState((prev) => ({
+        ...prev,
+        [serverId]: res?.handshake?.ok ? 'ok' : 'failed',
+      }))
+    },
+    [onReprobe],
+  )
+
   if (!open) return null
 
   const builtinStatuses = statuses.filter((s) => isBuiltinServerId(s.serverId))
@@ -163,25 +261,24 @@ export function CodeLensLanguageServicesModal({
     }, 1600)
   }
 
-  const handleTestHandshake = async (serverId: string): Promise<void> => {
-    setHandshakeState((prev) => ({ ...prev, [serverId]: 'testing' }))
-    const res = await onReprobe({ serverId, testHandshake: true })
-    setHandshakeState((prev) => ({
-      ...prev,
-      [serverId]: res?.handshake?.ok ? 'ok' : 'failed',
-    }))
-  }
-
   const handleSaveBuiltin = async (status: CodeServerStatus): Promise<void> => {
-    const draft = builtinDrafts[status.serverId] ?? {
-      executablePath: status.executablePath ?? '',
-      nodeExecutablePath: status.nodeExecutablePath ?? '',
-      projectOnly: false,
+    const rawDraft = builtinDrafts[status.serverId]
+    const draft = {
+      executablePath:
+        rawDraft?.execDirty === true ? rawDraft.executablePath : (status.executablePath ?? ''),
+      nodeExecutablePath:
+        rawDraft?.nodeDirty === true
+          ? rawDraft.nodeExecutablePath
+          : (status.nodeExecutablePath ?? ''),
+      projectOnly: rawDraft?.projectOnly ?? false,
+      execDirty: rawDraft?.execDirty ?? false,
+      nodeDirty: rawDraft?.nodeDirty ?? false,
     }
     setSavingId(status.serverId)
     setErrorMessage(undefined)
     try {
-      const execPath = draft.executablePath.trim()
+      const isBundledTs = status.serverId === 'typescript'
+      const execPath = isBundledTs ? '' : draft.executablePath.trim()
       const nodePath = draft.nodeExecutablePath.trim()
       const outcome = draft.projectOnly
         ? await onConfigure({
@@ -189,7 +286,7 @@ export function CodeLensLanguageServicesModal({
             projectId,
             sessionId,
             serverId: status.serverId,
-            ...(execPath ? { executablePath: execPath } : {}),
+            ...(execPath && (draft.execDirty || !isBundledTs) ? { executablePath: execPath } : {}),
             ...(nodePath ? { nodeExecutablePath: nodePath } : {}),
             ...(!execPath && !nodePath ? { clear: true } : {}),
             ...(TRUST_REQUIRED_BUILTINS.has(status.serverId) ? { trustedWorkspace: true } : {}),
@@ -198,11 +295,22 @@ export function CodeLensLanguageServicesModal({
           ? await onConfigure({
               action: 'set_builtin_override',
               serverId: status.serverId,
-              ...(execPath ? { executablePath: execPath } : { clearExecutablePath: true }),
+              ...(isBundledTs
+                ? {}
+                : execPath
+                  ? { executablePath: execPath }
+                  : { clearExecutablePath: true }),
               ...(nodePath ? { nodeExecutablePath: nodePath } : { clearNodeExecutablePath: true }),
             })
           : { ok: false, message: t('code_review.lsp_modal.save_failed') }
-      if (!outcome.ok) {
+      if (outcome.ok) {
+        setBuiltinDrafts((prev) => {
+          if (!(status.serverId in prev)) return prev
+          const next = { ...prev }
+          delete next[status.serverId]
+          return next
+        })
+      } else {
         setErrorMessage(outcome.message ?? t('code_review.lsp_modal.save_failed'))
       }
     } finally {
@@ -373,16 +481,54 @@ export function CodeLensLanguageServicesModal({
               {builtinStatuses.map((status) => {
                 const isBundled = status.serverId === 'typescript'
                 const installCmd = isBuiltinServerId(status.serverId)
-                  ? INSTALL_COMMANDS[status.serverId]
+                  ? getInstallCommand(status.serverId, isWindows)
                   : undefined
-                const draft = builtinDrafts[status.serverId] ?? {
-                  executablePath: status.executablePath ?? '',
-                  nodeExecutablePath: status.nodeExecutablePath ?? '',
-                  projectOnly: false,
+                const rawDraft = builtinDrafts[status.serverId]
+                const draft = {
+                  executablePath:
+                    rawDraft?.execDirty === true
+                      ? rawDraft.executablePath
+                      : (status.executablePath ?? ''),
+                  nodeExecutablePath:
+                    rawDraft?.nodeDirty === true
+                      ? rawDraft.nodeExecutablePath
+                      : (status.nodeExecutablePath ?? ''),
+                  projectOnly: rawDraft?.projectOnly ?? false,
+                  execDirty: rawDraft?.execDirty ?? false,
+                  nodeDirty: rawDraft?.nodeDirty ?? false,
                 }
                 const hs = handshakeState[status.serverId]
                 const isReady =
                   status.availability === 'builtin' || status.availability === 'available'
+                const showInstallBanner =
+                  Boolean(installCmd) &&
+                  !isRemote &&
+                  status.availability === 'missing' &&
+                  !status.executablePath
+                const compatHint =
+                  status.compatibilityIssue === 'node_missing'
+                    ? t('code_review.lsp_modal.compat_node_missing')
+                    : status.compatibilityIssue === 'node_incompatible'
+                      ? t('code_review.lsp_modal.compat_node_incompatible')
+                      : status.compatibilityIssue === 'jdk_missing'
+                        ? t('code_review.lsp_modal.compat_jdk_missing')
+                        : status.compatibilityIssue === 'jdk_incompatible'
+                          ? t('code_review.lsp_modal.compat_jdk_incompatible')
+                          : status.availability === 'dependencies_missing' && status.executablePath
+                            ? t('code_review.lsp_modal.deps_missing_hint')
+                            : undefined
+                const showTsNodeConfig =
+                  isBundled &&
+                  !isRemote &&
+                  (status.compatibilityIssue === 'node_missing' ||
+                    status.compatibilityIssue === 'node_incompatible' ||
+                    (status.availability !== 'builtin' && status.availability !== 'disabled'))
+                const bundledBadgeLabel =
+                  status.engineKind === 'ts-legacy'
+                    ? t('code_review.lsp_modal.bundled_ts_legacy_badge')
+                    : status.engineKind === 'tsgo'
+                      ? t('code_review.lsp_modal.bundled_tsgo_badge')
+                      : t('code_review.lsp_modal.bundled_badge')
                 return (
                   <div
                     key={status.serverId}
@@ -397,8 +543,11 @@ export function CodeLensLanguageServicesModal({
                       <div className="flex items-center gap-2">
                         <span className="font-medium text-primary">{status.displayName}</span>
                         {isBundled ? (
-                          <span className="rounded bg-surface-muted px-1.5 py-0.5 text-[10px] font-medium text-secondary">
-                            {t('code_review.lsp_modal.bundled_badge')}
+                          <span
+                            data-pact-lsp-engine-badge={status.engineKind ?? 'tsgo'}
+                            className="rounded bg-surface-muted px-1.5 py-0.5 text-[10px] font-medium text-secondary"
+                          >
+                            {bundledBadgeLabel}
                           </span>
                         ) : null}
                         <span
@@ -482,8 +631,11 @@ export function CodeLensLanguageServicesModal({
                       ) : null}
                     </div>
 
-                    {installCmd && !isReady && !isRemote ? (
-                      <div className="mt-2 flex items-center gap-2 rounded-lg bg-surface-muted px-2.5 py-1.5 font-mono text-[11px] text-secondary">
+                    {showInstallBanner && installCmd ? (
+                      <div
+                        data-pact-lsp-install-banner={status.serverId}
+                        className="mt-2 flex items-center gap-2 rounded-lg bg-surface-muted px-2.5 py-1.5 font-mono text-[11px] text-secondary"
+                      >
                         <span className="shrink-0 font-sans text-tertiary">
                           {t('code_review.lsp_modal.install_hint')}
                         </span>
@@ -508,49 +660,69 @@ export function CodeLensLanguageServicesModal({
                       </div>
                     ) : null}
 
-                    {!isBundled && !isRemote ? (
+                    {compatHint && !isRemote ? (
+                      <p
+                        data-pact-lsp-compat-hint={status.serverId}
+                        className="mt-2 rounded-lg bg-surface-muted/70 px-2.5 py-1.5 text-[11px] leading-relaxed text-secondary"
+                      >
+                        {compatHint}
+                      </p>
+                    ) : null}
+
+                    {(!isBundled || showTsNodeConfig) && !isRemote ? (
                       <div className="mt-2.5 space-y-2 border-t border-border/60 pt-2.5">
-                        <div className="flex items-center gap-1.5">
-                          <input
-                            type="text"
-                            data-pact-lsp-exec-input={status.serverId}
-                            value={draft.executablePath}
-                            placeholder={t('code_review.lsp_modal.executable_placeholder')}
-                            onChange={(e) =>
-                              setBuiltinDrafts((prev) => ({
-                                ...prev,
-                                [status.serverId]: { ...draft, executablePath: e.target.value },
-                              }))
-                            }
-                            className="h-7 min-w-0 flex-1 rounded-lg border border-border bg-surface-muted/50 px-2 font-mono text-[11px] text-primary outline-none focus:border-focus"
-                          />
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void browseExecutablePath('server', (picked) =>
-                                setBuiltinDrafts((prev) => {
-                                  const cur = prev[status.serverId] ?? {
-                                    executablePath: status.executablePath ?? '',
-                                    nodeExecutablePath: status.nodeExecutablePath ?? '',
-                                    projectOnly: false,
-                                  }
-                                  return {
-                                    ...prev,
-                                    [status.serverId]: { ...cur, executablePath: picked },
-                                  }
-                                }),
-                              )
-                            }
-                            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg border border-border px-2 text-[11px] text-secondary hover:bg-row-hover hover:text-primary"
-                          >
-                            <FolderOpen aria-hidden="true" className="size-3" />
-                            <span>{t('code_review.lsp_modal.browse')}</span>
-                          </button>
-                        </div>
-                        {NODE_BASED_BUILTINS.has(status.serverId) ? (
+                        {!isBundled ? (
                           <div className="flex items-center gap-1.5">
                             <input
                               type="text"
+                              data-pact-lsp-exec-input={status.serverId}
+                              value={draft.executablePath}
+                              placeholder={t('code_review.lsp_modal.executable_placeholder')}
+                              onChange={(e) =>
+                                setBuiltinDrafts((prev) => ({
+                                  ...prev,
+                                  [status.serverId]: {
+                                    ...draft,
+                                    executablePath: e.target.value,
+                                    execDirty: true,
+                                  },
+                                }))
+                              }
+                              className="h-7 min-w-0 flex-1 rounded-lg border border-border bg-surface-muted/50 px-2 font-mono text-[11px] text-primary outline-none focus:border-focus"
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void browseExecutablePath('server', (picked) =>
+                                  setBuiltinDrafts((prev) => {
+                                    const cur = prev[status.serverId] ?? {
+                                      executablePath: status.executablePath ?? '',
+                                      nodeExecutablePath: status.nodeExecutablePath ?? '',
+                                      projectOnly: false,
+                                    }
+                                    return {
+                                      ...prev,
+                                      [status.serverId]: {
+                                        ...cur,
+                                        executablePath: picked,
+                                        execDirty: true,
+                                      },
+                                    }
+                                  }),
+                                )
+                              }
+                              className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg border border-border px-2 text-[11px] text-secondary hover:bg-row-hover hover:text-primary"
+                            >
+                              <FolderOpen aria-hidden="true" className="size-3" />
+                              <span>{t('code_review.lsp_modal.browse')}</span>
+                            </button>
+                          </div>
+                        ) : null}
+                        {NODE_BASED_BUILTINS.has(status.serverId) || showTsNodeConfig ? (
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              data-pact-lsp-node-input={status.serverId}
                               value={draft.nodeExecutablePath}
                               placeholder={t('code_review.lsp_modal.node_placeholder')}
                               onChange={(e) =>
@@ -559,6 +731,7 @@ export function CodeLensLanguageServicesModal({
                                   [status.serverId]: {
                                     ...draft,
                                     nodeExecutablePath: e.target.value,
+                                    nodeDirty: true,
                                   },
                                 }))
                               }
@@ -576,7 +749,11 @@ export function CodeLensLanguageServicesModal({
                                     }
                                     return {
                                       ...prev,
-                                      [status.serverId]: { ...cur, nodeExecutablePath: picked },
+                                      [status.serverId]: {
+                                        ...cur,
+                                        nodeExecutablePath: picked,
+                                        nodeDirty: true,
+                                      },
                                     }
                                   }),
                                 )
@@ -622,12 +799,29 @@ export function CodeLensLanguageServicesModal({
                             ) : null}
                             <button
                               type="button"
-                              data-pact-lsp-handshake={status.serverId}
-                              onClick={() => void handleTestHandshake(status.serverId)}
-                              className="inline-flex h-6 cursor-pointer items-center rounded-md border border-border px-2 text-[11px] text-secondary hover:bg-row-hover hover:text-primary"
+                              data-pact-lsp-redetect={status.serverId}
+                              disabled={reprobing}
+                              onClick={() => void handleRedetectServer(status.serverId)}
+                              className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-border px-2 text-[11px] text-secondary hover:bg-row-hover hover:text-primary disabled:opacity-50"
                             >
-                              {t('code_review.lsp_modal.test_handshake')}
+                              <RefreshCw
+                                aria-hidden="true"
+                                className={`size-3 ${reprobing ? 'animate-spin' : ''}`}
+                                strokeWidth={1.8}
+                              />
+                              <span>{t('code_review.lsp_modal.redetect')}</span>
                             </button>
+                            {!isBundled ? (
+                              <button
+                                type="button"
+                                data-pact-lsp-handshake={status.serverId}
+                                disabled={reprobing}
+                                onClick={() => void handleTestHandshake(status.serverId)}
+                                className="inline-flex h-6 cursor-pointer items-center rounded-md border border-border px-2 text-[11px] text-secondary hover:bg-row-hover hover:text-primary disabled:opacity-50"
+                              >
+                                {t('code_review.lsp_modal.test_handshake')}
+                              </button>
+                            ) : null}
                             <button
                               type="button"
                               data-pact-lsp-save={status.serverId}
@@ -867,8 +1061,9 @@ export function CodeLensLanguageServicesModal({
                             <button
                               type="button"
                               data-pact-lsp-handshake={server.id}
+                              disabled={reprobing}
                               onClick={() => void handleTestHandshake(server.id)}
-                              className="inline-flex h-6 cursor-pointer items-center rounded-md border border-border px-2 text-[11px] text-secondary hover:bg-row-hover hover:text-primary"
+                              className="inline-flex h-6 cursor-pointer items-center rounded-md border border-border px-2 text-[11px] text-secondary hover:bg-row-hover hover:text-primary disabled:opacity-50"
                             >
                               {t('code_review.lsp_modal.test_handshake')}
                             </button>

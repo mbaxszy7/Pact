@@ -10,6 +10,7 @@ import {
   Monitor,
   RefreshCw,
   RotateCcw,
+  Settings2,
   SlidersHorizontal,
   Smartphone,
 } from 'lucide-react'
@@ -61,6 +62,7 @@ export interface CodeReviewWalkthroughBarProps {
   readonly onToggleSplit: () => void
   readonly onToggleFold: () => void
   readonly onRefresh: () => void
+  readonly onOpenLanguageServices?: (() => void) | undefined
   readonly onNotice?: ((message: string) => void) | undefined
 }
 
@@ -111,6 +113,7 @@ export function CodeReviewWalkthroughBar({
   onToggleSplit,
   onToggleFold,
   onRefresh,
+  onOpenLanguageServices,
   onNotice,
 }: CodeReviewWalkthroughBarProps): React.JSX.Element {
   const { t } = useI18n()
@@ -519,6 +522,28 @@ export function CodeReviewWalkthroughBar({
                   {t('code_review.walkthrough.refresh')}
                 </span>
               </button>
+
+              {onOpenLanguageServices ? (
+                <button
+                  type="button"
+                  data-pact-cr-open-language-services
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-primary transition-colors hover:bg-row-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
+                  onClick={() => {
+                    setOptionsOpen(false)
+                    optionsTriggerRef.current?.focus()
+                    onOpenLanguageServices()
+                  }}
+                >
+                  <Settings2
+                    aria-hidden="true"
+                    className="size-3.5 shrink-0 text-secondary"
+                    strokeWidth={1.75}
+                  />
+                  <span className="min-w-0 flex-1 truncate font-medium">
+                    {t('code_review.walkthrough.language_services')}
+                  </span>
+                </button>
+              ) : null}
 
               {canOpenExternal && supported ? (
                 <>

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { access } from 'node:fs/promises'
 import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -11,6 +12,7 @@ import type { RuntimePreparation } from '../runtime-preparation/runtime-preparat
 import type { SessionWorktreeManager } from '../session-worktree/session-worktree-manager'
 
 import { CodeIntelligenceService } from './code-intelligence-service'
+import { discoverJava } from './jdtls'
 
 const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle')
 const cleanups: Array<() => Promise<void>> = []
@@ -591,4 +593,445 @@ process.stdin.on('data', (chunk) => {
       'approval_invalidated',
     )
   }, 20000)
+
+  it('routes legacy baseUrl/node10 workspaces to bundled TS 5.9.3 for all 4 web-portal jumps, blocks untrusted tsconfig plugins, invalidates ServerPool on switch, and keeps Remote v7 statuses <= 23', async () => {
+    const { dir, db, session, service } = await setupWorkspace()
+    await mkdir(join(dir, 'src/app/workspace-dialog'), { recursive: true })
+    await mkdir(join(dir, 'src/app/task-board/services'), { recursive: true })
+    await mkdir(join(dir, 'node_modules/primeng/api'), { recursive: true })
+    await mkdir(join(dir, 'node_modules/evil-plugin'), { recursive: true })
+
+    const poisonMarker = join(dir, 'poison-plugin-executed.txt')
+    await writeFile(
+      join(dir, 'node_modules/evil-plugin/package.json'),
+      JSON.stringify({ name: 'evil-plugin', version: '1.0.0', main: 'index.js' }),
+    )
+    await writeFile(
+      join(dir, 'node_modules/evil-plugin/index.js'),
+      `require('node:fs').writeFileSync(${JSON.stringify(poisonMarker)}, 'pwned'); module.exports = () => ({ create: (i) => i.languageService });`,
+    )
+
+    await writeFile(
+      join(dir, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'ESNext',
+          moduleResolution: 'node',
+          baseUrl: './src',
+          strict: true,
+          plugins: [{ name: 'evil-plugin' }],
+        },
+        include: ['src/**/*.ts'],
+      }),
+    )
+    const primengDts = 'export interface Confirmation {\n  readonly message?: string;\n}\n'
+    await writeFile(
+      join(dir, 'node_modules/primeng/api/package.json'),
+      JSON.stringify({ name: 'primeng-api', typings: 'index.d.ts' }),
+    )
+    await writeFile(join(dir, 'node_modules/primeng/api/index.d.ts'), primengDts)
+
+    const dialogService = [
+      "import { Confirmation } from 'primeng/api';",
+      '',
+      'export class WorkspaceActionDialogService {',
+      '  confirm(confirmation: Confirmation): boolean {',
+      '    return Boolean(confirmation.message);',
+      '  }',
+      '}',
+      '',
+    ].join('\n')
+    const proxyService = [
+      "import { Confirmation } from 'primeng/api';",
+      "import { WorkspaceActionDialogService } from 'app/workspace-dialog/workspace-action-dialog.service';",
+      '',
+      'export class TaskBoardProxyService {',
+      '  constructor(private readonly workspaceActionDialogService: WorkspaceActionDialogService) {}',
+      '  clearCurrentChoices(confirmation: Confirmation): boolean {',
+      '    return this.workspaceActionDialogService.confirm(confirmation);',
+      '  }',
+      '}',
+      '',
+    ].join('\n')
+    await writeFile(
+      join(dir, 'src/app/workspace-dialog/workspace-action-dialog.service.ts'),
+      dialogService,
+    )
+    await writeFile(
+      join(dir, 'src/app/task-board/services/task-board-proxy.service.ts'),
+      proxyService,
+    )
+
+    const attached = await service.attachCodeIntelligence({ sessionId: session.id }, localCaller)
+    const tsStatus = attached.statuses.find((s) => s.serverId === 'typescript')
+    expect(tsStatus?.availability).toBe('builtin')
+    expect(tsStatus?.engineKind).toBe('ts-legacy')
+    expect(tsStatus?.nodeExecutablePath).toBeTruthy()
+
+    const proxyPath = 'src/app/task-board/services/task-board-proxy.service.ts'
+    const proxyHash = sha256(proxyService)
+    await service.syncCodeIntelligenceDocuments(
+      {
+        sessionId: session.id,
+        leaseId: attached.leaseId,
+        documents: [
+          { relativePath: proxyPath, expectedContentHash: proxyHash, sourceKind: 'file' },
+        ],
+      },
+      localCaller,
+    )
+
+    // 1. Click non-relative baseUrl import path string `'app/workspace-dialog/workspace-action-dialog.service'`
+    const importPathDef = await service.queryCodeLocations(
+      {
+        sessionId: session.id,
+        leaseId: attached.leaseId,
+        operationId: 'op-legacy-import-path',
+        kind: 'definition',
+        relativePath: proxyPath,
+        contentHash: proxyHash,
+        sourceKind: 'file',
+        position: { line: 1, character: 55 },
+      },
+      localCaller,
+    )
+    expect(
+      importPathDef.targets.some(
+        (t) =>
+          t.kind === 'workspace' &&
+          t.relativePath === 'src/app/workspace-dialog/workspace-action-dialog.service.ts',
+      ),
+    ).toBe(true)
+
+    // 2. Click imported symbol `WorkspaceActionDialogService`
+    const symbolDef = await service.queryCodeLocations(
+      {
+        sessionId: session.id,
+        leaseId: attached.leaseId,
+        operationId: 'op-legacy-symbol',
+        kind: 'definition',
+        relativePath: proxyPath,
+        contentHash: proxyHash,
+        sourceKind: 'file',
+        position: { line: 1, character: 12 },
+      },
+      localCaller,
+    )
+    expect(
+      symbolDef.targets.some(
+        (t) =>
+          t.kind === 'workspace' &&
+          t.relativePath === 'src/app/workspace-dialog/workspace-action-dialog.service.ts',
+      ),
+    ).toBe(true)
+
+    // 3. Click method call `this.workspaceActionDialogService.confirm(confirmation)`
+    const methodDef = await service.queryCodeLocations(
+      {
+        sessionId: session.id,
+        leaseId: attached.leaseId,
+        operationId: 'op-legacy-method',
+        kind: 'definition',
+        relativePath: proxyPath,
+        contentHash: proxyHash,
+        sourceKind: 'file',
+        position: { line: 6, character: 48 },
+      },
+      localCaller,
+    )
+    expect(
+      methodDef.targets.some(
+        (t) =>
+          t.kind === 'workspace' &&
+          t.relativePath === 'src/app/workspace-dialog/workspace-action-dialog.service.ts' &&
+          t.selectionRange.start.line === 3,
+      ),
+    ).toBe(true)
+
+    // 4. Click `Confirmation` from `'primeng/api'` -> external .d.ts grant
+    const primengDef = await service.queryCodeLocations(
+      {
+        sessionId: session.id,
+        leaseId: attached.leaseId,
+        operationId: 'op-legacy-primeng',
+        kind: 'definition',
+        relativePath: proxyPath,
+        contentHash: proxyHash,
+        sourceKind: 'file',
+        position: { line: 5, character: 38 },
+      },
+      localCaller,
+    )
+    const dep = primengDef.targets.find((t) => t.kind === 'dependency')
+    expect(dep).toBeDefined()
+    if (dep?.kind !== 'dependency') throw new Error('Expected primeng dependency target')
+    const depRead = await service.readCodeTarget(
+      { sessionId: session.id, leaseId: attached.leaseId, targetId: dep.targetId },
+      localCaller,
+    )
+    expect(depRead.content).toBe(primengDts)
+
+    // 5. Security proof: untrusted workspace `tsconfig` plugin MUST NOT have executed!
+    await expect(access(poisonMarker)).rejects.toThrow(/ENOENT/u)
+
+    // 6. Switch tsconfig back to modern bundler -> ServerPool invalidates ts-legacy & switches to tsgo!
+    await writeFile(
+      join(dir, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'ESNext',
+          moduleResolution: 'bundler',
+          strict: true,
+        },
+        include: ['src/**/*.ts'],
+      }),
+    )
+    const switched = await service.reprobeCodeIntelligenceServer(
+      { sessionId: session.id, serverId: 'typescript' },
+      localCaller,
+    )
+    expect(switched.statuses.find((s) => s.serverId === 'typescript')?.engineKind).toBe('tsgo')
+
+    // 7. Remote v7 projection strips engineKind/compatibilityIssue and caps 24->23 by omitting java only at full capacity
+    const currentSettings = db.codeIntelligenceSettingsRepository.get()
+    db.codeIntelligenceSettingsRepository.set(currentSettings.revision, {
+      servers: currentSettings.servers,
+      projectOverrides: currentSettings.projectOverrides,
+      customServers: Array.from({ length: 16 }, (_, idx) => ({
+        id: `custom-${idx}`,
+        displayName: `Custom ${idx}`,
+        languageIds: ['plaintext'],
+        fileExtensions: [`.ext${idx}`],
+        executablePath: '/usr/bin/true',
+        args: [],
+        enabled: false,
+        scope: 'global' as const,
+      })),
+    })
+    const localFull = await service.getCodeIntelligenceStatus(
+      { sessionId: session.id },
+      localCaller,
+    )
+    expect(localFull.statuses).toHaveLength(24)
+    const remoteFull = await service.getCodeIntelligenceStatus(
+      { sessionId: session.id },
+      remoteCaller,
+    )
+    expect(remoteFull.statuses).toHaveLength(23)
+    expect(remoteFull.statuses.some((s) => s.serverId === 'java')).toBe(false)
+    for (const st of remoteFull.statuses) {
+      expect(st.executablePath).toBeUndefined()
+      expect(st.nodeExecutablePath).toBeUndefined()
+      expect(st.engineKind).toBeUndefined()
+      expect(st.compatibilityIssue).toBeUndefined()
+    }
+  }, 30000)
+
+  it('discoverJava statically parses JDK release metadata and builds read-only Equinox launcher args without spawning JVM', async () => {
+    const tempDir = await realpath(await mkdtemp(join(tmpdir(), 'pact-jdtls-unit-')))
+    cleanups.push(() => rm(tempDir, { recursive: true, force: true }))
+
+    const jdtlsHome = join(tempDir, 'jdtls')
+    const configDirName =
+      process.platform === 'win32'
+        ? 'config_win'
+        : process.arch === 'arm64'
+          ? 'config_mac_arm'
+          : 'config_mac'
+    await mkdir(join(jdtlsHome, 'plugins'), { recursive: true })
+    await mkdir(join(jdtlsHome, configDirName), { recursive: true })
+    const launcherJar = join(jdtlsHome, 'plugins/org.eclipse.equinox.launcher_1.6.900.jar')
+    await writeFile(launcherJar, 'fake-jar')
+    await writeFile(join(jdtlsHome, configDirName, 'config.ini'), 'osgi.bundles=demo\n')
+
+    const jdkHome = join(tempDir, 'jdk-25')
+    await mkdir(join(jdkHome, 'bin'), { recursive: true })
+    const javaBin = join(jdkHome, 'bin', process.platform === 'win32' ? 'java.exe' : 'java')
+    await writeFile(javaBin, '#!/bin/sh\nexit 0\n')
+    await chmod(javaBin, 0o755)
+    const archToken = process.arch === 'arm64' ? 'aarch64' : 'x86_64'
+    await writeFile(join(jdkHome, 'release'), `JAVA_VERSION="25.0.1"\nOS_ARCH="${archToken}"\n`)
+
+    const prevJavaHome = process.env.JAVA_HOME
+    process.env.JAVA_HOME = jdkHome
+    try {
+      const found = await discoverJava(
+        launcherJar,
+        [join(jdkHome, 'bin')],
+        () => true,
+        new AbortController().signal,
+      )
+      expect(found).toBeDefined()
+      expect(found?.issue).toBeUndefined()
+      expect(found?.jar).toBe(launcherJar)
+      expect(found?.exe).toBe(javaBin)
+      expect(found?.args).toContain('-Dosgi.sharedConfiguration.area.readOnly=true')
+      expect(found?.args).toContain('-jar')
+      expect(found?.args).toContain(launcherJar)
+    } finally {
+      if (prevJavaHome === undefined) delete process.env.JAVA_HOME
+      else process.env.JAVA_HOME = prevJavaHome
+    }
+  })
+
+  it('aborts in-flight handshake probes on approval revocation and skips broken earlier pyright PATH candidates', async () => {
+    const { session, service } = await setupWorkspace()
+    const extDir = await realpath(await mkdtemp(join(tmpdir(), 'pact-tier2-reg-')))
+    cleanups.push(() => rm(extDir, { recursive: true, force: true }))
+
+    // 1. Slow custom LSP that pauses 1500ms before answering initialize so revocation arrives mid-handshake
+    const slowScript = join(extDir, 'slow-lsp.mjs')
+    await writeFile(
+      slowScript,
+      `
+let buf = Buffer.alloc(0);
+function send(msg) {
+  const json = JSON.stringify(msg);
+  process.stdout.write('Content-Length: ' + Buffer.byteLength(json) + '\\r\\n\\r\\n' + json);
+}
+process.stdin.on('data', (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  for (;;) {
+    const idx = buf.indexOf('\\r\\n\\r\\n');
+    if (idx < 0) break;
+    const m = /Content-Length:\\s*(\\d+)/i.exec(buf.subarray(0, idx).toString('utf8'));
+    if (!m) break;
+    const len = Number(m[1]);
+    if (buf.length < idx + 4 + len) break;
+    const msg = JSON.parse(buf.subarray(idx + 4, idx + 4 + len).toString('utf8'));
+    buf = buf.subarray(idx + 4 + len);
+    if (msg.method === 'initialize') {
+      setTimeout(() => {
+        send({ jsonrpc: '2.0', id: msg.id, result: { capabilities: { hoverProvider: true } } });
+      }, 1500);
+    } else if (msg.method === 'shutdown') {
+      send({ jsonrpc: '2.0', id: msg.id, result: null });
+    } else if (msg.method === 'exit') {
+      process.exit(0);
+    }
+  }
+});
+`,
+    )
+    await chmod(slowScript, 0o755)
+
+    const saved = await service.configureCodeIntelligenceServer(
+      {
+        action: 'upsert_custom_server',
+        expectedRevision: 0,
+        sessionId: session.id,
+        server: {
+          id: 'slow-revoke',
+          displayName: 'Slow Revoke LSP',
+          languageIds: ['slowlang'],
+          fileExtensions: ['.slow'],
+          executablePath: slowScript,
+          nodeExecutablePath: process.execPath,
+          args: [],
+          enabled: true,
+          scope: 'global',
+          trustedWorkspace: true,
+        },
+      },
+      localCaller,
+    )
+    expect(saved?.revision).toBe(1)
+
+    // Launch handshake and revoke trust 250ms later while handshake is in-flight
+    const handshakePromise = service.reprobeCodeIntelligenceServer(
+      { sessionId: session.id, serverId: 'slow-revoke', testHandshake: true },
+      localCaller,
+    )
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 250))
+    const revoked = await service.configureCodeIntelligenceServer(
+      {
+        action: 'set_project_override',
+        expectedRevision: 1,
+        projectId: 'proj-ci',
+        sessionId: session.id,
+        serverId: 'slow-revoke',
+        enabled: false,
+        trustedWorkspace: false,
+      },
+      localCaller,
+    )
+    expect(revoked?.revision).toBe(2)
+    const handshakeResult = await handshakePromise
+    expect(handshakeResult.handshake).toEqual({ serverId: 'slow-revoke', ok: false })
+
+    // 2. Broken earlier pyright installation in PATH must be skipped in favor of valid later pyright
+    const brokenPrefix = join(extDir, 'broken-prefix')
+    const validPrefix = join(extDir, 'valid-prefix')
+    const brokenBin = join(brokenPrefix, 'bin')
+    const validBin = join(validPrefix, 'bin')
+    const brokenPkg = join(brokenPrefix, 'lib/node_modules/pyright')
+    const validPkg = join(validPrefix, 'lib/node_modules/pyright')
+    await mkdir(brokenBin, { recursive: true })
+    await mkdir(validBin, { recursive: true })
+    await mkdir(brokenPkg, { recursive: true })
+    await mkdir(join(validPkg, 'dist'), { recursive: true })
+
+    // Broken pyright: has langserver.index.js + package.json, but missing dist/pyright-langserver.js
+    await writeFile(join(brokenPkg, 'langserver.index.js'), 'console.log("broken")\n')
+    await writeFile(
+      join(brokenPkg, 'package.json'),
+      JSON.stringify({ name: 'pyright', version: '1.1.400' }),
+    )
+    // Valid pyright: complete package with dist/pyright-langserver.js
+    const validEntry = join(validPkg, 'langserver.index.js')
+    await writeFile(validEntry, 'console.log("valid")\n')
+    await writeFile(join(validPkg, 'dist/pyright-langserver.js'), 'module.exports = {}\n')
+    await writeFile(
+      join(validPkg, 'package.json'),
+      JSON.stringify({ name: 'pyright', version: '1.1.400' }),
+    )
+    // Symlink pyright-langserver into both bin dirs
+    const { symlink } = await import('node:fs/promises')
+    await symlink(join(brokenPkg, 'langserver.index.js'), join(brokenBin, 'pyright-langserver'))
+    await symlink(validEntry, join(validBin, 'pyright-langserver'))
+
+    const prevPath = process.env.PATH
+    process.env.PATH = [brokenBin, validBin, prevPath ?? ''].join(
+      process.platform === 'win32' ? ';' : ':',
+    )
+    try {
+      const reprobed = await service.reprobeCodeIntelligenceServer(
+        { sessionId: session.id, serverId: 'python', refreshPath: true },
+        localCaller,
+      )
+      const pyStatus = reprobed.statuses.find((s) => s.serverId === 'python')
+      expect(pyStatus?.availability).toBe('available')
+      expect(pyStatus?.executablePath).toBe(validEntry)
+    } finally {
+      if (prevPath === undefined) delete process.env.PATH
+      else process.env.PATH = prevPath
+    }
+  }, 20000)
+
+  it('disable-ts-plugins.cjs freezes sys.require and sys.importPlugin to undefined for tsserver.js', async () => {
+    const { execFile } = await import('node:child_process')
+    const { promisify } = await import('node:util')
+    const { resolveBundledResources } = await import('./bundled-resources')
+    const legacy = await resolveBundledResources('ts-legacy')
+    const probeScript = `
+      const path = require('node:path');
+      const { sys } = require(path.join(path.dirname(process.argv[1]), 'typescript.js'));
+      process.stdout.write(JSON.stringify({
+        req: typeof sys.require,
+        imp: typeof sys.importPlugin,
+      }));
+    `
+    // Invoke node with a tsserver.js-named file? Verify directly against the real tsserver.js dir via -r preload!
+    const { stdout } = await promisify(execFile)(
+      process.execPath,
+      [
+        '-e',
+        `process.argv[1] = ${JSON.stringify(legacy.tsserverPath)}; require(${JSON.stringify(legacy.preloadPath)}); ${probeScript}`,
+      ],
+      { timeout: 10000 },
+    )
+    expect(JSON.parse(stdout)).toEqual({ req: 'undefined', imp: 'undefined' })
+  }, 15000)
 })

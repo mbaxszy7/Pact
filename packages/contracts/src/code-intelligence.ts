@@ -43,6 +43,7 @@ export const codeBuiltinServerIdSchema = z.enum([
   'go',
   'rust',
   'cpp',
+  'java',
 ])
 export const codeServerAvailabilitySchema = z.enum([
   'builtin',
@@ -125,10 +126,14 @@ export const codeServerStatusSchema = z.strictObject({
   phase: codeServerPhaseSchema,
   executablePath: path.optional(),
   nodeExecutablePath: path.optional(),
+  engineKind: z.enum(['tsgo', 'ts-legacy']).optional(),
+  compatibilityIssue: z
+    .enum(['node_missing', 'node_incompatible', 'jdk_missing', 'jdk_incompatible'])
+    .optional(),
   trustedWorkspace: flag,
   serverGeneration: id.optional(),
 })
-const statuses = z.array(codeServerStatusSchema).max(23)
+const statuses = z.array(codeServerStatusSchema).max(24)
 const workspace = { ...session, projectId: id, workspaceGeneration: id, statuses }
 const override = {
   enabled: flag,
@@ -204,7 +209,7 @@ export const codeIntelligenceSettingsSchema = z
     revision,
     servers: z
       .array(z.strictObject({ serverId: codeBuiltinServerIdSchema, ...override, ...approval }))
-      .max(7),
+      .max(8),
     projectOverrides: z.array(z.strictObject({ ...projectOverride, ...approval })).max(64),
     customServers: z.array(customCodeServerSchema.safeExtend(approval)).max(16),
   })

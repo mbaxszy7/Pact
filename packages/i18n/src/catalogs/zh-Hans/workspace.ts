@@ -1027,6 +1027,8 @@ export const zhHansWorkspaceCatalog: LocaleCatalog<WorkspaceCatalog> = {
   'code_review.explorer.refresh_failed_banner': '无法刷新变更，正在显示上次加载的结果。',
   'code_review.walkthrough.back_aria': '后退',
   'code_review.walkthrough.forward_aria': '前进',
+  'code_review.walkthrough.back_tooltip': '后退 ({shortcut})',
+  'code_review.walkthrough.forward_tooltip': '前进 ({shortcut})',
   'code_review.walkthrough.prev_hunk': '上一处改动',
   'code_review.walkthrough.next_hunk': '下一处改动',
   'code_review.walkthrough.prev_file': '上一个文件',
@@ -1055,6 +1057,7 @@ export const zhHansWorkspaceCatalog: LocaleCatalog<WorkspaceCatalog> = {
   'code_review.walkthrough.fold_unchanged': '折叠未改行',
   'code_review.walkthrough.show_all_lines': '展开全文',
   'code_review.walkthrough.refresh': '刷新',
+  'code_review.walkthrough.language_services': '语言服务…',
   'code_review.walkthrough.view_options': '视图选项',
   'code_review.walkthrough.badge_added': '新增文件',
   'code_review.walkthrough.badge_deleted': '已删除',
@@ -1154,6 +1157,19 @@ export const zhHansWorkspaceCatalog: LocaleCatalog<WorkspaceCatalog> = {
   'code_review.lsp_modal.recheck_all': '重新检测 PATH',
   'code_review.lsp_modal.rechecking': '检测中…',
   'code_review.lsp_modal.bundled_badge': '内置开箱',
+  'code_review.lsp_modal.bundled_tsgo_badge': '内置 · TS 7.0',
+  'code_review.lsp_modal.bundled_ts_legacy_badge': '内置 · TS 5.9',
+  'code_review.lsp_modal.redetect': '重新检测',
+  'code_review.lsp_modal.deps_missing_hint':
+    '已检测到语言服务，但当前工作区缺少必需的项目依赖（node_modules）。',
+  'code_review.lsp_modal.compat_node_missing':
+    '当前项目使用了经典 tsconfig 配置（baseUrl/node10），请安装 Node.js 18+ 或在下方指定 Node 路径以启用完整路径跳转。',
+  'code_review.lsp_modal.compat_node_incompatible':
+    '检测到的 Node.js 版本低于 18，请在下方指定 Node.js 18+ 路径以启用经典 tsconfig 完整跳转。',
+  'code_review.lsp_modal.compat_jdk_missing':
+    '未在 JAVA_HOME 或 PATH 中检测到 JDK 21+，请安装匹配架构的 JDK（21/25+）后重新检测。',
+  'code_review.lsp_modal.compat_jdk_incompatible':
+    '检测到的 JDK 版本或芯片架构与 jdtls 不兼容，请安装匹配的 JDK 21/25+ 后重新检测。',
   'code_review.lsp_modal.install_hint': '安装命令：',
   'code_review.lsp_modal.copy_command': '复制',
   'code_review.lsp_modal.copied': '已复制',
@@ -1173,7 +1189,7 @@ export const zhHansWorkspaceCatalog: LocaleCatalog<WorkspaceCatalog> = {
   'code_review.lsp_modal.project_override': '仅覆盖当前项目',
   'code_review.lsp_modal.add_custom': '添加自定义服务',
   'code_review.lsp_modal.custom_empty':
-    '暂未配置自定义 Stdio 语言服务。可添加任意标准 LSP（如 Java jdtls、Swift sourcekit-lsp、Kotlin、C#、Ruby、PHP、Zig 等）。',
+    '暂未配置自定义 Stdio 语言服务。可添加任意标准 LSP（如 Swift sourcekit-lsp、Kotlin、C#、Ruby、PHP、Zig 等）。',
   'code_review.lsp_modal.custom_id': '服务 ID',
   'code_review.lsp_modal.custom_name': '显示名称',
   'code_review.lsp_modal.custom_languages': '语言 ID（逗号分隔）',

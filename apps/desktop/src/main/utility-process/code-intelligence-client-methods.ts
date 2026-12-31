@@ -54,7 +54,9 @@ export abstract class CodeIntelligenceClientMethods extends CodeReviewClientMeth
     return this.transport.callResult(
       { ...owner, type: 'code-intelligence.reprobe.request', input },
       'code-intelligence.reprobe.response',
-      23000,
+      (input.testHandshake || input.restart) && (!input.serverId || input.serverId === 'java')
+        ? 33000
+        : 23000,
       'Unexpected code intelligence reprobe response.',
     )
   }

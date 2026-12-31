@@ -15,15 +15,91 @@ interface Manifest {
   tsc: { sha256: string; machoPreSignatureSha256?: string }
   rg: { sha256: string; machoPreSignatureSha256?: string }
   declarations: Record<string, string>
+  legacy: Record<string, string>
 }
 
-type Tool = 'tsc' | 'rg'
+type Tool = 'tsc' | 'ts-legacy' | 'rg'
+interface Resources {
+  executablePath: string
+  sha256: string
+  declarations: Map<string, string>
+  tsserverPath?: string
+  preloadPath?: string
+}
+
+async function legacyResources(
+  root?: string,
+  manifest?: Manifest,
+): Promise<Resources & { tsserverPath: string; preloadPath: string }> {
+  const req = createRequire(typeof __filename === 'string' ? __filename : import.meta.url)
+  const server = root
+    ? join(root, 'server')
+    : dirname(req.resolve('typescript-language-server/package.json'))
+  const sdk = root
+    ? join(root, 'typescript')
+    : dirname(req.resolve('typescript-legacy/package.json'))
+  const executablePath = join(server, root ? 'cli.mjs' : 'lib/cli.mjs')
+  const preloadPath = root
+    ? join(root, 'disable-ts-plugins.cjs')
+    : req.resolve('../../../build/disable-ts-plugins.cjs')
+  const preloadHash = sha(await bytes(preloadPath, 4096))
+  if (
+    preloadHash !== 'ad503906cf58239d8b995cd6d090f7eb676b148a83965409b8fc61fcf869b255' ||
+    (manifest && manifest.legacy['disable-ts-plugins.cjs'] !== preloadHash)
+  )
+    throw new Error('Invalid TypeScript plugin guard')
+  const lib = join(sdk, 'lib')
+  const libs = (await readdir(lib)).filter((name) => /^lib.*\.d\.ts$/u.test(name)).toSorted()
+  if (!libs.includes('lib.d.ts') || libs.length > 256) throw new Error('Invalid legacy libraries')
+  const declarations = new Map<string, string>()
+  const hashes: Record<string, string> = {}
+  async function check(name: string, file: string) {
+    const hash = sha(await bytes(file, 16 * 1024 * 1024))
+    if (manifest && manifest.legacy[name] !== hash) throw new Error('Invalid legacy resource')
+    hashes[name] = hash
+    if (name.endsWith('.d.ts'))
+      declarations.set(process.platform === 'win32' ? file.toLowerCase() : file, hash)
+  }
+  await check('server/cli.mjs', executablePath)
+  await check('server/package.json', join(server, 'package.json'))
+  if (root) {
+    const parentHash = sha(await bytes(join(root, 'package.json'), 65536))
+    if (
+      parentHash !== hashes['server/package.json'] ||
+      parentHash !== manifest?.legacy['package.json']
+    )
+      throw new Error('Invalid language server metadata')
+  }
+  await check('typescript/package.json', join(sdk, 'package.json'))
+  for (const name of ['tsserver.js', '_tsserver.js', 'typescript.js', 'watchGuard.js', ...libs]) {
+    // oxlint-disable-next-line no-await-in-loop -- Bound peak memory to one SDK file.
+    await check('typescript/lib/' + name, join(lib, name))
+  }
+  // The same ordered file hashes pin the two npm releases in development, without an ASAR.
+  const sha256 = sha(Buffer.from(JSON.stringify(hashes)))
+  if (sha256 !== 'd3da1b7cf208e37db8e74bc5bd29763df8517bf08d1bdbc96fd5bb3e2d4af9e5')
+    throw new Error('Unexpected typescript-language-server 4.4.1 or TypeScript 5.9.3 content')
+  return {
+    executablePath,
+    preloadPath,
+    tsserverPath: join(lib, 'tsserver.js'),
+    sha256,
+    declarations,
+  }
+}
+
 const verified = new Map<Tool, { root: string | undefined; task: ReturnType<typeof load> }>()
-export function resolveBundledResources(tool: Tool) {
+export function resolveBundledResources(
+  tool: 'ts-legacy',
+  recheck?: boolean,
+): Promise<Resources & { tsserverPath: string; preloadPath: string }>
+export function resolveBundledResources(tool: Tool, recheck?: boolean): Promise<Resources>
+export function resolveBundledResources(tool: Tool, recheck = false): Promise<Resources> {
   const root =
     typeof __dirname === 'string' && __dirname.includes('.asar')
       ? join(process.resourcesPath, 'native/code-intelligence')
       : undefined
+  if (recheck) return load(tool, root)
   const existing = verified.get(tool)
   if (existing && existing.root === root) return existing.task
   const task = load(tool, root)
@@ -57,8 +133,10 @@ async function load(tool: Tool, packagedRoot: string | undefined) {
       manifest.ripgrep !== '1.18.0'
     )
       throw new Error('Invalid bundled target')
+    if (tool === 'ts-legacy') return legacyResources(join(root, 'typescript-legacy'), manifest)
     dir = join(root, tool === 'tsc' ? 'typescript/lib' : 'ripgrep')
   } else {
+    if (tool === 'ts-legacy') return legacyResources()
     const req = createRequire(typeof __filename === 'string' ? __filename : import.meta.url)
     const parent = tool === 'tsc' ? 'typescript/package.json' : '@vscode/ripgrep'
     const name = (tool === 'tsc' ? '@typescript/typescript-' : '@vscode/ripgrep-') + target

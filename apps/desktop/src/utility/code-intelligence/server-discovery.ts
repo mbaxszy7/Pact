@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { constants } from 'node:fs'
+import { constants, watch, type FSWatcher } from 'node:fs'
 import { access, lstat, realpath } from 'node:fs/promises'
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -14,15 +14,21 @@ import type {
 import type { RuntimePreparation } from '../runtime-preparation/runtime-preparation'
 import type { Descriptor } from './server-descriptors'
 
+import { OwnedProcessGroup } from '../owned-process-group'
 import { isPathInsideRoot } from '../workspace-changes/workspace-git'
 import { resolveBundledResources } from './bundled-resources'
+import { discoverJava } from './jdtls'
+import { usesLegacyTsConfig } from './legacy-tsconfig'
+import { deadline, until } from './limits'
 import { safePath, verifiedBytes, verifiedRead, type WorkspaceScope } from './workspace-scope'
 
 const windows = process.platform === 'win32'
+const configName = /^(?:ts|js)config(?:\..+)?\.json$/iu
 const script = /\.[cm]?js$/iu
-const blocked = /(?:\.(?:cmd|bat|ps1)$|(?:^|[/\\])node_modules[/\\]\.bin(?:[/\\]|$))/iu
+const blockedBin = /(?:^|[/\\])node_modules[/\\]\.bin(?:[/\\]|$)/iu
 const sha = (value: string) => createHash('sha256').update(value).digest('hex')
-type Context = Pick<WorkspaceScope, 'cwd' | 'repoRoot' | 'blockedRoots' | 'projectId'>
+type Context = Pick<WorkspaceScope, 'cwd' | 'repoRoot' | 'blockedRoots' | 'projectId'> &
+  Partial<Pick<WorkspaceScope, 'workspaceGeneration'>>
 export interface Launch {
   serverId: string
   executablePath: string
@@ -31,6 +37,10 @@ export interface Launch {
   verify(signal: AbortSignal): Promise<void>
   privateValues: ReadonlySet<string>
   fingerprint: string
+  runtimeFingerprint: string
+  preloadPath?: string
+  engineKind?: CodeServerStatus['engineKind']
+  useInstanceTempDirs?: 'jdtls'
   initializationOptions: unknown
   settings: Record<string, unknown>
   declarations: Map<string, string>
@@ -46,6 +56,7 @@ async function metadata(file: string) {
     return {
       name: String(data.name),
       version: String(data.version),
+      main: typeof data.main === 'string' ? data.main : undefined,
       angular: !!(data.dependencies?.['@angular/core'] || data.devDependencies?.['@angular/core']),
     }
   } catch {
@@ -56,17 +67,27 @@ async function regular(file: string) {
   return (await lstat(file).catch(() => undefined))?.isFile() === true
 }
 export async function angularWorkspace(scope: Context) {
-  return (
-    (await regular(join(scope.cwd, 'angular.json'))) ||
-    !!(await metadata(join(scope.cwd, 'package.json')))?.angular
-  )
+  for (let root = scope.cwd; isPathInsideRoot(root, scope.repoRoot); root = dirname(root)) {
+    if (
+      // oxlint-disable-next-line no-await-in-loop -- Stop at the first Angular ancestor.
+      (await regular(join(root, 'angular.json'))) ||
+      // oxlint-disable-next-line no-await-in-loop -- Read one manifest at a time.
+      (await metadata(join(root, 'package.json')))?.angular
+    )
+      return true
+    if (root === scope.repoRoot || dirname(root) === root) break
+  }
+  return !!(await dependency(scope, '@angular/core/package.json'))
 }
 
-function allowed(file: string, roots: readonly string[]) {
+function allowed(file: string, roots: readonly string[], jdtlsHint = false) {
   return (
+    file.length <= 4096 &&
     safePath(file) &&
     resolve(file) === file &&
-    !blocked.test(file) &&
+    !blockedBin.test(file) &&
+    (!/\.(?:cmd|bat|ps1)$/iu.test(file) ||
+      (jdtlsHint && /^jdtls\.(?:bat|cmd)$/iu.test(basename(file)))) &&
     !roots.some((root) => isPathInsideRoot(file, root))
   )
 }
@@ -109,8 +130,8 @@ async function dependency(scope: Context, rel: string) {
       // oxlint-disable-next-line no-await-in-loop -- Check the candidate before ascending another level.
       (await regular(path))
     )
-      return path
-    if (root === scope.repoRoot) break
+      return { path, logicalRoot: root }
+    if (root === scope.repoRoot || dirname(root) === root) break
   }
   return undefined
 }
@@ -148,8 +169,142 @@ async function toolchainRoots(id: string, exe: string, scope: Context) {
   return roots.filter((v) => v !== undefined)
 }
 
+function windowsPath(paths: string[]) {
+  const { APPDATA, LOCALAPPDATA, PNPM_HOME, ProgramFiles, NVM_SYMLINK } = process.env
+  const dirs = new Map<string, string>()
+  for (const part of [
+    ...paths,
+    process.env.PATH,
+    APPDATA && join(APPDATA, 'npm'),
+    LOCALAPPDATA && join(LOCALAPPDATA, 'pnpm'),
+    PNPM_HOME,
+    ProgramFiles && join(ProgramFiles, 'nodejs'),
+    NVM_SYMLINK,
+  ]) {
+    for (const raw of part?.split(';') ?? []) {
+      const dir = raw
+        .trim()
+        .replace(/^"(.*)"$/u, '$1')
+        .replace(/%([^%]+)%/gu, (token, name: string) => process.env[name] ?? token)
+      if (!/^[a-z]:[/\\]/iu.test(dir) || /%[^%]+%/u.test(dir)) continue
+      const path = resolve(dir)
+      if (!dirs.has(path.toLowerCase())) dirs.set(path.toLowerCase(), path)
+      if (dirs.size === 128) return [...dirs.values()]
+    }
+  }
+  return [...dirs.values()]
+}
+
+const npmEntries: Record<string, string> = {
+  ngserver: '@angular/language-server/bin/ngserver',
+  'vue-language-server': '@vue/language-server/bin/vue-language-server.js',
+  pyright: 'pyright/langserver.index.js',
+  basedpyright: 'basedpyright/langserver.index.js',
+}
+
+async function pythonPackage(entry: string, name: string, roots: readonly string[]) {
+  if (basename(entry) !== 'langserver.index.js') return undefined
+  const dir = dirname(entry)
+  const pkg = join(dir, 'package.json')
+  const info = await metadata(pkg)
+  if (info?.name !== name || !Number.isFinite(major(info.version))) return undefined
+  const files = [pkg]
+  const dist = join(dir, 'dist', name + '-langserver.js')
+  if (name === 'pyright' || (await lstat(dist).catch(() => undefined)))
+    files.push(await canonical(dist, roots))
+  return files
+}
+
+const major = (value: string | undefined) =>
+  Number(/^(\d+)\.\d+\.\d+(?:[-+][\w.-]+)?$/u.exec(value ?? '')?.[1])
+
+function probeLocations(...paths: (string | undefined)[]) {
+  return [...new Set(paths.filter((p) => p && !p.includes(',')))].join(',')
+}
+
 export class ServerDiscovery {
-  private refreshedPath: string | undefined
+  private refreshedPath: string[] | undefined
+  private readonly versions = new Map<string, { expires: number; major: number }>()
+  private readonly probing = new Map<string, { group: OwnedProcessGroup; task: Promise<number> }>()
+  private disposed = false
+  private configSequence = 0
+  private readonly configs = new Map<
+    string,
+    { revision: number; classic?: boolean; watchers: Set<FSWatcher> }
+  >()
+
+  invalidateConfig(scope?: WorkspaceScope) {
+    for (const key of scope ? [scope.workspaceGeneration] : this.configs.keys())
+      this.dropConfig(key)
+  }
+  invalidateConfigOnSync(scope: WorkspaceScope, documents: readonly { relativePath: string }[]) {
+    const snapshot = this.configs.get(scope.workspaceGeneration)
+    if (
+      snapshot &&
+      (!snapshot.watchers.size ||
+        documents.some((doc) => configName.test(basename(doc.relativePath))))
+    )
+      this.dropConfig(scope.workspaceGeneration)
+  }
+  private dropConfig(key: string) {
+    const snapshot = this.configs.get(key)
+    this.configs.delete(key)
+    for (const watcher of snapshot?.watchers ?? []) watcher.close()
+  }
+  configRevision(scope: WorkspaceScope) {
+    const key = scope.workspaceGeneration
+    let snapshot = this.configs.get(key)
+    if (!snapshot) {
+      if (this.configs.size >= 8) this.dropConfig(this.configs.keys().next().value!)
+      snapshot = { revision: ++this.configSequence, watchers: new Set() }
+      this.configs.set(key, snapshot)
+    }
+    return snapshot.revision
+  }
+  private async classic(scope: Context, signal: AbortSignal) {
+    const key = scope.workspaceGeneration
+    const snapshot = key ? this.configs.get(key) : undefined
+    if (!snapshot || !key) return usesLegacyTsConfig(scope, signal)
+    if (snapshot.classic !== undefined) return snapshot.classic
+    const dependencies = new Set<string>()
+    const classic = await usesLegacyTsConfig(scope, signal, dependencies)
+    if (this.configs.get(key) !== snapshot || snapshot.classic !== undefined)
+      return snapshot.classic ?? classic
+    snapshot.classic = classic
+    // One watcher per distinct config directory (at most 12 plus cwd and root).
+    // A change retires the whole snapshot, including its watchers, exactly once.
+    const invalidate = () => {
+      if (this.configs.get(key) === snapshot) this.dropConfig(key)
+    }
+    for (const dir of new Set([scope.cwd, scope.repoRoot, ...[...dependencies].map(dirname)])) {
+      try {
+        const watcher = watch(dir, { persistent: false }, (_, name) => {
+          if (!name || configName.test(name) || dependencies.has(join(dir, name))) invalidate()
+        })
+        watcher.on('error', () => watcher.close())
+        watcher.once('close', () => snapshot.watchers.delete(watcher))
+        snapshot.watchers.add(watcher)
+      } catch {
+        // Unsupported filesystems still invalidate on document sync, settings writes and reprobe.
+      }
+    }
+    return classic
+  }
+  async dispose(at: number) {
+    this.disposed = true
+    this.invalidateConfig()
+    this.versions.clear()
+    await until(
+      Promise.all(
+        [...this.probing.values()].map(({ group }) => {
+          void group.close(at).catch(() => group.settledAfterCloseTimeout())
+          return group.whenReleased()
+        }),
+      ),
+      deadline(at),
+    )
+  }
+  revision = 0
   constructor(
     private readonly runtime: RuntimePreparation,
     private readonly managed: (file: string) => boolean = () => false,
@@ -157,58 +312,203 @@ export class ServerDiscovery {
   async refresh(signal: AbortSignal) {
     if (!windows) {
       await this.runtime.prepareEnvironment(signal, Date.now() + 3500, { refreshShellPath: true })
-      return
+    } else {
+      const system = process.env.SystemRoot
+      const paths = await Promise.all(
+        [
+          'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment',
+          'HKCU\\Environment',
+        ].map(async (key) => {
+          if (!system || !isAbsolute(system)) return ''
+          const { stdout } = await promisify(execFile)(
+            join(system, 'System32', 'reg.exe'),
+            ['query', key, '/v', 'Path'],
+            { signal, shell: false, windowsHide: true, timeout: 2000, maxBuffer: 65536 },
+          ).catch(() => ({ stdout: '' }))
+          return /REG_(?:EXPAND_)?SZ\s+([^\r\n]+)/iu.exec(stdout)?.[1] ?? ''
+        }),
+      )
+      signal.throwIfAborted()
+      this.refreshedPath = windowsPath(paths)
     }
-    const system = process.env.SystemRoot
-    if (!system || !isAbsolute(system)) throw new Error('Windows directory unavailable')
-    const paths = await Promise.all(
-      [
-        'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment',
-        'HKCU\\Environment',
-      ].map(async (key) => {
-        const { stdout } = await promisify(execFile)(
-          join(system, 'System32', 'reg.exe'),
-          ['query', key, '/v', 'Path'],
-          { signal, shell: false, windowsHide: true, timeout: 2000, maxBuffer: 65536 },
-        ).catch(() => ({ stdout: '' }))
-        return (/REG_(?:EXPAND_)?SZ\s+([^\r\n]+)/iu.exec(stdout)?.[1] ?? '').replace(
-          /%([^%]+)%/gu,
-          (_, name: string) => process.env[name] ?? '',
-        )
-      }),
-    )
-    signal.throwIfAborted()
-    if (paths.some(Boolean)) this.refreshedPath = paths.join(';')
+    this.versions.clear()
+    this.revision++
   }
   private directories(scope: Context) {
-    return (this.refreshedPath ?? process.env.PATH ?? '')
-      .split(delimiter)
+    return (
+      this.refreshedPath ?? (windows ? windowsPath([]) : (process.env.PATH ?? '').split(delimiter))
+    )
       .filter(isAbsolute)
       .map((dir) => resolve(dir))
-      .filter((dir) => allowed(dir, scope.blockedRoots))
+      .filter((dir) => allowed(dir, scope.blockedRoots) && !this.managed(dir))
       .slice(0, 128)
   }
-  private async find(command: string, scope: Context, node = false) {
-    const names = windows
-      ? node
-        ? [command + '.js', command + '.cjs', command + '.mjs']
-        : [command + '.exe']
-      : [command]
-    if (windows && node)
-      names.push(
-        command === 'ngserver'
-          ? 'node_modules/@angular/language-server/bin/ngserver'
-          : 'node_modules/@vue/language-server/bin/vue-language-server.js',
-      )
-    const dirs = this.directories(scope)
-    for (const dir of dirs) {
-      for (const name of names) {
-        const file = join(dir, name)
-        if (!allowed(file, scope.blockedRoots)) continue
-        // oxlint-disable-next-line no-await-in-loop -- Preserve PATH precedence without probing later entries.
-        const path = await canonical(file, scope.blockedRoots).catch(() => undefined)
-        if (path && !this.managed(path)) return path
+  private async nodeMajor(exe: string, signal: AbortSignal) {
+    const { mtimeMs, size } = await lstat(exe)
+    const key = JSON.stringify([exe, mtimeMs, size])
+    signal.throwIfAborted()
+    if (this.disposed) throw new Error('Discovery disposed')
+    const cached = this.versions.get(key)
+    this.versions.delete(key)
+    if (cached && cached.expires > Date.now()) {
+      this.versions.set(key, cached)
+      return cached.major
+    }
+    const revision = this.revision
+    const flightKey = JSON.stringify([revision, key])
+    for (const { group } of this.probing.values()) group.settledAfterCloseTimeout()
+    const current = this.probing.get(flightKey)
+    if (current) return until(current.task, signal)
+    if (this.probing.size >= 16) throw new Error('Node probe capacity exceeded')
+    const group = new OwnedProcessGroup({ ephemeral: true })
+    const task = new Promise<number>((resolveVersion) => {
+      let output = ''
+      let bytes = 0
+      const stop = () => {
+        resolveVersion(0)
+        void group.close().catch(() => group.settledAfterCloseTimeout())
       }
+      const timer = setTimeout(stop, 1500)
+      try {
+        const child = group.spawn(exe, ['-p', 'process.versions.node'], {
+          windowsHide: true,
+          cwd: dirname(exe),
+          env: windows ? { SystemRoot: process.env.SystemRoot } : {},
+        })
+        child.stdout.on('error', stop)
+        child.stderr.on('error', stop)
+        child.stdin.end()
+        const consume = (chunk: Buffer, stdout: boolean) => {
+          if (bytes > 1024) return
+          bytes += chunk.length
+          if (bytes > 1024) stop()
+          else if (stdout) output += chunk.toString('ascii')
+        }
+        child.stdout.on('data', (chunk: Buffer) => consume(chunk, true))
+        child.stderr.on('data', (chunk: Buffer) => consume(chunk, false))
+        child.once('error', stop)
+        child.once('close', (code) => {
+          clearTimeout(timer)
+          const version = code === 0 && bytes <= 1024 ? major(output.trim()) : 0
+          resolveVersion(version || 0)
+          void group.close().catch(() => group.settledAfterCloseTimeout())
+        })
+      } catch {
+        clearTimeout(timer)
+        stop()
+      }
+    }).then((version) => {
+      if (version && !this.disposed && revision === this.revision) {
+        if (this.versions.size >= 16) this.versions.delete(this.versions.keys().next().value!)
+        this.versions.set(key, { major: version, expires: Date.now() + 60000 })
+      }
+      return version
+    })
+    this.probing.set(flightKey, { group, task })
+    void group.whenReleased().then(() => this.probing.delete(flightKey))
+    return until(task, signal)
+  }
+
+  private async find(
+    command: string,
+    scope: Context,
+    node?: string,
+    valid?: (entry: string) => Promise<boolean>,
+  ) {
+    const pkg = npmEntries[command]
+    const python = command === 'pyright' || command === 'basedpyright'
+    const names = pkg
+      ? python
+        ? [command + '-langserver']
+        : windows
+          ? [command + '.js', command + '.cjs', command + '.mjs']
+          : [command]
+      : [windows ? command + '.exe' : command]
+    if (pkg) names.push('node_modules/' + pkg)
+    const dirs = this.directories(scope)
+    const candidates = dirs.flatMap((dir) => names.map((name) => join(dir, name)))
+    if (pkg && node)
+      candidates.push(join(dirname(node), windows ? 'node_modules' : '../lib/node_modules', pkg))
+    for (const file of new Set(candidates)) {
+      if (this.managed(file)) continue
+      // oxlint-disable-next-line no-await-in-loop -- Preserve PATH precedence and stop at the first suitable entry.
+      const path = await canonical(file, scope.blockedRoots).catch(() => undefined)
+      if (!path || this.managed(path) || (python && basename(path) !== 'langserver.index.js'))
+        continue
+      // oxlint-disable-next-line no-await-in-loop -- Skip broken installations before changing providers.
+      if (valid && !(await valid(path).catch(() => false))) continue
+      if (!pkg) {
+        if (
+          // oxlint-disable-next-line no-await-in-loop -- Skip non-executable PATH entries.
+          !(await access(path, constants.X_OK).then(
+            () => true,
+            () => false,
+          ))
+        )
+          continue
+        if (command.endsWith('-langserver')) {
+          // oxlint-disable-next-line no-await-in-loop -- Skip pip wrappers which install pyright on demand.
+          const wrapper = await verifiedBytes(path, 256 * 1024).catch(() => undefined)
+          if (
+            script.test(path) ||
+            (wrapper &&
+              /\b(?:from|import)\s+pyright\b|pyright-python|\bpyright\.langserver/iu.test(
+                wrapper.toString('latin1'),
+              ))
+          )
+            continue
+        }
+      }
+      return path
+    }
+    return undefined
+  }
+
+  private async python(
+    scope: Context,
+    pin: string | undefined,
+    node: string | undefined,
+    nodePin: string | undefined,
+    defaultArgs: readonly string[],
+  ) {
+    const pinned = pin && (await canonical(pin, scope.blockedRoots))
+    for (const name of ['pyright', 'basedpyright']) {
+      if (!node && !pinned) break
+      let files: string[] | undefined
+      const valid = async (entry: string) => {
+        files = await pythonPackage(entry, name, scope.blockedRoots)
+        return !!files && files.every((file) => !this.managed(file))
+      }
+      // oxlint-disable-next-line no-await-in-loop -- Exhaust a provider before trying the next one.
+      const entry = pinned || (await this.find(name, scope, node, valid))
+      if (!entry) continue
+      // oxlint-disable-next-line no-await-in-loop -- Never substitute another installation for a pin.
+      if (pinned && !(await valid(entry).catch(() => false))) continue
+      if (files) return { entry, exe: node, files, args: [entry, '--stdio'] }
+    }
+    if (nodePin) return undefined
+    if (pinned) {
+      if (script.test(pinned)) return undefined
+      const pyright = [basename(pinned), basename(pin)].some((name) =>
+        /(?:based)?pyright/iu.test(name),
+      )
+      return {
+        entry: pinned,
+        exe: pinned,
+        files: [],
+        args: pyright ? ['--stdio'] : [...defaultArgs],
+      }
+    }
+    for (const name of ['basedpyright-langserver', 'pyright-langserver', 'ty']) {
+      // oxlint-disable-next-line no-await-in-loop -- Preserve native provider priority.
+      const entry = await this.find(name, scope)
+      if (entry)
+        return {
+          entry,
+          exe: entry,
+          files: [],
+          args: name === 'ty' ? [...defaultArgs] : ['--stdio'],
+        }
     }
     return undefined
   }
@@ -236,70 +536,191 @@ export class ServerDiscovery {
       availability: 'missing',
       trustedWorkspace: trusted,
     }
-    const fail = (availability: CodeServerAvailability): Discovery => ({
-      status: { ...status, availability },
-    })
     const pin = project?.executablePath ?? base?.executablePath
-    const nodePin = project?.nodeExecutablePath ?? base?.nodeExecutablePath
     const approval =
       project?.executablePath || project?.nodeExecutablePath
         ? project.approvedSha256Fingerprint
         : (base?.approvedSha256Fingerprint ?? project?.approvedSha256Fingerprint)
+    const fail = (availability: CodeServerAvailability): Discovery => ({
+      status: {
+        ...status,
+        availability:
+          approval &&
+          !approve &&
+          (availability === 'missing' ||
+            availability === 'invalid_executable' ||
+            availability === 'blocked_by_policy')
+            ? 'approval_invalidated'
+            : availability,
+      },
+    })
     if (!approve && (project?.enabled ?? base?.enabled) === false) return fail('disabled')
+    const permitted = (file: string) =>
+      allowed(file, scope.blockedRoots, windows && d.id === 'java') && !this.managed(file)
+    const builtin = d.id === 'typescript' && !pin
+    const approvalHash = (files: string[], hashes: string[]) =>
+      sha(
+        JSON.stringify([
+          d.id,
+          files,
+          hashes,
+          d.args,
+          d.custom?.initializationOptions ?? null,
+          d.settings ?? null,
+        ]),
+      )
     try {
       signal.throwIfAborted()
-      if (!approve && d.id === 'angular' && !(await angularWorkspace(scope)))
-        return fail('dependencies_missing')
-      if (!approve && d.trust && !trusted) return fail('untrusted_workspace')
-      if (
-        (pin && (!allowed(pin, scope.blockedRoots) || this.managed(pin))) ||
-        (nodePin && (!allowed(nodePin, scope.blockedRoots) || this.managed(nodePin)))
-      )
+      const classic = builtin && !approve && (await this.classic(scope, signal))
+      const nodePin =
+        !builtin || classic || approve
+          ? (project?.nodeExecutablePath ?? base?.nodeExecutablePath)
+          : undefined
+      if ((pin && !permitted(pin)) || (nodePin && !permitted(nodePin)))
         return fail('blocked_by_policy')
-      const builtin = d.id === 'typescript' && !pin
-      if (!approve && d.trust && trusted && !approval && !builtin)
-        return fail('approval_invalidated')
-      const bundled = builtin ? await resolveBundledResources('tsc') : undefined
-      let entry =
-        bundled?.executablePath ??
-        (pin
-          ? await canonical(pin, scope.blockedRoots)
-          : await this.find(d.command, scope, !!d.node))
-      if (!entry) return fail(approval ? 'approval_invalidated' : 'missing')
-      // An explicit Node command must not bypass entrypoint approval via args[0].
-      const directNode = d.custom && /^node(?:\.exe)?$/iu.test(basename(entry)) ? entry : undefined
-      if (directNode) {
-        if (!d.args[0] || nodePin) return fail('invalid_executable')
-        entry = await canonical(d.args[0], scope.blockedRoots)
-      }
-      const node = !!directNode || d.node || script.test(entry) || !!(d.custom && nodePin)
-      if ((!node && nodePin) || (node && !d.node && !d.custom)) return fail('invalid_executable')
-      const exe =
-        directNode ??
-        (node
-          ? nodePin
-            ? await canonical(nodePin, scope.blockedRoots)
-            : await this.find('node', scope)
-          : entry)
-      if (!exe) return fail(approval ? 'approval_invalidated' : 'missing')
-      if (!builtin && (this.managed(exe) || this.managed(entry))) return fail('blocked_by_policy')
-      if ((windows && !/\.exe$/iu.test(exe)) || script.test(exe)) return fail('invalid_executable')
-      await access(exe, constants.X_OK)
-      status.executablePath = entry
-      if (node) status.nodeExecutablePath = exe
+      let entry: string | undefined
+      let exe: string | undefined
+      let args = [...d.args]
+      let extraFiles: string[] = []
       let initializationOptions: unknown =
         d.custom?.initializationOptions ??
         (d.id === 'rust' ? d.settings?.['rust-analyzer'] : d.id === 'go' ? d.settings?.gopls : {})
-      const args = node ? [entry, ...d.args.slice(directNode ? 1 : 0)] : [...d.args]
-      const files = new Set([exe, entry])
+      let serverSettings = d.settings ?? {}
+      let bundled: Awaited<ReturnType<typeof resolveBundledResources>> | undefined
+      let nodeHash: string | undefined
+      let nodeApproval: string | undefined
+      const node = async () =>
+        nodePin ? canonical(nodePin, scope.blockedRoots) : this.find('node', scope)
+      let languagePackage: Awaited<ReturnType<typeof packageInfo>>
+      if (builtin) {
+        const runtime = classic || nodePin ? await node() : undefined
+        if (runtime) {
+          if (!permitted(runtime)) return fail('blocked_by_policy')
+          if (script.test(runtime) || (windows && !/\.exe$/iu.test(runtime)))
+            return fail('invalid_executable')
+          await access(runtime, constants.X_OK)
+          status.nodeExecutablePath = runtime
+          nodeHash = await fileDigest(runtime, signal)
+          // Never execute a changed or unapproved pin, even for a version probe.
+          if (nodePin) {
+            nodeApproval = approvalHash([runtime], [nodeHash])
+            if (!approve && approval !== nodeApproval) return fail('approval_invalidated')
+          }
+        }
+        const compatible = runtime && (await this.nodeMajor(runtime, signal)) >= 18
+        if (!compatible && (classic || nodePin)) {
+          status.compatibilityIssue = runtime ? 'node_incompatible' : 'node_missing'
+          if (nodePin) return fail('incompatible_version')
+        }
+        if (classic && compatible && runtime) {
+          const legacy = await resolveBundledResources('ts-legacy')
+          bundled = legacy
+          status.engineKind = 'ts-legacy'
+          entry = legacy.executablePath
+          exe = runtime
+          args = [entry, '--stdio']
+          initializationOptions = {
+            disableAutomaticTypingAcquisition: true,
+            maxTsServerMemory: 1536,
+            plugins: [],
+            tsserver: { path: legacy.tsserverPath, useSyntaxServer: 'never' },
+            preferences: { includePackageJsonAutoImports: 'off' },
+          }
+          serverSettings = {
+            typescript: {
+              tsserver: { maxTsServerMemory: 1536, pluginPaths: [] },
+              disableAutomaticTypeAcquisition: true,
+            },
+            javascript: { disableAutomaticTypeAcquisition: true },
+          }
+        } else {
+          bundled = await resolveBundledResources('tsc')
+          status.engineKind = 'tsgo'
+          entry = exe = bundled.executablePath
+        }
+      } else if (d.id === 'java') {
+        if (nodePin) return fail('invalid_executable')
+        const java = await discoverJava(pin, this.directories(scope), permitted, signal)
+        if (!java) return fail(pin ? 'invalid_executable' : 'missing')
+        status.executablePath = java.jar
+        if (java.issue) {
+          status.compatibilityIssue = java.issue
+          if (approval && !approve) return fail('approval_invalidated')
+          return fail(java.issue === 'jdk_missing' ? 'missing' : 'incompatible_version')
+        }
+        entry = java.jar
+        exe = java.exe
+        args = java.args
+        extraFiles = java.files
+      } else if (d.id === 'python') {
+        const provider = await this.python(scope, pin, await node(), nodePin, d.args)
+        if (!provider) return fail(pin || nodePin ? 'invalid_executable' : 'missing')
+        ;({ entry, exe, args, files: extraFiles } = provider)
+      } else {
+        const runtime = d.node ? await node() : undefined
+        if (runtime) {
+          if (!permitted(runtime)) return fail('blocked_by_policy')
+          status.nodeExecutablePath = runtime
+        }
+        let incompatibleVue = false
+        const valid = async (file: string) => {
+          const ng = d.id === 'angular'
+          const pkg = await packageInfo(
+            file,
+            ng ? '@angular/language-server' : '@vue/language-server',
+          )
+          if (!pkg) return false
+          const version = major(pkg.version)
+          if (!ng && version !== 2) {
+            incompatibleVue = true
+            return false
+          }
+          if (!(version >= 1)) return false
+          if (pkg.main) {
+            const main = resolve(pkg.dir, pkg.main)
+            if (!isPathInsideRoot(main, pkg.dir) || !permitted(main) || !(await regular(main)))
+              return false
+          }
+          languagePackage = pkg
+          return true
+        }
+        entry = pin
+          ? await canonical(pin, scope.blockedRoots)
+          : await this.find(d.command, scope, runtime, d.node ? valid : undefined)
+        if (pin && entry && d.node && !(await valid(entry)))
+          return fail(approval ? 'approval_invalidated' : 'incompatible_version')
+        if (!entry) return fail(incompatibleVue && !approval ? 'incompatible_version' : 'missing')
+        // An explicit Node command must not bypass entrypoint approval via args[0].
+        const directNode =
+          d.custom && /^node(?:\.exe)?$/iu.test(basename(entry)) ? entry : undefined
+        if (directNode) {
+          if (!d.args[0] || nodePin) return fail('invalid_executable')
+          entry = await canonical(d.args[0], scope.blockedRoots)
+        }
+        const scriptEntry = !!directNode || d.node || script.test(entry) || !!(d.custom && nodePin)
+        if ((!scriptEntry && nodePin) || (scriptEntry && !d.node && !d.custom))
+          return fail('invalid_executable')
+        exe = scriptEntry ? (directNode ?? (d.node ? runtime : await node())) : entry
+        if (scriptEntry) args = [entry, ...d.args.slice(directNode ? 1 : 0)]
+        if (d.id === 'typescript') status.engineKind = 'tsgo'
+      }
+      if (!entry || (!builtin && !permitted(entry))) return fail('blocked_by_policy')
+      status.executablePath = entry
+      if (!exe) return fail('missing')
+      if (!builtin && (!permitted(exe) || extraFiles.some((file) => !permitted(file))))
+        return fail('blocked_by_policy')
+      if ((windows && !/\.exe$/iu.test(exe)) || script.test(exe)) return fail('invalid_executable')
+      await access(exe, constants.X_OK)
+      if (entry !== exe && d.id !== 'java') status.nodeExecutablePath = exe
+      if (!approve && d.id === 'angular' && !(await angularWorkspace(scope)))
+        return fail('dependencies_missing')
+      if (!approve && d.trust && !trusted) return fail('untrusted_workspace')
+      if (!approve && d.trust && !approval) return fail('approval_invalidated')
+      const files = new Set([exe, entry, ...extraFiles])
       if (d.id === 'angular' || d.id === 'vue') {
         const ng = d.id === 'angular'
-        const pkg = await packageInfo(
-          entry,
-          ng ? '@angular/language-server' : '@vue/language-server',
-        )
-        if (!pkg || (!ng && !/^2\.\d+\.\d+(?:$|-)/u.test(pkg.version)))
-          return fail('incompatible_version')
+        const pkg = languagePackage
+        if (!pkg) return fail(approval ? 'approval_invalidated' : 'incompatible_version')
         files.add(join(pkg.dir, 'package.json'))
         const candidates = await Promise.all(
           [
@@ -311,48 +732,63 @@ export class ServerDiscovery {
           ),
         )
         for (const candidate of candidates) if (candidate) files.add(candidate)
+        if (pkg.main) files.add(resolve(pkg.dir, pkg.main))
         if (!approve) {
           const ts = await dependency(scope, 'typescript/lib/tsserverlibrary.js')
           if (!ts) return fail('dependencies_missing')
           if (ng) {
             const core = await dependency(scope, '@angular/core/package.json')
-            const version = core && (await metadata(core))?.version
-            if (!version) return fail('dependencies_missing')
-            if (!/^\d+\./u.test(version) || pkg.version.split('.')[0] !== version.split('.')[0])
+            if (!core) return fail('dependencies_missing')
+            const version = (await metadata(core.path))?.version
+            const sdk = await metadata(join(dirname(ts.path), '../package.json'))
+            if (!(major(version) >= 15) || (sdk && !(major(sdk.version) >= 5)))
               return fail('incompatible_version')
-            args.push('--tsProbeLocations', scope.cwd, '--ngProbeLocations', pkg.dir)
+            const service = await dependency(scope, '@angular/language-service/package.json')
+            const tsProbes = probeLocations(ts.logicalRoot, scope.cwd, pkg.dir)
+            const ngProbes = probeLocations(service?.logicalRoot, pkg.dir)
+            if (!tsProbes || !ngProbes) return fail('dependencies_missing')
+            args.push('--tsProbeLocations', tsProbes, '--ngProbeLocations', ngProbes)
           } else
             initializationOptions = {
               vue: { hybridMode: false },
-              typescript: { tsdk: dirname(ts) },
+              typescript: { tsdk: dirname(ts.path) },
             }
         }
       }
-      const keys = [...files]
-      const hashes = bundled
-        ? [bundled.sha256]
-        : await Promise.all(keys.map((file) => fileDigest(file, signal)))
+      const keys = bundled ? (bundled.tsserverPath ? [exe] : []) : [...files]
+      const hashes =
+        bundled?.tsserverPath && nodeHash
+          ? [nodeHash]
+          : await Promise.all(keys.map((file) => fileDigest(file, signal)))
+      const fingerprint = nodeApproval ?? approvalHash(keys, hashes)
+      if (
+        !approve &&
+        !builtin &&
+        (approval ? approval !== fingerprint : !!pin || !!nodePin || !!d.custom)
+      )
+        return fail('approval_invalidated')
       const verify = async (stop: AbortSignal) => {
         // Repeat after a possible LRU shutdown, immediately before spawning.
+        if (bundled) {
+          const fresh = await resolveBundledResources(
+            bundled.tsserverPath ? 'ts-legacy' : 'tsc',
+            true,
+          )
+          if (
+            fresh.executablePath !== entry ||
+            fresh.preloadPath !== bundled.preloadPath ||
+            fresh.tsserverPath !== bundled.tsserverPath ||
+            fresh.sha256 !== bundled.sha256
+          )
+            throw new Error('Bundled resources changed')
+        }
         await Promise.all(
           keys.map(async (file, i) => {
-            if ((await realpath(file)) !== file || (await fileDigest(file, stop)) !== hashes[i])
+            if (!permitted(file) || (await fileDigest(file, stop)) !== hashes[i])
               throw new Error('Server approval invalidated')
           }),
         )
       }
-      const fingerprint = sha(
-        JSON.stringify([
-          d.id,
-          [...files],
-          hashes,
-          d.args,
-          d.custom?.initializationOptions ?? null,
-          d.settings ?? null,
-        ]),
-      )
-      if (!approve && (approval ? approval !== fingerprint : !!pin || !!nodePin || !!d.custom))
-        return fail('approval_invalidated')
       const privateValues = new Set<string>()
       function collect(item: unknown) {
         if (typeof item === 'string' && item.length >= 4) privateValues.add(item)
@@ -366,6 +802,19 @@ export class ServerDiscovery {
       }
       collect(d.custom?.initializationOptions)
       status.availability = builtin ? 'builtin' : 'available'
+      const searchPath = this.directories(scope).join(delimiter)
+      const runtimeFingerprint = sha(
+        JSON.stringify([
+          fingerprint,
+          bundled?.sha256,
+          status.engineKind,
+          exe,
+          args,
+          searchPath,
+          initializationOptions,
+          serverSettings,
+        ]),
+      )
       return {
         status,
         launch: {
@@ -373,18 +822,22 @@ export class ServerDiscovery {
           executablePath: exe,
           args,
           fingerprint,
+          runtimeFingerprint,
+          ...(bundled?.preloadPath ? { preloadPath: bundled.preloadPath } : {}),
+          engineKind: status.engineKind,
+          ...(d.id === 'java' ? { useInstanceTempDirs: 'jdtls' } : {}),
           privateValues,
           verify,
-          searchPath: this.directories(scope).join(delimiter),
+          searchPath,
           initializationOptions,
-          settings: d.settings ?? {},
+          settings: serverSettings,
           declarations: bundled?.declarations ?? new Map(),
           toolchainRoots: await toolchainRoots(d.id, exe, scope),
         },
       }
     } catch {
       signal.throwIfAborted()
-      return fail(approval ? 'approval_invalidated' : 'invalid_executable')
+      return fail('invalid_executable')
     }
   }
 }

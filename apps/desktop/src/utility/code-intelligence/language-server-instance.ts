@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import {
   CancellationTokenSource,
@@ -46,8 +47,12 @@ function environment(dir: string, launch: Launch) {
     if (process.env[key]) env[key] = process.env[key]
   }
   env.PATH = launch.searchPath
-  if (launch.serverId === 'typescript')
-    Object.assign(env, { GOMAXPROCS: '2', GOMEMLIMIT: '768MiB' })
+  if (launch.engineKind === 'ts-legacy') {
+    if (!launch.preloadPath || launch.preloadPath.includes('"'))
+      throw new Error('Missing plugin guard')
+    env.NODE_OPTIONS = '--require="' + launch.preloadPath.replaceAll('\\', '/') + '"'
+  }
+  if (launch.engineKind === 'tsgo') Object.assign(env, { GOMAXPROCS: '2', GOMEMLIMIT: '768MiB' })
   return env
 }
 
@@ -66,8 +71,10 @@ export class LanguageServerInstance {
   lastUsed = Date.now()
   busy = 0
   handshakeComplete = false
+  superseded = false
   private connection?: ProtocolConnection
   private closing?: Promise<void>
+  private physical?: Promise<void>
   private directory?: string
   private endInput?: () => void
   private readonly temp: Promise<string>
@@ -76,6 +83,9 @@ export class LanguageServerInstance {
   constructor(
     readonly scope: WorkspaceScope,
     readonly launch: Launch,
+    public settingsRevision: number,
+    public discoveryRevision: number,
+    public configRevision: number,
     private readonly changed: () => void,
     private readonly released: () => void,
   ) {
@@ -84,15 +94,30 @@ export class LanguageServerInstance {
   get ready() {
     return this.phase === 'ready' && !this.lifetime.signal.aborted
   }
-  async start(signal: AbortSignal) {
+  async start(signal: AbortSignal, current: () => boolean) {
     const { scope, launch } = this
-    const stop = AbortSignal.any([signal, this.lifetime.signal, AbortSignal.timeout(10000)])
+    const stop = AbortSignal.any([
+      signal,
+      this.lifetime.signal,
+      AbortSignal.timeout(launch.serverId === 'java' ? 22000 : 10000),
+    ])
     this.directory = await this.temp
     stop.throwIfAborted()
     await scope.assertPresent()
     await launch.verify(stop)
     stop.throwIfAborted()
-    const child = this.group.spawn(launch.executablePath, launch.args, {
+    const args =
+      launch.useInstanceTempDirs === 'jdtls'
+        ? [
+            ...launch.args,
+            '-configuration',
+            join(this.directory, 'jdtls-config'),
+            '-data',
+            join(this.directory, 'jdtls-data'),
+          ]
+        : launch.args
+    if (!current()) throw new Error('Stale server launch')
+    const child = this.group.spawn(launch.executablePath, args, {
       cwd: scope.cwd,
       env: environment(this.directory, launch),
       windowsHide: true,
@@ -139,7 +164,7 @@ export class LanguageServerInstance {
           throw new Error('Invalid configuration')
         return request.items.map(({ section }) => {
           if (!section) return launch.settings
-          if (launch.serverId === 'typescript' && section === 'typescript.tsserver')
+          if (launch.engineKind === 'tsgo' && section === 'typescript.tsserver')
             return { disableAutomaticTypeAcquisition: true }
           if (/automaticTypeAcquisition/iu.test(section)) return /disable/iu.test(section)
           return Object.hasOwn(launch.settings, section) ? launch.settings[section] : {}
@@ -157,8 +182,9 @@ export class LanguageServerInstance {
     const result = await until(
       connection.sendRequest<InitializeResult>('initialize', {
         processId: process.pid,
-        rootUri,
-        rootPath: scope.cwd,
+        // TLS 4.4.1 uses rootUri/rootPath for SDK fallback. Open files still carry absolute URIs.
+        rootUri: launch.engineKind === 'ts-legacy' ? null : rootUri,
+        rootPath: launch.engineKind === 'ts-legacy' ? null : scope.cwd,
         workspaceFolders: [{ uri: rootUri, name: 'workspace' }],
         initializationOptions: launch.initializationOptions,
         capabilities: {
@@ -285,7 +311,15 @@ export class LanguageServerInstance {
       stop.removeEventListener('abort', cancel)
     }
   }
+  recheckRelease() {
+    if (this.physical && this.group.settledAfterCloseTimeout()) return this.physical
+    return undefined
+  }
   close(at = Date.now() + 4000) {
+    if (this.physical) {
+      void this.recheckRelease()
+      return until(this.physical, deadline(Math.min(at, Date.now() + 4000)))
+    }
     if (!this.closing) {
       this.phase = 'stopping'
       this.lifetime.abort()
@@ -320,7 +354,7 @@ export class LanguageServerInstance {
       this.documents.clear()
       conn?.dispose()
       this.endInput?.()
-      const physical = this.group.whenReleased().then(async () => {
+      this.physical = this.group.whenReleased().then(async () => {
         const dir = await this.temp.catch(() => undefined)
         if (dir)
           await rm(dir, { force: true, recursive: true, maxRetries: 2 }).catch(() => undefined)
@@ -328,9 +362,14 @@ export class LanguageServerInstance {
       })
       void this.group.close(at).catch(async () => {
         await this.exited
-        return this.group.settledAfterCloseTimeout()
+        // A forked tsserver can outlive the CLI. Observe physical release within
+        // the original deadline without sending another signal or freeing a live slot.
+        while (!this.group.settledAfterCloseTimeout() && Date.now() < at) {
+          // oxlint-disable-next-line no-await-in-loop -- One group observation per interval.
+          await delay(Math.max(1, Math.min(25, at - Date.now())))
+        }
       })
-      await until(physical, deadline(at))
+      await until(this.physical, deadline(at))
     }
   }
 }

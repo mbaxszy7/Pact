@@ -25,11 +25,50 @@ import { useI18n } from '../i18n/LocaleProvider'
 export type CodeReviewScope = 'session' | 'uncommitted'
 export type CodeReviewDiffCompleteness = 'complete' | 'truncated' | 'unavailable'
 
-export interface CodeReviewNavigationEntry {
-  readonly path: string
-  readonly line?: number | undefined
+export type CodeReviewNavigationEntry =
+  | {
+      readonly kind?: 'workspace' | undefined
+      readonly path: string
+      readonly line?: number | undefined
+      readonly column?: number | undefined
+      readonly nonce: number
+    }
+  | {
+      readonly kind: 'dependency'
+      readonly tabId: string
+      readonly targetId: string
+      readonly displayName: string
+      readonly packageLabel?: string | undefined
+      readonly languageId?: string | undefined
+      readonly line?: number | undefined
+      readonly column?: number | undefined
+      readonly nonce: number
+    }
+
+export type CodeReviewNavigationTargetInput =
+  | {
+      readonly kind: 'workspace'
+      readonly path: string
+      readonly line?: number | undefined
+      readonly column?: number | undefined
+    }
+  | {
+      readonly kind: 'dependency'
+      readonly tabId: string
+      readonly targetId: string
+      readonly displayName: string
+      readonly packageLabel?: string | undefined
+      readonly languageId?: string | undefined
+      readonly line?: number | undefined
+      readonly column?: number | undefined
+    }
+
+export interface CodeReviewNavigationOriginInput {
+  readonly kind: 'workspace' | 'dependency'
+  readonly path?: string | undefined
+  readonly tabId?: string | undefined
+  readonly line: number
   readonly column?: number | undefined
-  readonly nonce: number
 }
 
 export interface PendingOverlapRejectState {
@@ -104,8 +143,10 @@ export interface CodeReviewWorkbenchState {
   readonly closeTab: (path: string) => void
   readonly closeOtherTabs: (path: string) => void
   readonly closeTabsToRight: (path: string) => void
-  readonly goBack: () => void
-  readonly goForward: () => void
+  readonly recordNavigationOrigin?: ((origin: CodeReviewNavigationOriginInput) => void) | undefined
+  readonly pushNavigationEntry?: ((entry: CodeReviewNavigationTargetInput) => void) | undefined
+  readonly goBack: () => CodeReviewNavigationEntry | void
+  readonly goForward: () => CodeReviewNavigationEntry | void
   readonly setHunkDecision: (input: {
     filePath: string
     hunkKeys: readonly string[]
@@ -320,6 +361,10 @@ export function useCodeReviewWorkbench({
     readonly entries: readonly CodeReviewNavigationEntry[]
     readonly index: number
   }>({ entries: [], index: -1 })
+  const historyStateRef = useRef(historyState)
+  useEffect(() => {
+    historyStateRef.current = historyState
+  }, [historyState])
   const [refreshNonce, setRefreshNonce] = useState(0)
   const [rejecting, setRejecting] = useState(false)
   const [sendingFeedback, setSendingFeedback] = useState(false)
@@ -537,21 +582,31 @@ export function useCodeReviewWorkbench({
         setHistoryState((prev) => {
           const sliced = prev.entries.slice(0, prev.index + 1)
           const entry: CodeReviewNavigationEntry = {
+            kind: 'workspace',
             path: normalized,
             ...(options?.line !== undefined ? { line: options.line } : {}),
             ...(options?.column !== undefined ? { column: options.column } : {}),
             nonce,
           }
           const last = sliced.at(-1)
-          if (last && last.path === entry.path && last.line === entry.line) {
-            return { entries: sliced, index: sliced.length - 1 }
+          if (
+            last &&
+            last.kind !== 'dependency' &&
+            last.path === entry.path &&
+            last.line === entry.line
+          ) {
+            const nextState = { entries: sliced, index: sliced.length - 1 }
+            historyStateRef.current = nextState
+            return nextState
           }
           const combined = [...sliced, entry]
           const trimmed =
             combined.length > MAX_HISTORY_ITEMS
               ? combined.slice(combined.length - MAX_HISTORY_ITEMS)
               : combined
-          return { entries: trimmed, index: trimmed.length - 1 }
+          const nextState = { entries: trimmed, index: trimmed.length - 1 }
+          historyStateRef.current = nextState
+          return nextState
         })
       }
     },
@@ -1431,31 +1486,174 @@ export function useCodeReviewWorkbench({
     [activePath],
   )
 
-  const goBack = useCallback(() => {
-    if (historyState.index <= 0) return
-    const nextIdx = historyState.index - 1
-    const entry = historyState.entries[nextIdx]
-    if (!entry) return
-    setHistoryState((prev) => ({ ...prev, index: nextIdx }))
-    openFile(entry.path, {
-      line: entry.line,
-      column: entry.column,
-      pushHistory: false,
+  const recordNavigationOrigin = useCallback((origin: CodeReviewNavigationOriginInput) => {
+    const line = Math.max(1, Math.trunc(origin.line))
+    const column = origin.column !== undefined ? Math.max(1, Math.trunc(origin.column)) : undefined
+    setHistoryState((prev) => {
+      const sliced = prev.entries.slice(0, prev.index + 1)
+      const current = sliced.at(-1)
+      if (origin.kind === 'workspace') {
+        const normalizedPath = origin.path?.replace(/^\/+/u, '')
+        if (!normalizedPath) return prev
+        if (current && current.kind !== 'dependency' && current.path === normalizedPath) {
+          if (current.line === undefined || Math.abs(current.line - line) < 10) {
+            const updated: CodeReviewNavigationEntry = {
+              ...current,
+              kind: 'workspace',
+              line,
+              ...(column !== undefined ? { column } : {}),
+            }
+            const entries = [...sliced.slice(0, -1), updated]
+            const nextState = { entries, index: entries.length - 1 }
+            historyStateRef.current = nextState
+            return nextState
+          }
+          const appended: CodeReviewNavigationEntry = {
+            kind: 'workspace',
+            path: normalizedPath,
+            line,
+            ...(column !== undefined ? { column } : {}),
+            nonce: ++navNonceRef.current,
+          }
+          const combined = [...sliced, appended]
+          const trimmed =
+            combined.length > MAX_HISTORY_ITEMS
+              ? combined.slice(combined.length - MAX_HISTORY_ITEMS)
+              : combined
+          const nextState = { entries: trimmed, index: trimmed.length - 1 }
+          historyStateRef.current = nextState
+          return nextState
+        }
+        if (!current) {
+          const seeded: CodeReviewNavigationEntry = {
+            kind: 'workspace',
+            path: normalizedPath,
+            line,
+            ...(column !== undefined ? { column } : {}),
+            nonce: ++navNonceRef.current,
+          }
+          const nextState = { entries: [seeded], index: 0 }
+          historyStateRef.current = nextState
+          return nextState
+        }
+        return prev
+      }
+      if (origin.kind === 'dependency' && origin.tabId) {
+        if (current && current.kind === 'dependency' && current.tabId === origin.tabId) {
+          if (current.line === undefined || Math.abs(current.line - line) < 10) {
+            const updated: CodeReviewNavigationEntry = {
+              ...current,
+              line,
+              ...(column !== undefined ? { column } : {}),
+            }
+            const entries = [...sliced.slice(0, -1), updated]
+            const nextState = { entries, index: entries.length - 1 }
+            historyStateRef.current = nextState
+            return nextState
+          }
+          const appended: CodeReviewNavigationEntry = {
+            ...current,
+            line,
+            ...(column !== undefined ? { column } : {}),
+            nonce: ++navNonceRef.current,
+          }
+          const combined = [...sliced, appended]
+          const trimmed =
+            combined.length > MAX_HISTORY_ITEMS
+              ? combined.slice(combined.length - MAX_HISTORY_ITEMS)
+              : combined
+          const nextState = { entries: trimmed, index: trimmed.length - 1 }
+          historyStateRef.current = nextState
+          return nextState
+        }
+      }
+      return prev
     })
-  }, [historyState, openFile])
+  }, [])
 
-  const goForward = useCallback(() => {
-    if (historyState.index < 0 || historyState.index >= historyState.entries.length - 1) return
-    const nextIdx = historyState.index + 1
-    const entry = historyState.entries[nextIdx]
-    if (!entry) return
-    setHistoryState((prev) => ({ ...prev, index: nextIdx }))
-    openFile(entry.path, {
-      line: entry.line,
-      column: entry.column,
-      pushHistory: false,
+  const pushNavigationEntry = useCallback((input: CodeReviewNavigationTargetInput) => {
+    const nonce = ++navNonceRef.current
+    setHistoryState((prev) => {
+      const sliced = prev.entries.slice(0, prev.index + 1)
+      const entry: CodeReviewNavigationEntry =
+        input.kind === 'dependency'
+          ? {
+              kind: 'dependency',
+              tabId: input.tabId,
+              targetId: input.targetId,
+              displayName: input.displayName,
+              packageLabel: input.packageLabel,
+              languageId: input.languageId,
+              ...(input.line !== undefined ? { line: input.line } : {}),
+              ...(input.column !== undefined ? { column: input.column } : {}),
+              nonce,
+            }
+          : {
+              kind: 'workspace',
+              path: input.path.replace(/^\/+/u, ''),
+              ...(input.line !== undefined ? { line: input.line } : {}),
+              ...(input.column !== undefined ? { column: input.column } : {}),
+              nonce,
+            }
+      const last = sliced.at(-1)
+      const sameAsLast =
+        last &&
+        (entry.kind === 'dependency'
+          ? last.kind === 'dependency' && last.tabId === entry.tabId && last.line === entry.line
+          : last.kind !== 'dependency' && last.path === entry.path && last.line === entry.line)
+      if (sameAsLast) {
+        const nextState = { entries: sliced, index: sliced.length - 1 }
+        historyStateRef.current = nextState
+        return nextState
+      }
+      const combined = [...sliced, entry]
+      const trimmed =
+        combined.length > MAX_HISTORY_ITEMS
+          ? combined.slice(combined.length - MAX_HISTORY_ITEMS)
+          : combined
+      const nextState = { entries: trimmed, index: trimmed.length - 1 }
+      historyStateRef.current = nextState
+      return nextState
     })
-  }, [historyState, openFile])
+  }, [])
+
+  const goBack = useCallback((): CodeReviewNavigationEntry | undefined => {
+    const current = historyStateRef.current
+    if (current.index <= 0) return undefined
+    const nextIdx = current.index - 1
+    const entry = current.entries[nextIdx]
+    if (!entry) return undefined
+    const nextState = { ...current, index: nextIdx }
+    historyStateRef.current = nextState
+    setHistoryState(nextState)
+    if (entry.kind !== 'dependency') {
+      openFile(entry.path, {
+        line: entry.line,
+        column: entry.column,
+        pushHistory: false,
+      })
+    }
+    return entry
+  }, [openFile])
+
+  const goForward = useCallback((): CodeReviewNavigationEntry | undefined => {
+    const current = historyStateRef.current
+    if (current.index < 0 || current.index >= current.entries.length - 1) return undefined
+    const nextIdx = current.index + 1
+    const entry = current.entries[nextIdx]
+    if (!entry) return undefined
+    const nextState = { ...current, index: nextIdx }
+    historyStateRef.current = nextState
+    setHistoryState(nextState)
+    if (entry.kind !== 'dependency') {
+      openFile(entry.path, {
+        line: entry.line,
+        column: entry.column,
+        pushHistory: false,
+      })
+    }
+    return entry
+  }, [openFile])
 
   const setHunkDecision = useCallback(
     async (input: {
@@ -1690,6 +1888,8 @@ export function useCodeReviewWorkbench({
     closeTab,
     closeOtherTabs,
     closeTabsToRight,
+    recordNavigationOrigin,
+    pushNavigationEntry,
     goBack,
     goForward,
     setHunkDecision,

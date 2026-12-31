@@ -1,4 +1,4 @@
-import { expect, type ElectronApplication } from '@playwright/test'
+import { expect, type ElectronApplication, type Page } from '@playwright/test'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { chmod, mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
@@ -13,6 +13,37 @@ import { quitPact } from '../native-quit.js'
 import { createRuntimeFixture, test } from '../runtime-fixture.js'
 
 const migrationsFolder = resolve(import.meta.dirname, '../../../packages/persistence/drizzle')
+const screenshotDir = process.env.PACT_LSP_SCREENSHOT_DIR?.trim() || undefined
+
+async function maybeCaptureScreenshot(page: Page, name: string): Promise<void> {
+  if (!screenshotDir) return
+  await mkdir(screenshotDir, { recursive: true })
+  await page.waitForTimeout(250)
+  await page.screenshot({ path: join(screenshotDir, name) })
+}
+
+async function setAppTheme(page: Page, theme: 'light' | 'dark'): Promise<void> {
+  await page.evaluate(
+    `(async () => {
+      const current = await window.pact.getAppearanceSettings();
+      if (!current.ok || !current.value) throw new Error('Failed to load appearance settings');
+      const updated = await window.pact.updateAppearanceSettings({
+        expectedRevision: current.value.requested.revision,
+        theme: ${JSON.stringify(theme)},
+      });
+      if (!updated.ok) throw new Error('Failed to update theme: ' + JSON.stringify(updated.error));
+    })()`,
+  )
+}
+
+async function setAppLocale(page: Page, preference: 'en' | 'zh-Hans'): Promise<void> {
+  await page.evaluate(
+    `(async () => {
+      const updated = await window.pact.updateLocaleSettings({ preference: ${JSON.stringify(preference)} });
+      if (!updated.ok) throw new Error('Failed to update locale: ' + JSON.stringify(updated.error));
+    })()`,
+  )
+}
 
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', args, {
@@ -365,6 +396,322 @@ test('Code Intelligence lifecycle: missing preset toast -> zero-restart configur
       { sid: sessionId, pid: projectId, execPath: goLspExec },
     )
     expect(projectOverrideOk).toBe(true)
+  } finally {
+    if (app) await quitPact(app)
+    await fixture.dispose()
+  }
+})
+
+test('Legacy baseUrl/node10 TS 5.9 jumps, SlidersHorizontal Language Services menu + focus auto-detect, and VS Code 1:1 Go Back/Forward', async () => {
+  const fixture = await createRuntimeFixture({ mode: 'ui' })
+  let app: ElectronApplication | undefined
+
+  try {
+    const projectRoot = await fixture.createProjectDirectory('web-portal-legacy-ts')
+    const fakeBinDir = await fixture.createProjectDirectory('fake-global-bin')
+    await mkdir(join(projectRoot, 'src/app/workspace-dialog'), { recursive: true })
+    await mkdir(join(projectRoot, 'src/app/task-board/services'), { recursive: true })
+    await mkdir(join(projectRoot, 'node_modules/primeng/api'), { recursive: true })
+
+    await writeFile(
+      join(projectRoot, 'package.json'),
+      JSON.stringify(
+        { name: 'web-portal', version: '1.0.0', dependencies: { '@angular/core': '18.2.0' } },
+        null,
+        2,
+      ),
+      'utf8',
+    )
+    await writeFile(join(projectRoot, 'angular.json'), JSON.stringify({ version: 1 }), 'utf8')
+    await writeFile(
+      join(projectRoot, 'tsconfig.json'),
+      JSON.stringify(
+        {
+          compilerOptions: {
+            target: 'ES2022',
+            module: 'ESNext',
+            moduleResolution: 'node',
+            baseUrl: './src',
+            strict: true,
+          },
+          include: ['src/**/*.ts'],
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    )
+    await writeFile(
+      join(projectRoot, 'node_modules/primeng/api/package.json'),
+      JSON.stringify({ name: 'primeng-api', typings: 'index.d.ts' }),
+      'utf8',
+    )
+    await writeFile(
+      join(projectRoot, 'node_modules/primeng/api/index.d.ts'),
+      [
+        'export interface Confirmation {',
+        '  readonly message?: string;',
+        '  readonly header?: string;',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    await writeFile(
+      join(projectRoot, 'src/app/workspace-dialog/workspace-action-dialog.service.ts'),
+      [
+        "import { Confirmation } from 'primeng/api';",
+        '',
+        'export class WorkspaceActionDialogService {',
+        '  confirm(confirmation: Confirmation): boolean {',
+        '    return Boolean(confirmation.message);',
+        '  }',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    // Pad lines so we can verify origin-line restoration well below line 1!
+    const paddingLines = Array.from({ length: 18 }, (_, i) => `  // context line ${i + 1}`)
+    await writeFile(
+      join(projectRoot, 'src/app/task-board/services/task-board-proxy.service.ts'),
+      [
+        "import { Confirmation } from 'primeng/api';",
+        "import { WorkspaceActionDialogService } from 'app/workspace-dialog/workspace-action-dialog.service';",
+        '',
+        'export class TaskBoardProxyService {',
+        '  constructor(private readonly workspaceActionDialogService: WorkspaceActionDialogService) {}',
+        '',
+        ...paddingLines,
+        '  clearCurrentChoices(confirmation: Confirmation): boolean {',
+        '    return this.workspaceActionDialogService.confirm(confirmation);',
+        '  }',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+
+    git(projectRoot, ['init', '-b', 'main', '--quiet'])
+    git(projectRoot, ['add', '.'])
+    git(projectRoot, ['commit', '--quiet', '-m', 'seed web-portal legacy baseUrl fixture'])
+
+    const canonicalRoot = await realpath(projectRoot)
+    const canonicalFakeBin = await realpath(fakeBinDir)
+
+    const database = await PactDatabase.open({
+      filePath: fixture.databaseFile,
+      migrationsFolder,
+    })
+    const projectId = randomUUID()
+    const sessionId = randomUUID()
+    const sessionTitle = 'Legacy Angular TS Session'
+    const createdAt = new Date().toISOString()
+    try {
+      database.projectCatalogRepository.add({
+        id: projectId,
+        name: 'web-portal',
+        directoryPath: canonicalRoot,
+        kind: 'git',
+        createdAt,
+      })
+      database.sessionRepository.create(
+        { id: sessionId, projectId, title: sessionTitle, createdAt },
+        {
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('claude')],
+        },
+      )
+    } finally {
+      database.close()
+    }
+
+    app = await fixture.launch()
+    const page = await app.firstWindow()
+    await page.setViewportSize({ width: 1440, height: 900 })
+
+    await page.getByRole('button', { name: sessionTitle, exact: true }).click()
+    await page.locator('[data-pact-session-header-code-lens]').click()
+    await expect(page.locator('[data-pact-code-review-workbench]')).toBeVisible()
+
+    // Navigate to src/app/task-board/services/task-board-proxy.service.ts
+    await page.locator('[data-pact-cr-tree-item="src"]').click()
+    await page.locator('[data-pact-cr-tree-item="src/app"]').click()
+    await page.locator('[data-pact-cr-tree-item="src/app/task-board"]').click()
+    await page.locator('[data-pact-cr-tree-item="src/app/task-board/services"]').click()
+    await page
+      .locator('[data-pact-cr-tree-item="src/app/task-board/services/task-board-proxy.service.ts"]')
+      .click()
+    await expect(page.locator('[data-pact-cr-active-path]')).toHaveText(
+      'src/app/task-board/services/task-board-proxy.service.ts',
+    )
+
+    // 1. Open top-right SlidersHorizontal display options popover -> verify Language Services… entry!
+    await page.locator('[data-pact-cr-view-options-btn]').click()
+    const langServicesMenuBtn = page.locator('[data-pact-cr-open-language-services]')
+    await expect(langServicesMenuBtn).toBeVisible()
+    await maybeCaptureScreenshot(page, '01-view-options-language-services-en-light.png')
+
+    // Click Language Services… -> opens modal directly
+    await langServicesMenuBtn.click()
+    const lspModal = page.locator('[data-pact-code-lsp-modal]')
+    await expect(lspModal).toBeVisible()
+
+    // TypeScript card automatically routed to Built-in · TS 5.9 for baseUrl + node10!
+    await expect(
+      page.locator(
+        '[data-pact-lsp-server-row="typescript"] [data-pact-lsp-engine-badge="ts-legacy"]',
+      ),
+    ).toBeVisible({ timeout: 10_000 })
+    // Java built-in preset card is present, and Python install hint uses npm install -g pyright!
+    await expect(page.locator('[data-pact-lsp-server-row="java"]')).toBeVisible()
+    await expect(page.locator('[data-pact-lsp-server-row="python"]')).toBeVisible()
+
+    // 2. Configure Angular @22.3.4 against Angular 18 project: first verify path is preserved & install banner hidden
+    //    even while dependencies are missing, then install workspace deps and verify window focus auto-detects!
+    const ngPkgDir = join(canonicalFakeBin, 'node_modules/@angular/language-server')
+    await mkdir(join(ngPkgDir, 'bin'), { recursive: true })
+    await writeFile(
+      join(ngPkgDir, 'package.json'),
+      JSON.stringify({ name: '@angular/language-server', version: '22.3.4' }),
+      'utf8',
+    )
+    const ngBin = join(ngPkgDir, 'bin/ngserver')
+    await writeFile(ngBin, '#!/usr/bin/env node\nconsole.log("ngserver")\n', 'utf8')
+    await chmod(ngBin, 0o755)
+
+    // Configure ngserver@22.3.4 (wait for Save revision commit before clicking Trust workspace)
+    await page.locator('[data-pact-lsp-exec-input="angular"]').fill(ngBin)
+    await page.locator('[data-pact-lsp-save="angular"]').click()
+    await expect(
+      page.locator(
+        '[data-pact-lsp-server-row="angular"] [data-pact-lsp-server-availability="untrusted_workspace"]',
+      ),
+    ).toBeVisible({ timeout: 10_000 })
+    await expect(page.locator('[data-pact-lsp-exec-input="angular"]')).toHaveValue(ngBin)
+    await expect(page.locator('[data-pact-lsp-install-banner="angular"]')).toHaveCount(0)
+
+    await page.locator('[data-pact-lsp-trust="angular"]').click()
+    await expect(
+      page.locator(
+        '[data-pact-lsp-server-row="angular"] [data-pact-lsp-server-availability="dependencies_missing"]',
+      ),
+    ).toBeVisible({ timeout: 10_000 })
+    // Path stays visible, install banner is hidden, contextual hint + Re-detect button are visible!
+    await expect(page.locator('[data-pact-lsp-exec-input="angular"]')).toHaveValue(ngBin)
+    await expect(page.locator('[data-pact-lsp-install-banner="angular"]')).toHaveCount(0)
+    await expect(page.locator('[data-pact-lsp-compat-hint="angular"]')).toBeVisible()
+    await expect(page.locator('[data-pact-lsp-redetect="angular"]')).toBeVisible()
+
+    // Simulate developer installing Angular 18 + TS 5.9 node_modules in Terminal, then returning to Pact (window focus)!
+    await mkdir(join(canonicalRoot, 'node_modules/@angular/core'), { recursive: true })
+    await mkdir(join(canonicalRoot, 'node_modules/typescript/lib'), { recursive: true })
+    await writeFile(
+      join(canonicalRoot, 'node_modules/@angular/core/package.json'),
+      JSON.stringify({ name: '@angular/core', version: '18.2.0' }),
+      'utf8',
+    )
+    await writeFile(
+      join(canonicalRoot, 'node_modules/typescript/package.json'),
+      JSON.stringify({ name: 'typescript', version: '5.9.3' }),
+      'utf8',
+    )
+    await writeFile(
+      join(canonicalRoot, 'node_modules/typescript/lib/tsserverlibrary.js'),
+      'module.exports = {};\n',
+      'utf8',
+    )
+
+    // Wait past throttle window and dispatch window focus -> auto-detects without clicking anything,
+    // AND confirms ngserver@22.3.4 is accepted for @angular/core@18.2.0 (cross-major compatibility)!
+    await page.waitForTimeout(1600)
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('focus'))
+    })
+    await expect(
+      page.locator(
+        '[data-pact-lsp-server-row="angular"] [data-pact-lsp-server-availability="available"]',
+      ),
+    ).toBeVisible({ timeout: 10_000 })
+    await expect(page.locator('[data-pact-lsp-install-banner="angular"]')).toHaveCount(0)
+
+    await maybeCaptureScreenshot(page, '02-lsp-modal-ts59-angular-detected-en-light.png')
+
+    // Capture zh-Hans dark modal screenshot too!
+    await setAppTheme(page, 'dark')
+    await setAppLocale(page, 'zh-Hans')
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
+    await expect(lspModal.locator('h2')).toHaveText('语言服务')
+    await maybeCaptureScreenshot(page, '03-lsp-modal-zh-dark.png')
+
+    // Switch to zh-Hans light and close modal to test real TS 5.9 baseUrl jumps + Go Back/Forward!
+    await setAppTheme(page, 'light')
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light')
+    await page.locator('[data-pact-lsp-modal-close]').click()
+    await expect(lspModal).toBeHidden()
+
+    // 3. Real TS 5.9 baseUrl jump: click exact `confirm` method token on line 26 (NOT parameter `confirmation`) -> jumps to workspace-action-dialog.service.ts!
+    const confirmToken = page
+      .locator('.monaco-editor .view-lines span', { hasText: /^confirm$/u })
+      .first()
+    await expect(confirmToken).toBeVisible({ timeout: 10_000 })
+    await expect
+      .poll(
+        async () => {
+          await confirmToken.hover()
+          const hover = page.locator('.monaco-hover:not(.hidden)')
+          if ((await hover.count()) === 0) return ''
+          return (await hover.first().textContent()) ?? ''
+        },
+        { timeout: 20_000, intervals: [400, 600] },
+      )
+      .toContain('WorkspaceActionDialogService.confirm')
+
+    await confirmToken.click()
+    await page.keyboard.press('F12')
+    await expect(page.locator('[data-pact-cr-active-path]')).toHaveText(
+      'src/app/workspace-dialog/workspace-action-dialog.service.ts',
+      { timeout: 15_000 },
+    )
+
+    // 4. Jump from `Confirmation` in workspace-action-dialog.service.ts -> external primeng/api/index.d.ts!
+    const confirmationToken = page
+      .locator('.monaco-editor .view-lines span', { hasText: /^Confirmation$/u })
+      .last()
+    await expect(confirmationToken).toBeVisible({ timeout: 10_000 })
+    await confirmationToken.click()
+    await page.keyboard.press('F12')
+    await expect(page.locator('[data-pact-code-review-status-bar]')).toContainText('primeng', {
+      timeout: 15_000,
+    })
+
+    // 5. VS Code 1:1 Go Back (`←`): primeng/api/index.d.ts -> workspace-action-dialog.service.ts -> task-board-proxy.service.ts at origin line (Ln 26)!
+    await page.locator('[data-pact-cr-history-back]').click()
+    await expect(page.locator('[data-pact-cr-active-path]')).toHaveText(
+      'src/app/workspace-dialog/workspace-action-dialog.service.ts',
+      { timeout: 10_000 },
+    )
+    await page.locator('[data-pact-cr-history-back]').click()
+    await expect(page.locator('[data-pact-cr-active-path]')).toHaveText(
+      'src/app/task-board/services/task-board-proxy.service.ts',
+      { timeout: 10_000 },
+    )
+    // Verify origin line restored (line 26, NOT line 1!)
+    await expect(page.locator('[data-pact-code-review-status-bar]')).toContainText('第 26 行', {
+      timeout: 10_000,
+    })
+    await maybeCaptureScreenshot(page, '04-baseurl-jump-and-nav-history-zh-light.png')
+
+    // 6. VS Code 1:1 Go Forward (`→`): steps forward through workspace-action-dialog.service.ts AND back into primeng/api/index.d.ts!
+    await page.locator('[data-pact-cr-history-forward]').click()
+    await expect(page.locator('[data-pact-cr-active-path]')).toHaveText(
+      'src/app/workspace-dialog/workspace-action-dialog.service.ts',
+      { timeout: 10_000 },
+    )
+    await page.locator('[data-pact-cr-history-forward]').click()
+    await expect(page.locator('[data-pact-code-review-status-bar]')).toContainText('primeng', {
+      timeout: 10_000,
+    })
   } finally {
     if (app) await quitPact(app)
     await fixture.dispose()

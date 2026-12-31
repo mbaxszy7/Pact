@@ -1105,6 +1105,8 @@ export const enWorkspaceCatalog = {
     'Could not refresh changes — showing last loaded list.',
   'code_review.walkthrough.back_aria': 'Navigate back',
   'code_review.walkthrough.forward_aria': 'Navigate forward',
+  'code_review.walkthrough.back_tooltip': 'Go Back ({shortcut})',
+  'code_review.walkthrough.forward_tooltip': 'Go Forward ({shortcut})',
   'code_review.walkthrough.prev_hunk': 'Prev hunk',
   'code_review.walkthrough.next_hunk': 'Next hunk',
   'code_review.walkthrough.prev_file': 'Prev file',
@@ -1134,6 +1136,7 @@ export const enWorkspaceCatalog = {
   'code_review.walkthrough.fold_unchanged': 'Fold unchanged',
   'code_review.walkthrough.show_all_lines': 'Show full file',
   'code_review.walkthrough.refresh': 'Refresh',
+  'code_review.walkthrough.language_services': 'Language Services…',
   'code_review.walkthrough.view_options': 'Display options',
   'code_review.walkthrough.badge_added': 'New file',
   'code_review.walkthrough.badge_deleted': 'Deleted',
@@ -1242,6 +1245,19 @@ export const enWorkspaceCatalog = {
   'code_review.lsp_modal.recheck_all': 'Re-check PATH',
   'code_review.lsp_modal.rechecking': 'Checking…',
   'code_review.lsp_modal.bundled_badge': 'Bundled',
+  'code_review.lsp_modal.bundled_tsgo_badge': 'Built-in · TS 7.0',
+  'code_review.lsp_modal.bundled_ts_legacy_badge': 'Built-in · TS 5.9',
+  'code_review.lsp_modal.redetect': 'Re-detect',
+  'code_review.lsp_modal.deps_missing_hint':
+    'Server detected, but required project dependencies (node_modules) were not found in this workspace.',
+  'code_review.lsp_modal.compat_node_missing':
+    'This workspace uses legacy tsconfig options (baseUrl/node10). Install Node.js 18+ or select its path below to enable full path resolution.',
+  'code_review.lsp_modal.compat_node_incompatible':
+    'Detected Node.js is below version 18. Select Node.js 18+ below for full legacy tsconfig resolution.',
+  'code_review.lsp_modal.compat_jdk_missing':
+    'JDK 21+ was not found in JAVA_HOME or PATH. Install a matching JDK (21/25+) and re-detect.',
+  'code_review.lsp_modal.compat_jdk_incompatible':
+    'Detected JDK version or architecture is incompatible with jdtls. Install a matching JDK 21/25+ and re-detect.',
   'code_review.lsp_modal.install_hint': 'Install:',
   'code_review.lsp_modal.copy_command': 'Copy',
   'code_review.lsp_modal.copied': 'Copied',
@@ -1261,7 +1277,7 @@ export const enWorkspaceCatalog = {
   'code_review.lsp_modal.project_override': 'Current project override',
   'code_review.lsp_modal.add_custom': 'Add custom server',
   'code_review.lsp_modal.custom_empty':
-    'No custom stdio language servers configured yet. Add any standard LSP (Java jdtls, Swift sourcekit-lsp, Kotlin, C#, Ruby, PHP, Zig, etc.).',
+    'No custom stdio language servers configured yet. Add any standard LSP (Swift sourcekit-lsp, Kotlin, C#, Ruby, PHP, Zig, etc.).',
   'code_review.lsp_modal.custom_id': 'Server ID',
   'code_review.lsp_modal.custom_name': 'Display name',
   'code_review.lsp_modal.custom_languages': 'Language IDs (comma-separated)',

@@ -14,7 +14,6 @@ import {
 import {
   buildFileLineRangeCommentAnchor,
   type AnchoredComment,
-  type CodeSourceKind,
   type FileCommentAnchor,
   type Project,
 } from '@pact/contracts'
@@ -28,7 +27,6 @@ import type { FileCommentSaveOutcome } from '../project-file/ProjectFilePanel'
 import type { HtmlViewportMode } from '../project-file/ProjectHtmlViewer'
 
 import { useIsRemoteHost, useWorkspaceHostKey } from '../../app/remote-host-scope'
-import { useCodeIntelligence, type SyncedCodeDocument } from '../../app/useCodeIntelligence'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { PreviewTabStrip } from '../project-file/PreviewTabStrip'
 import { projectFileLanguage } from '../project-file/project-file-language'
@@ -55,14 +53,14 @@ import { CodeReviewWalkthroughBar } from './CodeReviewWalkthroughBar'
 import { CodeReviewWorkbenchHeader } from './CodeReviewWorkbenchHeader'
 import { CodeTrailFloatingReturnPill, CodeTrailMissingFileStage } from './CodeTrailOverlayCards'
 import {
-  bindEditorCodeIntelligence,
-  disposePeekModelsForAuthority,
-} from './project-code-intelligence'
-import {
   normalizeMonacoLineChanges,
   useCodeReviewFileContent,
   type NormalizedDiffHunk,
 } from './project-code-review-addons'
+import {
+  useCodeReviewCodeIntelligence,
+  type DependencyTabState,
+} from './useCodeReviewCodeIntelligence'
 
 export interface CodeReviewWorkbenchProps {
   readonly workbench: CodeReviewWorkbenchState
@@ -96,20 +94,6 @@ const EMPTY_HUNKS: readonly NormalizedDiffHunk[] = []
 
 function baseNameOf(path: string): string {
   return path.split('/').at(-1) ?? path
-}
-
-interface DependencyTabState {
-  readonly tabId: string
-  readonly targetId: string
-  readonly displayName: string
-  readonly packageLabel?: string | undefined
-  readonly languageId: string
-  readonly content?: string | undefined
-  readonly contentHash?: string | undefined
-  readonly loading: boolean
-  readonly error?: string | undefined
-  readonly line?: number | undefined
-  readonly nonce: number
 }
 
 function isViewportBelow(minWidthPx: number): boolean {
@@ -151,7 +135,6 @@ export function CodeReviewWorkbench({
   const diffViewerHandleRef = useRef<ProjectDiffViewerHandle | null>(null)
   const explorerPanelRef = usePanelRef()
   const composerOpenNonceRef = useRef(0)
-  const depNavNonceRef = useRef(0)
   const mountedRef = useRef(true)
   const activePathRef = useRef(workbench.activePath)
   useLayoutEffect(() => {
@@ -187,6 +170,14 @@ export function CodeReviewWorkbench({
     line: 1,
     column: 1,
   })
+  const cursorPositionRef = useRef(cursorPosition)
+  const handleCursorPositionChange = useCallback(
+    (next: { readonly line: number; readonly column: number }) => {
+      cursorPositionRef.current = next
+      setCursorPosition(next)
+    },
+    [],
+  )
   const [lspModalState, setLspModalState] = useState<{
     readonly open: boolean
     readonly focusServerId?: string | undefined
@@ -898,234 +889,44 @@ export function CodeReviewWorkbench({
       ? t('code_review.header.quick_open_shortcut')
       : t('code_review.header.quick_open_shortcut_win')
 
-  const activeDependencyTab = useMemo(
-    () =>
-      activeDependencyTabId
-        ? dependencyTabs.find((tab) => tab.tabId === activeDependencyTabId)
-        : undefined,
-    [activeDependencyTabId, dependencyTabs],
-  )
-
-  // Determine exact LSP sourceKind per 4-row Diff truth:
-  // `file` mode & live working-tree Diff `modified` side (`uncommitted` & default `session` working_tree)
-  // bind to LSP with verified `afterContentHash`; deleted files & historical original snapshots never do.
-  const activeCodeSourceKind = useMemo<CodeSourceKind | undefined>(() => {
-    if (activeDependencyTab || !activePath) return undefined
-    if (activeChangedFile?.kind === 'deleted') return 'deleted'
-    if (displayedMode === 'file') return 'file'
-    if (workbench.scope === 'uncommitted' || workbench.scope === 'session') return 'diff_modified'
-    return 'diff_checkpoint_modified'
-  }, [activeChangedFile?.kind, activeDependencyTab, activePath, displayedMode, workbench.scope])
-
-  const syncedCodeDocuments = useMemo<readonly SyncedCodeDocument[]>(() => {
-    if (!activePath || !activeCodeSourceKind || activeDependencyTab || fileLoading) {
-      return []
-    }
-    if (activeCodeSourceKind !== 'file' && activeCodeSourceKind !== 'diff_modified') {
-      return []
-    }
-    if (!afterContentHash || fileError) {
-      return []
-    }
-    return [
-      {
-        relativePath: activePath,
-        expectedContentHash: afterContentHash,
-        sourceKind: activeCodeSourceKind,
-      },
-    ]
-  }, [
-    activeCodeSourceKind,
+  const {
     activeDependencyTab,
-    activePath,
-    afterContentHash,
-    fileError,
-    fileLoading,
-  ])
-
-  const codeIntelligence = useCodeIntelligence({
-    enabled: !offlineBlocked,
+    activeCodeSourceKind,
+    codeIntelligence,
+    recordCurrentNavigationOrigin,
+    openDependencyTarget,
+    handleNavigateBack,
+    handleNavigateForward,
+  } = useCodeReviewCodeIntelligence({
+    workbench,
     sessionId,
     projectId,
-    activeHostKey: hostKey,
-    remoteDisconnected: offlineBlocked,
-    workspaceIdentity: `${worktreeId ?? ''}:${workspaceGeneration ?? 0}`,
+    hostKey,
+    worktreeId,
+    workspaceGeneration,
     recoveryGeneration,
-    documents: syncedCodeDocuments,
-    holdSync: Boolean(activeDependencyTab || fileLoading),
-  })
-
-  const openDependencyTarget = useCallback(
-    async (target: {
-      readonly targetId: string
-      readonly displayName: string
-      readonly packageLabel?: string | undefined
-      readonly languageId?: string | undefined
-      readonly line?: number | undefined
-      readonly column?: number | undefined
-    }): Promise<void> => {
-      const leaseId = codeIntelligence.leaseId
-      if (!leaseId) return
-      const tabId = `dep:${target.targetId}`
-      const nonce = ++depNavNonceRef.current
-      const existingLoaded = dependencyTabs.find(
-        (item) => item.tabId === tabId && item.content !== undefined && !item.error,
-      )
-      setActiveDependencyTabId(tabId)
-      setDependencyTabs((prev) => {
-        const existing = prev.find((item) => item.tabId === tabId)
-        if (existing) {
-          return prev.map((item) =>
-            item.tabId === tabId
-              ? { ...item, line: target.line, loading: !existingLoaded, nonce }
-              : item,
-          )
-        }
-        const next: DependencyTabState = {
-          tabId,
-          targetId: target.targetId,
-          displayName: target.displayName,
-          packageLabel: target.packageLabel,
-          languageId: target.languageId ?? projectFileLanguage(target.displayName) ?? 'plaintext',
-          loading: true,
-          line: target.line,
-          nonce,
-        }
-        return [...prev.slice(-3), next]
-      })
-      if (existingLoaded) return
-      try {
-        const res = await window.pact.readCodeTarget?.({
-          sessionId,
-          leaseId,
-          targetId: target.targetId,
-        })
-        if (!mountedRef.current) return
-        if (res?.ok) {
-          setDependencyTabs((prev) =>
-            prev.map((item) =>
-              item.tabId === tabId
-                ? {
-                    ...item,
-                    displayName: res.value.displayName,
-                    packageLabel: res.value.packageLabel ?? item.packageLabel,
-                    languageId: res.value.languageId || item.languageId,
-                    content: res.value.content,
-                    contentHash: res.value.contentHash,
-                    loading: false,
-                    error: undefined,
-                  }
-                : item,
-            ),
-          )
-        } else {
-          setDependencyTabs((prev) =>
-            prev.map((item) =>
-              item.tabId === tabId
-                ? {
-                    ...item,
-                    loading: false,
-                    error: res?.error.message ?? t('code_review.dependency.load_failed'),
-                  }
-                : item,
-            ),
-          )
-        }
-      } catch {
-        if (!mountedRef.current) return
-        setDependencyTabs((prev) =>
-          prev.map((item) =>
-            item.tabId === tabId
-              ? { ...item, loading: false, error: t('code_review.dependency.load_failed') }
-              : item,
-          ),
-        )
-      }
-    },
-    [codeIntelligence.leaseId, dependencyTabs, sessionId, t],
-  )
-
-  const handleOpenWorkspaceFromLsp = useCallback(
-    (
-      relativePath: string,
-      location?: { readonly line?: number | undefined; readonly column?: number | undefined },
-    ) => {
-      setActiveDependencyTabId(undefined)
-      workbench.openFile(relativePath, {
-        ...(location?.line ? { line: location.line } : {}),
-        ...(location?.column ? { column: location.column } : {}),
-        pin: false,
-        transient: false,
-        pushHistory: true,
-      })
-    },
-    [workbench],
-  )
-
-  // Bind active Code Lens Monaco editor model to the live LSP lease
-  useEffect(() => {
-    if (
-      !activeMonacoEditor ||
-      activeDependencyTab ||
-      !codeIntelligence.leaseId ||
-      !activePath ||
-      !afterContentHash ||
-      !activeCodeSourceKind ||
-      (activeCodeSourceKind !== 'file' && activeCodeSourceKind !== 'diff_modified') ||
-      isRetainedLoading
-    ) {
-      return undefined
-    }
-    return bindEditorCodeIntelligence(activeMonacoEditor, {
-      sessionId,
-      leaseId: codeIntelligence.leaseId,
-      relativePath: activePath,
-      contentHash: afterContentHash,
-      sourceKind: activeCodeSourceKind,
-      onOpenWorkspaceFile: handleOpenWorkspaceFromLsp,
-      onOpenDependencyTarget: (target) => {
-        void openDependencyTarget(target)
-      },
-    })
-  }, [
-    activeCodeSourceKind,
-    activeDependencyTab,
-    activeMonacoEditor,
+    platform,
+    offlineBlocked,
     activePath,
-    afterContentHash,
-    codeIntelligence.leaseId,
-    handleOpenWorkspaceFromLsp,
+    activeChangedFileKind: activeChangedFile?.kind,
+    displayedMode,
+    fileLoading,
+    fileError,
     isRetainedLoading,
-    openDependencyTarget,
-    sessionId,
-  ])
-
-  // Clean up ephemeral Peek models when lease/editor tears down or workspace refreshes (F4)
-  const peekAuthorityRef = useRef<string | undefined>(undefined)
-  useEffect(() => {
-    if (!codeIntelligence.leaseId && !activeMonacoEditor) return undefined
-    const syncAuthority = (): void => {
-      const next = activeMonacoEditor?.getModel()?.uri.authority
-      if (next) peekAuthorityRef.current = next
-    }
-    syncAuthority()
-    const sub = activeMonacoEditor?.onDidChangeModel(() => {
-      syncAuthority()
-    })
-    return () => {
-      sub?.dispose()
-      const authority = peekAuthorityRef.current ?? activeMonacoEditor?.getModel()?.uri.authority
-      if (authority) disposePeekModelsForAuthority(authority)
-      peekAuthorityRef.current = undefined
-    }
-  }, [activeMonacoEditor, codeIntelligence.leaseId])
-
-  useEffect(() => {
-    const authority = peekAuthorityRef.current
-    if (authority && workbench.refreshNonce > 0) {
-      disposePeekModelsForAuthority(authority, 'pact-code')
-    }
-  }, [workbench.refreshNonce])
+    afterContentHash,
+    activeMonacoEditor,
+    rootRef,
+    mountedRef,
+    cursorPositionRef,
+    dependencyTabs,
+    setDependencyTabs,
+    activeDependencyTabId,
+    setActiveDependencyTabId,
+    quickOpenVisible,
+    lspModalOpen: lspModalState.open,
+    feedbackOpen,
+    dependencyLoadFailedMessage: t('code_review.dependency.load_failed'),
+  })
 
   const handleAcceptHunk = useCallback(
     async (hunk: NormalizedDiffHunk): Promise<void> => {
@@ -1699,12 +1500,14 @@ export function CodeReviewWorkbench({
       searchFocusNonce={searchFocusNonce}
       trailStepNumbersByPath={trailStepNumbersByPath}
       onSelectChangedFile={(path) => {
+        recordCurrentNavigationOrigin()
         setActiveDependencyTabId(undefined)
         workbench.openFile(path, { pin: false, transient: false })
         setViewModeOverride(undefined)
         if (isNarrowViewport) setExplorerOpen(false)
       }}
       onSelectProjectFile={(path, keep, location) => {
+        recordCurrentNavigationOrigin()
         setActiveDependencyTabId(undefined)
         workbench.openFile(path, {
           ...(location?.line ? { line: location.line } : {}),
@@ -1785,16 +1588,18 @@ export function CodeReviewWorkbench({
                   type="button"
                   disabled={!workbench.canGoBack && !(activeDependencyTab && activePath)}
                   aria-label={t('code_review.walkthrough.back_aria')}
-                  title={t('code_review.walkthrough.back_aria')}
+                  title={t('code_review.walkthrough.back_tooltip', {
+                    shortcut:
+                      (platform ??
+                        (typeof navigator !== 'undefined' && /mac/iu.test(navigator.platform)
+                          ? 'darwin'
+                          : 'win32')) === 'darwin'
+                        ? '⌃-'
+                        : 'Alt+←',
+                  })}
                   data-pact-cr-history-back
                   className="grid size-6.5 cursor-pointer place-items-center rounded-md text-secondary transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-35"
-                  onClick={() => {
-                    if (activeDependencyTab) {
-                      setActiveDependencyTabId(undefined)
-                      return
-                    }
-                    workbench.goBack()
-                  }}
+                  onClick={handleNavigateBack}
                 >
                   <ArrowLeft aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
                 </button>
@@ -1802,13 +1607,18 @@ export function CodeReviewWorkbench({
                   type="button"
                   disabled={!workbench.canGoForward}
                   aria-label={t('code_review.walkthrough.forward_aria')}
-                  title={t('code_review.walkthrough.forward_aria')}
+                  title={t('code_review.walkthrough.forward_tooltip', {
+                    shortcut:
+                      (platform ??
+                        (typeof navigator !== 'undefined' && /mac/iu.test(navigator.platform)
+                          ? 'darwin'
+                          : 'win32')) === 'darwin'
+                        ? '⌃⇧-'
+                        : 'Alt+→',
+                  })}
                   data-pact-cr-history-forward
                   className="grid size-6.5 cursor-pointer place-items-center rounded-md text-secondary transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-35"
-                  onClick={() => {
-                    setActiveDependencyTabId(undefined)
-                    workbench.goForward()
-                  }}
+                  onClick={handleNavigateForward}
                 >
                   <ArrowRight aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
                 </button>
@@ -1816,7 +1626,22 @@ export function CodeReviewWorkbench({
             ) : undefined
           }
           onSelectTab={(tabId) => {
+            const currentTabId = activeDependencyTab ? activeDependencyTab.tabId : activePath
+            if (tabId === currentTabId) return
+            recordCurrentNavigationOrigin()
             if (tabId.startsWith('dep:')) {
+              const found = dependencyTabs.find((tab) => tab.tabId === tabId)
+              if (found) {
+                workbench.pushNavigationEntry?.({
+                  kind: 'dependency',
+                  tabId: found.tabId,
+                  targetId: found.targetId,
+                  displayName: found.displayName,
+                  packageLabel: found.packageLabel,
+                  languageId: found.languageId,
+                  ...(found.line !== undefined ? { line: found.line } : {}),
+                })
+              }
               setActiveDependencyTabId(tabId)
             } else {
               setActiveDependencyTabId(undefined)
@@ -1907,6 +1732,12 @@ export function CodeReviewWorkbench({
           onToggleSplit={() => setRenderSideBySide((v) => !v)}
           onToggleFold={() => setFoldUnchanged((v) => !v)}
           onRefresh={workbench.refresh}
+          onOpenLanguageServices={() => {
+            const focused = activePath
+              ? codeIntelligence.serverForPath(activePath)?.serverId
+              : undefined
+            setLspModalState({ open: true, focusServerId: focused })
+          }}
           onNotice={onNotice}
         />
       ) : null}
@@ -1957,7 +1788,7 @@ export function CodeReviewWorkbench({
                 openRequest={activeDependencyTab.nonce}
                 suppressAutoScroll={false}
                 enableCodeIntelligence
-                onCursorPositionChange={setCursorPosition}
+                onCursorPositionChange={handleCursorPositionChange}
                 onEditorReady={() => undefined}
                 onCreateComment={undefined}
                 overlay={null}
@@ -2161,7 +1992,7 @@ export function CodeReviewWorkbench({
                     }
                   }}
                   onDiffEditorReady={setDiffEditor}
-                  onCursorPositionChange={setCursorPosition}
+                  onCursorPositionChange={handleCursorPositionChange}
                   onCreateComment={
                     !isRetainedLoading
                       ? (selection) =>
@@ -2187,7 +2018,7 @@ export function CodeReviewWorkbench({
                   suppressAutoScroll={suppressViewerAutoScroll}
                   enableCodeIntelligence
                   onEditorReady={setCodeEditor}
-                  onCursorPositionChange={setCursorPosition}
+                  onCursorPositionChange={handleCursorPositionChange}
                   onCreateComment={
                     !isRetainedLoading
                       ? (selection) =>
@@ -2432,24 +2263,27 @@ export function CodeReviewWorkbench({
           activeSourceKind={activeCodeSourceKind}
           onClose={closeQuickOpen}
           onSelectFile={(path, loc) => {
+            recordCurrentNavigationOrigin()
             setActiveDependencyTabId(undefined)
             workbench.openFile(path, {
               ...(loc?.line ? { line: loc.line } : {}),
               ...(loc?.column ? { column: loc.column } : {}),
               pin: false,
               transient: false,
+              pushHistory: true,
             })
           }}
           onSelectDependencyTarget={(target) => {
             void openDependencyTarget(target)
           }}
           onGoToLine={(line) => {
-            if (activeMonacoEditor) {
+            if (activePath && !activeDependencyTab) {
+              recordCurrentNavigationOrigin()
+              workbench.openFile(activePath, { line, column: 1, pushHistory: true })
+            } else if (activeMonacoEditor) {
               activeMonacoEditor.setPosition({ lineNumber: line, column: 1 })
               activeMonacoEditor.revealLineInCenter(line)
               activeMonacoEditor.focus()
-            } else if (activePath) {
-              workbench.openFile(activePath, { line, column: 1 })
             }
           }}
         />
@@ -2461,6 +2295,7 @@ export function CodeReviewWorkbench({
           sessionId={sessionId}
           projectId={projectId}
           isRemote={isRemoteHost}
+          platform={platform}
           focusServerId={lspModalState.focusServerId}
           statuses={codeIntelligence.statuses}
           customServers={codeIntelligence.customServers}
