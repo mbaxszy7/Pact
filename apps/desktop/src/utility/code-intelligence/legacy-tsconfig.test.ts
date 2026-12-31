@@ -152,4 +152,53 @@ describe('usesLegacyTsConfig', () => {
     )
     expect(await usesLegacyTsConfig({ cwd: repoRoot, repoRoot })).toBe(true)
   })
+
+  it('discovers custom angular.json tsConfig targets and node_modules package extends within repoRoot', async () => {
+    const repoRoot = await makeTempRepo()
+    await mkdir(join(repoRoot, 'projects/portal/config'), { recursive: true })
+    await mkdir(join(repoRoot, 'node_modules/@acme/tsconfig'), { recursive: true })
+
+    await writeFile(
+      join(repoRoot, 'node_modules/@acme/tsconfig/angular-legacy.json'),
+      JSON.stringify({
+        compilerOptions: {
+          baseUrl: './src',
+          moduleResolution: 'node',
+        },
+      }),
+    )
+    // Root tsconfig is modern and has no references to projects/portal/config/tsconfig.custom.json
+    await writeFile(
+      join(repoRoot, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: { moduleResolution: 'bundler' },
+      }),
+    )
+    await writeFile(
+      join(repoRoot, 'projects/portal/config/tsconfig.custom.json'),
+      JSON.stringify({
+        extends: '@acme/tsconfig/angular-legacy.json',
+        compilerOptions: { strict: true },
+      }),
+    )
+    await writeFile(
+      join(repoRoot, 'angular.json'),
+      JSON.stringify({
+        version: 1,
+        projects: {
+          portal: {
+            architect: {
+              build: {
+                options: {
+                  tsConfig: 'projects/portal/config/tsconfig.custom.json',
+                },
+              },
+            },
+          },
+        },
+      }),
+    )
+
+    expect(await usesLegacyTsConfig({ cwd: repoRoot, repoRoot })).toBe(true)
+  })
 })

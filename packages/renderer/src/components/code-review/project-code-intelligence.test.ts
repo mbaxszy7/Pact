@@ -43,6 +43,12 @@ const { modelsMap, createdModels, originalCreateRef, serviceObj, capturedHandler
               token: unknown,
             ) => Promise<Array<{
               uri: { scheme: string; path: string; query: string; toString(): string }
+              originSelectionRange?: {
+                startLineNumber: number
+                startColumn: number
+                endLineNumber: number
+                endColumn: number
+              }
             }> | null>
           }
         | undefined
@@ -185,6 +191,7 @@ import * as monaco from 'monaco-editor/editor/editor.api.js'
 import {
   bindEditorCodeIntelligence,
   disposePeekModelsForAuthority,
+  findModulePathLiteralRange,
   installTextModelServiceHook,
 } from './project-code-intelligence'
 
@@ -433,5 +440,310 @@ describe('project-code-intelligence PeekModelPool (F1)', () => {
 
     unbind()
     disposePeekModelsForAuthority('auth-dep')
+  })
+
+  it('recognizes whole module/template path literals across /, -, ., and @ for getWordAtPosition & originSelectionRange without altering normal code identifiers', async () => {
+    const lines = [
+      "import { WorkspaceActionDialogService } from 'app/workspace-dialog/workspace-action-dialog.service';",
+      '@Component({',
+      "  templateUrl: './task-board.component.html',",
+      '  styleUrls: [',
+      "    './task-board.component.scss',",
+      '  ],',
+      '})',
+      'export class TaskBoardProxyService {',
+      '  run() { return this.dialogService.confirm(); }',
+      '  note = "plain/string-not-an-import";',
+      '}',
+    ]
+    const spec = 'app/workspace-dialog/workspace-action-dialog.service'
+    const specStartCol = lines[0]!.indexOf(spec) + 1
+    const specEndCol = specStartCol + spec.length
+
+    const baseGetWord = vi.fn<
+      (pos: { lineNumber: number; column: number }) => {
+        word: string
+        startColumn: number
+        endColumn: number
+      } | null
+    >((pos) => {
+      if (pos.lineNumber === 9 && pos.column >= 37 && pos.column <= 44) {
+        return { word: 'confirm', startColumn: 37, endColumn: 44 }
+      }
+      // Simulate Monaco default wordPattern returning null on `/`, `-`, `.`
+      const ch = lines[pos.lineNumber - 1]?.[pos.column - 1] ?? ''
+      if (/[/\-@.]/u.test(ch)) return null
+      return { word: 'token', startColumn: pos.column, endColumn: pos.column + 1 }
+    })
+
+    const sourceUri = monaco.Uri.parse('pact-code://auth-path/src/task-board.ts')
+    const baseModel = monaco.editor.createModel(lines.join('\n'), 'typescript', sourceUri)
+    const richModel = Object.assign(baseModel, {
+      getLineContent: (ln: number) => lines[ln - 1] ?? '',
+      getLineCount: () => lines.length,
+      getWordAtPosition: baseGetWord,
+    })
+
+    const queryCodeLocations = vi.fn<NonNullable<DesktopBridge['queryCodeLocations']>>(
+      async () => ({
+        ok: true,
+        value: {
+          targets: [
+            {
+              kind: 'workspace',
+              relativePath: 'src/app/workspace-dialog/workspace-action-dialog.service.ts',
+              range: { start: { line: 2, character: 0 }, end: { line: 6, character: 1 } },
+              selectionRange: {
+                start: { line: 2, character: 13 },
+                end: { line: 2, character: 41 },
+              },
+            },
+          ],
+          truncated: false,
+        },
+      }),
+    )
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Narrow test stub for DesktopBridge.
+    window.pact = {
+      queryCodeLocations,
+      cancelCodeIntelligenceRequest: vi.fn<() => Promise<unknown>>(async () => ({
+        ok: true,
+        value: undefined,
+      })),
+    } as unknown as DesktopBridge
+
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Narrow test stub for Monaco ICodeEditor.
+    const fakeEditor = {
+      getModel: () => richModel,
+      onDidChangeModel: () => ({ dispose: () => undefined }),
+    } as unknown as monaco.editor.ICodeEditor
+
+    const unbind = bindEditorCodeIntelligence(fakeEditor, {
+      hostKey: 'remote:host-1',
+      sessionId: '11111111-1111-4111-8111-111111111111',
+      leaseId: 'lease-path',
+      relativePath: 'src/task-board.ts',
+      contentHash: 'e'.repeat(64),
+      sourceKind: 'file',
+      onOpenWorkspaceFile: vi.fn<() => void>(),
+      onOpenDependencyTarget: vi.fn<() => void>(),
+    })
+
+    // Every character inside the import specifier (including `/`, `-`, `.`, first & last char) returns the FULL path!
+    const slashCol = lines[0]!.indexOf('/') + 1
+    const dashCol = lines[0]!.indexOf('-') + 1
+    const dotCol = lines[0]!.lastIndexOf('.') + 1
+    for (const col of [specStartCol, slashCol, dashCol, dotCol, specEndCol]) {
+      expect(richModel.getWordAtPosition({ lineNumber: 1, column: col })).toEqual({
+        word: spec,
+        startColumn: specStartCol,
+        endColumn: specEndCol,
+      })
+    }
+
+    // Multi-line Angular styleUrls & single-line templateUrl also resolve full literal ranges
+    const tplCol = lines[2]!.indexOf('task-board.component.html') + 3
+    expect(findModulePathLiteralRange(richModel, { lineNumber: 3, column: tplCol })?.word).toBe(
+      './task-board.component.html',
+    )
+    const scssCol = lines[4]!.indexOf('task-board.component.scss') + 3
+    expect(findModulePathLiteralRange(richModel, { lineNumber: 5, column: scssCol })?.word).toBe(
+      './task-board.component.scss',
+    )
+
+    // Plain non-import string literal & normal member call `this.dialogService.confirm` delegate untouched!
+    const plainSlashCol = lines[9]!.indexOf('/') + 1
+    expect(richModel.getWordAtPosition({ lineNumber: 10, column: plainSlashCol })).toBeNull()
+    expect(richModel.getWordAtPosition({ lineNumber: 9, column: 38 })).toEqual({
+      word: 'confirm',
+      startColumn: 37,
+      endColumn: 44,
+    })
+
+    // Definition links queried at the `/` separator populate `originSelectionRange` spanning the ENTIRE import path!
+    const links = await capturedHandlers.definitionProvider!.provideDefinition(
+      richModel,
+      new monaco.Position(1, slashCol),
+      {
+        isCancellationRequested: false,
+        onCancellationRequested: () => ({ dispose: () => undefined }),
+      },
+    )
+    expect(links?.[0]?.originSelectionRange).toEqual({
+      startLineNumber: 1,
+      startColumn: specStartCol,
+      endLineNumber: 1,
+      endColumn: specEndCol,
+    })
+
+    // Unbinding restores original getWordAtPosition cleanly
+    unbind()
+    expect(richModel.getWordAtPosition({ lineNumber: 1, column: slashCol })).toBeNull()
+    disposePeekModelsForAuthority('auth-path')
+  })
+
+  it('handles overlapping bind/unbind on a shared model without leaking getWordAtPosition, ignores // comments in multiline lookback, and aborts in-flight pact-code Peek reads on refresh', async () => {
+    const lines = [
+      "import { WorkspaceActionDialogService } from 'app/workspace-dialog/workspace-action-dialog.service';",
+      'const items = [',
+      '  // copied from',
+      "  'plain/not-an-import-after-comment',",
+      '];',
+    ]
+    const slashCol = lines[0]!.indexOf('/') + 1
+    const commentArraySlashCol = lines[3]!.indexOf('/') + 1
+    const originalGetWord = vi.fn<() => null>(() => null)
+
+    const sourceUri = monaco.Uri.parse('pact-code://auth-overlap/src/shared.ts')
+    const baseModel = monaco.editor.createModel(lines.join('\n'), 'typescript', sourceUri)
+    const sharedModel = Object.assign(baseModel, {
+      getLineContent: (ln: number) => lines[ln - 1] ?? '',
+      getLineCount: () => lines.length,
+      getWordAtPosition: originalGetWord,
+    })
+
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Narrow test stub for Monaco ICodeEditor.
+    const editor1 = {
+      getModel: () => sharedModel,
+      onDidChangeModel: () => ({ dispose: () => undefined }),
+    } as unknown as monaco.editor.ICodeEditor
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Narrow test stub for Monaco ICodeEditor.
+    const editor2 = {
+      getModel: () => sharedModel,
+      onDidChangeModel: () => ({ dispose: () => undefined }),
+    } as unknown as monaco.editor.ICodeEditor
+
+    type ReadRes = Awaited<ReturnType<DesktopBridge['readProjectFile']>>
+    const resolvers = new Map<string, Array<(value: ReadRes) => void>>()
+    const readProjectFile = vi.fn<DesktopBridge['readProjectFile']>(
+      ({ path }) =>
+        new Promise<ReadRes>((resolve) => {
+          const list = resolvers.get(path) ?? []
+          list.push(resolve)
+          resolvers.set(path, list)
+        }),
+    )
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Narrow test stub for DesktopBridge.
+    window.pact = {
+      readProjectFile,
+    } as unknown as DesktopBridge
+
+    const unbind1 = bindEditorCodeIntelligence(editor1, {
+      hostKey: 'local',
+      sessionId: '11111111-1111-4111-8111-111111111111',
+      leaseId: 'lease-overlap-1',
+      relativePath: 'src/shared.ts',
+      contentHash: 'f'.repeat(64),
+      sourceKind: 'file',
+      onOpenWorkspaceFile: vi.fn<() => void>(),
+      onOpenDependencyTarget: vi.fn<() => void>(),
+    })
+    const unbind2 = bindEditorCodeIntelligence(editor2, {
+      hostKey: 'local',
+      sessionId: '11111111-1111-4111-8111-111111111111',
+      leaseId: 'lease-overlap-2',
+      relativePath: 'src/shared.ts',
+      contentHash: 'f'.repeat(64),
+      sourceKind: 'file',
+      onOpenWorkspaceFile: vi.fn<() => void>(),
+      onOpenDependencyTarget: vi.fn<() => void>(),
+    })
+
+    // 1. Advisory 2: `// copied from` on preceding line must NOT turn a plain array element into a module path
+    expect(
+      sharedModel.getWordAtPosition({ lineNumber: 4, column: commentArraySlashCol }),
+    ).toBeNull()
+
+    // 2. Finding 3: Unbinding editor1 first keeps wrapper active for editor2; unbinding editor2 restores exact original function!
+    expect(sharedModel.getWordAtPosition({ lineNumber: 1, column: slashCol })?.word).toBe(
+      'app/workspace-dialog/workspace-action-dialog.service',
+    )
+    unbind1()
+    expect(sharedModel.getWordAtPosition({ lineNumber: 1, column: slashCol })?.word).toBe(
+      'app/workspace-dialog/workspace-action-dialog.service',
+    )
+    unbind2()
+    expect(sharedModel.getWordAtPosition).toBe(originalGetWord)
+    expect(sharedModel.getWordAtPosition({ lineNumber: 1, column: slashCol })).toBeNull()
+
+    // 3. Finding 2: Queued + refreshed pact-code Peek reads cancel cleanly without leaking or caching stale models
+    const unbind3 = bindEditorCodeIntelligence(editor1, {
+      hostKey: 'local',
+      sessionId: '11111111-1111-4111-8111-111111111111',
+      leaseId: 'lease-overlap-3',
+      relativePath: 'src/shared.ts',
+      contentHash: 'f'.repeat(64),
+      sourceKind: 'file',
+      onOpenWorkspaceFile: vi.fn<() => void>(),
+      onOpenDependencyTarget: vi.fn<() => void>(),
+    })
+
+    // Start flight #1 (`src/first.ts`), then queue flight #2 (`src/second.ts`) behind it in background single-flight scheduler
+    const firstUri = monaco.Uri.parse('pact-code://auth-overlap/src/first.ts')
+    const secondUri = monaco.Uri.parse('pact-code://auth-overlap/src/second.ts')
+    const firstPromise = serviceObj.createModelReference(firstUri)
+    const secondPromise = serviceObj.createModelReference(secondUri)
+    await vi.waitFor(() => {
+      expect(readProjectFile).toHaveBeenCalledTimes(1)
+    })
+
+    // Complete flight #1 -> flight #2 transitions from `wakeCancel` to `flightRelease`
+    resolvers.get('src/first.ts')?.[0]?.({
+      ok: true,
+      value: {
+        sessionId: '11111111-1111-4111-8111-111111111111',
+        relativePath: 'src/first.ts',
+        content: 'export const first = 1\n',
+        contentHash: '1'.repeat(64),
+        lineCount: 1,
+        updatedAt: '2026-12-30T00:00:00.000Z',
+      },
+    })
+    const firstRef = await firstPromise
+    firstRef.dispose()
+    await vi.waitFor(() => {
+      expect(readProjectFile).toHaveBeenCalledTimes(2)
+    })
+
+    // Trigger refresh (`disposePeekModelsForAuthority(auth, 'pact-code')` WITHOUT unbinding editor1!) while `src/second.ts` is in flight
+    disposePeekModelsForAuthority('auth-overlap', 'pact-code')
+
+    // Immediately request `src/second.ts` again -> must start a NEW read (#3), NOT reuse the cancelled stale flight!
+    const freshSecondPromise = serviceObj.createModelReference(secondUri)
+
+    // Resolve stale read #2 -> `secondPromise` must reject and NOT write stale content to the pool
+    resolvers.get('src/second.ts')?.[0]?.({
+      ok: true,
+      value: {
+        sessionId: '11111111-1111-4111-8111-111111111111',
+        relativePath: 'src/second.ts',
+        content: 'export const staleSecond = 0\n',
+        contentHash: '2'.repeat(64),
+        lineCount: 1,
+        updatedAt: '2026-12-30T00:00:00.000Z',
+      },
+    })
+    await expect(secondPromise).rejects.toThrow(/closed/u)
+
+    await vi.waitFor(() => {
+      expect(readProjectFile).toHaveBeenCalledTimes(3)
+    })
+    resolvers.get('src/second.ts')?.[1]?.({
+      ok: true,
+      value: {
+        sessionId: '11111111-1111-4111-8111-111111111111',
+        relativePath: 'src/second.ts',
+        content: 'export const freshSecond = 1\n',
+        contentHash: '3'.repeat(64),
+        lineCount: 1,
+        updatedAt: '2026-12-30T00:00:01.000Z',
+      },
+    })
+    const freshSecondRef = await freshSecondPromise
+    expect(freshSecondRef.object.textEditorModel?.isDisposed()).toBe(false)
+    freshSecondRef.dispose()
+
+    unbind3()
+    disposePeekModelsForAuthority('auth-overlap')
   })
 })

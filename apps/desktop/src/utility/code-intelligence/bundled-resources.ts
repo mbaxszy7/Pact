@@ -27,27 +27,41 @@ interface Resources {
   preloadPath?: string
 }
 
+export class MissingDevelopmentDependency extends Error {}
+
 async function legacyResources(
   root?: string,
   manifest?: Manifest,
 ): Promise<Resources & { tsserverPath: string; preloadPath: string }> {
   const req = createRequire(typeof __filename === 'string' ? __filename : import.meta.url)
-  const server = root
-    ? join(root, 'server')
-    : dirname(req.resolve('typescript-language-server/package.json'))
-  const sdk = root
-    ? join(root, 'typescript')
-    : dirname(req.resolve('typescript-legacy/package.json'))
-  const executablePath = join(server, root ? 'cli.mjs' : 'lib/cli.mjs')
-  const preloadPath = root
-    ? join(root, 'disable-ts-plugins.cjs')
-    : req.resolve('../../../build/disable-ts-plugins.cjs')
+  async function directory(name: string, subdir: string) {
+    if (root) return realpath(join(root, subdir))
+    try {
+      return await realpath(dirname(req.resolve(name + '/package.json')))
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        'code' in error &&
+        (error.code === 'MODULE_NOT_FOUND' || error.code === 'ENOENT')
+      )
+        throw new MissingDevelopmentDependency(name)
+      throw error
+    }
+  }
+  const preloadPath = await realpath(
+    root
+      ? join(root, 'disable-ts-plugins.cjs')
+      : req.resolve('../../../build/disable-ts-plugins.cjs'),
+  )
   const preloadHash = sha(await bytes(preloadPath, 4096))
   if (
     preloadHash !== 'ad503906cf58239d8b995cd6d090f7eb676b148a83965409b8fc61fcf869b255' ||
     (manifest && manifest.legacy['disable-ts-plugins.cjs'] !== preloadHash)
   )
     throw new Error('Invalid TypeScript plugin guard')
+  const server = await directory('typescript-language-server', 'server')
+  const sdk = await directory('typescript-legacy', 'typescript')
+  const executablePath = join(server, root ? 'cli.mjs' : 'lib/cli.mjs')
   const lib = join(sdk, 'lib')
   const libs = (await readdir(lib)).filter((name) => /^lib.*\.d\.ts$/u.test(name)).toSorted()
   if (!libs.includes('lib.d.ts') || libs.length > 256) throw new Error('Invalid legacy libraries')

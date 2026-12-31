@@ -40,15 +40,66 @@ export function supported(server: LanguageServerInstance, input: Query) {
   )
 }
 
+function workspacePattern(server: LanguageServerInstance) {
+  const variants = new Set<string>()
+  for (const root of [server.scope.cwd, server.scope.repoRoot]) {
+    const normalized = root.replaceAll('\\', '/')
+    const uri = pathToFileURL(root).href
+    for (const path of [
+      root,
+      normalized,
+      uri,
+      uri.replace(/^file:\/\/\/([a-z]):/iu, 'file:///$1%3A'),
+    ]) {
+      variants.add(path)
+      variants.add(encodeURIComponent(path))
+    }
+    variants.add(encodeURI(normalized))
+    variants.add('file://' + (normalized.startsWith('/') ? '' : '/') + normalized)
+  }
+  const pattern = [...variants]
+    .toSorted((a, b) => b.length - a.length)
+    .map((path) => path.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'))
+    .join('|')
+  // An encoded delimiter ends in a word character, but an encoded slash is still part of a path.
+  const left = String.raw`(?:(?<![\w./\\%-])|(?<=%(?:2[026789cC]|3[aAdDfF]|5[bB]|7[bB])))`
+  const right = String.raw`(?=[/\\'"()\s]|%2[fF]|%5[cC]|$)`
+  const tail = String.raw`((?:%2[fF]|%5[cC])(?:[^\s'"()<>[\]{},;&?%]|%(?!2[026789bBcC]|3[a-fA-F]|5[bBdD]|7[b-dB-D]))*)?`
+  return new RegExp(
+    left + '(?:' + pattern + ')' + right + tail,
+    process.platform === 'win32' ? 'giu' : 'gu',
+  )
+}
+
+function stripEmptyFences(lines: string[]) {
+  const kept: string[] = []
+  let opening = -1
+  for (const line of lines) {
+    if (opening < 0 && line.startsWith('```')) opening = kept.length
+    else if (opening >= 0 && line.trimEnd() === '```') {
+      const empty = kept.slice(opening + 1).every((part) => !part.trim())
+      if (empty) kept.length = opening
+      opening = -1
+      if (empty) continue
+    }
+    kept.push(line)
+  }
+  return kept.join('\n').trim()
+}
+
 function redacted(text: string, server: LanguageServerInstance) {
+  for (const token of server.launch.privateValues) if (text.includes(token)) return ''
   const paths = [server.scope.cwd, server.scope.repoRoot, server.launch.executablePath, homedir()]
   const host =
-    /(?:\bfile\s*:|\b[a-z]:[\\/]|\\\\|%2f|%5c|~[\\/]|(?:^|[^\w./-])\/(?:Users|home|var|tmp|private|etc|opt|usr|Volumes|Library|Applications|System|root|proc|sys)\/)/iu
-  for (const token of server.launch.privateValues) if (text.includes(token)) return ''
-  return text
+    /(?:\bfile\s*:|\b[a-z]:[\\/]|\\\\|%2f|%5c|~[\\/]|(?:^|[^\w./-]|%(?:2[026789c]|3[a-f]|5b|7b))\/(?:Users|home|var|tmp|private|etc|opt|usr|Volumes|Library|Applications|System|root|proc|sys)\/)/iu
+  const lines = text
+    .replace(
+      workspacePattern(server),
+      (_, tail: string = '') => '<workspace>' + tail.replace(/%2f|%5c/giu, '/'),
+    )
     .split(/\r?\n/u)
     .filter((line) => !host.test(line) && !paths.some((path) => line.includes(path)))
-    .join('\n')
+  return stripEmptyFences(lines)
 }
 export async function hover(
   server: LanguageServerInstance,
@@ -71,7 +122,7 @@ export async function hover(
     .join('\n\n')
     .slice(0, 65536)
   if (remote) {
-    markdown = redacted(markdown, server)
+    markdown = redacted(markdown, server).slice(0, 65536)
     if (!markdown) return null
   }
   const range = codeRangeSchema.safeParse(value.range)

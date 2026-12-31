@@ -1034,4 +1034,209 @@ process.stdin.on('data', (chunk) => {
     )
     expect(JSON.parse(stdout)).toEqual({ req: 'undefined', imp: 'undefined' })
   }, 15000)
+
+  it('preempts stale hover on definition click, does not suicide-restart server 5s after cancelled hover, and preserves workspace paths as <workspace> in Remote hover', async () => {
+    const { dir, session, service } = await setupWorkspace()
+    const extDir = await realpath(await mkdtemp(join(tmpdir(), 'pact-hover-preempt-')))
+    cleanups.push(() => rm(extDir, { recursive: true, force: true }))
+
+    // Custom LSP where first hover takes 6500ms (simulating cold TS Program build), while definition answers in 40ms
+    // and second hover returns a TypeScript signature containing the workspace cwd path + a host path line.
+    const serverScript = join(extDir, 'preempt-lsp.mjs')
+    await writeFile(
+      serverScript,
+      `
+let buf = Buffer.alloc(0);
+let hoverCount = 0;
+function send(msg) {
+  const json = JSON.stringify(msg);
+  process.stdout.write('Content-Length: ' + Buffer.byteLength(json) + '\\r\\n\\r\\n' + json);
+}
+process.stdin.on('data', (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  for (;;) {
+    const idx = buf.indexOf('\\r\\n\\r\\n');
+    if (idx < 0) break;
+    const m = /Content-Length:\\s*(\\d+)/i.exec(buf.subarray(0, idx).toString('utf8'));
+    if (!m) break;
+    const len = Number(m[1]);
+    if (buf.length < idx + 4 + len) break;
+    const msg = JSON.parse(buf.subarray(idx + 4, idx + 4 + len).toString('utf8'));
+    buf = buf.subarray(idx + 4 + len);
+    if (msg.method === 'initialize') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { capabilities: { hoverProvider: true, definitionProvider: true } } });
+    } else if (msg.method === 'textDocument/hover') {
+      hoverCount += 1;
+      if (hoverCount === 1) {
+        // Deliberately answer AFTER 5.4s (past old 5s suicide timer) to prove server is NOT killed!
+        setTimeout(() => {
+          send({ jsonrpc: '2.0', id: msg.id, result: { contents: 'late first hover' } });
+        }, 5400);
+      } else {
+        const wsPath = process.cwd().replaceAll('\\\\', '/');
+        const wsFileUri = 'file://' + (wsPath.startsWith('/') ? '' : '/') + wsPath;
+        const encodedWsUri = encodeURIComponent(wsFileUri);
+        const contents = [
+          '\`\`\`typescript',
+          'import("' + wsPath + '/src/demo.preempt").DemoService',
+          '\`\`\`',
+          '',
+          '\`\`\`',
+          'plain note block',
+          '\`\`\`',
+          '',
+          '\`\`\`typescript',
+          '/Users/alice/private-in-fence.ts',
+          '\`\`\`',
+          '[open-ws](command:x?%5B%22' + encodedWsUri + '%2Fsrc%2Fdemo.preempt%22%5D)',
+          '[leak-sibling](' + wsPath + '-secret/a.ts)',
+          '[leak-mid](/mnt/secrets' + wsPath + '/src/a.ts)',
+          '[leak-multi](command:x?%5B%22' + encodedWsUri + '%2Fsrc%2Fdemo.preempt%22%2C%22%2Fetc%2Fpasswd%22%5D)',
+          'Host leak /Users/alice/private-notes.txt',
+        ].join('\\n');
+        send({ jsonrpc: '2.0', id: msg.id, result: { contents } });
+      }
+    } else if (msg.method === 'textDocument/definition') {
+      setTimeout(() => {
+        send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: [{
+            uri: msg.params.textDocument.uri,
+            range: { start: { line: 0, character: 0 }, end: { line: 0, character: 11 } },
+          }],
+        });
+      }, 30);
+    } else if (msg.method === 'shutdown') {
+      send({ jsonrpc: '2.0', id: msg.id, result: null });
+    } else if (msg.method === 'exit') {
+      process.exit(0);
+    }
+  }
+});
+`,
+    )
+    await chmod(serverScript, 0o755)
+
+    const samplePath = 'src/demo.preempt'
+    const sampleContent = 'DemoService\n'
+    const sampleHash = sha256(sampleContent)
+    await writeFile(join(dir, samplePath), sampleContent)
+
+    await service.configureCodeIntelligenceServer(
+      {
+        action: 'upsert_custom_server',
+        expectedRevision: 0,
+        sessionId: session.id,
+        server: {
+          id: 'preempt-custom',
+          displayName: 'Preempt Custom LSP',
+          languageIds: ['preemptlang'],
+          fileExtensions: ['.preempt'],
+          executablePath: serverScript,
+          nodeExecutablePath: process.execPath,
+          args: [],
+          enabled: true,
+          scope: 'global',
+          trustedWorkspace: true,
+        },
+      },
+      localCaller,
+    )
+
+    const remoteAttach = await service.attachCodeIntelligence(
+      { sessionId: session.id },
+      remoteCaller,
+    )
+    await service.syncCodeIntelligenceDocuments(
+      {
+        sessionId: session.id,
+        leaseId: remoteAttach.leaseId,
+        documents: [
+          { relativePath: samplePath, expectedContentHash: sampleHash, sourceKind: 'file' },
+        ],
+      },
+      remoteCaller,
+    )
+    const statusBefore = await service.getCodeIntelligenceStatus(
+      { sessionId: session.id, leaseId: remoteAttach.leaseId },
+      remoteCaller,
+    )
+    const genBefore = statusBefore.statuses.find(
+      (s) => s.serverId === 'preempt-custom',
+    )?.serverGeneration
+    expect(genBefore).toBeTruthy()
+
+    // Fire slow Hover #1, then 80ms later fire Definition click -> Definition MUST preempt Hover #1 and return in <1.5s!
+    const slowHoverPromise = service
+      .readCodeHover(
+        {
+          sessionId: session.id,
+          leaseId: remoteAttach.leaseId,
+          operationId: 'op-preempt-hover-1',
+          relativePath: samplePath,
+          contentHash: sampleHash,
+          sourceKind: 'file',
+          position: { line: 0, character: 2 },
+        },
+        remoteCaller,
+      )
+      .catch(() => null)
+
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 80))
+    const clickStartedAt = Date.now()
+    const defRes = await service.queryCodeLocations(
+      {
+        sessionId: session.id,
+        leaseId: remoteAttach.leaseId,
+        operationId: 'op-preempt-def',
+        kind: 'definition',
+        relativePath: samplePath,
+        contentHash: sampleHash,
+        sourceKind: 'file',
+        position: { line: 0, character: 2 },
+      },
+      remoteCaller,
+    )
+    expect(Date.now() - clickStartedAt).toBeLessThan(1500)
+    expect(defRes.targets).toHaveLength(1)
+    await slowHoverPromise
+
+    // Wait past 5.5s (the old 5s suicide-restart deadline) and verify serverGeneration is UNCHANGED!
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 5500))
+    const statusAfter = await service.getCodeIntelligenceStatus(
+      { sessionId: session.id, leaseId: remoteAttach.leaseId },
+      remoteCaller,
+    )
+    expect(
+      statusAfter.statuses.find((s) => s.serverId === 'preempt-custom')?.serverGeneration,
+    ).toBe(genBefore)
+
+    // Remote Hover #2 keeps TypeScript signature with `<workspace>` while stripping host `/Users/alice/...` line!
+    const remoteHover2 = await service.readCodeHover(
+      {
+        sessionId: session.id,
+        leaseId: remoteAttach.leaseId,
+        operationId: 'op-preempt-hover-2',
+        relativePath: samplePath,
+        contentHash: sampleHash,
+        sourceKind: 'file',
+        position: { line: 0, character: 2 },
+      },
+      remoteCaller,
+    )
+    expect(remoteHover2.hover?.markdown).toContain(
+      'import("<workspace>/src/demo.preempt").DemoService',
+    )
+    expect(remoteHover2.hover?.markdown).toContain(
+      '[open-ws](command:x?%5B%22<workspace>/src/demo.preempt%22%5D)',
+    )
+    expect(remoteHover2.hover?.markdown).toContain('```\nplain note block\n```')
+    expect(remoteHover2.hover?.markdown).not.toContain('```typescript\n```')
+    expect(remoteHover2.hover?.markdown).not.toContain('-secret/a.ts')
+    expect(remoteHover2.hover?.markdown).not.toContain('/mnt/secrets')
+    expect(remoteHover2.hover?.markdown).not.toContain('/etc/passwd')
+    expect(remoteHover2.hover?.markdown).not.toContain('/Users/alice')
+    expect(remoteHover2.hover?.markdown).not.toContain(dir)
+  }, 20000)
 })

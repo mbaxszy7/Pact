@@ -577,7 +577,41 @@ test('Legacy baseUrl/node10 TS 5.9 jumps, SlidersHorizontal Language Services me
       'utf8',
     )
     const ngBin = join(ngPkgDir, 'bin/ngserver')
-    await writeFile(ngBin, '#!/usr/bin/env node\nconsole.log("ngserver")\n', 'utf8')
+    // Realistic slow-starting ngserver (delays initialize by 4s) to prove `.ts` hover & Ctrl/Cmd+Click
+    // never block on Angular template server cold-start once TypeScript resolves the definition!
+    await writeFile(
+      ngBin,
+      [
+        '#!/usr/bin/env node',
+        'let buf = Buffer.alloc(0);',
+        'function send(msg) {',
+        '  const json = JSON.stringify(msg);',
+        "  process.stdout.write('Content-Length: ' + Buffer.byteLength(json) + '\\r\\n\\r\\n' + json);",
+        '}',
+        "process.stdin.on('data', (chunk) => {",
+        '  buf = Buffer.concat([buf, chunk]);',
+        '  for (;;) {',
+        "    const idx = buf.indexOf('\\r\\n\\r\\n');",
+        '    if (idx < 0) break;',
+        "    const m = /Content-Length:\\s*(\\d+)/i.exec(buf.subarray(0, idx).toString('utf8'));",
+        '    if (!m) break;',
+        '    const len = Number(m[1]);',
+        '    if (buf.length < idx + 4 + len) break;',
+        "    const msg = JSON.parse(buf.subarray(idx + 4, idx + 4 + len).toString('utf8'));",
+        '    buf = buf.subarray(idx + 4 + len);',
+        "    if (msg.method === 'initialize') {",
+        '      setTimeout(() => send({ jsonrpc: "2.0", id: msg.id, result: { capabilities: { definitionProvider: true, referencesProvider: true } } }), 4000);',
+        "    } else if (msg.method === 'shutdown') {",
+        '      send({ jsonrpc: "2.0", id: msg.id, result: null });',
+        "    } else if (msg.method === 'exit') {",
+        '      process.exit(0);',
+        '    }',
+        '  }',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
     await chmod(ngBin, 0o755)
 
     // Configure ngserver@22.3.4 (wait for Save revision commit before clicking Trust workspace)
@@ -650,37 +684,100 @@ test('Legacy baseUrl/node10 TS 5.9 jumps, SlidersHorizontal Language Services me
     await page.locator('[data-pact-lsp-modal-close]').click()
     await expect(lspModal).toBeHidden()
 
-    // 3. Real TS 5.9 baseUrl jump: click exact `confirm` method token on line 26 (NOT parameter `confirmation`) -> jumps to workspace-action-dialog.service.ts!
-    const confirmToken = page
-      .locator('.monaco-editor .view-lines span', { hasText: /^confirm$/u })
+    // 3. Whole-import-path recognition & real Meta/Ctrl+Click on non-relative baseUrl import path:
+    //    Hover over the middle (`/` / `-` separator area) of `'app/workspace-dialog/workspace-action-dialog.service'`
+    //    while holding the platform trigger key -> entire path underlines as ONE `.goto-definition-link`,
+    //    and real Meta/Ctrl+Click jumps directly to `workspace-action-dialog.service.ts`!
+    const triggerMod = process.platform === 'darwin' ? 'Meta' : 'Control'
+    const importLineSpan = page
+      .locator('.monaco-editor .view-line > span', {
+        hasText: 'app/workspace-dialog/workspace-action-dialog.service',
+      })
       .first()
-    await expect(confirmToken).toBeVisible({ timeout: 10_000 })
-    await expect
-      .poll(
-        async () => {
-          await confirmToken.hover()
-          const hover = page.locator('.monaco-hover:not(.hidden)')
-          if ((await hover.count()) === 0) return ''
-          return (await hover.first().textContent()) ?? ''
-        },
-        { timeout: 20_000, intervals: [400, 600] },
-      )
-      .toContain('WorkspaceActionDialogService.confirm')
+    await expect(importLineSpan).toBeVisible({ timeout: 10_000 })
+    const importLineText = (await importLineSpan.textContent()) ?? ''
+    const slashIndex = importLineText.lastIndexOf('/')
+    const dashIndex = importLineText.indexOf('-')
+    if (slashIndex < 0 || dashIndex < 0 || importLineText.length === 0) {
+      throw new Error(`Unexpected import line text: ${importLineText}`)
+    }
+    const importBox = await importLineSpan.boundingBox()
+    if (!importBox) throw new Error('Missing import line bounding box')
+    const slashX = importBox.x + importBox.width * ((slashIndex + 0.5) / importLineText.length)
+    const dashX = importBox.x + importBox.width * ((dashIndex + 0.5) / importLineText.length)
+    const midY = importBox.y + importBox.height / 2
 
-    await confirmToken.click()
-    await page.keyboard.press('F12')
+    // Focus editor surface first, hold Meta/Control, hover directly on `-` and `/` separators ->
+    // entire `'app/workspace-dialog/workspace-action-dialog.service'` underlines as ONE `.goto-definition-link`!
+    await page.mouse.click(importBox.x + 4, midY)
+    await page.keyboard.down(triggerMod)
+    try {
+      await page.mouse.move(dashX, midY)
+      await expect
+        .poll(
+          async () =>
+            page
+              .locator('.monaco-editor .goto-definition-link')
+              .evaluateAll((els) => els.map((el) => el.textContent ?? '').join('')),
+          { timeout: 12_000 },
+        )
+        .toBe('app/workspace-dialog/workspace-action-dialog.service')
+
+      // Move directly onto the `/` separator and verify the whole-path underline stays intact, then real Meta/Ctrl+Click!
+      await page.mouse.move(slashX, midY)
+      await expect
+        .poll(
+          async () =>
+            page
+              .locator('.monaco-editor .goto-definition-link')
+              .evaluateAll((els) => els.map((el) => el.textContent ?? '').join('')),
+          { timeout: 5_000 },
+        )
+        .toBe('app/workspace-dialog/workspace-action-dialog.service')
+
+      await page.mouse.click(slashX, midY)
+    } finally {
+      await page.keyboard.up(triggerMod)
+    }
     await expect(page.locator('[data-pact-cr-active-path]')).toHaveText(
       'src/app/workspace-dialog/workspace-action-dialog.service.ts',
       { timeout: 15_000 },
     )
 
-    // 4. Jump from `Confirmation` in workspace-action-dialog.service.ts -> external primeng/api/index.d.ts!
+    // Go back (`←`) to `task-board-proxy.service.ts` to test single-hover & real Meta/Ctrl+Click on code variables!
+    await page.locator('[data-pact-cr-history-back]').click()
+    await expect(page.locator('[data-pact-cr-active-path]')).toHaveText(
+      'src/app/task-board/services/task-board-proxy.service.ts',
+      { timeout: 10_000 },
+    )
+
+    // 4. Single real mouse hover (NO poll re-hover loop!) + real Meta/Ctrl+Click on `confirm` method call (line 26):
+    const confirmToken = page
+      .locator('.monaco-editor .view-lines span', { hasText: /^confirm$/u })
+      .first()
+    await expect(confirmToken).toBeVisible({ timeout: 10_000 })
+    await confirmToken.hover()
+    await expect(page.locator('.monaco-hover:not(.hidden)').first()).toContainText(
+      'WorkspaceActionDialogService.confirm',
+      { timeout: 10_000 },
+    )
+
+    await confirmToken.click({ modifiers: [triggerMod] })
+    await expect(page.locator('[data-pact-cr-active-path]')).toHaveText(
+      'src/app/workspace-dialog/workspace-action-dialog.service.ts',
+      { timeout: 15_000 },
+    )
+    await expect(page.locator('.monaco-editor .view-lines')).toContainText(
+      'export class WorkspaceActionDialogService',
+      { timeout: 10_000 },
+    )
+
+    // 5. Real Meta/Ctrl+Click from `Confirmation` in workspace-action-dialog.service.ts -> external primeng/api/index.d.ts!
     const confirmationToken = page
       .locator('.monaco-editor .view-lines span', { hasText: /^Confirmation$/u })
       .last()
     await expect(confirmationToken).toBeVisible({ timeout: 10_000 })
-    await confirmationToken.click()
-    await page.keyboard.press('F12')
+    await confirmationToken.click({ modifiers: [triggerMod] })
     await expect(page.locator('[data-pact-code-review-status-bar]')).toContainText('primeng', {
       timeout: 15_000,
     })

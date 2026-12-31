@@ -48,6 +48,7 @@ interface Lease extends Caller {
   cancel: AbortController
   documents: Map<string, string>
   tail: Promise<void>
+  latestHover?: AbortController
 }
 type Operation = CancelCodeIntelligenceRequestInput
 function sameOwner(a: Caller, b: Caller) {
@@ -134,26 +135,34 @@ export class CodeIntelligenceService {
     if (!value || !sameOwner(value, caller)) throw new Error('Invalid lease')
     return value
   }
-  private async scope(input: GetCodeIntelligenceStatusInput, caller: Caller, signal: AbortSignal) {
+  private async scope(
+    input: GetCodeIntelligenceStatusInput,
+    caller: Caller,
+    signal: AbortSignal,
+    reuse = false,
+  ) {
     const lease = input.leaseId ? this.lease(input.leaseId, caller) : undefined
     if (lease && lease.scope.sessionId !== input.sessionId) throw new Error('Invalid session')
-    const scope = await workspaceScope(this.db, this.manager, input.sessionId, signal).catch(
-      async (error) => {
-        const busy =
-          (error instanceof Error && /WORKSPACE_BUSY|busy/iu.test(error.message)) ||
-          (typeof error === 'object' &&
-            error !== null &&
-            'code' in error &&
-            error.code === 'WORKSPACE_BUSY')
-        if (lease && !signal.aborted && !busy)
-          await this.releaseCodeIntelligence({ leaseId: lease.leaseId }, caller)
-        throw error
-      },
-    )
+    const check =
+      reuse && lease
+        ? lease.scope.assertPresent().then(() => lease.scope)
+        : workspaceScope(this.db, this.manager, input.sessionId, signal)
+    const scope = await check.catch(async (error) => {
+      const busy =
+        (error instanceof Error && /WORKSPACE_BUSY|busy/iu.test(error.message)) ||
+        (typeof error === 'object' &&
+          error !== null &&
+          'code' in error &&
+          error.code === 'WORKSPACE_BUSY')
+      if (lease && !signal.aborted && !busy)
+        await this.releaseCodeIntelligence({ leaseId: lease.leaseId }, caller)
+      throw error
+    })
     if (lease && lease.scope.workspaceGeneration !== scope.workspaceGeneration) {
       await this.releaseCodeIntelligence({ leaseId: lease.leaseId }, caller)
       throw new Error('Workspace changed')
     }
+    signal.throwIfAborted()
     lease?.cancel.signal.throwIfAborted()
     return scope
   }
@@ -421,7 +430,7 @@ export class CodeIntelligenceService {
       25000,
       (signal) =>
         this.serialize(lease, signal, async () => {
-          const scope = await this.scope(input, caller, signal)
+          const scope = await this.scope(input, caller, signal, true)
           this.discovery.invalidateConfigOnSync(scope, input.documents)
           const result: SyncCodeIntelligenceDocumentsResult = { synced: [], unsupported: [] }
           try {
@@ -499,7 +508,7 @@ export class CodeIntelligenceService {
     )
   }
   private async operation<T>(
-    input: Operation,
+    input: Query | SearchWorkspaceTextInput,
     caller: Caller,
     ms: number,
     work: (scope: WorkspaceScope, signal: AbortSignal) => Promise<T>,
@@ -509,6 +518,17 @@ export class CodeIntelligenceService {
     if (this.operations.has(key)) throw new Error('Duplicate operation')
     const lease = input.leaseId ? this.lease(input.leaseId, caller) : undefined
     const cancel = new AbortController()
+    if (lease && !search && lease.scope.sessionId === input.sessionId) {
+      const kind = 'kind' in input ? input.kind : 'hover'
+      if (
+        kind === 'hover' ||
+        kind === 'definition' ||
+        kind === 'typeDefinition' ||
+        kind === 'implementation'
+      )
+        lease.latestHover?.abort()
+      if (kind === 'hover') lease.latestHover = cancel
+    }
     const searchKey = JSON.stringify([caller.ownerKey, caller.connectionId])
     if (search) {
       this.latestSearch.get(searchKey)?.abort()
@@ -521,12 +541,13 @@ export class CodeIntelligenceService {
       return await this.run(
         ms,
         (stop) => {
-          const execute = async () => work(await this.scope(input, caller, stop), stop)
+          const execute = async () => work(await this.scope(input, caller, stop, !search), stop)
           return lease && !search ? this.serialize(lease, stop, execute) : execute()
         },
         signal,
       )
     } finally {
+      if (lease?.latestHover === cancel) delete lease.latestHover
       if (search && this.latestSearch.get(searchKey) === cancel) this.latestSearch.delete(searchKey)
       this.pendingOwners.delete(cancel)
       this.operations.delete(key)
@@ -563,7 +584,7 @@ export class CodeIntelligenceService {
     return this.run(
       2000,
       async (signal) => {
-        await this.scope(input, caller, signal)
+        await this.scope(input, caller, signal, true)
         return this.grants.read(grantOwner(lease), input.targetId, (generation) =>
           [...this.pool.servers].some((server) => server.generation === generation && server.ready),
         )
@@ -576,7 +597,12 @@ export class CodeIntelligenceService {
     const lease = this.lease(input.leaseId, caller)
     const results = new CodeResults(this.grants, grantOwner(lease), !!caller.remoteRestricted)
     const kind = 'kind' in input ? input.kind : 'hover'
-    const ms = kind === 'hover' ? 800 : kind === 'references' || kind === 'workspace' ? 5000 : 2000
+    const ms =
+      kind === 'hover'
+        ? 6000
+        : kind === 'references' || kind === 'workspace' || kind === 'document'
+          ? 12000
+          : 10000
     const list = kind === 'workspace' || kind === 'document' ? results.symbols : results.locations
     let value: ReadCodeHoverResult['hover'] = null
     let serverId: string | undefined
@@ -658,25 +684,33 @@ export class CodeIntelligenceService {
             !path ||
             !/\.ts$/iu.test(path) ||
             (kind !== 'references' && kind !== 'definition') ||
-            !(await angularWorkspace(scope))
+            (kind === 'definition' && results.locations.items.length > 0)
           )
             return
-          supplement = true
-          const angular = descriptors(this.settings(), scope.projectId).find(
-            (d) => d.id === 'angular',
-          )!
-          const extra = await this.pool.acquire(lease.scope, angular, signal)
-          if (!extra || !supported(extra, input)) throw new Error('Supplement unavailable')
-          await this.pool.use(extra, async () => {
-            await this.replay(extra, angular, signal)
-            if (
-              !extra.documents
-                .get(pathToFileURL(join(scope.cwd, path)).href)
-                ?.owners.has(lease.leaseId)
-            )
-              throw new Error('Supplement unavailable')
-            await results.collect(extra, input, signal)
-          })
+          const stop =
+            kind === 'references' ? AbortSignal.any([signal, AbortSignal.timeout(2500)]) : signal
+          try {
+            if (!(await until(angularWorkspace(scope), stop))) return
+            const angular = descriptors(this.settings(), scope.projectId).find(
+              (d) => d.id === 'angular',
+            )!
+            const extra = await this.pool.acquire(lease.scope, angular, stop)
+            if (!extra || !supported(extra, input)) throw new Error('Supplement unavailable')
+            await this.pool.use(extra, async () => {
+              await this.replay(extra, angular, stop)
+              stop.throwIfAborted()
+              if (
+                !extra.documents
+                  .get(pathToFileURL(join(scope.cwd, path)).href)
+                  ?.owners.has(lease.leaseId)
+              )
+                throw new Error('Supplement unavailable')
+              await results.collect(extra, input, stop)
+            })
+          } catch {
+            signal.throwIfAborted()
+            list.partialReason ??= 'supplemental_unavailable'
+          }
         })
       })
     } catch (error) {

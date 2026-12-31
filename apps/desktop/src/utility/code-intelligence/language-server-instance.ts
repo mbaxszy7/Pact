@@ -78,7 +78,9 @@ export class LanguageServerInstance {
   private directory?: string
   private endInput?: () => void
   private readonly temp: Promise<string>
-  private readonly pending = new Map<CancellationTokenSource, NodeJS.Timeout | undefined>()
+  private readonly pending = new Map<CancellationTokenSource, number | undefined>()
+  private lastActivityAt = Date.now()
+  private watchdog: NodeJS.Timeout | undefined
   private exited: Promise<void> = Promise.resolve()
   constructor(
     readonly scope: WorkspaceScope,
@@ -145,6 +147,7 @@ export class LanguageServerInstance {
     const listen = reader.listen.bind(reader)
     reader.listen = (callback) =>
       listen((message) => {
+        this.lastActivityAt = Date.now()
         try {
           callback(message)
         } finally {
@@ -269,6 +272,21 @@ export class LanguageServerInstance {
       void this.close().catch(() => undefined)
     })
   }
+  private checkCancelledRequests() {
+    clearTimeout(this.watchdog)
+    this.watchdog = undefined
+    if (this.lifetime.signal.aborted) return
+    let oldest = Infinity
+    for (const at of this.pending.values()) if (at !== undefined) oldest = Math.min(oldest, at)
+    if (!Number.isFinite(oldest)) return
+    const remaining = Math.max(oldest, this.lastActivityAt) + 30000 - Date.now()
+    if (remaining <= 0) {
+      void this.close().catch(() => undefined)
+      return
+    }
+    this.watchdog = setTimeout(() => this.checkCancelledRequests(), remaining)
+    this.watchdog.unref()
+  }
   async request<T>(method: string, params: unknown, signal: AbortSignal) {
     signal.throwIfAborted()
     if (this.lifetime.signal.aborted) throw new Error('Server stopped')
@@ -288,8 +306,8 @@ export class LanguageServerInstance {
           return undefined
         })
         .finally(() => {
-          clearTimeout(this.pending.get(token))
           this.pending.delete(token)
+          if (this.watchdog) this.checkCancelledRequests()
           token.dispose()
         })
         .catch(() => undefined)
@@ -297,11 +315,8 @@ export class LanguageServerInstance {
     } catch (error) {
       if (signal.aborted) {
         if (!this.lifetime.signal.aborted && this.pending.has(token)) {
-          const timer = setTimeout(() => {
-            if (this.pending.has(token)) void this.close().catch(() => undefined)
-          }, 5000)
-          timer.unref()
-          this.pending.set(token, timer)
+          this.pending.set(token, Date.now())
+          this.checkCancelledRequests()
         }
         signal.throwIfAborted()
       }
@@ -329,7 +344,8 @@ export class LanguageServerInstance {
     return this.closing
   }
   private async shutdown(at: number) {
-    for (const timer of this.pending.values()) clearTimeout(timer)
+    clearTimeout(this.watchdog)
+    this.watchdog = undefined
     const conn = this.connection
     const grace = deadline(Math.min(at - 1000, Date.now() + 2000))
     try {

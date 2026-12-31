@@ -24,6 +24,7 @@ import {
 
 import type { CodeRange, CodeSourceKind, CodeTarget } from '@pact/contracts'
 
+import { readProjectFileShared } from '../../app/project-file-read-scheduler'
 import { projectFileLanguage } from '../project-file/project-file-language'
 import {
   loadProjectFileLanguage,
@@ -32,6 +33,7 @@ import {
 
 export interface ActiveCodeIntelligenceBinding {
   readonly authority: string
+  readonly hostKey?: string | undefined
   readonly sessionId: string
   readonly leaseId: string
   readonly relativePath: string
@@ -73,11 +75,122 @@ interface PeekPoolEntry {
   invalidated: boolean
 }
 
+interface ActivePeekHydrationCancel {
+  readonly scheme: string
+  readonly cancel: () => void
+}
+
+interface WrappedModelWordLookupState {
+  refCount: number
+  readonly restore: () => void
+}
+
 const MAX_PEEK_MODELS = 16
 const SUPPORTED_LANGUAGES = '*'
+const MODULE_OR_ASSET_CONTEXT_RE =
+  /(?:\bfrom\s*|^\s*import\s+(?:type\s+)?|\b(?:import|require)\s*\(\s*|\b(?:templateUrl|styleUrl)\s*:\s*|\bstyleUrls\s*:\s*\[[^\]]*|^\s*#\s*include\s*)$/u
 const activeBindingsByModelUri = new Map<string, ActiveCodeIntelligenceBinding>()
 const activeBindingsByAuthority = new Map<string, ActiveCodeIntelligenceBinding>()
+const activePeekHydrationsByAuthority = new Map<string, Set<ActivePeekHydrationCancel>>()
 const sameFileJumpCandidatesByModelUri = new Map<string, SameFileJumpCandidate>()
+const wrappedWordLookupByModel = new WeakMap<
+  monaco.editor.ITextModel,
+  WrappedModelWordLookupState
+>()
+
+function stripTrailingLineComment(line: string): string {
+  for (let i = 0; i < line.length;) {
+    const ch = line[i]
+    if (ch === '/' && line[i + 1] === '/') return line.slice(0, i)
+    if (ch === '/' && line[i + 1] === '*') {
+      const close = line.indexOf('*/', i + 2)
+      if (close < 0) return line
+      i = close + 2
+      continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch
+      i += 1
+      while (i < line.length) {
+        if (line[i] === '\\') {
+          i += 2
+          continue
+        }
+        if (line[i] === quote) {
+          i += 1
+          break
+        }
+        i += 1
+      }
+      continue
+    }
+    i += 1
+  }
+  return line
+}
+
+export function findModulePathLiteralRange(
+  model: Pick<monaco.editor.ITextModel, 'getLineContent'> &
+    Partial<Pick<monaco.editor.ITextModel, 'getLineCount'>>,
+  position: monaco.IPosition,
+): monaco.editor.IWordAtPosition | null {
+  if (typeof model.getLineContent !== 'function') return null
+  const lineCount = typeof model.getLineCount === 'function' ? model.getLineCount() : Infinity
+  if (position.lineNumber < 1 || position.lineNumber > lineCount) return null
+  const lineText = model.getLineContent(position.lineNumber)
+  if (!lineText || lineText.length > 4096) return null
+
+  for (let i = 0; i < lineText.length;) {
+    const ch = lineText[i]
+    if (ch === '/' && lineText[i + 1] === '/') break
+    if (ch === '/' && lineText[i + 1] === '*') {
+      const closeComment = lineText.indexOf('*/', i + 2)
+      if (closeComment < 0) break
+      i = closeComment + 2
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      const quote = ch
+      const quoteStart = i
+      let j = i + 1
+      while (j < lineText.length) {
+        if (lineText[j] === '\\') {
+          j += 2
+          continue
+        }
+        if (lineText[j] === quote) break
+        j += 1
+      }
+      if (j >= lineText.length) break
+      const quoteEnd = j
+      const startColumn = quoteStart + 2
+      const endColumn = quoteEnd + 1
+      if (position.column >= startColumn && position.column <= endColumn) {
+        if (endColumn <= startColumn) return null
+        const inner = lineText.slice(quoteStart + 1, quoteEnd)
+        if (!inner.trim() || inner.length > 512 || /[\r\n\0]/u.test(inner)) return null
+        const sameLinePrefix = lineText.slice(0, quoteStart)
+        let contextPrefix = sameLinePrefix
+        if (/^\s*$/u.test(sameLinePrefix) && position.lineNumber > 1) {
+          const startLine = Math.max(1, position.lineNumber - 4)
+          const chunks: string[] = []
+          for (let ln = startLine; ln < position.lineNumber; ln += 1) {
+            chunks.push(stripTrailingLineComment(model.getLineContent(ln)))
+          }
+          chunks.push(sameLinePrefix)
+          contextPrefix = chunks.join(' ').slice(-512)
+        }
+        const cleanedPrefix = contextPrefix.replace(/\/\*[\s\S]*?\*\//gu, '')
+        if (!MODULE_OR_ASSET_CONTEXT_RE.test(cleanedPrefix)) return null
+        return { word: inner, startColumn, endColumn }
+      }
+      i = quoteEnd + 1
+      continue
+    }
+    i += 1
+  }
+  return null
+}
 const peekModelPool = new Map<string, PeekPoolEntry>()
 const retiredPeekModels = new Set<PeekPoolEntry>()
 const peekModelInFlight = new Map<string, Promise<PeekPoolEntry>>()
@@ -162,11 +275,22 @@ function targetToUri(
 
 function toLocationLinks(
   binding: ActiveCodeIntelligenceBinding,
-  sourceModelUri: monaco.Uri,
+  sourceModel: monaco.editor.ITextModel,
+  originPosition: monaco.Position,
   targets: readonly CodeTarget[],
 ): monaco.languages.LocationLink[] {
+  const pathMatch = findModulePathLiteralRange(sourceModel, originPosition)
+  const originSelectionRange: monaco.IRange | undefined = pathMatch
+    ? {
+        startLineNumber: originPosition.lineNumber,
+        startColumn: pathMatch.startColumn,
+        endLineNumber: originPosition.lineNumber,
+        endColumn: pathMatch.endColumn,
+      }
+    : undefined
   return targets.map((target) => ({
-    uri: targetToUri(binding, sourceModelUri, target),
+    ...(originSelectionRange ? { originSelectionRange } : {}),
+    uri: targetToUri(binding, sourceModel.uri, target),
     range: toMonacoRange(target.range),
     targetSelectionRange: toMonacoRange(target.selectionRange),
   }))
@@ -218,12 +342,34 @@ export function disposePeekModelsForAuthority(
   authority: string,
   scheme?: 'pact-code' | 'pact-dep',
 ): void {
+  const pendingHydrations = activePeekHydrationsByAuthority.get(authority)
+  if (pendingHydrations) {
+    const toCancel: ActivePeekHydrationCancel[] = []
+    for (const item of pendingHydrations) {
+      if (!scheme || item.scheme === scheme) {
+        pendingHydrations.delete(item)
+        toCancel.push(item)
+      }
+    }
+    if (
+      pendingHydrations.size === 0 &&
+      activePeekHydrationsByAuthority.get(authority) === pendingHydrations
+    ) {
+      activePeekHydrationsByAuthority.delete(authority)
+    }
+    for (const item of toCancel) item.cancel()
+  }
   const prefixes =
     scheme === 'pact-code'
       ? [`pact-code://${authority}/`]
       : scheme === 'pact-dep'
         ? [`pact-dep://${authority}/`]
         : [`pact-code://${authority}/`, `pact-dep://${authority}/`]
+  for (const key of peekModelInFlight.keys()) {
+    if (prefixes.some((prefix) => key.startsWith(prefix))) {
+      peekModelInFlight.delete(key)
+    }
+  }
   for (const [key, entry] of peekModelPool.entries()) {
     if (prefixes.some((prefix) => key.startsWith(prefix))) {
       peekModelPool.delete(key)
@@ -261,19 +407,55 @@ async function hydratePeekModel(uri: monaco.Uri): Promise<PeekPoolEntry> {
     throw new Error('Peek model capacity reached')
   }
 
+  let cancelled = false
+  let currentRelease: (() => void) | undefined
+  const isAborted = (): boolean =>
+    cancelled || activeBindingsByAuthority.get(uri.authority) !== binding
+  const cancelItem: ActivePeekHydrationCancel = {
+    scheme: uri.scheme,
+    cancel: () => {
+      cancelled = true
+      currentRelease?.()
+    },
+  }
+  let authorityHydrations = activePeekHydrationsByAuthority.get(uri.authority)
+  if (!authorityHydrations) {
+    authorityHydrations = new Set()
+    activePeekHydrationsByAuthority.set(uri.authority, authorityHydrations)
+  }
+  const trackedHydrations = authorityHydrations
+  trackedHydrations.add(cancelItem)
+
   const promise = (async (): Promise<PeekPoolEntry> => {
     let content = ''
     let language = 'plaintext'
     if (uri.scheme === 'pact-code') {
-      const relativePath = uri.path.replace(/^\/+/u, '')
-      const res = await window.pact.readProjectFile?.({
-        sessionId: binding.sessionId,
-        path: relativePath,
-      })
-      if (activeBindingsByAuthority.get(uri.authority) !== binding) {
+      // Yield behind any microtask-scheduled `cancelFlight` from `disposePeekModelsForAuthority`
+      // so a same-tick post-refresh Peek request never piggybacks on an invalidated read flight.
+      await Promise.resolve()
+      if (isAborted()) {
         throw new Error('Code intelligence session closed')
       }
-      if (!res?.ok) throw new Error('Could not load referenced workspace file')
+      const relativePath = uri.path.replace(/^\/+/u, '')
+      const res = await readProjectFileShared({
+        hostKey: binding.hostKey ?? 'local',
+        sessionId: binding.sessionId,
+        path: relativePath,
+        priority: 'background',
+        isCancelled: isAborted,
+        onRegisterRelease: (release) => {
+          currentRelease = release
+          if (isAborted()) {
+            release()
+          }
+        },
+      })
+      if (isAborted()) {
+        throw new Error('Code intelligence session closed')
+      }
+      if (!res?.ok || res.value.binaryFallback) {
+        throw new Error('Could not load referenced workspace file')
+      }
       content = res.value.content
       language = projectFileLanguage(relativePath) ?? 'plaintext'
     } else if (uri.scheme === 'pact-dep') {
@@ -283,7 +465,7 @@ async function hydratePeekModel(uri: monaco.Uri): Promise<PeekPoolEntry> {
         leaseId: binding.leaseId,
         targetId,
       })
-      if (activeBindingsByAuthority.get(uri.authority) !== binding) {
+      if (isAborted()) {
         throw new Error('Code intelligence session closed')
       }
       if (!res?.ok) throw new Error('Could not load referenced dependency declaration')
@@ -297,7 +479,7 @@ async function hydratePeekModel(uri: monaco.Uri): Promise<PeekPoolEntry> {
     let acquiredSupport: ProjectFileLanguageSupport | undefined
     try {
       acquiredSupport = await loadProjectFileLanguage(language).catch(() => undefined)
-      if (activeBindingsByAuthority.get(uri.authority) !== binding) {
+      if (isAborted()) {
         throw new Error('Code intelligence session closed')
       }
 
@@ -347,6 +529,13 @@ async function hydratePeekModel(uri: monaco.Uri): Promise<PeekPoolEntry> {
   try {
     return await promise
   } finally {
+    trackedHydrations.delete(cancelItem)
+    if (
+      trackedHydrations.size === 0 &&
+      activePeekHydrationsByAuthority.get(uri.authority) === trackedHydrations
+    ) {
+      activePeekHydrationsByAuthority.delete(uri.authority)
+    }
     if (peekModelInFlight.get(uriString) === promise) {
       peekModelInFlight.delete(uriString)
     }
@@ -574,7 +763,7 @@ function installGlobalCodeIntelligenceProviders(): void {
       const targets = await queryLocations('definition', model, position, token)
       if (!targets?.length) return null
       recordSameFileJumpCandidate(binding, model.uri.toString(), position, targets)
-      return toLocationLinks(binding, model.uri, targets)
+      return toLocationLinks(binding, model, position, targets)
     },
   })
 
@@ -585,7 +774,7 @@ function installGlobalCodeIntelligenceProviders(): void {
       const targets = await queryLocations('typeDefinition', model, position, token)
       if (!targets?.length) return null
       recordSameFileJumpCandidate(binding, model.uri.toString(), position, targets)
-      return toLocationLinks(binding, model.uri, targets)
+      return toLocationLinks(binding, model, position, targets)
     },
   })
 
@@ -596,7 +785,7 @@ function installGlobalCodeIntelligenceProviders(): void {
       const targets = await queryLocations('implementation', model, position, token)
       if (!targets?.length) return null
       recordSameFileJumpCandidate(binding, model.uri.toString(), position, targets)
-      return toLocationLinks(binding, model.uri, targets)
+      return toLocationLinks(binding, model, position, targets)
     },
   })
 
@@ -620,6 +809,65 @@ function installGlobalCodeIntelligenceProviders(): void {
  * Binds an active Code Lens Monaco editor model to the live Code Intelligence lease.
  * Returns a cleanup callback that unregisters the model URI immediately on unmount or model swap.
  */
+function acquireModelWordLookup(model: monaco.editor.ITextModel): () => void {
+  if (typeof model.getLineContent !== 'function' || typeof model.getWordAtPosition !== 'function') {
+    return () => undefined
+  }
+  const existing = wrappedWordLookupByModel.get(model)
+  if (existing) {
+    existing.refCount += 1
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      if (wrappedWordLookupByModel.get(model) !== existing) return
+      existing.refCount -= 1
+      if (existing.refCount <= 0) {
+        existing.restore()
+      }
+    }
+  }
+
+  const ownDescriptor = Object.getOwnPropertyDescriptor(model, 'getWordAtPosition')
+  const baseGetWord = model.getWordAtPosition.bind(model)
+  const wrappedGetWord = (pos: monaco.IPosition): monaco.editor.IWordAtPosition | null =>
+    findModulePathLiteralRange(model, pos) ?? baseGetWord(pos)
+  model.getWordAtPosition = wrappedGetWord
+
+  let disposeSub: monaco.IDisposable | undefined
+  const state: WrappedModelWordLookupState = {
+    refCount: 1,
+    restore: () => {
+      if (wrappedWordLookupByModel.get(model) !== state) return
+      wrappedWordLookupByModel.delete(model)
+      disposeSub?.dispose()
+      if (Object.getOwnPropertyDescriptor(model, 'getWordAtPosition')?.value !== wrappedGetWord) {
+        return
+      }
+      if (ownDescriptor) {
+        Object.defineProperty(model, 'getWordAtPosition', ownDescriptor)
+      } else {
+        Reflect.deleteProperty(model, 'getWordAtPosition')
+      }
+    },
+  }
+  disposeSub = model.onWillDispose?.(() => {
+    state.restore()
+  })
+  wrappedWordLookupByModel.set(model, state)
+
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    if (wrappedWordLookupByModel.get(model) !== state) return
+    state.refCount -= 1
+    if (state.refCount <= 0) {
+      state.restore()
+    }
+  }
+}
+
 export function clearSameFileJumpCandidates(): void {
   sameFileJumpCandidatesByModelUri.clear()
 }
@@ -634,14 +882,30 @@ export function bindEditorCodeIntelligence(
   let currentUri: string | undefined
   let currentAuthority: string | undefined
   let currentBinding: ActiveCodeIntelligenceBinding | undefined
+  let restoreWordAtPosition: (() => void) | undefined
 
   const unregister = (): void => {
+    restoreWordAtPosition?.()
+    restoreWordAtPosition = undefined
     if (currentUri && activeBindingsByModelUri.get(currentUri) === currentBinding) {
       activeBindingsByModelUri.delete(currentUri)
       sameFileJumpCandidatesByModelUri.delete(currentUri)
     }
     if (currentAuthority && activeBindingsByAuthority.get(currentAuthority) === currentBinding) {
       activeBindingsByAuthority.delete(currentAuthority)
+      const pendingHydrations = activePeekHydrationsByAuthority.get(currentAuthority)
+      if (pendingHydrations) {
+        activePeekHydrationsByAuthority.delete(currentAuthority)
+        for (const item of pendingHydrations) item.cancel()
+      }
+      for (const key of peekModelInFlight.keys()) {
+        if (
+          key.startsWith(`pact-code://${currentAuthority}/`) ||
+          key.startsWith(`pact-dep://${currentAuthority}/`)
+        ) {
+          peekModelInFlight.delete(key)
+        }
+      }
     }
     currentUri = undefined
     currentAuthority = undefined
@@ -660,6 +924,7 @@ export function bindEditorCodeIntelligence(
     currentUri = uriString
     currentAuthority = authority
     currentBinding = fullBinding
+    restoreWordAtPosition = acquireModelWordLookup(model)
   }
 
   registerCurrentModel()

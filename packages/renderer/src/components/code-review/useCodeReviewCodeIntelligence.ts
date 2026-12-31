@@ -477,6 +477,7 @@ export function useCodeReviewCodeIntelligence({
       return undefined
     }
     return bindEditorCodeIntelligence(activeMonacoEditor, {
+      hostKey,
       sessionId,
       leaseId: codeIntelligence.leaseId,
       relativePath: activePath,
@@ -497,6 +498,7 @@ export function useCodeReviewCodeIntelligence({
     codeIntelligence.leaseId,
     handleNavigateSameFile,
     handleOpenWorkspaceFromLsp,
+    hostKey,
     isRetainedLoading,
     openDependencyTarget,
     sessionId,

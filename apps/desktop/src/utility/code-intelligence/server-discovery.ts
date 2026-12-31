@@ -16,7 +16,7 @@ import type { Descriptor } from './server-descriptors'
 
 import { OwnedProcessGroup } from '../owned-process-group'
 import { isPathInsideRoot } from '../workspace-changes/workspace-git'
-import { resolveBundledResources } from './bundled-resources'
+import { MissingDevelopmentDependency, resolveBundledResources } from './bundled-resources'
 import { discoverJava } from './jdtls'
 import { usesLegacyTsConfig } from './legacy-tsconfig'
 import { deadline, until } from './limits'
@@ -612,8 +612,14 @@ export class ServerDiscovery {
           status.compatibilityIssue = runtime ? 'node_incompatible' : 'node_missing'
           if (nodePin) return fail('incompatible_version')
         }
-        if (classic && compatible && runtime) {
-          const legacy = await resolveBundledResources('ts-legacy')
+        const legacy =
+          classic && compatible
+            ? await resolveBundledResources('ts-legacy').catch((error) => {
+                if (error instanceof MissingDevelopmentDependency) return undefined
+                throw error
+              })
+            : undefined
+        if (legacy && runtime) {
           bundled = legacy
           status.engineKind = 'ts-legacy'
           entry = legacy.executablePath

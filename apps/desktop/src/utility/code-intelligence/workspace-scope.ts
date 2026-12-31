@@ -93,6 +93,13 @@ export async function workspaceScope(
     throw new Error('Invalid workspace')
   const assertPresent = async () => {
     await manager.assertSessionWorkspacePresent(sessionId)
+    const live = db.sessionRepository.find(sessionId)
+    const catalog = live && db.projectCatalogRepository.find(live.projectId)
+    if (!live || live.archivedAt || !catalog || catalog.archivedAt || catalog.id !== project.id)
+      throw new Error('Workspace unavailable')
+    const binding = manager.resolveSessionWorkspaceRoot(live, catalog)
+    if (binding.effectiveCwd !== cwd || binding.worktreeId !== root.worktreeId)
+      throw new Error('Workspace changed')
     const current = await lstat(cwd, { bigint: true })
     if (
       !current.isDirectory() ||
