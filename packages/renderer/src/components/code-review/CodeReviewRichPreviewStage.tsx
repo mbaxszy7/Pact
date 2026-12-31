@@ -405,7 +405,7 @@ export function CodeReviewRichPreviewStage({
   }
 
   if (kind === 'svg') {
-    if (!sanitizedSvg?.markup) {
+    if (!sanitizedSvg?.dataUrl) {
       return (
         <div
           data-pact-cr-svg-fallback
@@ -457,11 +457,14 @@ export function CodeReviewRichPreviewStage({
             <Grid2x2 aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
           </button>
         </div>
-        <div
-          className="max-h-full max-w-full [&>svg]:max-h-[70dvh] [&>svg]:max-w-full"
-          // Sanitized through `sanitizeSvgDocument` before rendering (identical to ProjectFilePanel).
-          dangerouslySetInnerHTML={{ __html: sanitizedSvg.markup }}
-        />
+        <div className="max-h-full max-w-full">
+          <img
+            src={sanitizedSvg.dataUrl}
+            alt={path.split('/').at(-1) || 'SVG'}
+            draggable={false}
+            className="block max-h-[70dvh] max-w-full object-contain"
+          />
+        </div>
       </div>
     )
   }

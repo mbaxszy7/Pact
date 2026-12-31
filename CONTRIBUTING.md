@@ -219,13 +219,15 @@ installer or restart should be invoked by release checks.
 ## Documentation policy
 
 The reviewed Markdown allowlist is `README.md`, `CONTRIBUTING.md`, `AGENTS.md`, `CHANGELOG.md`, the product and
-architecture specifications under `docs/`, desktop `PRODUCT.md`/`DESIGN.md`, and `packages/remote-relay/README.md`. `scripts/check-publication.mjs` enforces exact paths, English text, local
+architecture specifications under `docs/`, desktop `PRODUCT.md`/`DESIGN.md`, `apps/web/README.md`, and `packages/remote-relay/README.md`. `scripts/check-publication.mjs` enforces exact paths, English text, local
 links, and absence of private/generated material.
 
-Publication inspection owns at most 4096 paths (1 MiB total, 1 KiB per path), reads only the nine
-reviewed documents (128 KiB each, 512 KiB total), and emits at most 128 diagnostics/64 KiB. Overflow
-fails visibly. Binary/source content is inspected by the secret scanner, not retained by this policy
-checker. Local documentation links must stay inside the repository.
+Publication inspection owns at most 4096 paths (1 MiB total, 1 KiB per path), retains only the ten
+reviewed documents (128 KiB each, 512 KiB total), streams bounded privacy checks across tracked
+non-binary source and test files without retaining them in memory (64 KiB windows, 4 MiB per-file
+bound), and emits at most 128 diagnostics/64 KiB. Overflow fails visibly. Credentials and full Git
+history are also inspected by `scripts/check-secrets.mjs` across branches, tags, remotes, and `HEAD`.
+Local documentation links must stay inside the repository.
 
 Maintain one authority per topic: product behavior and vocabulary in requirements, ownership and
 numerical budgets in architecture, contribution and test operation in this guide, visual rules in
@@ -243,6 +245,12 @@ legally required notices.
 Do not commit credentials, provider homes, environment files, databases, checkpoints, logs, traces,
 or raw user/agent output. Ignore rules do not protect tracked/forcibly added files. Test credentials
 must be unmistakably nonfunctional; never broadly exempt test directories from scanning.
+
+If historical commits ever need privacy scrubbing, never rewrite an active Pact workspace in place
+(local Pact session checkpoint refs rely on Git object identities). Create a separate offline backup
+and an isolated mirror clone outside the workspace, run `git-filter-repo` with external replacement
+and mailmap files, verify the rewritten clone with `pnpm docs:check` and `pnpm secrets:history`,
+and publish rewritten refs only after explicit review.
 
 ## Diagnostic logs
 

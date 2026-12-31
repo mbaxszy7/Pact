@@ -56,10 +56,15 @@ function setHeaders(res: ServerResponse, path: string): void {
   } else if (extension === '.html') {
     res.setHeader('Cache-Control', 'no-cache')
     res.setHeader('Content-Security-Policy', APP_SHELL_CSP)
-    res.setHeader('Referrer-Policy', 'no-referrer')
     res.setHeader('X-Frame-Options', 'DENY')
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()')
   } else {
+    if (extension === '.svg') {
+      res.setHeader(
+        'Content-Security-Policy',
+        "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+      )
+    }
     res.setHeader(
       'Cache-Control',
       path.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache',

@@ -472,7 +472,7 @@ describe('Silent Lead Q&A summary compaction & on-demand full clarification cont
       status: 'completed',
       outcomeKind: 'partial',
       outcomeReason: '四个构建的 trace 尚未下载，本角色没有命令行；15 个 case 均未确认',
-      goal: '看 trace 判断监控名单之外的 acme-master release 构建（hippo #360、speech #95、web-portal cno release #42、acme-e2e #188）',
+      goal: '看 trace 判断监控名单之外的 release 构建（core-api #360、worker #95、web-portal release #42、e2e-suite #188）',
       doneCriteria:
         '结合实际 Playwright trace 给出所有 15 个失败 case 的完整归因结论与证据路径，严禁仅靠控制台日志拍脑袋定性。'.repeat(
           2,

@@ -33,6 +33,13 @@ function parseOrigin(value: string | undefined): string | undefined {
   if (!url || !/^https?:\/\/[^\s/?#@\\]+\/?$/iu.test(raw) || url.port === '0') {
     throw new Error('PACT_WEB_PUBLIC_ORIGIN must be a bare HTTP or HTTPS origin.')
   }
+  if (
+    url.protocol === 'http:' &&
+    url.hostname !== '[::1]' &&
+    !isLoopbackHost(url.hostname.toLowerCase())
+  ) {
+    throw new Error('PACT_WEB_PUBLIC_ORIGIN must use HTTPS for non-loopback hosts.')
+  }
   return url.origin
 }
 

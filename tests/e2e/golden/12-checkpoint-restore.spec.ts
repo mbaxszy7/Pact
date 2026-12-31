@@ -1058,7 +1058,10 @@ test('suppresses bogus branch-switch Changes Cards, gates cross-HEAD Undo in en 
 
     // Branch 4/9 off base
     git(directoryPath, ['checkout', '-q', '-b', 'feature/epoch-alpha', 'HEAD~1'])
-    await writeFile(join(directoryPath, 'src', 'upstream-change.ts'), 'export const upstreamChange = true\n')
+    await writeFile(
+      join(directoryPath, 'src', 'upstream-change.ts'),
+      'export const upstreamChange = true\n',
+    )
     git(directoryPath, ['add', '-A'])
     git(directoryPath, ['commit', '-m', '4/9 teammate commit', '--quiet'])
 

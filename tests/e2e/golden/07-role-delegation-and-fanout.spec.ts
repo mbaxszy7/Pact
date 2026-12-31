@@ -1443,7 +1443,7 @@ test('Silent Lead Q&A displays untruncated reply on expand and SpecialistDetailP
       parentRunId: lead.run.id,
       nativeCallId: 'call-triage-e2e',
       roleSlug: 'triage',
-      goal: 'Check four acme-master release builds via Playwright traces',
+      goal: 'Check four acme-main release builds via Playwright traces',
       doneCriteria: 'Verify all 15 failing cases strictly using trace evidence',
     })
     const d2 = repo.enqueueRoleDelegation({

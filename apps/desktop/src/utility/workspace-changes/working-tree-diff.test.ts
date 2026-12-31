@@ -795,10 +795,7 @@ describe('WorkspaceChanges.readWorkingTreeDiff (HEAD -> Working tree)', () => {
     const heroRel = 'docs/user-guide/status-banner.png'
     cleanPayloads.set(heroRel, makeTestPng(0))
     for (let i = 1; i <= 304; i += 1) {
-      cleanPayloads.set(
-        `docs/user-guide/shot-${String(i).padStart(3, '0')}.png`,
-        makeTestPng(i),
-      )
+      cleanPayloads.set(`docs/user-guide/shot-${String(i).padStart(3, '0')}.png`, makeTestPng(i))
     }
     const modSameSizeRel = 'docs/mod-same-size.png'
     const modSameSizeBefore = makeTestPng(501)

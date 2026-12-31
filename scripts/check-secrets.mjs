@@ -37,7 +37,7 @@ export function checkSecrets(args = process.argv.slice(2)) {
         root,
         ...(args[0] === '--staged'
           ? ['--pre-commit', '--staged']
-          : ['--log-opts=--all --full-history']),
+          : ['--log-opts=--branches --tags --remotes --full-history HEAD']),
         '--config',
         resolve(controllerRoot, '.gitleaks.toml'),
         '--gitleaks-ignore-path',

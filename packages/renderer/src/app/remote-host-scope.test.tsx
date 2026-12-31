@@ -287,7 +287,7 @@ describe('remote host cache isolation and zero-flash switching', () => {
 
   it('clears Working status in remoteCatalog on live session-patch, patchRemoteSession, and catalog-push while isolating foreign hosts and side chats', async () => {
     const queryClient = createRendererQueryClient()
-    const hostId = 'host-workstation'
+    const hostId = 'host-workstation-win'
     const projectId = '11111111-1111-4111-8111-111111111111'
     const sessionId = '22222222-2222-4222-8222-222222222222'
     const sideChatId = '33333333-3333-4333-8333-333333333333'
@@ -728,7 +728,7 @@ describe('remote host cache isolation and zero-flash switching', () => {
     window.localStorage.removeItem('pact-web:expanded-hosts')
     const queryClient = createRendererQueryClient()
     const hostA = 'host-mac-mini'
-    const hostB = 'host-workstation'
+    const hostB = 'host-workstation-win'
     const hostErr = 'host-broken'
     const projA = '11111111-1111-4111-8111-111111111111'
     const projB = '22222222-2222-4222-8222-222222222222'

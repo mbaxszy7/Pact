@@ -184,9 +184,9 @@ describe('Monorepo cone sparse-checkout isolated worktrees & delivery', () => {
     expect(existsSync(join(wt.canonicalPath, 'src', 'app.ts'))).toBe(true)
     expect(existsSync(join(wtTopLevel, 'README.md'))).toBe(true)
     // Sibling app is NOT materialized in the cone sparse worktree, while Main keeps it untouched!
-    expect(existsSync(join(wtTopLevel, 'acme-frontend', 'apps', 'admin-portal', 'src', 'admin.ts'))).toBe(
-      false,
-    )
+    expect(
+      existsSync(join(wtTopLevel, 'acme-frontend', 'apps', 'admin-portal', 'src', 'admin.ts')),
+    ).toBe(false)
     expect(existsSync(join(f.siblingRoot, 'src', 'admin.ts'))).toBe(true)
     // Both app-level and root-level gitignored .env.local were copied cleanly.
     expect(await readFile(join(wt.canonicalPath, '.env.local'), 'utf8')).toBe('APP_ENV=1\n')
@@ -286,9 +286,9 @@ describe('Monorepo cone sparse-checkout isolated worktrees & delivery', () => {
     const recreated = await f.manager.recreateMissingWorktree({ sessionId })
     expect(recreated.ok).toBe(true)
     expect(existsSync(join(wt.canonicalPath, 'src', 'extra.ts'))).toBe(true)
-    expect(existsSync(join(wtTopLevel, 'acme-frontend', 'apps', 'admin-portal', 'src', 'admin.ts'))).toBe(
-      false,
-    )
+    expect(
+      existsSync(join(wtTopLevel, 'acme-frontend', 'apps', 'admin-portal', 'src', 'admin.ts')),
+    ).toBe(false)
     expect(await readFile(join(wt.canonicalPath, '.env.local'), 'utf8')).toBe('APP_ENV=1\n')
 
     // Archive + remove cleans the ENTIRE worktree top-level directory (not leaving orphan parent dirs).

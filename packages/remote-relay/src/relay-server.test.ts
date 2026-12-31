@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process'
 import {
   createHash,
   createPrivateKey,
@@ -11,6 +12,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
+import { isLoopbackBindHost, validateRelayCliBindPolicy } from './cli.ts'
 import { CRYPTO_PROTOCOL_VERSION, deriveDeviceId } from './crypto.ts'
 import {
   createRemoteRelayServer,
@@ -372,7 +374,34 @@ describe('createRemoteRelayServer', () => {
     const health = toRecord(await healthRes.json())
     expect(health.ok).toBe(true)
     expect(health.version).toBe(RELAY_WIRE_VERSION)
-    expect(health.rooms).toBe(0)
+    expect('rooms' in health).toBe(false)
+    expect('monthlyBytesUsed' in health).toBe(false)
+    expect('monthlyBytesLimit' in health).toBe(false)
+
+    const wrongTokenHealthRes = await fetch(`http://127.0.0.1:${String(relay.port)}/healthz`, {
+      headers: { 'X-Pact-Relay-Token': 'wrong-token' },
+    })
+    expect(wrongTokenHealthRes.status).toBe(200)
+    const wrongTokenHealth = toRecord(await wrongTokenHealthRes.json())
+    expect(wrongTokenHealth.ok).toBe(true)
+    expect('rooms' in wrongTokenHealth).toBe(false)
+
+    const authedHealthRes = await fetch(`http://127.0.0.1:${String(relay.port)}/healthz`, {
+      headers: { 'X-Pact-Relay-Token': 'super-secret-relay-token-32bytes' },
+    })
+    expect(authedHealthRes.status).toBe(200)
+    const authedHealth = toRecord(await authedHealthRes.json())
+    expect(authedHealth.ok).toBe(true)
+    expect(authedHealth.version).toBe(RELAY_WIRE_VERSION)
+    expect(authedHealth.rooms).toBe(0)
+    expect(authedHealth.monthlyBytesUsed).toBe(0)
+
+    const bearerHealthRes = await fetch(`http://127.0.0.1:${String(relay.port)}/healthz`, {
+      headers: { Authorization: 'Bearer super-secret-relay-token-32bytes' },
+    })
+    expect(bearerHealthRes.status).toBe(200)
+    const bearerHealth = toRecord(await bearerHealthRes.json())
+    expect(bearerHealth.rooms).toBe(0)
 
     await expect(TestWsClient.connect(relay.url)).rejects.toThrow(/WebSocket connection failed/u)
     await expect(
@@ -1495,5 +1524,48 @@ describe('createRemoteRelayServer', () => {
     })
     const nextHostMsg = await hostWs.nextMessage()
     expect(nextHostMsg.type).toBe('relay.client_connected')
+  })
+
+  it('enforces fail-closed non-loopback token policy in CLI while allowing loopback and explicit opt-in (R07)', () => {
+    expect(isLoopbackBindHost('127.0.0.1')).toBe(true)
+    expect(isLoopbackBindHost('::1')).toBe(true)
+    expect(isLoopbackBindHost('[::1]')).toBe(true)
+    expect(isLoopbackBindHost(' LOCALHOST ')).toBe(true)
+    expect(isLoopbackBindHost('0.0.0.0')).toBe(false)
+    expect(isLoopbackBindHost('::')).toBe(false)
+
+    expect(() =>
+      validateRelayCliBindPolicy({ host: '127.0.0.1', relayToken: undefined, allowOpenEnv: '' }),
+    ).not.toThrow()
+    expect(() =>
+      validateRelayCliBindPolicy({ host: '[::1]', relayToken: undefined, allowOpenEnv: '' }),
+    ).not.toThrow()
+    expect(() =>
+      validateRelayCliBindPolicy({ host: '0.0.0.0', relayToken: 'tok-1', allowOpenEnv: '' }),
+    ).not.toThrow()
+    expect(() =>
+      validateRelayCliBindPolicy({ host: '0.0.0.0', relayToken: undefined, allowOpenEnv: 'true' }),
+    ).not.toThrow()
+    expect(() =>
+      validateRelayCliBindPolicy({ host: '0.0.0.0', relayToken: undefined, allowOpenEnv: '1' }),
+    ).not.toThrow()
+    expect(() =>
+      validateRelayCliBindPolicy({ host: '0.0.0.0', relayToken: undefined, allowOpenEnv: '' }),
+    ).toThrow(/PACT_RELAY_TOKEN/u)
+
+    const cliPath = resolve(import.meta.dirname, 'cli.ts')
+    const rejected = spawnSync(process.execPath, [cliPath], {
+      env: {
+        ...process.env,
+        HOST: '0.0.0.0',
+        PORT: '18787',
+        PACT_RELAY_TOKEN: '',
+        PACT_RELAY_ALLOW_OPEN: '',
+      },
+      encoding: 'utf8',
+      timeout: 10_000,
+    })
+    expect(rejected.status).not.toBe(0)
+    expect(rejected.stderr).toContain('PACT_RELAY_TOKEN')
   })
 })

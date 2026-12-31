@@ -72,4 +72,56 @@ describe('shared html-sandbox-bootstrap', () => {
     expect(rendered).not.toContain('http-equiv=refresh')
     expect(rendered).not.toContain('default-src *')
   })
+
+  it('ignores legacy raw html payloads without consuming the one-shot render gate (R08)', () => {
+    const match = HTML_SANDBOX_BOOTSTRAP_HTML.match(/<script>([\s\S]*?)<\/script>/u)
+    expect(match?.[1]).toBeTruthy()
+    const scriptBody = match![1]!
+
+    const written: string[] = []
+    const openSpy = vi.spyOn(document, 'open').mockReturnValue(null)
+    const writeSpy = vi.spyOn(document, 'write').mockImplementation((...args: string[]) => {
+      written.push(args.join(''))
+    })
+    const closeSpy = vi.spyOn(document, 'close').mockImplementation(() => undefined)
+
+    try {
+      runInNewContext(scriptBody, {
+        window,
+        document,
+        DOMParser: window.DOMParser,
+      })
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: window.parent,
+          data: {
+            type: 'pact-render',
+            html: '<script>window.__legacy=1</script><p>Legacy</p>',
+          },
+        }),
+      )
+      expect(written).toHaveLength(0)
+
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: window.parent,
+          data: {
+            type: 'pact-render',
+            rawHtml: '<p>Modern</p>',
+            theme: 'light',
+            token: 'valid-token-1234',
+            fullHeight: false,
+          },
+        }),
+      )
+    } finally {
+      openSpy.mockRestore()
+      writeSpy.mockRestore()
+      closeSpy.mockRestore()
+    }
+
+    expect(written).toHaveLength(1)
+    expect(written[0]).toContain('<p>Modern</p>')
+    expect(written[0]).not.toContain('window.__legacy')
+  })
 })

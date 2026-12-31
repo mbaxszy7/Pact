@@ -207,6 +207,9 @@ export async function createPactWebServer(
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     res.setHeader('X-Content-Type-Options', 'nosniff')
     res.setHeader('Cache-Control', 'no-store')
+    res.setHeader('Referrer-Policy', 'no-referrer')
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin')
+    if (secure) res.setHeader('Strict-Transport-Security', 'max-age=31536000')
     const remoteIp = normalizeIpAddress(req.socket.remoteAddress)
     if (authMode === 'local-only' && !isDirectLoopback(req, remoteIp)) {
       res.writeHead(403).end()
@@ -280,7 +283,6 @@ export async function createPactWebServer(
           'Content-Type': 'text/html; charset=utf-8',
           'Content-Security-Policy': WEB_HTML_SANDBOX_CSP,
           'Connection-Allowlist': '()',
-          'Referrer-Policy': 'no-referrer',
           'Cross-Origin-Resource-Policy': 'same-origin',
         })
         res.end(HTML_SANDBOX_BOOTSTRAP_HTML)

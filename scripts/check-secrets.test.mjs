@@ -54,6 +54,54 @@ await test('the real pinned scanner blocks staged and deleted historical credent
     assert.equal(history.status, 1)
     assert.match(history.stderr, /leaks found/u)
     assert.doesNotMatch(history.stdout + history.stderr, new RegExp(secret, 'u'))
+
+    // Local ephemeral Pact checkpoint refs outside branches/tags/remotes/HEAD must not trip --history.
+    const cleanRoot = await mkdtemp(join(tmpdir(), 'pact-secret-checkpoint-'))
+    try {
+      await mkdir(join(cleanRoot, 'scripts'))
+      await copyFile(
+        new URL('./check-secrets.mjs', import.meta.url),
+        join(cleanRoot, 'scripts/check-secrets.mjs'),
+      )
+      await copyFile(
+        new URL('./script-entry.mjs', import.meta.url),
+        join(cleanRoot, 'scripts/script-entry.mjs'),
+      )
+      await copyFile(
+        new URL('../.gitleaks.toml', import.meta.url),
+        join(cleanRoot, '.gitleaks.toml'),
+      )
+      for (const args of [
+        ['init'],
+        ['config', 'user.name', 'Fixture'],
+        ['config', 'user.email', 'fixture@example.invalid'],
+      ])
+        assert.equal(execute(cleanRoot, 'git', args).status, 0)
+      assert.equal(execute(cleanRoot, 'git', ['add', '.']).status, 0)
+      assert.equal(execute(cleanRoot, 'git', ['commit', '-m', 'Clean base']).status, 0)
+      const baseSha = execute(cleanRoot, 'git', ['rev-parse', 'HEAD']).stdout.trim()
+      await writeFile(join(cleanRoot, 'settings.toml'), `API_KEY = "${secret}"\n`)
+      assert.equal(execute(cleanRoot, 'git', ['add', 'settings.toml']).status, 0)
+      assert.equal(execute(cleanRoot, 'git', ['commit', '-m', 'Ephemeral checkpoint']).status, 0)
+      const checkpointSha = execute(cleanRoot, 'git', ['rev-parse', 'HEAD']).stdout.trim()
+      assert.equal(
+        execute(cleanRoot, 'git', [
+          'update-ref',
+          'refs/pact/checkpoints/test-session/1',
+          checkpointSha,
+        ]).status,
+        0,
+      )
+      assert.equal(execute(cleanRoot, 'git', ['reset', '--hard', baseSha]).status, 0)
+      const checkpointIgnored = execute(cleanRoot, process.execPath, [
+        join(cleanRoot, 'scripts/check-secrets.mjs'),
+        '--history',
+      ])
+      assert.equal(checkpointIgnored.status, 0, checkpointIgnored.stderr)
+    } finally {
+      await rm(cleanRoot, { recursive: true, force: true })
+    }
+
     const unavailable = execute(root, process.execPath, [script, '--staged'], {
       PACT_GITLEAKS_EXECUTABLE: join(root, 'unavailable-scanner'),
     })

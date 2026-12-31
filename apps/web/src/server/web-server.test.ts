@@ -1663,4 +1663,105 @@ describe('@pact/web HTTP server & auth routes', () => {
     expect(stored.has(`${origin}/icons/icon-192.png?q=0`)).toBe(false)
     expect(stored.has(`${origin}/icons/icon-192.png?q=${String(queryFloodCount - 1)}`)).toBe(true)
   })
+
+  it('rejects non-loopback HTTP publicOrigin and emits Referrer-Policy, COOP, HTTPS-only HSTS, and SVG sandbox CSP', async () => {
+    const passwordHash = await hashWebPassword('hardening-test-password')
+
+    expect(() =>
+      resolveWebServerConfig(
+        {},
+        {
+          host: '127.0.0.1',
+          port: 0,
+          authMode: 'password',
+          passwordHash,
+          publicOrigin: 'http://pact.example.com',
+        },
+      ),
+    ).toThrow(/PACT_WEB_PUBLIC_ORIGIN must use HTTPS for non-loopback hosts\./u)
+
+    for (const validOrigin of [
+      'https://pact.example.com',
+      'http://127.0.0.1:8790',
+      'http://localhost:8790',
+      'http://[::1]:8790',
+    ]) {
+      const cfg = resolveWebServerConfig(
+        {},
+        {
+          host: '127.0.0.1',
+          port: 0,
+          authMode: 'password',
+          passwordHash,
+          publicOrigin: validOrigin,
+        },
+      )
+      expect(cfg.publicOrigin).toBe(validOrigin)
+    }
+
+    const staticDir = await mkdtemp(join(tmpdir(), 'pact-web-headers-'))
+    let httpServer: PactWebServerHandle | undefined
+    let httpsServer: PactWebServerHandle | undefined
+    try {
+      await writeFile(join(staticDir, 'index.html'), '<!doctype html><html><body>ok</body></html>')
+      await writeFile(
+        join(staticDir, 'logo.svg'),
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><circle cx="4" cy="4" r="3"/></svg>',
+      )
+
+      httpServer = await createPactWebServer(
+        resolveWebServerConfig(
+          {},
+          {
+            host: '127.0.0.1',
+            port: 0,
+            authMode: 'password',
+            passwordHash,
+            staticDir,
+          },
+        ),
+      )
+      const [httpHealth, httpSession, httpSvg] = await Promise.all([
+        fetch(`${httpServer.url}/healthz`),
+        fetch(`${httpServer.url}/api/auth/session`),
+        fetch(`${httpServer.url}/logo.svg`),
+      ])
+      for (const res of [httpHealth, httpSession, httpSvg]) {
+        expect(res.headers.get('referrer-policy')).toBe('no-referrer')
+        expect(res.headers.get('cross-origin-opener-policy')).toBe('same-origin')
+        expect(res.headers.get('strict-transport-security')).toBeNull()
+      }
+      expect(httpSvg.headers.get('content-security-policy')).toBe(
+        "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+      )
+
+      httpsServer = await createPactWebServer(
+        resolveWebServerConfig(
+          {},
+          {
+            host: '127.0.0.1',
+            port: 0,
+            authMode: 'password',
+            passwordHash,
+            publicOrigin: 'https://pact.example.com',
+            staticDir,
+          },
+        ),
+      )
+      const [httpsHealth, httpsSession, httpsIndex] = await Promise.all([
+        fetch(`${httpsServer.url}/healthz`),
+        fetch(`${httpsServer.url}/api/auth/session`),
+        fetch(`${httpsServer.url}/`),
+      ])
+      for (const res of [httpsHealth, httpsSession, httpsIndex]) {
+        expect(res.headers.get('referrer-policy')).toBe('no-referrer')
+        expect(res.headers.get('cross-origin-opener-policy')).toBe('same-origin')
+        expect(res.headers.get('strict-transport-security')).toBe('max-age=31536000')
+      }
+    } finally {
+      await httpServer?.close()
+      await httpsServer?.close()
+      await rm(staticDir, { recursive: true, force: true })
+    }
+  })
 })

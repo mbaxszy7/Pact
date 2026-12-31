@@ -10,6 +10,7 @@ services:
       TRUST_PROXY: 'true'
       RELAY_ORIGIN: wss://${RELAY_DOMAIN}/v1
       PACT_RELAY_TOKEN: ${PACT_RELAY_TOKEN:-}
+      PACT_RELAY_ALLOW_OPEN: ${PACT_RELAY_ALLOW_OPEN:-}
       PACT_RELAY_ALLOWED_WEB_ORIGINS: ${PACT_RELAY_ALLOWED_WEB_ORIGINS:-}
       PACT_ALLOWED_HOST_IDS: ${PACT_ALLOWED_HOST_IDS:-}
       PACT_RELAY_MAX_MONTHLY_BYTES: ${PACT_RELAY_MAX_MONTHLY_BYTES:-20GiB}
@@ -17,6 +18,8 @@ services:
       - '8787'
     mem_limit: 256m
     read_only: true
+    volumes:
+      - relay_state:/var/lib/pact-relay
     security_opt:
       - no-new-privileges:true
 
@@ -38,5 +41,6 @@ services:
     mem_limit: 128m
 
 volumes:
+  relay_state:
   caddy_data:
   caddy_config:

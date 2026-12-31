@@ -21,7 +21,8 @@ Edit `.env` on your server (never commit `.env`):
 # Custom domain or nip/sslip wildcard pointing to your server IP (e.g. 203.0.113.10.sslip.io)
 RELAY_DOMAIN=relay.example.com
 
-# Strongly recommended 32-byte random access token: openssl rand -hex 32
+# Required for non-loopback HOST unless PACT_RELAY_ALLOW_OPEN=true is explicitly set.
+# Generate a 32-byte random access token: openssl rand -hex 32
 PACT_RELAY_TOKEN=<generated-64-hex-token>
 
 # Optional exact origins of the web apps that may connect
@@ -40,7 +41,7 @@ Start the relay and Caddy TLS reverse proxy:
 docker compose up -d
 ```
 
-Verify health:
+Verify health (when `PACT_RELAY_TOKEN` is configured, unauthenticated `/healthz` returns only `ok` and `version`; pass `X-Pact-Relay-Token` or `Authorization: Bearer` to include room count and monthly usage):
 
 ```bash
 curl -fsS https://<RELAY_DOMAIN>/healthz
@@ -53,16 +54,18 @@ Then open **Pact -> Settings -> Remote control** and enter:
 
 ## Environment Variables
 
-| Variable                         | Default                                          | Description                                                                                                                                                                                                                         |
-| -------------------------------- | ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `HOST`                           | `127.0.0.1` (`0.0.0.0` in Docker)                | Listen interface for the Node.js relay server.                                                                                                                                                                                      |
-| `PORT`                           | `8787`                                           | Listen port behind TLS proxy or loopback.                                                                                                                                                                                           |
-| `TRUST_PROXY`                    | `false` (`true` in Docker)                       | Trust `X-Forwarded-For` / `X-Forwarded-Proto` from Caddy.                                                                                                                                                                           |
-| `RELAY_ORIGIN`                   | Derived from request                             | Canonical `wss://<domain>/v1` origin signed in handshakes.                                                                                                                                                                          |
-| `PACT_RELAY_TOKEN`               | _(empty)_                                        | Shared access token checked during the desktop upgrade or in the first browser message.                                                                                                                                             |
-| `PACT_RELAY_ALLOWED_WEB_ORIGINS` | _(empty)_                                        | Comma-separated list of exact web origins allowed to connect.                                                                                                                                                                       |
-| `PACT_ALLOWED_HOST_IDS`          | _(empty)_                                        | Comma-separated Host Device ID allowlist (32-char lowercase hex).                                                                                                                                                                   |
-| `PACT_RELAY_MAX_MONTHLY_BYTES`   | `unlimited` (`20GiB` in Docker / `.env.example`) | In-memory per-process monthly forwarded egress circuit breaker (`MiB` / `GiB` / bytes; stateless `read_only` container). Returns HTTP `503` on `/healthz` and WS close `4029` when reached; pair with a cloud billing budget alert. |
+| Variable                         | Default                                                | Description                                                                                                                                                                                                                                                      |
+| -------------------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `HOST`                           | `127.0.0.1` (`0.0.0.0` in Docker)                      | Listen interface for the Node.js relay server.                                                                                                                                                                                                                   |
+| `PORT`                           | `8787`                                                 | Listen port behind TLS proxy or loopback.                                                                                                                                                                                                                        |
+| `TRUST_PROXY`                    | `false` (`true` in Docker)                             | Trust `X-Forwarded-For` / `X-Forwarded-Proto` from Caddy.                                                                                                                                                                                                        |
+| `RELAY_ORIGIN`                   | Derived from request                                   | Canonical `wss://<domain>/v1` origin signed in handshakes.                                                                                                                                                                                                       |
+| `PACT_RELAY_TOKEN`               | _(empty)_                                              | Shared access token checked during the desktop upgrade or in the first browser message. Required when binding to a non-loopback `HOST` unless `PACT_RELAY_ALLOW_OPEN=true` is set. When configured, unauthenticated `/healthz` omits room and bandwidth metrics. |
+| `PACT_RELAY_ALLOW_OPEN`          | `false`                                                | Set to `true` or `1` to explicitly allow starting the CLI without `PACT_RELAY_TOKEN` on a non-loopback `HOST`.                                                                                                                                                   |
+| `PACT_RELAY_ALLOWED_WEB_ORIGINS` | _(empty)_                                              | Comma-separated list of exact web origins allowed to connect.                                                                                                                                                                                                    |
+| `PACT_ALLOWED_HOST_IDS`          | _(empty)_                                              | Comma-separated Host Device ID allowlist (32-char lowercase hex).                                                                                                                                                                                                |
+| `PACT_RELAY_MAX_MONTHLY_BYTES`   | `unlimited` (`20GiB` in Docker / `.env.example`)       | Monthly forwarded egress circuit breaker (`MiB` / `GiB` / bytes). Returns HTTP `503` on `/healthz` and WS close `4029` when reached; pair with a cloud billing budget alert.                                                                                     |
+| `PACT_RELAY_USAGE_STATE_FILE`    | _(empty)_ (`/var/lib/pact-relay/usage.json` in Docker) | Optional JSON state file persisting monthly egress usage across restarts. Docker Compose mounts the `relay_state` volume at `/var/lib/pact-relay` while keeping the container root filesystem `read_only: true`.                                                 |
 
 ## WebSocket authentication
 

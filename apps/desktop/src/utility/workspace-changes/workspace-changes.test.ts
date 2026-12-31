@@ -3067,7 +3067,10 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
       join(f.projectRoot, 'src', 'crlf-target.ts'),
       'line 1\nline 2 branch49\nline 3\n',
     )
-    await writeFile(join(f.projectRoot, 'src', 'teammate-pr.ts'), 'export const upstreamChange = true\n')
+    await writeFile(
+      join(f.projectRoot, 'src', 'teammate-pr.ts'),
+      'export const upstreamChange = true\n',
+    )
     git(f.projectRoot, ['config', 'filter.lfs.process', ''])
     git(f.projectRoot, ['config', 'filter.lfs.clean', 'cat'])
     git(f.projectRoot, ['config', 'filter.lfs.smudge', 'cat'])

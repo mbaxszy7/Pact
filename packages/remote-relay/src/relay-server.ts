@@ -700,18 +700,28 @@ export async function createRemoteRelayServer(
     if (req.method === 'GET' && cleanPath === '/healthz') {
       const nowMs = nowFn()
       const tripped = isMonthlyTripped(nowMs)
+      const health = { ok: !tripped, version: PROTOCOL_VERSION }
+      let includeMetrics = expectedTokenDigest === undefined
+      if (expectedTokenDigest !== undefined) {
+        const provided = extractClientToken(req)
+        includeMetrics =
+          provided !== undefined && timingSafeEqual(hashToken(provided), expectedTokenDigest)
+      }
       res.writeHead(tripped ? 503 : 200, {
         'content-type': 'application/json; charset=utf-8',
         'cache-control': 'no-store',
       })
       res.end(
-        JSON.stringify({
-          ok: !tripped,
-          version: PROTOCOL_VERSION,
-          rooms: rooms.size,
-          monthlyBytesUsed,
-          monthlyBytesLimit: maxMonthlyBytes ?? null,
-        }),
+        JSON.stringify(
+          includeMetrics
+            ? {
+                ...health,
+                rooms: rooms.size,
+                monthlyBytesUsed,
+                monthlyBytesLimit: maxMonthlyBytes ?? null,
+              }
+            : health,
+        ),
       )
       return
     }

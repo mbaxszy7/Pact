@@ -22230,7 +22230,7 @@ describe('AgyAgentAdapter Wave-6 audit regressions', () => {
     expect(isUnsafeAgyLocalReadPathSyntax('C:\\dir \\file.txt', 'win32')).toBe(true)
     expect(
       isUnsafeAgyLocalReadPathSyntax(
-        '/Users/alice/git-repos/Pact-public-wt-shortcuts/.pact-data/probe.json',
+        '/Users/dev/git-repos/Pact-public-wt-shortcuts/.pact-data/probe.json',
         'darwin',
       ),
     ).toBe(false)

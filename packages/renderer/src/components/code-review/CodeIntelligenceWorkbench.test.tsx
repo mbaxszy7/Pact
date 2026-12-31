@@ -11,7 +11,12 @@ import {
 } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type { CodeIntelligenceChanged, CodeServerStatus, DesktopBridge } from '@pact/contracts'
+import type {
+  CodeIntelligenceChanged,
+  CodeServerStatus,
+  DesktopBridge,
+  ProjectFile,
+} from '@pact/contracts'
 
 import {
   matchServerIdForPath,
@@ -945,10 +950,44 @@ describe('Code Lens IDE read-only UI (Stage 2B)', () => {
           />
         </LocaleProvider>,
       )
-      const svgEl = container.querySelector('[data-pact-cr-svg-stage] > div:last-child svg')
-      expect(svgEl).not.toBeNull()
+      expect(container.querySelector('[data-pact-cr-svg-stage] > div:last-child svg')).toBeNull()
+      const imgEl = container.querySelector<HTMLImageElement>('[data-pact-cr-svg-stage] img')
+      expect(imgEl).not.toBeNull()
+      const src = imgEl?.getAttribute('src') ?? ''
+      expect(src.startsWith('data:image/svg+xml;charset=utf-8,')).toBe(true)
+      const decodedSvg = decodeURIComponent(src.slice('data:image/svg+xml;charset=utf-8,'.length))
       // Dark theme sets Pact Midnight Slate foreground (#f2f7fb) on the sanitized SVG root
-      expect(svgEl?.getAttribute('style') ?? '').toContain('#f2f7fb')
+      expect(decodedSvg).toContain('#f2f7fb')
+
+      // R09: adversarial root attributes cannot inject an inline <svg> or clobber parent DOM IDs/classes
+      const adversarialSvgFile: ProjectFile = {
+        ...svgFile,
+        relativePath: 'assets/adversarial.svg',
+        content:
+          '<svg xmlns="http://www.w3.org/2000/svg" id="root" class="fixed inset-0 z-50 !max-w-none" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>',
+      }
+      rerender(
+        <LocaleProvider>
+          <CodeReviewRichPreviewStage
+            kind="svg"
+            path="assets/adversarial.svg"
+            sessionId={SESSION_ID}
+            refreshNonce={1}
+            file={adversarialSvgFile}
+            htmlViewport="desktop"
+            onOpenWorkspaceFile={noop}
+            onSwitchToCode={noop}
+            onImageMetaChange={noop}
+            onNotice={noop}
+            onToast={noop}
+          />
+        </LocaleProvider>,
+      )
+      expect(
+        container.querySelectorAll('[data-pact-cr-svg-stage] > div:last-child svg'),
+      ).toHaveLength(0)
+      expect(container.querySelector('[data-pact-cr-svg-stage] [id="root"]')).toBeNull()
+      expect(container.querySelector('[data-pact-cr-svg-stage] img')).not.toBeNull()
     } finally {
       if (prevTheme === undefined) delete document.documentElement.dataset.theme
       else document.documentElement.dataset.theme = prevTheme

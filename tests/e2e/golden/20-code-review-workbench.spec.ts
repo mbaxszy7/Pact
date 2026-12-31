@@ -943,6 +943,11 @@ test('Code Lens 0-diff full-project IDE: SessionHeader entry, untouched TS Hover
         'base64',
       ),
     )
+    await writeFile(
+      join(projectRoot, 'docs/diagram.svg'),
+      '<svg xmlns="http://www.w3.org/2000/svg" id="root" class="fixed inset-0 z-50 !max-w-none" width="48" height="48" viewBox="0 0 48 48"><circle cx="24" cy="24" r="18" fill="#0069e0"/></svg>\n',
+      'utf8',
+    )
 
     await writeFile(join(projectRoot, '.gitignore'), 'node_modules/\n', 'utf8')
     git(projectRoot, ['init', '-b', 'main', '--quiet'])
@@ -1184,6 +1189,18 @@ test('Code Lens 0-diff full-project IDE: SessionHeader entry, untouched TS Hover
     await page.locator('[data-pact-cr-tree-item="docs/logo.png"]').click()
     await expect(page.locator('[data-pact-cr-image-stage]')).toBeVisible({ timeout: 10_000 })
     await expect(page.locator('[data-pact-image-zoom-pill]')).toBeVisible()
+
+    // R09: SVG preview renders inside isolated <img> with zero inline <svg> or DOM clobbering
+    await page.locator('[data-pact-cr-tree-item="docs/diagram.svg"]').click()
+    const svgStage = page.locator('[data-pact-cr-svg-stage]')
+    await expect(svgStage).toBeVisible({ timeout: 10_000 })
+    await expect(svgStage.locator('> div:last-child svg')).toHaveCount(0)
+    await expect(svgStage.locator('[id="root"]')).toHaveCount(0)
+    const svgImg = svgStage.locator('img')
+    await expect(svgImg).toBeVisible()
+    await expect
+      .poll(() => svgImg.evaluate((el) => (el instanceof HTMLImageElement ? el.naturalWidth : 0)))
+      .toBeGreaterThan(0)
   } finally {
     if (app) await quitPact(app)
     await fixture.dispose()

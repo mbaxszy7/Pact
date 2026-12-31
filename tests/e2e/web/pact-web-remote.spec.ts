@@ -934,8 +934,22 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
     const hostTerminal = peerHost.setTerminalAccess('interactive')
     expect(hostTerminal.ok).toBe(true)
 
+    // R07: token-protected relay /healthz omits rooms unauthenticated and includes metrics with valid token
+    const anonRelayHealth: unknown = await (
+      await fetch(`http://127.0.0.1:${String(relay.port)}/healthz`)
+    ).json()
+    expect(anonRelayHealth).toEqual({ ok: true, version: expect.any(Number) })
+    const authedRelayHealth: unknown = await (
+      await fetch(`http://127.0.0.1:${String(relay.port)}/healthz`, {
+        headers: { 'X-Pact-Relay-Token': relayToken },
+      })
+    ).json()
+    expect(authedRelayHealth).toMatchObject({ ok: true, rooms: 1 })
+
     // 1. Unauthenticated boot -> SignInView, reject wrong password, accept valid password
-    await page.goto(webServer.url)
+    const navResponse = await page.goto(webServer.url)
+    expect(navResponse?.headers()['cross-origin-opener-policy']).toBe('same-origin')
+    expect(navResponse?.headers()['referrer-policy']).toBe('no-referrer')
     await expect(page.getByRole('heading', { name: 'Sign in to Pact Web' })).toBeVisible()
 
     await page.getByLabel('Access password').fill('wrong-password')
@@ -1314,7 +1328,9 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
       )
       const pathOverflow = await longStepPath.evaluate((el) => el.scrollWidth - el.clientWidth)
       expect(pathOverflow).toBeLessThanOrEqual(1)
-      expect(await longStepPath.textContent()).toContain('main-activity-timeline.component.ts:12345')
+      expect(await longStepPath.textContent()).toContain(
+        'main-activity-timeline.component.ts:12345',
+      )
     }
     await assertTrailCardLayoutAtWidth(660)
     await assertTrailCardLayoutAtWidth(375)
