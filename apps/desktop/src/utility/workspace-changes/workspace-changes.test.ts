@@ -1,6 +1,6 @@
 import { eq } from 'drizzle-orm'
 import { execFileSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   chmod,
   copyFile,
@@ -33,11 +33,14 @@ import { PactDatabase } from '@pact/persistence'
 import { agentEventJournal, sessions } from '@pact/persistence/schema'
 
 import { captureTreeSnapshot, diffTrees, resolveProtectedLiveDbPaths } from './git-checkpoint-store'
+import { resolveVerifiedRawMode } from './git-uncommitted-tree'
 import {
   NON_GIT_UNAVAILABLE_REASON,
   WorkspaceChangeError,
   WorkspaceChanges,
 } from './workspace-changes'
+import { readStrictHead } from './workspace-checkpoint-ops'
+import { workspaceGitBuffer, WorkspaceGitCommandError } from './workspace-git'
 import { executeRoundUndo } from './workspace-restore-engine'
 
 const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle')
@@ -2832,4 +2835,484 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
       clearRawBlobCacheEntries()
     }
   }, 30_000)
+
+  it('fences Undo across branch switches, commits, checkpoint reuse, legacy cross-HEAD cards, and unborn/corrupt HEADs (R01, R06, R07, R08)', async () => {
+    const f = await createFixture()
+    const headA = git(f.projectRoot, ['rev-parse', 'HEAD'])
+
+    // Create branch-b where src/app.ts is also absent so deleted-file Undo cannot rely on disk content mismatch!
+    git(f.projectRoot, ['checkout', '-q', '-b', 'branch-b'])
+    await rm(join(f.projectRoot, 'src', 'app.ts'))
+    await writeFile(join(f.projectRoot, 'branch-b-only.txt'), 'branch b\n')
+    git(f.projectRoot, ['config', 'filter.lfs.process', ''])
+    git(f.projectRoot, ['config', 'filter.lfs.clean', 'cat'])
+    git(f.projectRoot, ['config', 'filter.lfs.smudge', 'cat'])
+    git(f.projectRoot, ['config', 'filter.lfs.required', 'false'])
+    git(f.projectRoot, ['add', '-A'])
+    git(f.projectRoot, ['commit', '-m', 'branch-b deletes app.ts', '--quiet'])
+    git(f.projectRoot, ['checkout', '-q', 'main'])
+    expect(git(f.projectRoot, ['rev-parse', 'HEAD'])).toBe(headA)
+
+    // 1. Turn 1 deletes src/app.ts on main (headA).
+    const { run: deleteRun } = await f.startRun('codex', 'Delete app.ts')
+    await rm(join(f.projectRoot, 'src', 'app.ts'))
+    const deleteSet = await f.module.finish(deleteRun.id)
+    expect(deleteSet).toMatchObject({ state: 'ready', fileCount: 1, undoableFileCount: 1 })
+
+    // Switch externally to branch-b (headB), where src/app.ts is ALSO deleted!
+    git(f.projectRoot, ['checkout', '-q', 'branch-b'])
+    await expect(f.module.undo(deleteRun.id)).rejects.toMatchObject({ code: 'CONFLICT' })
+    await expect(f.module.undo(deleteRun.id, undefined, 'src/app.ts')).rejects.toMatchObject({
+      code: 'CONFLICT',
+    })
+    await expect(stat(join(f.projectRoot, 'src', 'app.ts'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    })
+
+    // Switch back to main (headA) and re-delete src/app.ts (matching Turn 1's post state) -> Undo succeeds again!
+    git(f.projectRoot, ['checkout', '-q', 'main'])
+    await rm(join(f.projectRoot, 'src', 'app.ts'))
+    const restoredOnMain = await f.module.undo(deleteRun.id)
+    expect(restoredOnMain.state).toBe('undone')
+    expect(await readFile(join(f.projectRoot, 'src', 'app.ts'), 'utf8')).toContain('line 1')
+
+    // 2. Same-commit `git checkout -b feat/same-oid` + edit stays ready and undoable (R01).
+    const { run: sameOidBranchRun } = await f.startRun('codex', 'Create branch and edit')
+    git(f.projectRoot, ['checkout', '-q', '-b', 'feat/same-oid'])
+    await writeFile(join(f.projectRoot, 'README.md'), '# Edited on feat/same-oid\n')
+    const sameOidSet = await f.module.finish(sameOidBranchRun.id)
+    expect(sameOidSet).toMatchObject({ state: 'ready', fileCount: 1, undoableFileCount: 1 })
+
+    // 3. Turn 2 runs `git commit` without changing worktree bytes (R06):
+    // must record a new turn_settled checkpoint at new HEAD, emit no card, and emit no workspace.unchanged!
+    const { run: commitOnlyRun } = await f.startRun('codex', 'Commit changes')
+    git(f.projectRoot, ['config', 'filter.lfs.process', ''])
+    git(f.projectRoot, ['config', 'filter.lfs.clean', 'cat'])
+    git(f.projectRoot, ['config', 'filter.lfs.smudge', 'cat'])
+    git(f.projectRoot, ['config', 'filter.lfs.required', 'false'])
+    git(f.projectRoot, ['add', '-A'])
+    git(f.projectRoot, ['commit', '-m', 'commit readme edit', '--quiet'])
+    const headCommitted = git(f.projectRoot, ['rev-parse', 'HEAD'])
+    expect(headCommitted).not.toBe(headA)
+    const commitOnlySet = await f.module.finish(commitOnlyRun.id)
+    expect(commitOnlySet).toBeUndefined()
+    const latestAfterCommit = f.db.workspaceChangesRepository.findLatestCheckpoint(f.sessionId, {
+      excludeProtective: true,
+    })
+    expect(latestAfterCommit?.headCommitOid).toBe(headCommitted)
+    const falseUnchanged = f.db.drizzle
+      .select()
+      .from(agentEventJournal)
+      .where(eq(agentEventJournal.runId, commitOnlyRun.id))
+      .all()
+      .filter((e) => e.eventType === 'workspace.unchanged')
+    expect(falseUnchanged).toEqual([])
+
+    // Undo of the earlier pre-commit card is now blocked because HEAD moved to headCommitted!
+    await expect(f.module.undo(sameOidBranchRun.id)).rejects.toMatchObject({ code: 'CONFLICT' })
+    expect(await readFile(join(f.projectRoot, 'README.md'), 'utf8')).toBe(
+      '# Edited on feat/same-oid\n',
+    )
+
+    // 4. External commit between turns (same raw tree, new HEAD) is NOT stale-reused by prepareGitBaseline (R06).
+    await writeFile(join(f.projectRoot, 'ext.txt'), 'v1\n')
+    const { run: preExtCommitRun } = await f.startRun('codex', 'Touch other')
+    await writeFile(join(f.projectRoot, 'other.txt'), 'o1\n')
+    await f.module.finish(preExtCommitRun.id)
+    // Commit externally without changing working tree bytes!
+    git(f.projectRoot, ['config', 'filter.lfs.process', ''])
+    git(f.projectRoot, ['config', 'filter.lfs.clean', 'cat'])
+    git(f.projectRoot, ['config', 'filter.lfs.smudge', 'cat'])
+    git(f.projectRoot, ['config', 'filter.lfs.required', 'false'])
+    git(f.projectRoot, ['add', '-A'])
+    git(f.projectRoot, ['commit', '-m', 'external commit of worktree', '--quiet'])
+    const headExt = git(f.projectRoot, ['rev-parse', 'HEAD'])
+    const { run: postExtCommitRun } = await f.startRun('codex', 'Edit on headExt')
+    await writeFile(join(f.projectRoot, 'other.txt'), 'o2\n')
+    const postExtSet = await f.module.finish(postExtCommitRun.id)
+    expect(postExtSet).toMatchObject({ state: 'ready', fileCount: 1, undoableFileCount: 1 })
+    const undonePostExt = await f.module.undo(postExtCommitRun.id)
+    expect(undonePostExt.state).toBe('undone')
+    expect(git(f.projectRoot, ['rev-parse', 'HEAD'])).toBe(headExt)
+    expect(await readFile(join(f.projectRoot, 'other.txt'), 'utf8')).toBe('o1\n')
+
+    // 5. Unborn HEAD repository supports Undo while unborn, blocks Undo after first commit, and fails closed on corrupt ref (R08).
+    const unborn = await createFixture({ gitInit: true, initialCommit: false })
+    const { run: unbornRun1 } = await unborn.startRun('codex', 'Create unborn file')
+    await writeFile(join(unborn.projectRoot, 'unborn-a.txt'), 'hello unborn\n')
+    const unbornSet1 = await unborn.module.finish(unbornRun1.id)
+    expect(unbornSet1).toMatchObject({ state: 'ready', fileCount: 1, undoableFileCount: 1 })
+    expect((await unborn.module.undo(unbornRun1.id)).state).toBe('undone')
+
+    const { run: unbornRun2 } = await unborn.startRun('codex', 'Create before root commit')
+    await writeFile(join(unborn.projectRoot, 'unborn-b.txt'), 'root commit file\n')
+    const unbornSet2 = await unborn.module.finish(unbornRun2.id)
+    expect(unbornSet2?.state).toBe('ready')
+
+    // Corrupt loose ref for the unborn branch -> must fail closed as CONFLICT, never masquerade as unborn!
+    const symRef = git(unborn.projectRoot, ['symbolic-ref', 'HEAD'])
+    const looseRefPath = join(unborn.projectRoot, '.git', symRef)
+    await mkdir(join(unborn.projectRoot, '.git', 'refs', 'heads'), { recursive: true })
+    await writeFile(looseRefPath, 'not-an-oid\n')
+    await expect(unborn.module.undo(unbornRun2.id)).rejects.toMatchObject({ code: 'CONFLICT' })
+    await rm(looseRefPath)
+
+    // Real first commit transitions HEAD from null -> rootHead -> Undo of unbornRun2 is blocked!
+    git(unborn.projectRoot, ['add', '-A'])
+    git(unborn.projectRoot, ['commit', '-m', 'initial root commit', '--quiet'])
+    await expect(unborn.module.undo(unbornRun2.id)).rejects.toMatchObject({ code: 'CONFLICT' })
+    expect(await readFile(join(unborn.projectRoot, 'unborn-b.txt'), 'utf8')).toBe(
+      'root commit file\n',
+    )
+
+    // 6. readStrictHead regression guard: linked orphan worktree, Git < 2.39 exitCode=129 fallback,
+    // non-refs/heads/ symref, and broken detached HEAD (Stage 1 R1 Finding 1).
+    const signal = new AbortController().signal
+    const orphanWt = join(f.projectRoot, '..', 'orphan-wt')
+    git(f.projectRoot, ['worktree', 'add', '--quiet', '--detach', orphanWt])
+    await writeFile(join(orphanWt, '.git-head-check'), '')
+    const orphanGitDir = resolve(
+      orphanWt,
+      (await readFile(join(orphanWt, '.git'), 'utf8')).replace(/^gitdir:\s*/u, '').trim(),
+    )
+    await writeFile(join(orphanGitDir, 'HEAD'), 'ref: refs/heads/orphan-unborn\n')
+    expect(await readStrictHead(orphanWt, signal)).toBeNull()
+
+    // Simulate Git < 2.39 rejecting `--no-recurse` with exit code 129 (cross-platform, zero PATH shim):
+    let noRecurseAttempts = 0
+    let legacySymbolicCalls = 0
+    const runLegacyGit: typeof workspaceGitBuffer = async (args, cwd, sig, opts) => {
+      if (args.includes('--no-recurse')) {
+        noRecurseAttempts += 1
+        throw new WorkspaceGitCommandError(
+          'nonzero_exit',
+          "error: unknown option `no-recurse'\n",
+          129,
+        )
+      }
+      if (args[0] === 'symbolic-ref') legacySymbolicCalls += 1
+      return workspaceGitBuffer(args, cwd, sig, opts)
+    }
+    expect(await readStrictHead(orphanWt, signal, runLegacyGit)).toBeNull()
+    expect(noRecurseAttempts).toBe(1)
+    expect(legacySymbolicCalls).toBe(1)
+    // Non-branch symref (`refs/tags/unborn`) must still fail closed even on the <2.39 fallback!
+    await writeFile(join(orphanGitDir, 'HEAD'), 'ref: refs/tags/not-a-branch\n')
+    await expect(readStrictHead(orphanWt, signal, runLegacyGit)).rejects.toMatchObject({
+      code: 'CONFLICT',
+    })
+    expect(noRecurseAttempts).toBe(2)
+    expect(legacySymbolicCalls).toBe(2)
+    // Corrupt detached HEAD bytes must also fail closed!
+    await writeFile(join(orphanGitDir, 'HEAD'), 'deadbeef-not-a-valid-commit\n')
+    await expect(readStrictHead(orphanWt, signal, runLegacyGit)).rejects.toMatchObject({
+      code: 'CONFLICT',
+    })
+  }, 30_000)
+
+  it('attributes cross-HEAD turns without branch-diff/CRLF/LFS/carried-dirty pollution and re-anchors Whole session + Line Origins across commits and external checkouts (R02, R03, R04, R05, R09, R11, R12)', async () => {
+    // Stage 2 R1 Finding 3(a): win32 verified raw mode preserves 100755 when rawOid matches HEAD 100755.
+    const execOid = 'a'.repeat(40)
+    expect(
+      resolveVerifiedRawMode('win32', 0o100644, { mode: '100755', oid: execOid }, execOid),
+    ).toBe('100755')
+    expect(
+      resolveVerifiedRawMode('win32', 0o100644, { mode: '100755', oid: 'b'.repeat(40) }, execOid),
+    ).toBe('100644')
+    expect(resolveVerifiedRawMode('darwin', 0o100755, undefined, execOid)).toBe('100755')
+
+    const f = await createFixture()
+    const lfsPayload = Buffer.from('lfs-tracked-text-asset-payload-v1\n', 'utf8')
+    const lfsSha = createHash('sha256').update(lfsPayload).digest('hex')
+    const lfsPointer = `version https://git-lfs.github.com/spec/v1\noid sha256:${lfsSha}\nsize ${lfsPayload.length}\n`
+
+    await writeFile(
+      join(f.projectRoot, '.gitattributes'),
+      '*.ts text eol=lf\n*.png filter=lfs diff=lfs merge=lfs -text\n',
+    )
+    await writeFile(join(f.projectRoot, 'src', 'crlf-target.ts'), 'line 1\nline 2\nline 3\n')
+    await writeFile(join(f.projectRoot, 'src', 'ws-only.ts'), 'export const ws = 1\n')
+    await writeFile(join(f.projectRoot, 'cache.png'), lfsPointer)
+    git(f.projectRoot, ['config', 'filter.lfs.process', ''])
+    git(f.projectRoot, ['config', 'filter.lfs.clean', 'cat'])
+    git(f.projectRoot, ['config', 'filter.lfs.smudge', 'cat'])
+    git(f.projectRoot, ['config', 'filter.lfs.required', 'false'])
+    git(f.projectRoot, ['add', '-A'])
+    git(f.projectRoot, ['commit', '-m', 'configure attributes and lfs', '--quiet'])
+    // Materialize raw LFS binary payload on disk matching pointer (Git-clean!).
+    await writeFile(join(f.projectRoot, 'cache.png'), lfsPayload)
+
+    // Create branch-3-9 with 85 branch-only files
+    git(f.projectRoot, ['checkout', '-q', '-b', 'branch-3-9'])
+    await Promise.all(
+      Array.from({ length: 85 }, (_, idx) => {
+        const i = idx + 1
+        return writeFile(
+          join(f.projectRoot, 'src', `b39-${String(i).padStart(3, '0')}.ts`),
+          `export const b39_${i} = ${i}\n`,
+        )
+      }),
+    )
+    git(f.projectRoot, ['config', 'filter.lfs.process', ''])
+    git(f.projectRoot, ['config', 'filter.lfs.clean', 'cat'])
+    git(f.projectRoot, ['config', 'filter.lfs.smudge', 'cat'])
+    git(f.projectRoot, ['config', 'filter.lfs.required', 'false'])
+    git(f.projectRoot, ['add', '-A'])
+    git(f.projectRoot, ['commit', '-m', '85 files on branch-3-9', '--quiet'])
+    await writeFile(join(f.projectRoot, 'cache.png'), lfsPayload)
+
+    // Create branch-4-9 off HEAD~1 with updated crlf-target.ts & teammate PR file
+    git(f.projectRoot, ['checkout', '-q', '-b', 'branch-4-9', 'HEAD~1'])
+    await writeFile(
+      join(f.projectRoot, 'src', 'crlf-target.ts'),
+      'line 1\nline 2 branch49\nline 3\n',
+    )
+    await writeFile(join(f.projectRoot, 'src', 'teammate-pr.ts'), 'export const upstreamChange = true\n')
+    git(f.projectRoot, ['config', 'filter.lfs.process', ''])
+    git(f.projectRoot, ['config', 'filter.lfs.clean', 'cat'])
+    git(f.projectRoot, ['config', 'filter.lfs.smudge', 'cat'])
+    git(f.projectRoot, ['config', 'filter.lfs.required', 'false'])
+    git(f.projectRoot, ['add', '-A'])
+    git(f.projectRoot, ['commit', '-m', 'branch-4-9 commits', '--quiet'])
+    await writeFile(join(f.projectRoot, 'cache.png'), lfsPayload)
+
+    // Create branch-5-9 off branch-4-9
+    git(f.projectRoot, ['checkout', '-q', '-b', 'branch-5-9'])
+    await writeFile(join(f.projectRoot, 'src', 'b59.ts'), 'export const b59 = true\n')
+    git(f.projectRoot, ['config', 'filter.lfs.process', ''])
+    git(f.projectRoot, ['config', 'filter.lfs.clean', 'cat'])
+    git(f.projectRoot, ['config', 'filter.lfs.smudge', 'cat'])
+    git(f.projectRoot, ['config', 'filter.lfs.required', 'false'])
+    git(f.projectRoot, ['add', '-A'])
+    git(f.projectRoot, ['commit', '-m', 'branch-5-9 commit', '--quiet'])
+
+    // Return to branch-3-9 with materialized LFS binary and CRLF working copy!
+    git(f.projectRoot, ['checkout', '-q', 'branch-3-9'])
+    await writeFile(join(f.projectRoot, 'cache.png'), lfsPayload)
+    await writeFile(join(f.projectRoot, 'src', 'crlf-target.ts'), 'line 1\r\nline 2\r\nline 3\r\n')
+
+    // 1. R02: Clean branch switch `branch-3-9` -> `branch-4-9` (86 files delta + CRLF + LFS):
+    // emits NO card (`undefined`) and re-anchors Whole session to 0 files!
+    const { run: cleanSwitchRun } = await f.startRun('codex', 'Checkout branch-4-9')
+    git(f.projectRoot, ['checkout', '-q', '-f', 'branch-4-9'])
+    await writeFile(join(f.projectRoot, 'cache.png'), lfsPayload)
+    await writeFile(
+      join(f.projectRoot, 'src', 'crlf-target.ts'),
+      'line 1\r\nline 2 branch49\r\nline 3\r\n',
+    )
+    expect(await f.module.finish(cleanSwitchRun.id)).toBeUndefined()
+    const cleanWhole = await f.module.readSessionDiff({
+      sessionId: f.sessionId,
+      target: 'working_tree',
+    })
+    expect(cleanWhole.fileCount).toBe(0)
+    expect(cleanWhole.baselineCheckpointId).toBeTruthy()
+
+    // 2. R03 + R04 + R05: Seed 265 pre-existing dirty untracked/modified files BEFORE the turn,
+    // then switch `branch-4-9` -> `branch-5-9` AND edit:
+    // - `dirty-001.ts` (`v1 -> v2` on an already-dirty file),
+    // - `src/crlf-target.ts` (1-line edit with CRLF on disk where H0 != H1? Here H0==H1 across 4-9->5-9; also test `src/b59.ts` where H0 != H1 with CRLF!),
+    // - `src/ws-only.ts` (whitespace-only edit),
+    // - `cache.png` (modified LFS binary payload -> Before unavailable, After available!).
+    await mkdir(join(f.projectRoot, 'carried'), { recursive: true })
+    await Promise.all(
+      Array.from({ length: 265 }, (_, idx) => {
+        const i = idx + 1
+        return writeFile(
+          join(f.projectRoot, 'carried', `dirty-${String(i).padStart(3, '0')}.ts`),
+          `export const dirty${i} = "v1"\n`,
+        )
+      }),
+    )
+    // Also seed an untracked nested Git repo in the working tree (Stage 2 R1 Finding 3c: must never cause CONFLICT!).
+    const nestedRepo = join(f.projectRoot, 'scratch-nested-git')
+    await mkdir(nestedRepo, { recursive: true })
+    git(nestedRepo, ['init', '--quiet'])
+    await writeFile(join(nestedRepo, 'inner.txt'), 'nested\n')
+    git(nestedRepo, ['add', '-A'])
+    git(nestedRepo, ['commit', '-m', 'nested commit', '--quiet'])
+
+    const { run: crossEditRun } = await f.startRun('codex', 'Switch to branch-5-9 and edit 4 files')
+    git(f.projectRoot, ['checkout', '-q', '-f', 'branch-5-9'])
+    await writeFile(join(f.projectRoot, 'carried', 'dirty-001.ts'), 'export const dirty1 = "v2"\n')
+    await writeFile(
+      join(f.projectRoot, 'src', 'b59.ts'),
+      'export const b59 = false\r\nexport const addedLine = 1\r\n',
+    )
+    await writeFile(join(f.projectRoot, 'src', 'ws-only.ts'), 'export const ws =   1\n')
+    const editedLfs = Buffer.from('lfs-tracked-text-asset-payload-v2-edited\n', 'utf8')
+    await writeFile(join(f.projectRoot, 'cache.png'), editedLfs)
+    const realBinaryPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01])
+    await writeFile(join(f.projectRoot, 'real-binary.png'), realBinaryPng)
+
+    const crossEditSet = await f.module.finish(crossEditRun.id)
+    expect(crossEditSet).toMatchObject({
+      state: 'mixed',
+      fileCount: 5,
+      undoableFileCount: 0,
+      undoUnavailableCode: 'snapshot_unavailable',
+    })
+    const crossPage = await f.module.readPageAsync({ changeSetId: crossEditRun.id })
+    expect(crossPage.files.map((item) => item.path)).toEqual([
+      'cache.png',
+      'carried/dirty-001.ts',
+      'real-binary.png',
+      'src/b59.ts',
+      'src/ws-only.ts',
+    ])
+    // Finding 5 guard: NUL-containing binary file across HEAD with unavailable Before must NOT advertise afterAvailable: true!
+    expect(crossPage.files.find((item) => item.path === 'real-binary.png')).toMatchObject({
+      beforeAvailable: false,
+      afterAvailable: false,
+    })
+    // CRLF line count accuracy on H0 != H1 (`src/b59.ts`): +2 -1 (not whole-file mismatch).
+    expect(crossPage.files.find((item) => item.path === 'src/b59.ts')).toMatchObject({
+      kind: 'modified',
+      additions: 2,
+      deletions: 1,
+    })
+    // Carried dirty file edited further (`v1 -> v2`) preserves `v1` as Before!
+    const dirtyBefore = await f.module.readFile({
+      changeSetId: crossEditRun.id,
+      path: 'carried/dirty-001.ts',
+      side: 'before',
+    })
+    expect(dirtyBefore.status === 'available' && dirtyBefore.file.content).toContain('"v1"')
+    // LFS modified across HEAD has Before unavailable and After available!
+    const lfsEntry = crossPage.files.find((item) => item.path === 'cache.png')!
+    expect(lfsEntry.beforeAvailable).toBe(false)
+    expect(lfsEntry.afterAvailable).toBe(true)
+    const lfsBeforePreview = await f.module.readFile({
+      changeSetId: crossEditRun.id,
+      path: 'cache.png',
+      side: 'before',
+    })
+    expect(lfsBeforePreview.status).toBe('unavailable')
+    const lfsAfterPreview = await f.module.readFile({
+      changeSetId: crossEditRun.id,
+      path: 'cache.png',
+      side: 'after',
+    })
+    expect(lfsAfterPreview.status === 'available' && lfsAfterPreview.file.contentHash).toBe(
+      lfsEntry.after.hash,
+    )
+
+    // R05: Ignore whitespace filters out `src/ws-only.ts` without leaking branch-diff or 264 carried files!
+    const wsIgnoredPage = await f.module.readPageAsync({
+      changeSetId: crossEditRun.id,
+      ignoreWhitespace: true,
+    })
+    expect(wsIgnoredPage.files.map((item) => item.path)).toEqual([
+      'cache.png',
+      'carried/dirty-001.ts',
+      'real-binary.png',
+      'src/b59.ts',
+    ])
+
+    // Clean up carried dirty files + nested scratch repo and test R09 + R11 + R12:
+    await rm(join(f.projectRoot, 'real-binary.png'), { force: true })
+    await rm(join(f.projectRoot, 'carried'), { recursive: true, force: true })
+    await rm(nestedRepo, { recursive: true, force: true })
+    git(f.projectRoot, ['checkout', '-f', '--', '.'])
+    await writeFile(join(f.projectRoot, 'cache.png'), lfsPayload)
+
+    // Re-anchor cleanly onto branch-4-9, then Turn A edits fileA.ts -> Turn B commits -> Turn C edits fileB.ts:
+    const { run: anchor49 } = await f.startRun('codex', 'Back to branch-4-9')
+    git(f.projectRoot, ['checkout', '-q', '-f', 'branch-4-9'])
+    await writeFile(join(f.projectRoot, 'cache.png'), lfsPayload)
+    await f.module.finish(anchor49.id)
+
+    const { run: turnA } = await f.startRun('codex', 'Add fileA')
+    await writeFile(join(f.projectRoot, 'src', 'fileA.ts'), 'export const a = 1\n')
+    await f.module.finish(turnA.id)
+
+    const { run: turnCommit } = await f.startRun('codex', 'Commit fileA and add fileC')
+    git(f.projectRoot, ['add', 'src/fileA.ts'])
+    git(f.projectRoot, ['commit', '-m', 'commit fileA in-session', '--quiet'])
+    // Finding 6 guard: same turn commits previous working tree AND adds new uncommitted fileC.ts!
+    await writeFile(join(f.projectRoot, 'src', 'fileC.ts'), 'export const c = 3\n')
+    const commitPlusEditSet = await f.module.finish(turnCommit.id)
+    expect(commitPlusEditSet).toMatchObject({
+      fileCount: 1,
+      undoableFileCount: 0,
+      undoUnavailableCode: 'snapshot_unavailable',
+    })
+
+    const { run: turnB } = await f.startRun('codex', 'Add fileB')
+    await writeFile(join(f.projectRoot, 'src', 'fileB.ts'), 'export const b = 2\n')
+    await f.module.finish(turnB.id)
+
+    // Finding 1 guard: deleting hidden checkpoint Git ref while SQLite row & tree object survive blocks Undo with CONFLICT!
+    const turnBCp = f.db.workspaceChangesRepository.findLatestCheckpoint(f.sessionId, {
+      excludeProtective: true,
+    })!
+    git(f.projectRoot, ['update-ref', '-d', turnBCp.refName])
+    await expect(f.module.undo(turnB.id)).rejects.toMatchObject({ code: 'CONFLICT' })
+    git(f.projectRoot, ['update-ref', turnBCp.refName, turnBCp.commitOid])
+
+    // R09 + Finding 6: Whole session preserves fileA.ts (committed in-session), fileC.ts (post-commit in same turn), AND fileB.ts!
+    const cumulativeSession = await f.module.readSessionDiff({
+      sessionId: f.sessionId,
+      target: 'working_tree',
+    })
+    expect(cumulativeSession.files.map((item) => item.path)).toEqual([
+      'src/fileA.ts',
+      'src/fileB.ts',
+      'src/fileC.ts',
+    ])
+    expect(cumulativeSession.baselineCheckpointId).toBeTruthy()
+    const originsOnCommittedFileA = await f.module.readSessionLineOrigins({
+      sessionId: f.sessionId,
+      path: 'src/fileA.ts',
+      target: 'working_tree',
+    })
+    expect(originsOnCommittedFileA.blocks.some((b) => b.origin.kind === 'recorded_step')).toBe(true)
+
+    // External `git commit` of current tree + subsequent edit preserves continuity!
+    git(f.projectRoot, ['add', 'src/fileB.ts', 'src/fileC.ts'])
+    git(f.projectRoot, ['commit', '-m', 'external same-tree commit of fileB and fileC', '--quiet'])
+    const originsAfterSameTreeCommit = await f.module.readSessionLineOrigins({
+      sessionId: f.sessionId,
+      path: 'src/fileB.ts',
+      target: 'working_tree',
+    })
+    expect(originsAfterSameTreeCommit.blocks.some((b) => b.origin.kind === 'recorded_step')).toBe(
+      true,
+    )
+
+    // Stage 2 R1 Finding 1 guard: External fast-forward / descendant branch advance (`git merge` / `checkout` descendant
+    // introducing an external commit with modified tree!) MUST clear pre-drift `recorded_step` origins!
+    await writeFile(join(f.projectRoot, 'src', 'ff-upstream.ts'), 'export const upstream = 1\n')
+    git(f.projectRoot, ['add', 'src/ff-upstream.ts'])
+    git(f.projectRoot, ['commit', '-m', 'simulated fast-forward upstream commit', '--quiet'])
+    const originsAfterExternalFastForward = await f.module.readSessionLineOrigins({
+      sessionId: f.sessionId,
+      path: 'src/fileB.ts',
+      target: 'working_tree',
+    })
+    expect(
+      originsAfterExternalFastForward.blocks.every((b) => b.origin.kind !== 'recorded_step'),
+    ).toBe(true)
+
+    // R11: External terminal runs `git checkout -f branch-3-9` BEFORE any new turn runs!
+    git(f.projectRoot, ['checkout', '-q', '-f', 'branch-3-9'])
+    await writeFile(join(f.projectRoot, 'cache.png'), lfsPayload)
+    await writeFile(join(f.projectRoot, 'src', 'ext-on-39.ts'), 'export const ext39 = true\n')
+
+    const driftedSession = await f.module.readSessionDiff({
+      sessionId: f.sessionId,
+      target: 'working_tree',
+    })
+    expect(driftedSession.baselineCheckpointId).toBeNull()
+    expect(driftedSession.files.map((item) => item.path)).toEqual(['src/ext-on-39.ts'])
+    const driftedPreview = await f.module.readSessionDiffFile({
+      sessionId: f.sessionId,
+      target: 'working_tree',
+      path: 'src/ext-on-39.ts',
+      side: 'after',
+    })
+    expect(driftedPreview.status === 'available' && driftedPreview.file.content).toContain(
+      'ext39 = true',
+    )
+  }, 45_000)
 })

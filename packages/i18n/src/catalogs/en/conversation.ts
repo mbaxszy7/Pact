@@ -466,6 +466,8 @@ export const enConversationCatalog = {
     'This turn was interrupted before changes finished recording.',
   'conversation.changes_card.undo_snapshot_aged_out':
     'Saved snapshot history aged out for this turn.',
+  'conversation.changes_card.undo_head_changed':
+    'Git HEAD changed during this reply; automatic Undo is unavailable.',
   'conversation.changes_card.undo_unavailable_desc': 'Undo is unavailable for these changes.',
   'conversation.changes_card.earlier_workspace_readonly':
     'Changes from an earlier workspace are read-only.',

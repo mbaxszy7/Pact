@@ -1426,7 +1426,7 @@ export async function batchCheckObjectSizes(
 
 export function isMissingGitObjectError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error)
-  return /not a tree object|not a valid object|bad object|invalid object|missing blob|could not read/iu.test(
+  return /not a tree object|not a valid object|bad object|invalid object|missing blob|could not read|unable to read /iu.test(
     message,
   )
 }

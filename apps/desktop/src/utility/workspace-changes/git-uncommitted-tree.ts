@@ -48,6 +48,7 @@ import {
 import { validateSafeRelativePath, WorkspaceChangeError } from './workspace-restore-engine'
 
 export interface LiveTreeContext {
+  verifyRawEntries?: boolean
   initialHeadCommitOid?: string | null
   verifiedRoot: VerifiedGitRoot
   storageRoot: string
@@ -320,7 +321,7 @@ function decodeWorkingTree(bytes: Buffer, encoding: string): Buffer | null {
   return Buffer.from(text)
 }
 
-function collapseCrlf(bytes: Buffer): Buffer {
+export function collapseCrlf(bytes: Buffer): Buffer {
   let write = 0
   for (let i = 0; i < bytes.length; i++) {
     if (bytes[i] === 13 && bytes[i + 1] === 10) continue
@@ -532,6 +533,8 @@ async function readBatchPointers(ctx: ComparisonContext, entries: Candidate[]) {
 interface RawOverride {
   rawBytes: number
   rawSha256: string
+  rawEntry?: Entry
+  rawCrlf?: boolean
   effectiveMode: string
   signature: string
   isLfs: boolean
@@ -539,6 +542,17 @@ interface RawOverride {
   materialized: boolean
   pointerEdit: boolean
   hasHeadPointer: boolean
+}
+
+export function resolveVerifiedRawMode(
+  platform: NodeJS.Platform,
+  diskMode: number,
+  head: Entry | undefined,
+  rawOid: string,
+) {
+  const executable =
+    platform === 'win32' ? head?.mode === '100755' && head.oid === rawOid : (diskMode & 0o111) !== 0
+  return executable ? '100755' : '100644'
 }
 
 // Only previews retain the original bytes. List capture may compact CRLF and ident in-place.
@@ -550,6 +564,7 @@ async function compareRegular(
   info: BigIntStats,
   protectedDb: ProtectedLiveDbScope,
   retainRaw: boolean,
+  verifyRawEntries = false,
 ) {
   const { root, signal } = ctx
   const hash = createHash('sha256')
@@ -565,6 +580,15 @@ async function compareRegular(
   )
   if (read.kind !== 'ok') throw drift()
   const raw = read.bytes
+  // Conversion below may compact the buffer in place. Only closing recordings need raw Git identity.
+  const rawOid = verifyRawEntries ? computeGitBlobOid(raw, ctx.oidLength) : undefined
+  const rawEntry = rawOid
+    ? {
+        oid: rawOid,
+        mode: resolveVerifiedRawMode(process.platform, Number(info.mode), entry.head, rawOid),
+      }
+    : undefined
+  const rawCrlf = verifyRawEntries && raw.includes('\r\n') && !raw.includes(0)
   const rawSha256 = hash.digest('hex')
   const mode = entry.worktreeIgnored ? entry.index!.mode : effectiveMode(ctx.cfg, info, entry)
   const regularHead = entry.head?.mode === '100644' || entry.head?.mode === '100755'
@@ -582,10 +606,11 @@ async function compareRegular(
   } else if (mode !== '120000' && !lfs) {
     bytes = await cleanText(ctx, attrs, entry.index, retainRaw ? Buffer.from(raw) : raw)
   }
-  oid ??= computeGitBlobOid(bytes, ctx.oidLength)
+  oid ??= rawEntry && bytes === raw ? rawEntry.oid : computeGitBlobOid(bytes, ctx.oidLength)
   const metadata: RawOverride = {
     rawBytes: raw.length,
     rawSha256,
+    ...(rawEntry ? { rawEntry, rawCrlf } : {}),
     effectiveMode: mode,
     signature: fileSignature(info),
     isLfs,
@@ -947,7 +972,7 @@ async function directoryGitlink(
 function comparisonTreeWriter(input: LiveTreeContext, headTreeOid: string) {
   const { storageRoot, verifiedRoot: root, signal } = input
   const removals = new Set<string>()
-  const records: string[] = []
+  const changedEntries = new Map<string, Entry>()
   const seen = new Set<string>()
   const pending = new Map<string, Buffer>()
   let pendingBytes = 0
@@ -995,7 +1020,7 @@ function comparisonTreeWriter(input: LiveTreeContext, headTreeOid: string) {
     roundBytes += Math.max(rawBytes, bytes?.length ?? 0)
     if (roundBytes > WORKSPACE_ROUND_BYTES)
       throw new GitRoundBudgetError('This round exceeds the 1 GiB Pact workspace snapshot budget.')
-    records.push(`${entry.mode} ${entry.oid}\t${path}`)
+    changedEntries.set(path, entry)
     if (!bytes || seen.has(entry.oid)) return
     seen.add(entry.oid)
     pending.set(entry.oid, bytes)
@@ -1004,7 +1029,7 @@ function comparisonTreeWriter(input: LiveTreeContext, headTreeOid: string) {
   }
 
   async function finish() {
-    if (!records.length && !removals.size) return { treeOid: headTreeOid, objectEnv }
+    if (!changedEntries.size && !removals.size) return { treeOid: headTreeOid, objectEnv }
     await flush()
     const index = join(await prepare(), 'index')
     const env = { ...objectEnv, GIT_INDEX_FILE: index }
@@ -1021,7 +1046,13 @@ function comparisonTreeWriter(input: LiveTreeContext, headTreeOid: string) {
         ['update-index', '--force-remove', '-z', '--stdin'],
         [...removals].join('\0') + '\0',
       )
-    if (records.length) await run(['update-index', '-z', '--index-info'], records.join('\0') + '\0')
+    if (changedEntries.size) {
+      const records = Array.from(
+        changedEntries,
+        ([path, entry]) => `${entry.mode} ${entry.oid}\t${path}\0`,
+      )
+      await run(['update-index', '-z', '--index-info'], records.join(''))
+    }
     const result = await run(['write-tree'])
     return { treeOid: gitOidSchema.parse(result.stdout.toString('utf8').trim()), objectEnv }
   }
@@ -1035,7 +1066,7 @@ function comparisonTreeWriter(input: LiveTreeContext, headTreeOid: string) {
     roundBytes += Number(size)
     return true
   }
-  return { removals, put, finish, cleanup, reserveStream }
+  return { changedEntries, removals, put, finish, cleanup, reserveStream }
 }
 
 async function buildComparison(
@@ -1171,7 +1202,16 @@ async function buildComparison(
     }
     let compared
     try {
-      compared = await compareRegular(ctx, path, entry, attrs, info, protectedDb, false)
+      compared = await compareRegular(
+        ctx,
+        path,
+        entry,
+        attrs,
+        info,
+        protectedDb,
+        false,
+        input.verifyRawEntries,
+      )
     } catch (error) {
       if (error instanceof GitRoundBudgetError) return skip(path, info)
       throw error
@@ -1229,6 +1269,8 @@ async function buildComparison(
   }
   const skippedPaths = Object.keys(skippedPathStats).toSorted(compareUtf8Path)
   return {
+    changedEntries: writer.changedEntries as ReadonlyMap<string, Entry>,
+    removedPaths: writer.removals as ReadonlySet<string>,
     rawOverrides,
     headPointers,
     worktreeIgnoredPaths,

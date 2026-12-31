@@ -39,6 +39,7 @@ import {
   type WorkspaceChangeSetRecord,
 } from '@pact/persistence'
 
+import { compareRecordedFiles } from './cross-head-attribution'
 import {
   diffTrees,
   GitObjectMissingError,
@@ -66,6 +67,9 @@ import {
 } from './working-tree-diff'
 import {
   createDeadlineController,
+  raceWithAbort,
+  isCommitAncestor,
+  isContentContinuousHeadAdvance,
   emptySessionDiffPage,
   assertRootIdentityMatches,
   readDiffEntryPreview,
@@ -109,6 +113,8 @@ interface DiffOwner {
     | 'find'
     | 'summary'
     | 'findCheckpoint'
+    | 'findUndoCheckpoints'
+    | 'resolveSessionEpochBaseline'
     | 'findBaselineCheckpoint'
     | 'findLatestCheckpoint'
     | 'listFileOriginStepCandidates'
@@ -329,7 +335,7 @@ export class WorkspaceDiffReader {
   async readPageAsync(input: WorkspaceChangesReadInput): Promise<WorkspaceChangesPage> {
     const parsed = workspaceChangesReadInputSchema.parse(input)
     const { record } = this.owner.requireAccessibleChangeSet(parsed.changeSetId)
-    if (!parsed.ignoreWhitespace || !record.preTreeOid || !record.postTreeOid) {
+    if (!parsed.ignoreWhitespace) {
       return this.owner.repository.readPage(parsed)
     }
     const persistedFiles = this.owner.repository.files(record.id).filter((file) => !file.hidden)
@@ -338,23 +344,32 @@ export class WorkspaceDiffReader {
       record,
       record.root,
       async (verifiedRoot, signal) => {
-        let diff: Awaited<ReturnType<typeof diffTrees>>
+        const pair = this.owner.repository.findUndoCheckpoints(record, verifiedRoot)
+        let diffByPath: Map<string, WorkspaceFileChange>
         try {
-          diff = await diffTrees(
-            verifiedRoot.topLevel,
-            record.preTreeOid!,
-            record.postTreeOid!,
-            signal,
-            { ignoreWhitespace: true, computeSha256: false },
-          )
+          if (pair && pair.pre.headCommitOid === pair.post.headCommitOid) {
+            const diff = await diffTrees(
+              verifiedRoot.topLevel,
+              pair.pre.treeOid,
+              pair.post.treeOid,
+              signal,
+              { ignoreWhitespace: true, computeSha256: false },
+            )
+            diffByPath = new Map(diff.files.map((file) => [file.path, file]))
+          } else {
+            diffByPath = await compareRecordedFiles(
+              { verifiedRoot, signal, storageRoot: this.owner.storageRoot },
+              persistedFiles,
+            )
+          }
         } catch (error) {
           if (error instanceof GitObjectMissingError) return this.owner.repository.readPage(parsed)
           throw error
         }
-        const diffByPath = new Map(diff.files.map((file) => [file.path, file]))
         const latestRecord = this.owner.repository.find(record.id)
         if (
           !latestRecord ||
+          latestRecord.revision !== record.revision ||
           latestRecord.preTreeOid !== record.preTreeOid ||
           latestRecord.postTreeOid !== record.postTreeOid
         ) {
@@ -544,9 +559,11 @@ export class WorkspaceDiffReader {
       if (verified.scopeRoot !== root) expired()
       this.checkSession(sessionId, root, generation, project.id)
       signal.throwIfAborted()
-      let head: SessionCheckpointRecord | undefined
-      if (target === 'checkpoint_range')
-        head = this.resolveCheckpointRange(input, verified, generation, project.id).latest
+      const range =
+        target === 'checkpoint_range'
+          ? this.resolveCheckpointRange(input, verified, generation, project.id)
+          : undefined
+      let head = range?.latest
       if (target === 'latest_checkpoint') {
         head = this.owner.repository.findLatestCheckpoint(sessionId, {
           excludeProtective: true,
@@ -566,11 +583,55 @@ export class WorkspaceDiffReader {
         if (!checked.ok) throw new WorkspaceChangeError('PERMISSION_DENIED', checked.reason)
       }
       checkRemotePath(path)
+      const liveHead = !head
+        ? await revParseQuiet(verified.topLevel, 'HEAD^{commit}', signal)
+        : undefined
+      const epochResult = this.owner.repository.resolveSessionEpochBaseline(
+        sessionId,
+        verified,
+        head?.sequence,
+      )
+      const baseline = epochResult.status === 'ok' ? epochResult.checkpoint : undefined
+      const protectedDb = await this.owner.getProtectedLiveDbScope()
+      const latest =
+        liveHead === undefined
+          ? undefined
+          : this.owner.repository.findLatestCheckpoint(sessionId, {
+              excludeProtective: true,
+              root: verified,
+            })
+      let drifted = false
+      let liveTreeOid: string | undefined
+      if (latest && liveHead !== undefined && liveHead !== latest.headCommitOid) {
+        drifted =
+          !liveHead ||
+          !latest.headCommitOid ||
+          latest.incomplete ||
+          latest.skippedPaths.length > 0 ||
+          !(await isCommitAncestor(verified.topLevel, latest.headCommitOid, liveHead, signal))
+        // A fast-forward can introduce unrelated files while the requested file stays identical.
+        if (!drifted) {
+          const live = await captureLiveTree({
+            verifiedRoot: verified,
+            protectedDb,
+            storageRoot: this.owner.storageRoot,
+            signal,
+            initialHeadCommitOid: liveHead,
+          })
+          try {
+            if (live.headCommitOid !== liveHead) expired()
+            liveTreeOid = live.treeOid
+            drifted = !(await isContentContinuousHeadAdvance(verified, latest, live, signal))
+          } finally {
+            await live.cleanup()
+          }
+        }
+      }
       const file = await readLineOriginTarget(
         verified,
         validateSafeRelativePath(path),
         head,
-        await this.owner.getProtectedLiveDbScope(),
+        protectedDb,
         signal,
       )
       controller.signal.throwIfAborted()
@@ -584,6 +645,10 @@ export class WorkspaceDiffReader {
         rangeEndpoints(input),
         job.remoteRestricted,
         head?.id,
+        baseline?.id ?? epochResult.status,
+        liveHead,
+        liveTreeOid,
+        drifted,
         path,
         file.contentHash,
       ])
@@ -592,22 +657,30 @@ export class WorkspaceDiffReader {
       let value: SessionLineOrigins
       if (cached && cached.expiresAt > performance.now()) value = cached.value
       else {
-        const steps = this.owner.repository.listFileOriginStepCandidates(
-          sessionId,
-          undefined,
-          head?.sequence,
-        )
         const isLiveTarget = !head
-        const baseline = this.owner.repository.findBaselineCheckpoint(sessionId, verified)
         const sessionBaseline =
-          baseline?.kind === 'task_baseline' &&
+          !drifted &&
+          baseline &&
+          baseline.kind !== 'protective_restore' &&
           baseline.projectId === project.id &&
           (!head || baseline.sequence <= head.sequence) &&
+          (!range || range.baseline.sequence >= baseline.sequence) &&
           (baseline.workspaceGeneration ?? 0) === generation &&
           baseline.rootDevice === verified.rootDevice &&
           baseline.rootInode === verified.rootInode
             ? baseline
             : undefined
+        const steps =
+          drifted ||
+          epochResult.status === 'unavailable' ||
+          (target !== 'checkpoint_range' && epochResult.status !== 'ok')
+            ? []
+            : this.owner.repository.listFileOriginStepCandidates(
+                sessionId,
+                undefined,
+                head?.sequence,
+                baseline?.sequence,
+              )
         value = await traceLineOriginHistory(
           input,
           file,
@@ -628,6 +701,11 @@ export class WorkspaceDiffReader {
           controller.signal,
         )
       }
+      if (
+        liveHead !== undefined &&
+        liveHead !== (await revParseQuiet(verified.topLevel, 'HEAD^{commit}', signal))
+      )
+        expired()
       if ((await physicalIdentity(root)) !== identity) expired()
       this.checkSession(sessionId, root, generation, project.id)
       controller.signal.throwIfAborted()
@@ -670,35 +748,63 @@ export class WorkspaceDiffReader {
   }
 
   readSessionDiff(input: SessionDiffReadInput): Promise<SessionDiffPage> {
-    return this.trackRead(async () => {
-      const parsed = sessionDiffReadInputSchema.parse(input)
-      return sessionDiffPageSchema.parse(await this.readPage(parsed))
-    })
-  }
-
-  readWorkingTreeDiff(input: WorkingTreeDiffReadInput): Promise<WorkingTreeDiffPage> {
-    return this.trackRead(async () =>
-      workingTreeDiffPageSchema.parse(
-        await this.readPage({
-          ...workingTreeDiffReadInputSchema.parse(input),
-          target: 'uncommitted',
-        }),
+    return this.trackPage(async (signal) =>
+      sessionDiffPageSchema.parse(
+        await this.readPage(sessionDiffReadInputSchema.parse(input), signal),
       ),
     )
   }
+  readWorkingTreeDiff(input: WorkingTreeDiffReadInput): Promise<WorkingTreeDiffPage> {
+    return this.trackPage(async (signal) =>
+      workingTreeDiffPageSchema.parse(
+        await this.readPage(
+          { ...workingTreeDiffReadInputSchema.parse(input), target: 'uncommitted' },
+          signal,
+        ),
+      ),
+    )
+  }
+  private trackPage<T>(read: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    return this.trackRead(async () => {
+      const deadline = createDeadlineController(
+        WORKSPACE_OPERATION_TIMEOUT_MS,
+        this.shutdown.signal,
+      )
+      try {
+        return await read(deadline.signal)
+      } finally {
+        deadline.dispose()
+      }
+    })
+  }
 
-  private async readPage(input: DiffPageRequest): Promise<DiffMetadata> {
+  private async readPage(input: DiffPageRequest, signal: AbortSignal): Promise<DiffMetadata> {
     const scope = input.target
     const { sessionId, snapshotId, afterPath, ignoreWhitespace = false } = input
-    const { signal } = this.shutdown
     signal.throwIfAborted()
     const {
       project,
       effectiveCwd: root,
       generation,
     } = this.owner.requireAccessibleSession(sessionId)
-    // Root identity also fences single-flight joins. Cache hits never run Git.
+    // External HEAD changes do not invalidate the in-process mutation epoch.
     const identity = await physicalIdentity(root)
+    const liveHead =
+      identity &&
+      project.kind === 'git' &&
+      (scope === 'working_tree' ||
+        scope === 'uncommitted' ||
+        (input.target === 'checkpoint_range' && !input.toCheckpointId))
+        ? await revParseQuiet(root, 'HEAD^{commit}', signal)
+        : undefined
+    const [rootDevice, rootInode] = identity?.split(':') ?? []
+    const baselineId =
+      rootDevice &&
+      rootInode &&
+      project.kind === 'git' &&
+      (scope === 'working_tree' || scope === 'latest_checkpoint')
+        ? this.owner.repository.findBaselineCheckpoint(sessionId, { rootDevice, rootInode })?.id
+        : undefined
     signal.throwIfAborted()
     const current = this.owner.requireAccessibleSession(sessionId)
     if (
@@ -716,6 +822,8 @@ export class WorkspaceDiffReader {
       root,
       identity,
       scope,
+      liveHead,
+      baselineId,
       rangeEndpoints(input),
       ignoreWhitespace,
     ])
@@ -742,60 +850,84 @@ export class WorkspaceDiffReader {
           : unavailableSessionDiff(input, reason)
       return buildPage(initial && identity ? this.remember(key, root, empty) : empty, input)
     }
+    const waitForPage = (task: Promise<DiffMetadata>) =>
+      raceWithAbort(task, signal, () => signal.reason)
     const pending = initial ? this.flights.get(key) : undefined
     if (pending) {
-      const metadata = await pending.task
+      const metadata = await waitForPage(pending.task)
       this.checkSession(sessionId, root, generation, project.id)
       const page = buildPage(metadata, input)
       if (metadata.snapshotId && metadata.lookupBasis && input.lookupPath && !page.lookedUpFile) {
-        return this.readPage({ ...input, snapshotId: metadata.snapshotId })
+        return this.readPage({ ...input, snapshotId: metadata.snapshotId }, signal)
       }
       return page
     }
 
-    const task: Promise<DiffMetadata> = this.owner.withLockedGitRoot(
-      root,
-      async (ctx) => {
-        this.checkSession(sessionId, root, generation, project.id)
-        if (ctx.verifiedRoot.scopeRoot !== root || verifiedIdentity(ctx.verifiedRoot) !== identity)
-          expired()
-        const live = { ...ctx, storageRoot: this.owner.storageRoot }
-        const metadata =
-          scope === 'uncommitted'
-            ? await captureWorkingTreeDiff({
-                ...live,
-                sessionId,
-                ignoreWhitespace,
-                lookupPath: input.lookupPath,
-              })
-            : await this.captureSessionDiff(live, input, generation, project.id)
-        if ((await physicalIdentity(root)) !== identity) expired()
-        ctx.signal.throwIfAborted()
-        this.checkSession(sessionId, root, generation, project.id)
-        if (entry && snapshotId) {
+    signal.throwIfAborted()
+    let settled = false
+    const task: Promise<DiffMetadata> = this.owner
+      .withLockedGitRoot(
+        root,
+        async (ctx) => {
+          this.checkSession(sessionId, root, generation, project.id)
           if (
-            this.diffSnapshotCache.get(snapshotId) !== entry ||
-            entry.expiresAt <= performance.now() ||
-            entry.metadata.lookupBasis !== metadata.lookupBasis
+            ctx.verifiedRoot.scopeRoot !== root ||
+            verifiedIdentity(ctx.verifiedRoot) !== identity
           )
             expired()
-          return { ...metadata, snapshotId }
-        }
-        // An invalidated in-flight capture must never refill the cache.
-        return initial && this.flights.get(key)?.task === task
-          ? this.remember(key, root, metadata)
-          : metadata
-      },
-      signal,
-    )
+          if (liveHead !== undefined && ctx.initialHeadCommitOid !== liveHead) expired()
+          const live = { ...ctx, storageRoot: this.owner.storageRoot }
+          const metadata =
+            scope === 'uncommitted'
+              ? await captureWorkingTreeDiff({
+                  ...live,
+                  sessionId,
+                  ignoreWhitespace,
+                  lookupPath: input.lookupPath,
+                })
+              : await this.captureSessionDiff(live, input, generation, project.id)
+          if (
+            liveHead !== undefined &&
+            liveHead !==
+              (await revParseQuiet(ctx.verifiedRoot.topLevel, 'HEAD^{commit}', ctx.signal))
+          )
+            expired()
+          if ((await physicalIdentity(root)) !== identity) expired()
+          ctx.signal.throwIfAborted()
+          this.checkSession(sessionId, root, generation, project.id)
+          if (entry && snapshotId) {
+            if (
+              this.diffSnapshotCache.get(snapshotId) !== entry ||
+              entry.expiresAt <= performance.now() ||
+              entry.metadata.lookupBasis !== metadata.lookupBasis
+            )
+              expired()
+            return { ...metadata, snapshotId }
+          }
+          // An invalidated in-flight capture must never refill the cache.
+          return initial && this.flights.get(key)?.task === task
+            ? this.remember(key, root, metadata)
+            : metadata
+        },
+        // withLockedGitRoot owns the shared capture deadline, independent of any one reader.
+        initial ? this.shutdown.signal : signal,
+      )
+      .finally(() => {
+        settled = true
+        this.activeReads.delete(task)
+        if (this.flights.get(key)?.task === task) this.flights.delete(key)
+      })
     if (initial) this.flights.set(key, { root, checkoutId: tryCheckoutId(root), task })
+    let metadata: DiffMetadata
     try {
-      const metadata = await task
-      this.checkSession(sessionId, root, generation, project.id)
-      return buildPage(metadata, input)
-    } finally {
-      if (this.flights.get(key)?.task === task) this.flights.delete(key)
+      metadata = await waitForPage(task)
+    } catch (error) {
+      // Disposal must still drain a shared capture after its initiating reader times out.
+      if (!settled) this.activeReads.add(task)
+      throw error
     }
+    this.checkSession(sessionId, root, generation, project.id)
+    return buildPage(metadata, input)
   }
 
   private checkSession(
@@ -815,11 +947,13 @@ export class WorkspaceDiffReader {
   }
 
   private baseline(sessionId: string, root: VerifiedGitRoot): SessionCheckpointRecord {
-    const cp = this.owner.repository.findBaselineCheckpoint(sessionId, root)
-    if (!cp)
+    const resolved = this.owner.repository.resolveSessionEpochBaseline(sessionId, root)
+    if (resolved.status === 'unavailable')
+      throw new WorkspaceChangeError('CONFLICT', resolved.reason)
+    if (resolved.status === 'empty')
       throw new WorkspaceChangeError('VALIDATION', 'No Session Checkpoint baseline exists yet.')
-    checkCheckpoint(cp, root)
-    return cp
+    checkCheckpoint(resolved.checkpoint, root)
+    return resolved.checkpoint
   }
 
   private latest(
@@ -897,13 +1031,43 @@ export class WorkspaceDiffReader {
         throw error
       }
     } else {
-      baseline = this.owner.repository.findBaselineCheckpoint(sessionId, verifiedRoot)
-      if (!baseline) return unavailableSessionDiff(input, null)
+      const resolved = this.owner.repository.resolveSessionEpochBaseline(sessionId, verifiedRoot)
+      if (resolved.status !== 'ok')
+        return unavailableSessionDiff(
+          input,
+          resolved.status === 'unavailable' ? resolved.reason : null,
+        )
+      baseline = resolved.checkpoint
       checkCheckpoint(baseline, verifiedRoot)
       if (target === 'latest_checkpoint') latest = this.latest(sessionId, verifiedRoot, baseline)
     }
     const live = latest ? undefined : await captureLiveTree(ctx)
     try {
+      if (
+        target === 'working_tree' &&
+        live &&
+        !(await isContentContinuousHeadAdvance(
+          verifiedRoot,
+          this.latest(sessionId, verifiedRoot, baseline),
+          live,
+          signal,
+        ))
+      ) {
+        const {
+          gitSupported: _supported,
+          branchName: _branch,
+          headCommitOid,
+          ...projection
+        } = await captureWorkingTreeDiff({ ...ctx, sessionId, ignoreWhitespace, lookupPath })
+        if (headCommitOid !== live.headCommitOid) expired()
+        return {
+          ...projection,
+          target,
+          baselineCheckpointId: null,
+          headCheckpointId: null,
+          ...rangeEndpoints(input),
+        }
+      }
       const post = latest ?? live!
       const diff = await diffTrees(verifiedRoot.topLevel, baseline.treeOid, post.treeOid, signal, {
         ignoreWhitespace,
@@ -1008,16 +1172,14 @@ export class WorkspaceDiffReader {
         epoch: number,
       ) => {
         const { verifiedRoot, signal: readSignal } = ctx
-        const head = baseline
-          ? null
-          : await revParseQuiet(verifiedRoot.topLevel, 'HEAD^{commit}', readSignal)
+        const head = await revParseQuiet(verifiedRoot.topLevel, 'HEAD^{commit}', readSignal)
+        if (baseline && this.latest(sessionId, verifiedRoot, baseline).headCommitOid !== head)
+          return undefined
         // Even a negative result (e.g. "unchanged") is valid only for the checked version.
         const [attempt] = await Promise.allSettled([
           tryFastLiveFilePreview({ ...file, ...ctx }, baseline, head),
         ])
-        const currentHead = baseline
-          ? null
-          : await revParseQuiet(verifiedRoot.topLevel, 'HEAD^{commit}', readSignal)
+        const currentHead = await revParseQuiet(verifiedRoot.topLevel, 'HEAD^{commit}', readSignal)
         const physical = await physicalIdentity(root)
         readSignal.throwIfAborted()
         this.checkSession(sessionId, root, generation, project.id)
@@ -1102,8 +1264,26 @@ export class WorkspaceDiffReader {
               : range?.latest
           const live = latest ? undefined : await captureLiveTree(args)
           try {
+            if (
+              scope === 'working_tree' &&
+              live &&
+              !(await isContentContinuousHeadAdvance(
+                verifiedRoot,
+                this.latest(sessionId, verifiedRoot, baseline),
+                live,
+                ctx.signal,
+              ))
+            ) {
+              const result = await readWorkingTreeDiffFilePreview(args)
+              if (
+                live.headCommitOid !==
+                (await revParseQuiet(verifiedRoot.topLevel, 'HEAD^{commit}', ctx.signal))
+              )
+                expired()
+              return result
+            }
             const post = latest ?? live!
-            return await readSessionTreeDiffFilePreview({
+            const sessionPreview = await readSessionTreeDiffFilePreview({
               ...args,
               baseline,
               postTreeOid: post.treeOid,
@@ -1111,6 +1291,14 @@ export class WorkspaceDiffReader {
               postIncomplete: post.incomplete,
               objectEnv: live?.objectEnv,
             })
+            if (
+              scope === 'working_tree' &&
+              live &&
+              live.headCommitOid !==
+                (await revParseQuiet(verifiedRoot.topLevel, 'HEAD^{commit}', ctx.signal))
+            )
+              expired()
+            return sessionPreview
           } finally {
             await live?.cleanup()
           }

@@ -1361,4 +1361,83 @@ describe('WorkspaceChanges.rejectHunk + comment sync + coalescing', () => {
     expect(enteredBeginOp).toBe(false)
     expect(await readFile(join(f.canonicalRoot, 'race-dst.ts'))).toEqual(raceText)
   }, 30_000)
+
+  it('blocks session-scope Hunk Reject when Git HEAD drifts via commit or branch switch (R11)', async () => {
+    const f = await createRepoFixture()
+    const beforeContent = Buffer.from('line 1\nline 2\n', 'utf8')
+    const editedContent = Buffer.from('line 1\nline 2 edited\n', 'utf8')
+    await writeFile(join(f.canonicalRoot, 'session-fence.ts'), beforeContent)
+    git(f.canonicalRoot, ['add', '.'])
+    git(f.canonicalRoot, ['commit', '--quiet', '-m', 'seed session fence'])
+    const initialHead = git(f.canonicalRoot, ['rev-parse', 'HEAD'])
+
+    // Record a session turn on initialHead so baseline & latest checkpoints exist at initialHead.
+    const run = f.db.conversationRepository.beginRun({
+      sessionId: f.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Edit session-fence.ts',
+      expectedCommentsRevision: 0,
+      commentIds: [],
+      agentId: 'codex',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+    }).run
+    await f.workspace.start(run, new AbortController().signal)
+    await writeFile(join(f.canonicalRoot, 'session-fence.ts'), editedContent)
+    await f.workspace.finish(run.id)
+
+    const sessionDiff = await f.workspace.readSessionDiff({
+      sessionId: f.sessionId,
+      target: 'working_tree',
+    })
+    expect(sessionDiff.baselineCheckpointId).toBeTruthy()
+    const scopeKey = `baseline:${sessionDiff.baselineCheckpointId}`
+
+    // Finding 1 guard: deleting hidden baseline checkpoint Git ref while SQLite row & tree object survive MUST block session Reject!
+    const baselineCp = f.db.workspaceChangesRepository.findCheckpoint(
+      f.sessionId,
+      sessionDiff.baselineCheckpointId!,
+    )!
+    git(f.canonicalRoot, ['update-ref', '-d', baselineCp.refName])
+    await expect(
+      f.workspace.rejectHunk({
+        sessionId: f.sessionId,
+        scope: 'session',
+        scopeKey,
+        path: 'session-fence.ts',
+        wholeFile: true,
+        origStartLine: 1,
+        origLineCount: 2,
+        modStartLine: 1,
+        modLineCount: 2,
+        expectedBeforeSha256: sha256Hex(beforeContent),
+        expectedLiveSha256: sha256Hex(editedContent),
+      }),
+    ).rejects.toMatchObject({ code: 'CONFLICT' })
+    expect(await readFile(join(f.canonicalRoot, 'session-fence.ts'))).toEqual(editedContent)
+    git(f.canonicalRoot, ['update-ref', baselineCp.refName, baselineCp.commitOid])
+
+    // Commit externally (moving HEAD while keeping disk bytes identical to editedContent!).
+    git(f.canonicalRoot, ['add', '.'])
+    git(f.canonicalRoot, ['commit', '--quiet', '-m', 'commit editedContent'])
+    expect(git(f.canonicalRoot, ['rev-parse', 'HEAD'])).not.toBe(initialHead)
+
+    await expect(
+      f.workspace.rejectHunk({
+        sessionId: f.sessionId,
+        scope: 'session',
+        scopeKey,
+        path: 'session-fence.ts',
+        wholeFile: true,
+        origStartLine: 1,
+        origLineCount: 2,
+        modStartLine: 1,
+        modLineCount: 2,
+        expectedBeforeSha256: sha256Hex(beforeContent),
+        expectedLiveSha256: sha256Hex(editedContent),
+      }),
+    ).rejects.toMatchObject({ code: 'CONFLICT' })
+    expect(await readFile(join(f.canonicalRoot, 'session-fence.ts'))).toEqual(editedContent)
+  }, 30_000)
 })

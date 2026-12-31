@@ -187,6 +187,9 @@ export function WorkspaceChangesCard({
         ) {
           return t('conversation.changes_card.versions_missing')
         }
+        if (reason?.startsWith('Git HEAD changed during this round;')) {
+          return t('conversation.changes_card.undo_head_changed')
+        }
         return (
           reason?.split(/(?<=[.!?])\s/u)[0]?.trim() ||
           t('conversation.changes_card.undo_unavailable_desc')
@@ -199,6 +202,9 @@ export function WorkspaceChangesCard({
           reason.startsWith('The Agent did not provide complete original and final file versions.')
         ) {
           return t('conversation.changes_card.versions_missing')
+        }
+        if (reason.startsWith('Git HEAD changed during this round;')) {
+          return t('conversation.changes_card.undo_head_changed')
         }
         if (reason.startsWith('Another Session or Run overlapped')) {
           return t('conversation.changes_card.undo_concurrent_overlap')

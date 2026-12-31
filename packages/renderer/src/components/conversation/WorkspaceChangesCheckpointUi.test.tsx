@@ -680,4 +680,95 @@ describe('Workspace checkpoint UI invariants (High #3, Medium #6, hairline divid
     expect(screen.queryByRole('button', { name: 'Restore' })).toBeNull()
     expect(screen.getByText('Changes from an earlier workspace are read-only.')).toBeTruthy()
   })
+
+  it('renders localized cross-HEAD Undo unavailable tooltip in both en and zh-Hans (R14)', async () => {
+    const sessionId = crypto.randomUUID()
+    const projectId = crypto.randomUUID()
+    const session = makeSession(sessionId, projectId)
+    const userMsgId = crypto.randomUUID()
+    const runId = crypto.randomUUID()
+    const crossHeadSet = makeChangeSet(sessionId, projectId, runId, {
+      state: 'mixed',
+      fileCount: 2,
+      undoableFileCount: 0,
+      undoUnavailableCode: 'snapshot_unavailable',
+      undoUnavailableReason: 'Git HEAD changed during this round; automatic Undo is unavailable.',
+    })
+    const run = makeRun(sessionId, userMsgId, crossHeadSet, { id: runId })
+    const messages: ConversationMessage[] = [
+      {
+        id: userMsgId,
+        sessionId,
+        role: 'user',
+        content: 'Checkout feature branch and migrate 2 files',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 0,
+        createdAt: '2026-11-30T00:00:00.000Z',
+        updatedAt: '2026-11-30T00:00:00.000Z',
+      },
+      {
+        id: crypto.randomUUID(),
+        sessionId,
+        runId,
+        replyToMessageId: userMsgId,
+        role: 'assistant',
+        agentId: 'claude',
+        content: 'Migrated 2 files.',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 1,
+        createdAt: '2026-11-30T00:00:05.000Z',
+        updatedAt: '2026-11-30T00:00:05.000Z',
+      },
+    ]
+    const page = makeMessagePage(session, messages, [run], { latestRun: run })
+
+    // 1. English (verified through full ConversationView)
+    vi.stubGlobal('pact', composerBridgeFixture())
+    const { unmount } = render(<ConversationView {...makeConversationProps(session, page)} />)
+    const enUndo = await screen.findByRole('button', { name: 'Undo' })
+    expect(enUndo.hasAttribute('disabled')).toBe(true)
+    expect(
+      screen.getByText('Git HEAD changed during this reply; automatic Undo is unavailable.'),
+    ).toBeTruthy()
+    unmount()
+
+    // 2. Simplified Chinese (zh-Hans)
+    const { LocaleProvider } = await import('../../i18n/LocaleProvider')
+    const { WorkspaceChangesCard } = await import('./WorkspaceChangesCard')
+    vi.stubGlobal('pact', {
+      ...composerBridgeFixture(),
+      getLocaleSettings: vi.fn<DesktopBridge['getLocaleSettings']>(async () => ({
+        ok: true,
+        value: {
+          requested: { preference: 'zh-Hans', revision: 1 },
+          effective: {
+            locale: 'zh-Hans',
+            systemLocale: 'zh-Hans',
+            direction: 'ltr',
+            revision: 1,
+          },
+        },
+      })),
+      updateLocaleSettings: vi.fn<DesktopBridge['updateLocaleSettings']>(),
+      onLocaleChanged: vi.fn<DesktopBridge['onLocaleChanged']>(() => () => undefined),
+    })
+    render(
+      <LocaleProvider>
+        <WorkspaceChangesCard
+          changeSet={crossHeadSet}
+          disabled={false}
+          undoing={false}
+          onUndo={() => undefined}
+          onView={() => undefined}
+          onShowFiles={() => undefined}
+          onOpenFile={() => undefined}
+        />
+      </LocaleProvider>,
+    )
+    expect(await screen.findByText('此轮回复期间 Git 基准已变化，无法自动撤销。')).toBeTruthy()
+    const zhUndo = screen.getByRole('button', { name: /撤销/u })
+    expect(zhUndo.hasAttribute('disabled')).toBe(true)
+  })
 })

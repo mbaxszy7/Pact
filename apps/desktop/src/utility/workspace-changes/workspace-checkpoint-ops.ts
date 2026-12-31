@@ -1,16 +1,17 @@
+import { isUtf8 } from 'node:buffer'
 import { statSync } from 'node:fs'
 import { realpath } from 'node:fs/promises'
 import { dirname } from 'node:path'
 
-import type {
-  PersistedWorkspaceFileChange,
-  SessionCheckpointRecord,
-  WorkspaceChangesRepository,
-} from '@pact/persistence'
+import type { PersistedWorkspaceFileChange, SessionCheckpointRecord } from '@pact/persistence'
 
 import {
   WORKSPACE_OPERATION_TIMEOUT_MS,
+  WORKSPACE_CHANGE_FILES,
+  WORKSPACE_FILE_BYTES,
+  WORKSPACE_ROUND_BYTES,
   SESSION_CHECKPOINT_RETENTION,
+  gitOidSchema,
   sessionDiffPageSchema,
   type AgentRun,
   type SessionCheckpointKind,
@@ -20,26 +21,43 @@ import {
   type WorkspaceChangeSet,
   type WorkspaceFileChange,
 } from '@pact/contracts'
-import { matchesPhysicalRoot } from '@pact/persistence'
+import { matchesPhysicalRoot, WorkspaceChangesRepository } from '@pact/persistence'
 
 import type { GitLockPool } from './git-lock-pool'
 
 import { pathsOverlap } from '../session-workspace/session-workspace-root'
 import { rootsOverlap, workspaceIdentity } from '../session-workspace/workspace-identity'
+import { attributeCrossHead, unchangedTreePaths } from './cross-head-attribution'
 import {
+  captureTreeSnapshot,
+  batchCheckObjectSizes,
+  readBlobBytes,
+  readTreeEntriesForPaths,
+  parseNullDelimitedStrings,
+  type CapturedTreeSnapshot,
+  diffTrees,
+  type ProtectedLiveDbScope,
   checkpointRefNameFor,
   deleteCheckpointRef,
   deleteCheckpointRefsBatch,
   listCheckpointRefsForSession,
   readBlobPreview,
+  resolveHeadSubtreeOid,
+  verifyCheckpointRef,
   unavailableFilePreview,
   validateRemoteScopedRelativePath,
   writeCheckpointRef,
   type SnapshotMetadata,
   type VerifiedGitRoot,
 } from './git-checkpoint-store'
-import { isPathInsideRoot } from './workspace-git'
-import { WorkspaceChangeError, validateSafeRelativePath } from './workspace-restore-engine'
+import { METADATA_OUTPUT_BYTES } from './git-raw-snapshot-helpers'
+import { collapseCrlf } from './git-uncommitted-tree'
+import { isPathInsideRoot, workspaceGitBuffer, WorkspaceGitCommandError } from './workspace-git'
+import {
+  verifyRootIdentity,
+  WorkspaceChangeError,
+  validateSafeRelativePath,
+} from './workspace-restore-engine'
 
 const MAX_ORPHAN_REFS_PER_PRUNE = 16
 
@@ -96,6 +114,8 @@ export interface ActiveRunRecording {
   verifiedRoot?: VerifiedGitRoot | undefined
   preCheckpointId: string | null
   preTreeOid: string
+  preHeadCommitOid: string | null
+  preIncomplete: boolean
   preSkippedPaths: string[]
   preSkippedPathStats?: Record<string, string> | undefined
   deferredOrphanPrune: boolean
@@ -252,6 +272,7 @@ export function directoryIdentity(root: string): string {
 }
 
 export interface StageCheckpointInput {
+  readonly anchorSessionEpoch?: boolean
   readonly sessionId: string
   readonly projectId: string
   readonly runId: string | null
@@ -260,6 +281,249 @@ export interface StageCheckpointInput {
   readonly snapshot: SnapshotMetadata
   readonly message: string
   readonly signal: AbortSignal
+}
+
+export function captureCheckpointTree(
+  repository: WorkspaceChangesRepository,
+  storageRoot: string,
+  root: VerifiedGitRoot,
+  protectedDb: ProtectedLiveDbScope,
+  signal: AbortSignal,
+  sessionId?: string,
+  projectId?: string,
+  initialHeadCommitOid?: string | null,
+) {
+  const { scopeRoot, topLevel, repoPrefix, gitDir, gitCommonDir } = root
+  return captureTreeSnapshot(scopeRoot, storageRoot, signal, {
+    ...(initialHeadCommitOid !== undefined ? { initialHeadCommitOid } : {}),
+    topLevel,
+    repoPrefix,
+    gitDir,
+    gitCommonDir,
+    protectedLiveDbScope: protectedDb,
+    ...(sessionId && projectId
+      ? {
+          resolvePersistedSeedTreeOid: () =>
+            repository.findLatestCompleteSeedTreeOid({
+              projectId,
+              sessionId,
+              rootDevice: root.rootDevice,
+              rootInode: root.rootInode,
+            }),
+        }
+      : {}),
+  })
+}
+
+export function beginRecording(
+  repository: WorkspaceChangesRepository,
+  run: AgentRun,
+  projectId: string,
+  root: VerifiedGitRoot,
+  preCheckpointId: string | null,
+  snapshot: SnapshotMetadata & { skippedPathStats?: Record<string, string> },
+  overlapped: boolean,
+  deferredOrphanPrune = false,
+): ActiveRunRecording {
+  const baseline = {
+    projectId,
+    root: root.scopeRoot,
+    rootDevice: root.rootDevice,
+    rootInode: root.rootInode,
+    preCheckpointId,
+    preTreeOid: snapshot.treeOid,
+  }
+  repository.begin({
+    ...baseline,
+    overlapped,
+    runId: run.id,
+    sessionId: run.sessionId,
+    agentId: run.agentId,
+  })
+  return {
+    ...baseline,
+    verifiedRoot: root,
+    run,
+    preHeadCommitOid: snapshot.headCommitOid,
+    preIncomplete: snapshot.incomplete,
+    preSkippedPaths: snapshot.skippedPaths,
+    preSkippedPathStats: snapshot.skippedPathStats,
+    deferredOrphanPrune,
+    effectsUncertain: overlapped,
+    overlappedConcurrentSession: overlapped,
+  }
+}
+
+function driftedDuringHash(snapshot: CapturedTreeSnapshot) {
+  return (
+    snapshot.incomplete && snapshot.skippedPaths.some((path) => !snapshot.skippedPathStats?.[path])
+  )
+}
+
+export async function prepareRecordingEnd(
+  {
+    repository,
+    storageRoot,
+    overlappedRunIds,
+    captureTree,
+    stageCheckpointLocked,
+  }: {
+    repository: WorkspaceChangesRepository
+    storageRoot: string
+    overlappedRunIds: ReadonlySet<string>
+    captureTree: (
+      root: VerifiedGitRoot,
+      protectedDb: ProtectedLiveDbScope,
+      signal: AbortSignal,
+      sessionId: string,
+      projectId: string,
+      initialHeadCommitOid?: string | null,
+    ) => Promise<CapturedTreeSnapshot>
+    stageCheckpointLocked: (
+      root: VerifiedGitRoot,
+      input: StageCheckpointInput,
+    ) => Promise<StagedCheckpoint>
+  },
+  active: ActiveRunRecording,
+  verifiedRoot: VerifiedGitRoot,
+  protectedDb: ProtectedLiveDbScope,
+  signal: AbortSignal,
+  initialHeadCommitOid: string | null,
+) {
+  const runId = active.run.id
+  const capture = (head?: string | null) =>
+    captureTree(verifiedRoot, protectedDb, signal, active.run.sessionId, active.projectId, head)
+  const observe = async (head?: string | null) => {
+    const post = await capture(head)
+    try {
+      if (driftedDuringHash(post)) return undefined
+      const moved = active.preHeadCommitOid !== post.headCommitOid
+      const diff = moved
+        ? await attributeCrossHead({ verifiedRoot, protectedDb, signal, storageRoot }, active, post)
+        : await diffTrees(verifiedRoot.topLevel, active.preTreeOid, post.treeOid, signal, {
+            preSkippedPaths: active.preSkippedPaths,
+            postSkippedPaths: post.skippedPaths,
+            ...(active.preSkippedPathStats
+              ? { preSkippedPathStats: active.preSkippedPathStats }
+              : {}),
+            ...(post.skippedPathStats ? { postSkippedPathStats: post.skippedPathStats } : {}),
+            enforceRoundBudget: true,
+          })
+      if (!diff) return undefined
+      if (moved) {
+        const confirm = await capture(post.headCommitOid)
+        try {
+          if (
+            driftedDuringHash(confirm) ||
+            confirm.headCommitOid !== post.headCommitOid ||
+            confirm.treeOid !== post.treeOid ||
+            confirm.incomplete !== post.incomplete ||
+            !sameStringSet(confirm.skippedPaths, post.skippedPaths)
+          )
+            return undefined
+        } finally {
+          await confirm.cleanup().catch(() => undefined)
+        }
+      }
+      try {
+        if ((await readStrictHead(verifiedRoot.topLevel, signal)) !== post.headCommitOid)
+          return undefined
+      } catch (error) {
+        if (error instanceof WorkspaceChangeError && error.code === 'CONFLICT') return undefined
+        throw error
+      }
+      return { postSnapshot: post, diff }
+    } finally {
+      // Durable tree objects survive cleanup of the capture resources.
+      await post.cleanup().catch(() => undefined)
+    }
+  }
+  const observed = (await observe(initialHeadCommitOid)) ?? (await observe())
+  if (!observed)
+    throw new WorkspaceChangeError(
+      'CONFLICT',
+      'Git HEAD or workspace files changed during the closing snapshot.',
+    )
+  const { postSnapshot, diff } = observed
+  const headChanged = active.preHeadCommitOid !== postSnapshot.headCommitOid
+  let staged
+  if (
+    headChanged ||
+    postSnapshot.treeOid !== active.preTreeOid ||
+    postSnapshot.incomplete !== active.preIncomplete ||
+    !sameStringSet(active.preSkippedPaths, postSnapshot.skippedPaths) ||
+    diff.files.length > 0
+  ) {
+    staged = await stageCheckpointLocked(verifiedRoot, {
+      sessionId: active.run.sessionId,
+      projectId: active.projectId,
+      runId: active.run.id,
+      kind: 'turn_settled',
+      snapshot: postSnapshot,
+      anchorSessionEpoch:
+        headChanged &&
+        !(await isContentContinuousHeadAdvance(
+          verifiedRoot,
+          {
+            treeOid: active.preTreeOid,
+            headCommitOid: active.preHeadCommitOid,
+            incomplete: active.preIncomplete,
+            skippedPaths: active.preSkippedPaths,
+          },
+          postSnapshot,
+          signal,
+        )),
+      message: `Pact turn settled after run ${active.run.id}`,
+      signal,
+    })
+  }
+  return {
+    staged,
+    postSnapshot,
+    settle: (postCheckpointId: string | null) => {
+      const wasOverlapped = active.overlappedConcurrentSession || overlappedRunIds.has(runId)
+      const roundWideReason = wasOverlapped
+        ? WorkspaceChangesRepository.CONCURRENT_OVERLAP_REASON
+        : diff.truncated
+          ? 'This round changed more than 256 files; inspect the full working tree in Git.'
+          : null
+      if (
+        diff.files.length === 0 &&
+        roundWideReason === null &&
+        !active.effectsUncertain &&
+        repository.discardEmptyRecording(runId, headChanged ? 'head_changed' : 'unchanged')
+      ) {
+        return undefined
+      }
+      return repository.settle({
+        id: runId,
+        postCheckpointId,
+        postTreeOid: postSnapshot.treeOid,
+        files: diff.files,
+        undoUnavailableReason: headChanged
+          ? WorkspaceChangesRepository.CROSS_HEAD_UNDO_UNAVAILABLE_REASON
+          : roundWideReason,
+        undoUnavailableCode: headChanged
+          ? 'snapshot_unavailable'
+          : wasOverlapped
+            ? 'concurrent_write_overlap'
+            : diff.truncated
+              ? 'file_limit_exceeded'
+              : null,
+        effectsUncertain:
+          active.effectsUncertain || wasOverlapped || (headChanged && diff.truncated),
+      })
+    },
+  }
+}
+
+export async function saveCheckpoint(staged: StagedCheckpoint) {
+  try {
+    return staged.save()
+  } catch (error) {
+    await staged.discard()
+    throw error
+  }
 }
 
 export async function stageSessionCheckpointRef(
@@ -311,6 +575,7 @@ export async function stageSessionCheckpointRef(
             refName,
             commitOid,
             ...params.snapshot,
+            anchorSessionEpoch: params.anchorSessionEpoch ?? false,
             sourceCheckpointId: params.sourceCheckpointId ?? null,
             rootDevice,
             rootInode,
@@ -495,6 +760,258 @@ export function sameStringSet(a: readonly string[], b: readonly string[]): boole
   return b.every((item) => setA.has(item))
 }
 
+export function sameCheckpointSnapshot(
+  checkpoint: SessionCheckpointRecord,
+  snapshot: SnapshotMetadata,
+  verifiedRoot: VerifiedGitRoot,
+): boolean {
+  return (
+    checkpoint.treeOid === snapshot.treeOid &&
+    checkpoint.headCommitOid === snapshot.headCommitOid &&
+    checkpoint.incomplete === snapshot.incomplete &&
+    sameStringSet(checkpoint.skippedPaths, snapshot.skippedPaths) &&
+    matchesPhysicalRoot(
+      checkpoint.rootDevice,
+      checkpoint.rootInode,
+      verifiedRoot.rootDevice,
+      verifiedRoot.rootInode,
+    )
+  )
+}
+
+export async function isCommitAncestor(
+  topLevel: string,
+  prev: string,
+  next: string,
+  signal: AbortSignal,
+) {
+  const result = await workspaceGitBuffer(
+    ['merge-base', '--is-ancestor', gitOidSchema.parse(prev), gitOidSchema.parse(next)],
+    topLevel,
+    signal,
+    { allowedExitCodes: [0, 1], maxOutputBytes: 4096 },
+  )
+  return result.code === 0
+}
+
+export async function isContentContinuousHeadAdvance(
+  root: Pick<VerifiedGitRoot, 'topLevel' | 'repoPrefix'>,
+  prev: SnapshotMetadata,
+  next: SnapshotMetadata,
+  signal: AbortSignal,
+) {
+  if (prev.headCommitOid === next.headCommitOid) return true
+  if (
+    !prev.headCommitOid ||
+    !next.headCommitOid ||
+    prev.incomplete ||
+    prev.skippedPaths.length ||
+    !(await isCommitAncestor(root.topLevel, prev.headCommitOid, next.headCommitOid, signal))
+  )
+    return false
+  if (prev.treeOid === next.treeOid && !next.incomplete && !next.skippedPaths.length) return true
+  // Only committed paths need to agree with the earlier raw snapshot. Other files
+  // may have unrelated checkout conversions (CRLF, materialized LFS payloads).
+  const { topLevel, repoPrefix } = root
+  const h0 = await resolveHeadSubtreeOid(topLevel, prev.headCommitOid, repoPrefix, signal)
+  const h1 = await resolveHeadSubtreeOid(topLevel, next.headCommitOid, repoPrefix, signal)
+  if (h0 === h1) return true
+  if (!h1) {
+    const result = await workspaceGitBuffer(
+      ['ls-tree', '-z', '--name-only', prev.treeOid],
+      topLevel,
+      signal,
+      { maxOutputBytes: METADATA_OUTPUT_BYTES },
+    )
+    return result.stdout.length === 0
+  }
+  const args = h0
+    ? ['diff-tree', '-r', '-z', '--name-only', '--no-renames', h0, h1]
+    : ['ls-tree', '-r', '-z', '--name-only', h1]
+  const result = await workspaceGitBuffer(args, topLevel, signal, {
+    maxOutputBytes: METADATA_OUTPUT_BYTES,
+  }).catch((error: unknown) => {
+    if (error instanceof WorkspaceGitCommandError && error.kind === 'output_budget_exceeded')
+      return null
+    throw error
+  })
+  if (!result || !isUtf8(result.stdout)) return false
+  const paths = parseNullDelimitedStrings(result.stdout)
+  if (!paths.length) return true
+  if (paths.length > WORKSPACE_CHANGE_FILES) return false
+  const entries = (tree: string) =>
+    readTreeEntriesForPaths(topLevel, tree, paths, signal, undefined, 'background', true)
+  const raw = await entries(prev.treeOid)
+  const committed = await entries(h1)
+  const mismatches: [string, string][] = []
+  for (const path of paths) {
+    const before = raw.get(path),
+      after = committed.get(path)
+    if (!after) {
+      if (before) return false
+      continue
+    }
+    if (!before) return false
+    const regular = /^100(644|755)$/u.test(before.mode) && /^100(644|755)$/u.test(after.mode)
+    if (before.mode !== after.mode && !(process.platform === 'win32' && regular)) return false
+    if (before.oid === after.oid) continue
+    if (!regular) return false
+    mismatches.push([before.oid, after.oid])
+  }
+  if (!mismatches.length) return true
+  const sizes = await batchCheckObjectSizes(topLevel, mismatches.flat(), signal)
+  let remaining = WORKSPACE_ROUND_BYTES
+  for (const [rawOid, gitOid] of mismatches) {
+    const a = sizes.get(rawOid),
+      b = sizes.get(gitOid)
+    if (
+      a === undefined ||
+      b === undefined ||
+      a > WORKSPACE_FILE_BYTES ||
+      b > WORKSPACE_FILE_BYTES ||
+      a <= b ||
+      a + b > remaining
+    )
+      return false
+    remaining -= a + b
+    // oxlint-disable-next-line no-await-in-loop -- Bound resident bytes to one file pair.
+    const original = await readBlobBytes(topLevel, rawOid, signal)
+    if (original.includes(0)) return false
+    // oxlint-disable-next-line no-await-in-loop -- Compare sequentially under the same deadline.
+    const clean = await readBlobBytes(topLevel, gitOid, signal)
+    if (clean.includes(0) || !collapseCrlf(original).equals(clean)) return false
+  }
+  return true
+}
+
+// A failed commit lookup alone cannot distinguish an unborn branch from a broken HEAD.
+export async function readStrictHead(
+  topLevel: string,
+  signal: AbortSignal,
+  runGit: typeof workspaceGitBuffer = workspaceGitBuffer,
+): Promise<string | null> {
+  try {
+    const result = await runGit(
+      ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'],
+      topLevel,
+      signal,
+      { allowedExitCodes: [0, 1], maxOutputBytes: 4096, priority: 'interactive' },
+    )
+    const head = result.code === 0 ? result.stdout.toString('utf8').trim() : null
+    if (head !== null) {
+      if (gitOidSchema.safeParse(head).success) return head
+    } else {
+      const symbolic = await runGit(
+        ['symbolic-ref', '--quiet', '--no-recurse', 'HEAD'],
+        topLevel,
+        signal,
+        { maxOutputBytes: 4096 },
+      ).catch((error: unknown) => {
+        // Older Git rejects --no-recurse with a usage error.
+        if (!(error instanceof WorkspaceGitCommandError) || error.exitCode !== 129) throw error
+        return runGit(['symbolic-ref', '--quiet', 'HEAD'], topLevel, signal, {
+          maxOutputBytes: 4096,
+        })
+      })
+      const branch = symbolic.stdout.toString('utf8').replace(/\r?\n$/u, '')
+      const prefix = 'refs/heads/'
+      if (isUtf8(symbolic.stdout) && branch.startsWith(prefix) && branch.length > prefix.length) {
+        const ref = await runGit(
+          ['show-ref', '--verify', '--quiet', '--', branch],
+          topLevel,
+          signal,
+          { allowedExitCodes: [0, 1], maxOutputBytes: 4096 },
+        )
+        if (ref.code === 1 && !ref.stderr) {
+          // --verify --quiet also exits 1 for malformed loose refs. Enumeration warns on them.
+          const check = await runGit(
+            ['for-each-ref', '--count=1', '--format=%(refname)', '--', branch],
+            topLevel,
+            signal,
+            { maxOutputBytes: 4096 },
+          )
+          if (!check.stderr && !check.stdout.length) return null
+        }
+      }
+    }
+  } catch (error) {
+    signal.throwIfAborted()
+    if (!(error instanceof WorkspaceGitCommandError)) throw error
+  }
+  throw new WorkspaceChangeError('CONFLICT', 'Cannot verify the current Git HEAD.')
+}
+
+export async function verifyPublishHead(
+  root: VerifiedGitRoot,
+  expected: string | null,
+  signal: AbortSignal,
+  message: string,
+) {
+  await verifyRootIdentity(root.scopeRoot, root.rootDevice, root.rootInode)
+  if ((await readStrictHead(root.topLevel, signal)) !== expected)
+    throw new WorkspaceChangeError('CONFLICT', message)
+}
+
+// Only preflight may accept an advance. Every later check pins the exact live commit.
+export async function pinUndoHead(
+  root: VerifiedGitRoot,
+  expected: string | null,
+  targets: readonly PersistedWorkspaceFileChange[],
+  signal: AbortSignal,
+  message: string,
+): Promise<string | null> {
+  const paths = [
+    ...new Set(targets.flatMap((t) => (t.previousPath ? [t.path, t.previousPath] : [t.path]))),
+  ]
+  const live = await readStrictHead(root.topLevel, signal)
+  if (live === expected) return live
+  if (
+    expected &&
+    live &&
+    paths.length &&
+    (await isCommitAncestor(root.topLevel, expected, live, signal))
+  ) {
+    const before = await resolveHeadSubtreeOid(root.topLevel, expected, root.repoPrefix, signal)
+    const after = await resolveHeadSubtreeOid(root.topLevel, live, root.repoPrefix, signal)
+    if (await unchangedTreePaths(root, before, after, paths, signal)) return live
+  }
+  throw new WorkspaceChangeError('CONFLICT', message)
+}
+
+export async function verifyRestoreEndpoints(
+  root: VerifiedGitRoot,
+  generation: number,
+  endpoints: readonly [SessionCheckpointRecord, SessionCheckpointRecord],
+  signal: AbortSignal,
+  message: string,
+  snapshot?: SnapshotMetadata,
+  pinnedLiveHead: string | null = endpoints[0].headCommitOid,
+): Promise<void> {
+  const expected = endpoints[0].headCommitOid
+  if (snapshot && snapshot.headCommitOid !== pinnedLiveHead)
+    throw new WorkspaceChangeError('CONFLICT', message)
+  await verifyRootIdentity(root.scopeRoot, root.rootDevice, root.rootInode)
+  const seen = new Set<string>()
+  for (const cp of endpoints) {
+    if (
+      cp.rootDevice !== root.rootDevice ||
+      cp.rootInode !== root.rootInode ||
+      (cp.workspaceGeneration ?? 0) !== generation ||
+      cp.headCommitOid !== expected ||
+      cp.sessionId !== endpoints[0].sessionId ||
+      cp.projectId !== endpoints[0].projectId
+    )
+      throw new WorkspaceChangeError('CONFLICT', message)
+    if (seen.has(cp.id)) continue
+    seen.add(cp.id)
+    // oxlint-disable-next-line no-await-in-loop -- At most two checkpoint refs under the checkout lock.
+    if (!(await verifyCheckpointRef(root.topLevel, cp.refName, cp.treeOid, signal, cp.commitOid)))
+      throw new WorkspaceChangeError('CONFLICT', message)
+  }
+  if ((await readStrictHead(root.topLevel, signal)) !== pinnedLiveHead)
+    throw new WorkspaceChangeError('CONFLICT', message)
+}
+
 export function assertRootIdentityMatches(
   expectedRoot: string,
   expectedDevice: string | null,
@@ -623,7 +1140,10 @@ export async function readDiffEntryPreview(input: {
       if (!checkedPrev.ok) throw new WorkspaceChangeError('PERMISSION_DENIED', checkedPrev.reason)
     }
   }
-  if (entry.reason !== null && !entry.reason.includes('Binary')) {
+  if (entry.reason === WorkspaceChangesRepository.CROSS_HEAD_BEFORE_UNAVAILABLE_REASON) {
+    if (side === 'before' && entry.beforeBlobOid === null)
+      return unavailableFilePreview(changeSetId, sessionId, entry.path, side, 'not_recorded')
+  } else if (entry.reason !== null && !entry.reason.includes('Binary')) {
     const reason = entry.reason.includes('64 MiB')
       ? 'too_large'
       : entry.reason.includes('no longer available')

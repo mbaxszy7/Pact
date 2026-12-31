@@ -1967,6 +1967,8 @@ export async function diffTrees(
     preSkippedPathStats?: Readonly<Record<string, string>>
     postSkippedPathStats?: Readonly<Record<string, string>>
     computeSha256?: boolean
+    noRenames?: boolean
+    ignoreCrAtEol?: ReadonlySet<string>
     allowBinaryUndo?: boolean
     enforceRoundBudget?: boolean
     objectEnv?: Record<string, string>
@@ -2004,7 +2006,13 @@ export async function diffTrees(
   }
 
   const envOpt = options.objectEnv ? { env: options.objectEnv } : {}
-  const diffBase = ['diff-tree', '--no-ext-diff', '--no-textconv', '-r', '-M']
+  const diffBase = [
+    'diff-tree',
+    '--no-ext-diff',
+    '--no-textconv',
+    '-r',
+    options.noRenames ? '--no-renames' : '-M',
+  ]
   const whitespace = options.ignoreWhitespace ? ['-w'] : []
   const runDiff = (...args: string[]) =>
     workspaceGitBuffer([...diffBase, ...args, fromTree, toTree], cwd, signal, {
@@ -2026,6 +2034,13 @@ export async function diffTrees(
       ])
       rawEntries = parseDiffTreeRawZ(raw.stdout)
       numstats = parseDiffTreeNumstatZ(stats.stdout)
+    }
+    if (options.ignoreCrAtEol?.size) {
+      const counts = parseDiffTreeNumstatZ(
+        (await runDiff('--numstat', '-z', '--ignore-cr-at-eol')).stdout,
+      )
+      for (const path of options.ignoreCrAtEol)
+        numstats.set(path, counts.get(path) ?? { additions: 0, deletions: 0 })
     }
   } catch (error) {
     if (isMissingGitObjectError(error)) {
@@ -2271,15 +2286,25 @@ export async function readTreeEntriesForPaths(
   signal: AbortSignal,
   objectEnv?: Record<string, string>,
   priority: GitOperationPriority = 'interactive',
+  includeNonBlobs = false,
 ): Promise<Map<string, { mode: string; oid: string }>> {
   const result = new Map<string, { mode: string; oid: string }>()
   if (paths.length === 0) return result
   const validTree = gitOidSchema.parse(treeOid)
   const uniquePaths = [...new Set(paths)]
   const envOpt = objectEnv ? { env: objectEnv } : {}
-  const CHUNK = 128
-  for (let offset = 0; offset < uniquePaths.length; offset += CHUNK) {
-    const chunk = uniquePaths.slice(offset, offset + CHUNK)
+  for (let offset = 0; offset < uniquePaths.length;) {
+    const chunk: string[] = []
+    let chars = 0
+    while (offset < uniquePaths.length && chunk.length < 128) {
+      const path = uniquePaths[offset]!
+      if (path.length > 6000)
+        throw new GitRoundBudgetError('Git path exceeds the command-line budget.')
+      if (chars + path.length > 6000) break
+      chunk.push(path)
+      chars += path.length + 1
+      offset++
+    }
     // oxlint-disable-next-line no-await-in-loop -- Bounded chunks keep argv compact.
     const res = await workspaceGitBuffer(
       ['--literal-pathspecs', 'ls-tree', '-z', validTree, '--', ...chunk],
@@ -2292,7 +2317,7 @@ export async function readTreeEntriesForPaths(
       if (tab <= 0) continue
       const [mode, type, oid] = token.slice(0, tab).split(' ')
       const relPath = token.slice(tab + 1)
-      if (mode && type === 'blob' && oid && relPath) {
+      if (mode && (includeNonBlobs || type === 'blob') && oid && relPath) {
         result.set(relPath, { mode, oid })
       }
     }

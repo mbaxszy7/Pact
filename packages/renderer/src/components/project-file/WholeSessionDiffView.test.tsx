@@ -2101,4 +2101,210 @@ describe('Uncommitted working tree diff (M3-2 3B guards)', () => {
       expect(container.textContent).not.toContain('selected start checkpoint')
     })
   })
+
+  it('refreshes live Whole session diff on window focus and clears Revert all when external checkout yields null baselineCheckpointId (R11, R14)', async () => {
+    const f = makeSessionDiffFixture()
+    let externalBranchSwitched = false
+    const readSessionDiff = vi.fn<ReadSessionDiffFn>(async () => ({
+      ok: true,
+      value: externalBranchSwitched
+        ? f.page({
+            baselineCheckpointId: null,
+            headCheckpointId: null,
+            fileCount: 1,
+            files: [f.files[1]!],
+          })
+        : f.page(),
+    }))
+    const readSessionLineOrigins = vi.fn<NonNullable<DesktopBridge['readSessionLineOrigins']>>(
+      async () => ({
+        ok: true,
+        value: {
+          sessionId: f.sessionId,
+          path: f.files[1]!.path,
+          contentHash: 'h'.repeat(64),
+          lineCount: 1,
+          completeness: 'complete',
+          unavailableReason: null,
+          unavailableReasonCode: null,
+          inspectedSteps: 0,
+          blocks: [
+            {
+              startLine: 1,
+              endLine: 1,
+              sourceKey: 'external:baseline',
+              origin: { kind: 'external_or_unrecorded' },
+            },
+          ],
+        },
+      }),
+    )
+    vi.stubGlobal('pact', {
+      readSessionDiff,
+      readSessionDiffFile: vi.fn<ReadSessionDiffFileFn>(async (input) => ({
+        ok: true,
+        value: makePreview(
+          f.sessionId,
+          f.changeSetId,
+          input.path,
+          input.side,
+          `${input.side}-focus`,
+        ),
+      })),
+      readSessionLineOrigins,
+      readWorkspaceChangeFile: vi.fn<DesktopBridge['readWorkspaceChangeFile']>(async (input) => ({
+        ok: true,
+        value: makePreview(f.sessionId, f.changeSetId, input.path, 'after', 'reply-after'),
+      })),
+      readWorkspaceChanges: vi.fn<DesktopBridge['readWorkspaceChanges']>(async () => ({
+        ok: true,
+        value: {
+          changeSet: {
+            id: f.changeSetId,
+            runId: crypto.randomUUID(),
+            sessionId: f.sessionId,
+            projectId: crypto.randomUUID(),
+            agentId: 'codex',
+            state: 'ready',
+            revision: 1,
+            fileCount: 2,
+            undoableFileCount: 2,
+            additions: 10,
+            deletions: 4,
+            countsAvailable: true,
+            undoUnavailableReason: null,
+            createdAt: '2026-12-28T04:00:00.000Z',
+            finalizedAt: '2026-12-28T04:01:00.000Z',
+          },
+          files: f.files,
+          nextPath: null,
+        },
+      })),
+    })
+
+    const { container } = render(
+      <WorkspaceChangesPanel
+        state={f.state}
+        onRequestRevertAll={() => undefined}
+        expanded={false}
+        onClose={() => undefined}
+        onExpandedChange={() => undefined}
+      />,
+    )
+
+    const sessionTab = await screen.findByRole('tab', { name: /Whole session/u })
+    fireEvent.click(sessionTab)
+    await screen.findByRole('button', { name: /Revert all/u })
+    await screen.findByText('before-focus → after-focus')
+    fireEvent.click(container.querySelector<HTMLButtonElement>('[data-pact-line-origins-toggle]')!)
+    await waitFor(() => expect(readSessionLineOrigins).toHaveBeenCalledTimes(1))
+    const callsBeforeFocus = readSessionDiff.mock.calls.length
+
+    // Simulate external `git checkout` in terminal followed by window focus (past 1.5s throttle)
+    // with identical file contentHash (Stage 2 R1 Finding 4 guard)!
+    externalBranchSwitched = true
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5_000)
+    fireEvent.focus(window)
+
+    await waitFor(() => expect(readSessionDiff.mock.calls.length).toBeGreaterThan(callsBeforeFocus))
+    await waitFor(() => expect(screen.queryByRole('button', { name: /Revert all/u })).toBeNull())
+    await waitFor(() => expect(readSessionLineOrigins.mock.calls.length).toBeGreaterThan(1))
+  })
+
+  it('passes snapshotId on Whole session loadMore and reloads page 1 without stale Revert all on branch-drift CONFLICT', async () => {
+    const f = makeSessionDiffFixture()
+    const snap1 = crypto.randomUUID()
+    const snap2 = crypto.randomUUID()
+    let branchDrifted = false
+    const readSessionDiff = vi.fn<ReadSessionDiffFn>(async (input) => {
+      if (input.afterPath && branchDrifted) {
+        return {
+          ok: false,
+          error: {
+            code: 'CONFLICT',
+            message: 'Diff snapshot expired because Git HEAD changed.',
+            retryable: true,
+          },
+        }
+      }
+      return {
+        ok: true,
+        value: branchDrifted
+          ? f.page({
+              snapshotId: snap2,
+              baselineCheckpointId: null,
+              headCheckpointId: null,
+              fileCount: 1,
+              files: [f.files[1]!],
+              nextPath: null,
+            })
+          : f.page({
+              snapshotId: snap1,
+              fileCount: 2,
+              files: [f.files[0]!],
+              nextPath: f.files[0]!.path,
+            }),
+      }
+    })
+    vi.stubGlobal('pact', {
+      readSessionDiff,
+      readSessionDiffFile: vi.fn<ReadSessionDiffFileFn>(async (input) => ({
+        ok: true,
+        value: makePreview(f.sessionId, f.changeSetId, input.path, input.side, 'snap-body'),
+      })),
+      readWorkspaceChangeFile: vi.fn<DesktopBridge['readWorkspaceChangeFile']>(async (input) => ({
+        ok: true,
+        value: makePreview(f.sessionId, f.changeSetId, input.path, 'after', 'reply-after'),
+      })),
+      readWorkspaceChanges: vi.fn<DesktopBridge['readWorkspaceChanges']>(async () => ({
+        ok: true,
+        value: {
+          changeSet: {
+            id: f.changeSetId,
+            runId: crypto.randomUUID(),
+            sessionId: f.sessionId,
+            projectId: crypto.randomUUID(),
+            agentId: 'codex',
+            state: 'ready',
+            revision: 1,
+            fileCount: 2,
+            undoableFileCount: 2,
+            additions: 10,
+            deletions: 4,
+            countsAvailable: true,
+            undoUnavailableReason: null,
+            createdAt: '2026-12-28T04:00:00.000Z',
+            finalizedAt: '2026-12-28T04:01:00.000Z',
+          },
+          files: f.files,
+          nextPath: null,
+        },
+      })),
+    })
+
+    render(
+      <WorkspaceChangesPanel
+        state={f.state}
+        onRequestRevertAll={() => undefined}
+        expanded={false}
+        onClose={() => undefined}
+        onExpandedChange={() => undefined}
+      />,
+    )
+
+    fireEvent.click(await screen.findByRole('tab', { name: /Whole session/u }))
+    await screen.findByRole('button', { name: /Revert all/u })
+    fireEvent.click(screen.getByRole('button', { name: /a\.ts/u }))
+    const showMore = await screen.findByRole('button', { name: 'Load more files' })
+
+    // External branch switch happens while app retains focus, then user clicks Load more files:
+    branchDrifted = true
+    fireEvent.click(showMore)
+
+    await waitFor(() => expect(screen.queryByRole('button', { name: /Revert all/u })).toBeNull())
+    expect(readSessionDiff).toHaveBeenCalledWith(
+      expect.objectContaining({ afterPath: f.files[0]!.path, snapshotId: snap1 }),
+    )
+    await waitFor(() => expect(screen.getAllByText('b.ts').length).toBeGreaterThan(0))
+  })
 })

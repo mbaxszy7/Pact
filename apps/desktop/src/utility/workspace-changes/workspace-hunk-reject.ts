@@ -35,6 +35,7 @@ import {
   parseLfsPointer,
   readUncommittedAttributes,
 } from './git-uncommitted-tree'
+import { verifyRestoreEndpoints, verifyPublishHead } from './workspace-checkpoint-ops'
 import {
   readEffectiveUncommittedGitConfig,
   readRepoDriverDisableArgs,
@@ -242,7 +243,9 @@ export async function executeWorkspaceHunkReject(input: {
   storageRoot: string
   protectedDb: ProtectedLiveDbScope
   protectedDirs?: ReadonlySet<string> | undefined
+  generation?: number
   baselineCheckpoint: SessionCheckpointRecord | null
+  latestCheckpoint?: SessionCheckpointRecord | null
   assertBinding?: (() => void) | undefined
   signal: AbortSignal
   deadlineAt: number
@@ -325,6 +328,29 @@ export async function executeWorkspaceHunkReject(input: {
 
   // 2. Resolve baseline tree OID according to scope (`session` vs `uncommitted`).
   const headCommitOid = request.scope === 'uncommitted' ? await readExpectedHead() : null
+  const sessionHeadConflict =
+    'Cannot reject this Session change because Git HEAD moved since the Session baseline was recorded.'
+  const checkSessionHead = (snapshot?: SnapshotMetadata | 'publish') => {
+    const { baselineCheckpoint, latestCheckpoint } = input
+    if (!baselineCheckpoint || !latestCheckpoint)
+      throw new WorkspaceChangeError('CONFLICT', sessionHeadConflict)
+    input.assertBinding?.()
+    if (snapshot === 'publish')
+      return verifyPublishHead(
+        verifiedRoot,
+        baselineCheckpoint.headCommitOid,
+        signal,
+        sessionHeadConflict,
+      )
+    return verifyRestoreEndpoints(
+      verifiedRoot,
+      input.generation ?? 0,
+      [baselineCheckpoint, latestCheckpoint],
+      signal,
+      sessionHeadConflict,
+      snapshot,
+    )
+  }
   let beforeTreeOid: string | null = null
   if (request.scope === 'session') {
     if (!input.baselineCheckpoint) {
@@ -337,6 +363,7 @@ export async function executeWorkspaceHunkReject(input: {
         'The Session review scope changed. Refresh the diff and try again.',
       )
     }
+    await checkSessionHead()
     if (input.baselineCheckpoint.skippedPaths.includes(safePath)) {
       throw new WorkspaceChangeError(
         'CONFLICT',
@@ -681,6 +708,8 @@ export async function executeWorkspaceHunkReject(input: {
   let discardCommentIds: readonly string[] = []
   const applied = await commitAndApplyDiskPlan({
     label: 'Reject change',
+    verifyBeforePublish:
+      request.scope === 'session' ? () => checkSessionHead('publish') : undefined,
     ctx,
     actions: planner.actions,
     signal,
@@ -695,6 +724,11 @@ export async function executeWorkspaceHunkReject(input: {
         gitObjectsDir: verifiedRoot.gitObjectsDir,
         protectedLiveDbScope: protectedDb,
       })
+      if (
+        request.scope === 'session' &&
+        snapshot.headCommitOid !== input.baselineCheckpoint?.headCommitOid
+      )
+        throw new WorkspaceChangeError('CONFLICT', sessionHeadConflict)
       if (beforeTreeOid !== null) {
         const rawDiff = await diffTrees(
           verifiedRoot.topLevel,
@@ -732,7 +766,9 @@ export async function executeWorkspaceHunkReject(input: {
           await checkLiveRenames()
         }
       }
-      return await input.captureProtectiveCheckpoint(snapshot)
+      const created = await input.captureProtectiveCheckpoint(snapshot)
+      if (request.scope === 'session') await checkSessionHead(snapshot)
+      return created
     },
     onBeforeFirstWrite: async (plannedPaths, protectiveCheckpointId) => {
       if (request.scope === 'uncommitted') {
@@ -787,6 +823,8 @@ export async function executeWorkspaceHunkReject(input: {
         }
         await assertSafeHeadWrite(false)
         await readExpectedHead()
+      } else {
+        await checkSessionHead()
       }
       for (const path of plannedPaths) checkRemotePath(path)
       // No async gap between checking the latest revision and recording the write intent.
@@ -865,9 +903,10 @@ export async function runHunkRejectInWriteOp(input: {
   projectId: string
   storageRoot: string
   assertBinding: () => void
+  generation: number
   findBaselineCheckpoint: () => SessionCheckpointRecord | null
+  findLatestCheckpoint: () => SessionCheckpointRecord | null
   hasOverlappingRecovery: boolean
-  assertRootIdentityMatches: (rootDevice: string | null, rootInode: string | null) => void
   verifiedRoot: VerifiedGitRoot
   protectedDb: ProtectedLiveDbScope
   protectedDirs?: ReadonlySet<string> | undefined
@@ -901,11 +940,7 @@ export async function runHunkRejectInWriteOp(input: {
       'An earlier Undo or Checkpoint Restore did not finish cleanly in this Project. Restore from a Session Checkpoint or verify your files before rejecting changes.',
     )
   }
-  const baselineCheckpoint =
-    input.request.scope === 'session' ? input.findBaselineCheckpoint() : null
-  if (baselineCheckpoint) {
-    input.assertRootIdentityMatches(baselineCheckpoint.rootDevice, baselineCheckpoint.rootInode)
-  }
+  const sessionScope = input.request.scope === 'session'
   const outcome = await executeWorkspaceHunkReject({
     remoteRestricted: input.options?.remoteRestricted,
     request: input.request,
@@ -913,7 +948,9 @@ export async function runHunkRejectInWriteOp(input: {
     storageRoot: input.storageRoot,
     protectedDb: input.protectedDb,
     protectedDirs: input.protectedDirs,
-    baselineCheckpoint,
+    generation: input.generation,
+    baselineCheckpoint: sessionScope ? input.findBaselineCheckpoint() : null,
+    latestCheckpoint: sessionScope ? input.findLatestCheckpoint() : null,
     assertBinding: input.assertBinding,
     signal: input.signal,
     deadlineAt: input.deadlineAt,
@@ -961,13 +998,8 @@ export function executeHunkRejectWriteOp(params: {
     sessionId: string,
     root: VerifiedGitRoot,
   ) => SessionCheckpointRecord | null
+  findLatestCheckpoint: (sessionId: string, root: VerifiedGitRoot) => SessionCheckpointRecord | null
   hasOverlappingRecovery: (scopeRoot: string, rootDevice: string, rootInode: string) => boolean
-  assertRootIdentityMatches: (
-    scopeRoot: string,
-    dev: string | null,
-    ino: string | null,
-    root: VerifiedGitRoot,
-  ) => void
   collectProtectedDirs: (scopeRoot: string) => ReadonlySet<string>
   createCheckpointLocked: (
     root: VerifiedGitRoot,
@@ -1016,17 +1048,17 @@ export function executeHunkRejectWriteOp(params: {
       assertBinding()
       return runHunkRejectInWriteOp({
         request: parsed,
+        generation,
         projectId,
         storageRoot: params.storageRoot,
         assertBinding,
         findBaselineCheckpoint: () => params.findBaselineCheckpoint(parsed.sessionId, root),
+        findLatestCheckpoint: () => params.findLatestCheckpoint(parsed.sessionId, root),
         hasOverlappingRecovery: params.hasOverlappingRecovery(
           root.scopeRoot,
           root.rootDevice,
           root.rootInode,
         ),
-        assertRootIdentityMatches: (dev, ino) =>
-          params.assertRootIdentityMatches(root.scopeRoot, dev, ino, root),
         verifiedRoot: root,
         protectedDb: ctx.protectedDb,
         protectedDirs: params.collectProtectedDirs(root.scopeRoot),

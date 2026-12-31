@@ -753,9 +753,11 @@ export function WholeSessionDiffView({
       mountedRef.current = false
     }
   }, [])
-  // Quiet focus/visibility refresh for live Uncommitted diff (1.5s throttle, zero polling).
+  // Quiet focus/visibility refresh for live Uncommitted and live Whole-session diffs (1.5s throttle, zero polling).
+  const isLiveWorkingTreeDiff =
+    isUncommitted || rangeSelection === null || rangeSelection.toCheckpointId === null
   useEffect(() => {
-    if (!isUncommitted || !bridgeAvailable) return undefined
+    if (!isLiveWorkingTreeDiff || !bridgeAvailable) return undefined
     const triggerRefresh = (): void => {
       if (document.visibilityState === 'hidden') return
       const now = Date.now()
@@ -769,9 +771,13 @@ export function WholeSessionDiffView({
       window.removeEventListener('focus', triggerRefresh)
       document.removeEventListener('visibilitychange', triggerRefresh)
     }
-  }, [isUncommitted, bridgeAvailable])
+  }, [isLiveWorkingTreeDiff, bridgeAvailable])
 
-  const cacheScopeKey = `${source}:${sessionId}:${rangeLoadKey}:${refreshToken}`
+  const activeBaselineScope =
+    diffState.page && 'baselineCheckpointId' in diffState.page
+      ? (diffState.page.baselineCheckpointId ?? 'drift')
+      : (diffState.page?.headCommitOid ?? '')
+  const cacheScopeKey = `${source}:${sessionId}:${rangeLoadKey}:${refreshToken}:${activeBaselineScope}`
   const [previewCacheState, setPreviewCacheState] = useState<{
     scopeKey: string
     entries: ReadonlyMap<string, SessionPreviewEntry>
@@ -886,17 +892,21 @@ export function WholeSessionDiffView({
       return
     }
     const key = loadKey
+    const expectedPage = page
+    const expectedSnapshotId = expectedPage?.snapshotId
     setLoadMoreState({ key, loading: true })
     try {
       const result = isUncommitted
         ? await window.pact.readWorkingTreeDiff?.({
             sessionId,
             afterPath: nextPath,
+            ...(expectedSnapshotId ? { snapshotId: expectedSnapshotId } : {}),
             ignoreWhitespace: diffPrefs.ignoreWhitespace,
           })
         : await window.pact.readSessionDiff?.({
             sessionId,
             afterPath: nextPath,
+            ...(expectedSnapshotId ? { snapshotId: expectedSnapshotId } : {}),
             ...sessionDiffTargetFor(rangeSelection),
             ignoreWhitespace: diffPrefs.ignoreWhitespace,
           })
@@ -905,8 +915,36 @@ export function WholeSessionDiffView({
         setLoadMoreState({ key, loading: false })
         return
       }
+      const invalidateStaleSnapshot = (): void => {
+        setDiffState((current) =>
+          current.key === key
+            ? { ...current, page: undefined, files: [], nextPath: null }
+            : current,
+        )
+        setLoadMoreState({ key, loading: false })
+        onFileCountChange?.(null)
+        setReloadNonce((n) => n + 1)
+      }
       if (!result.ok) {
+        if (result.error.code === 'CONFLICT') {
+          invalidateStaleSnapshot()
+          return
+        }
         setLoadMoreState({ key, loading: false, error: result.error.message })
+        return
+      }
+      const snapshotMismatch =
+        Boolean(expectedSnapshotId && result.value.snapshotId !== expectedSnapshotId) ||
+        (expectedPage !== undefined &&
+          ('headCheckpointId' in expectedPage && 'headCheckpointId' in result.value
+            ? expectedPage.baselineCheckpointId !== result.value.baselineCheckpointId ||
+              expectedPage.headCheckpointId !== result.value.headCheckpointId ||
+              expectedPage.fromCheckpointId !== result.value.fromCheckpointId ||
+              expectedPage.toCheckpointId !== result.value.toCheckpointId
+            : (expectedPage.headCommitOid ?? null) !==
+              ('headCommitOid' in result.value ? result.value.headCommitOid : null)))
+      if (snapshotMismatch) {
+        invalidateStaleSnapshot()
         return
       }
       setDiffState((current) => {
@@ -1112,6 +1150,8 @@ export function WholeSessionDiffView({
     rangeLoadKey,
     afterFile?.contentHash ?? '',
     refreshToken,
+    activeBaselineScope,
+    isLiveWorkingTreeDiff ? reloadNonce : 0,
   ])
   const [originsState, setOriginsState] = useState<{
     scopeKey: string

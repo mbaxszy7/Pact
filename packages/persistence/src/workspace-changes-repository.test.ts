@@ -1,4 +1,4 @@
-import { eq, sql } from 'drizzle-orm'
+import { and, eq, sql } from 'drizzle-orm'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -8,8 +8,6 @@ import { describe, expect, it } from 'vitest'
 import type { DefaultSessionSettings } from '@pact/contracts'
 
 import { defaultBuiltInAdvisorRole } from '@pact/contracts'
-
-import type { PersistedWorkspaceFileChange } from './workspace-changes-repository.js'
 
 import { PactDatabase } from './pact-database.js'
 import {
@@ -21,6 +19,11 @@ import {
   agentEventJournal,
   workspaceRestoreOps,
 } from './schema/index.js'
+import {
+  CROSS_HEAD_BEFORE_UNAVAILABLE_REASON,
+  CROSS_HEAD_UNDO_UNAVAILABLE_REASON,
+  type PersistedWorkspaceFileChange,
+} from './workspace-changes-repository.js'
 
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
 const settings: DefaultSessionSettings = {
@@ -1333,6 +1336,653 @@ describe('WorkspaceChangesRepository (Git-ref Session Checkpoints)', () => {
       const hiddenOrigin = originCandidates.find((s) => s.step.runId === hiddenRun.id)
       expect(hiddenOrigin?.step.promptSummary).toBe('')
       expect(hiddenOrigin?.step.promptKind).toBe('empty')
+    } finally {
+      f.db.close()
+    }
+  })
+
+  it('enforces dual-checkpoint Undo identity on prune/recovery and suppresses workspace.unchanged on head_changed discard', async () => {
+    const f = await fixture()
+    try {
+      // 1. Even when an identical postTreeOid survives on a later checkpoint, deleting preCheckpoint
+      // or postCheckpoint degrades the round to snapshot_aged_out so single-end HEAD drift can never unlock Undo.
+      const sharedPostTree = oid('shared-post-tree')
+      const cpPost1 = f.repo.recordCheckpoint({
+        sessionId: f.sessionId,
+        projectId: f.projectId,
+        runId: f.run.id,
+        sequence: 2,
+        kind: 'turn_settled',
+        commitOid: oid('cp-post-1-c'),
+        treeOid: sharedPostTree,
+        headCommitOid: oid('head-a'),
+        rootDevice: '1',
+        rootInode: '2',
+      })
+      f.repo.settle({
+        id: f.run.id,
+        postCheckpointId: cpPost1.id,
+        postTreeOid: sharedPostTree,
+        files: [file('src/dual.ts', 'v0', 'v1')],
+      })
+      expect(f.repo.summary(f.run.id)).toMatchObject({ state: 'ready', undoableFileCount: 1 })
+
+      // Another checkpoint on a different HEAD happens to share the exact same raw treeOid.
+      f.repo.recordCheckpoint({
+        sessionId: f.sessionId,
+        projectId: f.projectId,
+        sequence: 3,
+        kind: 'turn_settled',
+        commitOid: oid('cp-post-2-c'),
+        treeOid: sharedPostTree,
+        headCommitOid: oid('head-b'),
+        rootDevice: '1',
+        rootInode: '2',
+      })
+      const degraded = f.repo.deleteCheckpoints([cpPost1.id])
+      expect(degraded).toHaveLength(1)
+      expect(f.repo.summary(f.run.id)).toMatchObject({
+        state: 'mixed',
+        undoUnavailableCode: 'snapshot_aged_out',
+        undoableFileCount: 0,
+      })
+
+      const nextRun = (prevId: string, content: string) => {
+        f.db.conversationRepository.applyEvent(f.sessionId, prevId, {
+          agentId: 'codex',
+          type: 'turn.completed',
+          turnId: prevId,
+          outcome: 'completed',
+        })
+        const s = f.db.drizzle
+          .select({
+            commentsRevision: sessions.commentsRevision,
+            settingsRevision: sessions.settingsRevision,
+          })
+          .from(sessions)
+          .where(eq(sessions.id, f.sessionId))
+          .get()
+        return f.db.conversationRepository.beginRun({
+          sessionId: f.sessionId,
+          clientMessageId: randomUUID(),
+          content,
+          expectedCommentsRevision: s?.commentsRevision ?? 0,
+          commentIds: [],
+          agentId: 'codex',
+          settingsRevision: s?.settingsRevision ?? 1,
+          model: null,
+          effort: null,
+        }).run
+      }
+
+      // 2. Resolving recovery_required preserves cross-HEAD read-only status (never unlocking Undo).
+      const crossRun = nextRun(f.run.id, 'switch branch')
+      const crossRunId = crossRun.id
+      const cpCrossPost = f.repo.recordCheckpoint({
+        sessionId: f.sessionId,
+        projectId: f.projectId,
+        runId: crossRunId,
+        sequence: 4,
+        kind: 'turn_settled',
+        commitOid: oid('cp-cross-c'),
+        treeOid: oid('cp-cross-t'),
+        headCommitOid: oid('head-cross-b'),
+        rootDevice: '1',
+        rootInode: '2',
+      })
+      f.repo.begin({
+        runId: crossRunId,
+        sessionId: f.sessionId,
+        projectId: f.projectId,
+        agentId: 'codex',
+        root: '/fixture',
+        rootDevice: '1',
+        rootInode: '2',
+        preCheckpointId: f.baseline.id,
+        preTreeOid: f.baseline.treeOid,
+      })
+      // Simulate a legacy cross-HEAD card that entered recovery_required via an interrupted restore op.
+      f.repo.settle({
+        id: crossRunId,
+        postCheckpointId: cpCrossPost.id,
+        postTreeOid: cpCrossPost.treeOid,
+        files: [file('src/cross.ts', 'ca', 'cb')],
+      })
+      const crossOp = f.repo.beginRestoreOp({
+        sessionId: f.sessionId,
+        projectId: f.projectId,
+        changeSetId: crossRunId,
+        root: '/fixture',
+        rootDevice: '1',
+        rootInode: '2',
+        kind: 'undo',
+        protectiveCheckpointId: f.baseline.id,
+        targets: ['src/cross.ts'],
+      })
+      f.repo.markRestoreOpRecoveryRequired(crossOp.id, 'Simulated partial crash on legacy card.')
+      f.repo.resolveRecoveryForRoot('/fixture', '1', '2')
+      expect(f.repo.summary(crossRunId)).toMatchObject({
+        state: 'mixed',
+        undoUnavailableCode: 'snapshot_unavailable',
+        undoUnavailableReason: CROSS_HEAD_UNDO_UNAVAILABLE_REASON,
+        undoableFileCount: 0,
+      })
+
+      // 3. discardEmptyRecording('head_changed') never emits a false workspace.unchanged fact on brief_on_demand runs.
+      const headMoveRun = nextRun(crossRunId, 'head move')
+      const headMoveRunId = headMoveRun.id
+      f.db.drizzle
+        .update(agentRuns)
+        .set({ contextMode: 'brief_on_demand' })
+        .where(eq(agentRuns.id, headMoveRunId))
+        .run()
+      f.repo.begin({
+        runId: headMoveRunId,
+        sessionId: f.sessionId,
+        projectId: f.projectId,
+        agentId: 'codex',
+        root: '/fixture',
+        rootDevice: '1',
+        rootInode: '2',
+        preCheckpointId: cpCrossPost.id,
+        preTreeOid: cpCrossPost.treeOid,
+      })
+      expect(f.repo.discardEmptyRecording(headMoveRunId, 'head_changed')).toBe(true)
+      expect(f.repo.find(headMoveRunId)).toBeUndefined()
+      const unchangedEvents = f.db.drizzle
+        .select()
+        .from(agentEventJournal)
+        .where(
+          and(
+            eq(agentEventJournal.runId, headMoveRunId),
+            eq(agentEventJournal.eventType, 'workspace.unchanged'),
+          ),
+        )
+        .all()
+      expect(unchangedEvents).toEqual([])
+    } finally {
+      f.db.close()
+    }
+  })
+
+  it('persists atomic epoch baseline journal facts via index, self-heals legacy polluted sessions, guards FIFO/step-range/origins, and preserves After-only previews (R04, R05, R09, R10, R12, R13)', async () => {
+    const f = await fixture()
+    try {
+      const nextRun = (prevId: string, content: string) => {
+        f.db.conversationRepository.applyEvent(f.sessionId, prevId, {
+          agentId: 'codex',
+          type: 'turn.completed',
+          turnId: prevId,
+          outcome: 'completed',
+        })
+        const s = f.db.drizzle
+          .select({
+            commentsRevision: sessions.commentsRevision,
+            settingsRevision: sessions.settingsRevision,
+          })
+          .from(sessions)
+          .where(eq(sessions.id, f.sessionId))
+          .get()
+        return f.db.conversationRepository.beginRun({
+          sessionId: f.sessionId,
+          clientMessageId: randomUUID(),
+          content,
+          expectedCommentsRevision: s?.commentsRevision ?? 0,
+          commentIds: [],
+          agentId: 'codex',
+          settingsRevision: s?.settingsRevision ?? 1,
+          model: null,
+          effort: null,
+        }).run
+      }
+
+      // 1. Legacy already-polluted session (no epoch journal events yet):
+      // cp1(TA, HA) -> cp2(TB, HB) -> cp3(TB, HC same-tree commit) -> cp4(TB2, HC)
+      // Must self-heal active baseline to cp2 (reanchored: true) and keep cp2 across same-tree commit cp3!
+      const cp1 = f.repo.recordCheckpoint({
+        sessionId: f.sessionId,
+        projectId: f.projectId,
+        sequence: 2,
+        kind: 'task_baseline',
+        commitOid: oid('leg-c1'),
+        treeOid: oid('leg-tree-a'),
+        headCommitOid: oid('leg-head-a'),
+        rootDevice: '7',
+        rootInode: '8',
+      })
+      const rCross = nextRun(f.run.id, 'Legacy branch switch')
+      const cp2 = f.repo.recordCheckpoint({
+        sessionId: f.sessionId,
+        projectId: f.projectId,
+        runId: rCross.id,
+        sequence: 3,
+        kind: 'turn_settled',
+        commitOid: oid('leg-c2'),
+        treeOid: oid('leg-tree-b'),
+        headCommitOid: oid('leg-head-b'),
+        rootDevice: '7',
+        rootInode: '8',
+      })
+      f.repo.begin({
+        runId: rCross.id,
+        sessionId: f.sessionId,
+        projectId: f.projectId,
+        agentId: 'codex',
+        root: '/fixture',
+        rootDevice: '7',
+        rootInode: '8',
+        preCheckpointId: cp1.id,
+        preTreeOid: cp1.treeOid,
+      })
+      // R04 & R05: Settle a cross-HEAD file with Before unavailable + After available.
+      f.repo.settle({
+        id: rCross.id,
+        postCheckpointId: cp2.id,
+        postTreeOid: cp2.treeOid,
+        undoUnavailableReason: CROSS_HEAD_UNDO_UNAVAILABLE_REASON,
+        undoUnavailableCode: 'snapshot_unavailable',
+        files: [
+          {
+            path: 'src/ambiguous.bin',
+            previousPath: null,
+            kind: 'modified',
+            before: { hash: null, bytes: 0, mode: 0 },
+            after: version('after-bytes'),
+            beforeBlobOid: null,
+            afterBlobOid: oid('after-blob'),
+            additions: null,
+            deletions: null,
+            hidden: false,
+            reason: CROSS_HEAD_BEFORE_UNAVAILABLE_REASON,
+          },
+        ],
+      })
+      const persistedAmbiguous = f.repo.file(rCross.id, 'src/ambiguous.bin')
+      expect(persistedAmbiguous).toMatchObject({
+        beforeAvailable: false,
+        afterAvailable: true,
+        modeKnown: true,
+        undoStrategy: 'unavailable',
+      })
+      // R05: Cross-HEAD step projects preCheckpointState: 'pruned' so Latest step never replays raw W0->W1.
+      const stepsAfterCross = f.repo.listSessionChangeSteps({ sessionId: f.sessionId })
+      expect(stepsAfterCross.steps.find((s) => s.runId === rCross.id)?.preCheckpointState).toBe(
+        'pruned',
+      )
+
+      // Same-tree commit cp3 (TB, HC) must NOT wipe cp2 as baseline in legacy scan!
+      f.repo.recordCheckpoint({
+        sessionId: f.sessionId,
+        projectId: f.projectId,
+        sequence: 4,
+        kind: 'turn_settled',
+        commitOid: oid('leg-c3'),
+        treeOid: oid('leg-tree-b'),
+        headCommitOid: oid('leg-head-c'),
+        rootDevice: '7',
+        rootInode: '8',
+      })
+      const rAfterCommit = nextRun(rCross.id, 'Edit after branch switch')
+      const cp4 = f.repo.recordCheckpoint({
+        sessionId: f.sessionId,
+        projectId: f.projectId,
+        runId: rAfterCommit.id,
+        sequence: 5,
+        kind: 'turn_settled',
+        commitOid: oid('leg-c4'),
+        treeOid: oid('leg-tree-b2'),
+        headCommitOid: oid('leg-head-c'),
+        rootDevice: '7',
+        rootInode: '8',
+      })
+      f.repo.begin({
+        runId: rAfterCommit.id,
+        sessionId: f.sessionId,
+        projectId: f.projectId,
+        agentId: 'codex',
+        root: '/fixture',
+        rootDevice: '7',
+        rootInode: '8',
+        preCheckpointId: cp2.id,
+        preTreeOid: cp2.treeOid,
+      })
+      f.repo.settle({
+        id: rAfterCommit.id,
+        postCheckpointId: cp4.id,
+        postTreeOid: cp4.treeOid,
+        files: [file('src/post-switch.ts', 'p0', 'p1')],
+      })
+      // Card-less HEAD-only turn_settled checkpoint at seq 6 (`cut.rid === null` regression guard R12):
+      f.repo.recordCheckpoint({
+        sessionId: f.sessionId,
+        projectId: f.projectId,
+        sequence: 6,
+        kind: 'turn_settled',
+        commitOid: oid('leg-c5-head-only'),
+        treeOid: oid('leg-tree-b2'),
+        headCommitOid: oid('leg-head-d'),
+        rootDevice: '7',
+        rootInode: '8',
+      })
+
+      const legacyResolved = f.repo.resolveSessionEpochBaseline(f.sessionId, {
+        rootDevice: '7',
+        rootInode: '8',
+      })
+      expect(legacyResolved).toMatchObject({
+        status: 'ok',
+        reanchored: true,
+        checkpoint: { id: cp2.id },
+      })
+      // R12: Origin candidates bounded by afterSequence=cp2.sequence include rAfterCommit (seq 5)
+      // even when queried upToSequence=6 (card-less turn_settled), and stop before rCross (seq 3)!
+      const boundedOrigins = f.repo.listFileOriginStepCandidates(
+        f.sessionId,
+        undefined,
+        6,
+        cp2.sequence,
+      )
+      expect(boundedOrigins.map((c) => c.step.runId)).toEqual([rAfterCommit.id])
+
+      // 2. Explicit atomic journal epoch anchor + EXPLAIN QUERY PLAN index verification + FIFO protection (R09, R12, R13).
+      const cpEpoch = f.repo.recordCheckpoint({
+        anchorSessionEpoch: true,
+        sessionId: f.sessionId,
+        projectId: f.projectId,
+        sequence: 7,
+        kind: 'turn_settled',
+        commitOid: oid('epoch-c7'),
+        treeOid: oid('epoch-tree-7'),
+        headCommitOid: oid('epoch-head-7'),
+        rootDevice: '7',
+        rootInode: '8',
+      })
+      for (let seq = 8; seq <= 22; seq += 1) {
+        f.repo.recordCheckpoint({
+          sessionId: f.sessionId,
+          projectId: f.projectId,
+          sequence: seq,
+          kind: 'turn_settled',
+          commitOid: oid(`epoch-c-${seq}`),
+          treeOid: oid(`epoch-t-${seq}`),
+          headCommitOid: oid('epoch-head-7'),
+          rootDevice: '7',
+          rootInode: '8',
+        })
+      }
+      const eqp = f.db.drizzle.all<{ detail: string }>(sql`
+        EXPLAIN QUERY PLAN
+        SELECT substr(payload, 1, 4096) FROM agent_event_journal
+        WHERE session_id = ${f.sessionId}
+          AND run_id = ${`workspace_epoch:${f.sessionId}:0:7:8`}
+          AND event_type = 'workspace.baseline_epoch_anchored'
+        ORDER BY sequence DESC LIMIT 1
+      `)
+      const planText = eqp.map((r) => r.detail).join(' | ')
+      expect(planText).toContain('agent_event_journal_run_type_sequence')
+      expect(planText).not.toContain('SCAN agent_event_journal')
+
+      expect(
+        f.repo.findBaselineCheckpoint(f.sessionId, { rootDevice: '7', rootInode: '8' })?.id,
+      ).toBe(cpEpoch.id)
+      const prunable = f.repo.findPrunableCheckpoints(f.sessionId, 10, {
+        rootDevice: '7',
+        rootInode: '8',
+      })
+      expect(prunable.some((c) => c.id === cpEpoch.id)).toBe(false)
+
+      // Deleting the anchored epoch checkpoint must fail closed ('unavailable'), NEVER falling back to cp1!
+      f.repo.deleteCheckpoints([cpEpoch.id])
+      expect(
+        f.repo.resolveSessionEpochBaseline(f.sessionId, { rootDevice: '7', rootInode: '8' }),
+      ).toMatchObject({ status: 'unavailable' })
+
+      // 3. Stage 2 R1 Finding 2 guards:
+      // (a) In-epoch pruned postCheckpoint is retained as trailing stop-marker under afterSequence,
+      //     while pre-epoch pruned steps are excluded.
+      // (b) 20 newer steps with created_at <= cut.createdAt never starve upToSequence behind SQL LIMIT 16.
+      const cpEpoch2 = f.repo.recordCheckpoint({
+        anchorSessionEpoch: true,
+        sessionId: f.sessionId,
+        projectId: f.projectId,
+        sequence: 30,
+        kind: 'turn_settled',
+        commitOid: oid('epoch2-c30'),
+        treeOid: oid('epoch2-t30'),
+        headCommitOid: oid('epoch2-h30'),
+        rootDevice: '7',
+        rootInode: '8',
+      })
+      const rPrunedInEpoch = nextRun(rAfterCommit.id, 'Step whose post checkpoint will prune')
+      const cpToPrune = f.repo.recordCheckpoint({
+        sessionId: f.sessionId,
+        projectId: f.projectId,
+        runId: rPrunedInEpoch.id,
+        sequence: 31,
+        kind: 'turn_settled',
+        commitOid: oid('epoch2-c31'),
+        treeOid: oid('epoch2-t31'),
+        headCommitOid: oid('epoch2-h30'),
+        rootDevice: '7',
+        rootInode: '8',
+      })
+      f.repo.begin({
+        runId: rPrunedInEpoch.id,
+        sessionId: f.sessionId,
+        projectId: f.projectId,
+        agentId: 'codex',
+        root: '/fixture',
+        rootDevice: '7',
+        rootInode: '8',
+        preCheckpointId: cpEpoch2.id,
+        preTreeOid: cpEpoch2.treeOid,
+      })
+      f.repo.settle({
+        id: rPrunedInEpoch.id,
+        postCheckpointId: cpToPrune.id,
+        postTreeOid: cpToPrune.treeOid,
+        files: [file('src/pruned-stop.ts', 's0', 's1')],
+      })
+      f.repo.deleteCheckpoints([cpToPrune.id])
+
+      const rAliveInEpoch = nextRun(rPrunedInEpoch.id, 'Alive step in epoch 2')
+      const cpAlive32 = f.repo.recordCheckpoint({
+        sessionId: f.sessionId,
+        projectId: f.projectId,
+        runId: rAliveInEpoch.id,
+        sequence: 32,
+        kind: 'turn_settled',
+        commitOid: oid('epoch2-c32'),
+        treeOid: oid('epoch2-t32'),
+        headCommitOid: oid('epoch2-h30'),
+        rootDevice: '7',
+        rootInode: '8',
+      })
+      f.repo.begin({
+        runId: rAliveInEpoch.id,
+        sessionId: f.sessionId,
+        projectId: f.projectId,
+        agentId: 'codex',
+        root: '/fixture',
+        rootDevice: '7',
+        rootInode: '8',
+        preCheckpointId: cpEpoch2.id,
+        preTreeOid: cpEpoch2.treeOid,
+      })
+      f.repo.settle({
+        id: rAliveInEpoch.id,
+        postCheckpointId: cpAlive32.id,
+        postTreeOid: cpAlive32.treeOid,
+        files: [file('src/alive-32.ts', 'a0', 'a1')],
+      })
+      const cutCreatedAt = new Date(Date.now() + 60_000).toISOString()
+      const cpCardless33 = f.repo.recordCheckpoint({
+        sessionId: f.sessionId,
+        projectId: f.projectId,
+        sequence: 33,
+        kind: 'turn_settled',
+        commitOid: oid('epoch2-c33-cardless'),
+        treeOid: oid('epoch2-t32'),
+        headCommitOid: oid('epoch2-h31'),
+        rootDevice: '7',
+        rootInode: '8',
+        createdAt: cutCreatedAt,
+      })
+      // Create 20 newer steps at seq 34..53 whose changeSet created_at is <= cutCreatedAt!
+      let prevRunId = rAliveInEpoch.id
+      for (let seq = 34; seq <= 53; seq += 1) {
+        const rLater = nextRun(prevRunId, `Later step ${seq}`)
+        prevRunId = rLater.id
+        const cpLater = f.repo.recordCheckpoint({
+          sessionId: f.sessionId,
+          projectId: f.projectId,
+          runId: rLater.id,
+          sequence: seq,
+          kind: 'turn_settled',
+          commitOid: oid(`later-c-${seq}`),
+          treeOid: oid(`later-t-${seq}`),
+          headCommitOid: oid('epoch2-h31'),
+          rootDevice: '7',
+          rootInode: '8',
+        })
+        f.repo.begin({
+          runId: rLater.id,
+          sessionId: f.sessionId,
+          projectId: f.projectId,
+          agentId: 'codex',
+          root: '/fixture',
+          rootDevice: '7',
+          rootInode: '8',
+          preCheckpointId: cpAlive32.id,
+          preTreeOid: cpAlive32.treeOid,
+        })
+        f.repo.settle({
+          id: rLater.id,
+          postCheckpointId: cpLater.id,
+          postTreeOid: cpLater.treeOid,
+          files: [file(`src/later-${seq}.ts`, 'l0', 'l1')],
+        })
+      }
+      const candidatesAt33 = f.repo.listFileOriginStepCandidates(
+        f.sessionId,
+        16,
+        cpCardless33.sequence,
+        cpEpoch2.sequence,
+      )
+      expect(candidatesAt33.map((c) => [c.step.runId, c.step.postCheckpointState])).toEqual([
+        [rAliveInEpoch.id, 'available'],
+        [rPrunedInEpoch.id, 'pruned'],
+      ])
+
+      // Advisory 2 guard: same-millisecond subsequent step whose `pre` >= upToSequence (33) and `post` was pruned
+      // MUST NOT masquerade as an earlier pruned stop-marker at upToSequence=33!
+      const rSameMsAfter33 = nextRun(prevRunId, 'Same-ms post-pruned step after 33')
+      const cpPrunedPost54 = f.repo.recordCheckpoint({
+        sessionId: f.sessionId,
+        projectId: f.projectId,
+        runId: rSameMsAfter33.id,
+        sequence: 54,
+        kind: 'turn_settled',
+        commitOid: oid('post-54-to-prune'),
+        treeOid: oid('post-54-tree'),
+        headCommitOid: oid('epoch2-h31'),
+        rootDevice: '7',
+        rootInode: '8',
+      })
+      f.repo.begin({
+        runId: rSameMsAfter33.id,
+        sessionId: f.sessionId,
+        projectId: f.projectId,
+        agentId: 'codex',
+        root: '/fixture',
+        rootDevice: '7',
+        rootInode: '8',
+        preCheckpointId: cpCardless33.id,
+        preTreeOid: cpCardless33.treeOid,
+      })
+      f.repo.settle({
+        id: rSameMsAfter33.id,
+        postCheckpointId: cpPrunedPost54.id,
+        postTreeOid: cpPrunedPost54.treeOid,
+        files: [file('src/same-ms-54.ts', 's0', 's1')],
+      })
+      f.db.drizzle
+        .update(workspaceChangeSets)
+        .set({ createdAt: cutCreatedAt, finalizedAt: cutCreatedAt })
+        .where(eq(workspaceChangeSets.id, rSameMsAfter33.id))
+        .run()
+      f.repo.deleteCheckpoints([cpPrunedPost54.id])
+      const candidatesAt33AfterPrune = f.repo.listFileOriginStepCandidates(
+        f.sessionId,
+        16,
+        cpCardless33.sequence,
+        cpEpoch2.sequence,
+      )
+      expect(candidatesAt33AfterPrune.map((c) => c.step.runId)).toEqual([
+        rAliveInEpoch.id,
+        rPrunedInEpoch.id,
+      ])
+
+      // Finding 7 guard: Legacy pre-upgrade session without epoch journal events (`c1(H0,T0) -> c2(H0,T1)`)
+      // followed by continuous same-tree commit `c3(H1,T1)` stabilizes `c1` before FIFO prunes `c2`!
+      const legSessionId = randomUUID()
+      f.db.sessionRepository.create(
+        {
+          id: legSessionId,
+          projectId: f.projectId,
+          title: 'Legacy FIFO Epoch Session',
+          createdAt: new Date().toISOString(),
+        },
+        settings,
+      )
+      const legC1 = f.repo.recordCheckpoint({
+        sessionId: legSessionId,
+        projectId: f.projectId,
+        sequence: 1,
+        kind: 'task_baseline',
+        commitOid: oid('leg-c1'),
+        treeOid: oid('leg-t0'),
+        headCommitOid: oid('leg-h0'),
+        rootDevice: '7',
+        rootInode: '8',
+      })
+      const legC2 = f.repo.recordCheckpoint({
+        sessionId: legSessionId,
+        projectId: f.projectId,
+        sequence: 2,
+        kind: 'turn_settled',
+        commitOid: oid('leg-c2'),
+        treeOid: oid('leg-t1'),
+        headCommitOid: oid('leg-h0'),
+        rootDevice: '7',
+        rootInode: '8',
+      })
+      // Remove journal events to simulate pre-upgrade DB rows!
+      f.db.drizzle
+        .delete(agentEventJournal)
+        .where(eq(agentEventJournal.sessionId, legSessionId))
+        .run()
+      // Post-upgrade continuous commit `c3(H1, T1)` (`anchorSessionEpoch: false`):
+      f.repo.recordCheckpoint({
+        sessionId: legSessionId,
+        projectId: f.projectId,
+        sequence: 3,
+        kind: 'turn_settled',
+        commitOid: oid('leg-c3'),
+        treeOid: oid('leg-t1'),
+        headCommitOid: oid('leg-h1'),
+        anchorSessionEpoch: false,
+        rootDevice: '7',
+        rootInode: '8',
+      })
+      // Now FIFO evicts intermediate checkpoint `c2`: `c1` MUST remain the active epoch baseline!
+      f.repo.deleteCheckpoints([legC2.id])
+      expect(
+        f.repo.resolveSessionEpochBaseline(legSessionId, { rootDevice: '7', rootInode: '8' }),
+      ).toMatchObject({
+        status: 'ok',
+        checkpoint: { id: legC1.id },
+      })
     } finally {
       f.db.close()
     }

@@ -424,6 +424,7 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.changes_card.undo_file_limit': '本轮改动文件过多，不支持自动撤销。',
   'conversation.changes_card.undo_recording_interrupted': '本轮在记录完成前中断，无法自动撤销。',
   'conversation.changes_card.undo_snapshot_aged_out': '本轮的快照记录已过期，无法撤销。',
+  'conversation.changes_card.undo_head_changed': '此轮回复期间 Git 基准已变化，无法自动撤销。',
   'conversation.changes_card.undo_unavailable_desc': '无法撤销这些改动。',
   'conversation.changes_card.earlier_workspace_readonly':
     '切换工作区前的历史改动仅支持查看，不可撤销。',

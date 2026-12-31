@@ -1025,3 +1025,173 @@ test('suppresses passive recording-unavailable banners under completed turns whi
     }
   }
 })
+
+test('suppresses bogus branch-switch Changes Cards, gates cross-HEAD Undo in en and zh-Hans, and re-anchors Whole session live on external checkout', async () => {
+  test.setTimeout(120_000)
+  const fixture = await createRuntimeFixture({
+    mode: 'deterministic',
+    claudeConversation: 'complete',
+  })
+  let app: ElectronApplication | undefined
+  try {
+    const directoryPath = await realpath(
+      await fixture.createProjectDirectory('head-epoch-e2e', true),
+    )
+    git(directoryPath, ['config', 'user.name', 'Pact E2E'])
+    git(directoryPath, ['config', 'user.email', 'pact-e2e@example.com'])
+    await mkdir(join(directoryPath, 'src'), { recursive: true })
+    await writeFile(join(directoryPath, 'src', 'list.ts'), 'export const mode = "legacy"\n')
+    await writeFile(join(directoryPath, 'src', 'dialog.ts'), 'export const open = false\n')
+    git(directoryPath, ['add', '-A'])
+    git(directoryPath, ['commit', '-m', 'base', '--quiet'])
+
+    // Branch 3/9 with 40 historical branch-only files
+    git(directoryPath, ['checkout', '-q', '-b', 'feature/epoch-gamma'])
+    await Promise.all(
+      Array.from({ length: 40 }, (_, idx) => {
+        const i = idx + 1
+        return writeFile(join(directoryPath, 'src', `b39-${i}.ts`), `export const m${i} = ${i}\n`)
+      }),
+    )
+    git(directoryPath, ['add', '-A'])
+    git(directoryPath, ['commit', '-m', '3/9 branch files', '--quiet'])
+
+    // Branch 4/9 off base
+    git(directoryPath, ['checkout', '-q', '-b', 'feature/epoch-alpha', 'HEAD~1'])
+    await writeFile(join(directoryPath, 'src', 'upstream-change.ts'), 'export const upstreamChange = true\n')
+    git(directoryPath, ['add', '-A'])
+    git(directoryPath, ['commit', '-m', '4/9 teammate commit', '--quiet'])
+
+    // Branch 5/9 off 4/9
+    git(directoryPath, ['checkout', '-q', '-b', 'feature/epoch-beta'])
+    await writeFile(join(directoryPath, 'src', 'seed-59.ts'), 'export const s59 = true\n')
+    git(directoryPath, ['add', '-A'])
+    git(directoryPath, ['commit', '-m', '5/9 seed', '--quiet'])
+
+    // Start directory on 3/9 before Session 4/9 begins
+    git(directoryPath, ['checkout', '-q', 'feature/epoch-gamma'])
+
+    // Patch synthetic Claude SDK fixture so real Electron Utility drives 3 live turns:
+    // Turn 1: clean branch switch 3/9 -> 4/9 (0 uncommitted edits -> NO card!)
+    // Turn 2: branch switch 4/9 -> 5/9 + 2 uncommitted file edits (2-file card, Undo disabled)
+    // Turn 3: same-HEAD edit on 5/9 (1-file card, Undo enabled)
+    const claudeFixturePath = join(fixture.directory, 'claude-sdk-fixture.mjs')
+    const claudeFixtureSource = await readFile(claudeFixturePath, 'utf8')
+    await writeFile(
+      claudeFixturePath,
+      claudeFixtureSource
+        .replace(
+          "import { randomUUID } from 'node:crypto'",
+          "import { execFileSync } from 'node:child_process'\nimport { randomUUID } from 'node:crypto'",
+        )
+        .replace(
+          "let answer='Claude fixture response.'",
+          [
+            "let answer='Claude fixture response.'",
+            "if (count === 1) { execFileSync('git', ['checkout', '-q', 'feature/epoch-alpha'], { cwd: process.cwd() }); answer = 'Switched cleanly to feature/epoch-alpha.' }",
+            "else if (count === 2) { execFileSync('git', ['checkout', '-q', 'feature/epoch-beta'], { cwd: process.cwd() }); writeFileSync(join(process.cwd(), 'src', 'list.ts'), 'export const mode = \"standalone\"\\n'); writeFileSync(join(process.cwd(), 'src', 'dialog.ts'), 'export const open = true\\n'); answer = 'Migrated 2 components on feature/epoch-beta.' }",
+            "else if (count === 3) { writeFileSync(join(process.cwd(), 'src', 'list.spec.ts'), 'export const spec = true\\n'); answer = 'Added list.spec.ts.' }",
+          ].join('\n    '),
+        ),
+    )
+
+    const projectId = randomUUID()
+    const sessionId = randomUUID()
+    const sessionTitle = 'Branch Epoch Session'
+    const db = await PactDatabase.open({ filePath: fixture.databaseFile, migrationsFolder })
+    try {
+      db.projectCatalogRepository.add({
+        id: projectId,
+        name: 'head-epoch-e2e',
+        directoryPath,
+        kind: 'git',
+        createdAt: seededCreatedAt,
+      })
+      db.sessionRepository.create(
+        { id: sessionId, projectId, title: sessionTitle, createdAt: seededCreatedAt },
+        {
+          lead: { agentId: 'claude', model: 'opus', effort: 'high' },
+          roles: [defaultBuiltInAdvisorRole('codex', { model: 'gpt-fixture', effort: 'medium' })],
+        },
+      )
+      db.sessionRepository.rename(sessionId, sessionTitle)
+    } finally {
+      db.close()
+    }
+
+    app = await fixture.launch({ PACT_TEST_SYSTEM_LOCALE: 'en-US' })
+    const window = await app.firstWindow()
+    await ensureWideWindow(app)
+    await window.getByRole('button', { name: sessionTitle, exact: true }).click()
+    const composer = window.getByRole('combobox', { name: 'Message', exact: true })
+
+    // Turn 1: Clean branch switch 3/9 -> 4/9
+    await composer.fill('Checkout feature/epoch-alpha')
+    await composer.press('Enter')
+    await expect(
+      window.getByText('Switched cleanly to feature/epoch-alpha.', { exact: true }),
+    ).toBeVisible({ timeout: 30_000 })
+    await expect(window.locator('[data-pact-live-activity-bar]')).toHaveCount(0)
+    await expect(window.locator('section[aria-label="Changes from this response"]')).toHaveCount(0)
+
+    // Turn 2: Cross-HEAD branch switch 4/9 -> 5/9 + 2 uncommitted edits
+    await composer.fill('Checkout feature/epoch-beta and edit 2 components')
+    await composer.press('Enter')
+    await expect(
+      window.getByText('Migrated 2 components on feature/epoch-beta.', { exact: true }),
+    ).toBeVisible({ timeout: 30_000 })
+    await expect(window.locator('[data-pact-live-activity-bar]')).toHaveCount(0)
+
+    // Turn 3: Same-HEAD follow-up edit on 5/9
+    await composer.fill('Add spec on feature/epoch-beta')
+    await composer.press('Enter')
+    await expect(window.getByText('Added list.spec.ts.', { exact: true })).toBeVisible({
+      timeout: 30_000,
+    })
+    await expect(window.locator('[data-pact-live-activity-bar]')).toHaveCount(0)
+
+    // Turn 1 clean branch switch produced zero card; Turn 2 (cross-HEAD) & Turn 3 (same-HEAD) exist.
+    const cards = window.locator('section[aria-label="Changes from this response"]')
+    await expect(cards).toHaveCount(2)
+    const card2 = cards.nth(0)
+    const card3 = cards.nth(1)
+    await expect(card2.getByText('Edited 2 files')).toBeVisible()
+    await expect(card2.getByRole('button', { name: 'Undo', exact: true })).toBeDisabled()
+    await expect(
+      card2.getByText('Git HEAD changed during this reply; automatic Undo is unavailable.'),
+    ).toBeAttached()
+    await expect(card3.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled()
+
+    // Open Whole session -> must show only post-epoch list.spec.ts (1 file), zero 40-file branch pollution!
+    await card2.getByRole('button', { name: 'View changes' }).click()
+    await window.getByRole('tab', { name: /Whole session/u }).click()
+    await expect(window.getByRole('tab', { name: /^Whole session\s*1$/u })).toBeVisible()
+    await expect(window.getByRole('button', { name: 'Revert all' })).toBeVisible()
+
+    // External terminal runs `git checkout -f feature/epoch-gamma` + edits `ext-39.ts`, then user focuses window!
+    git(directoryPath, ['checkout', '-q', '-f', 'feature/epoch-gamma'])
+    await writeFile(join(directoryPath, 'src', 'ext-39.ts'), 'export const ext = 1\n')
+    await window.evaluate(() => {
+      globalThis.dispatchEvent(new Event('focus'))
+    })
+    await expect(window.getByRole('button', { name: 'Revert all' })).toHaveCount(0)
+    await expect(window.getByText('ext-39.ts').first()).toBeVisible()
+
+    // Switch live to zh-Hans and verify localized cross-HEAD Undo reason!
+    await window.getByRole('button', { name: /^(?:Open settings|Settings\b)/u }).click()
+    await window.getByRole('button', { name: 'Appearance', exact: true }).click()
+    await window.getByRole('combobox', { name: 'Language' }).selectOption('zh-Hans')
+    await expect(window.locator('html')).toHaveAttribute('lang', 'zh-Hans')
+    await window.keyboard.press('Escape')
+    const zhCards = window.locator('[data-pact-workspace-changes]')
+    await expect(
+      zhCards.nth(0).getByText('此轮回复期间 Git 基准已变化，无法自动撤销。'),
+    ).toBeAttached()
+  } finally {
+    try {
+      if (app) await quitPact(app)
+    } finally {
+      await fixture.dispose()
+    }
+  }
+})

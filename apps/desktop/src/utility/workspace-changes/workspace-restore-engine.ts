@@ -520,6 +520,7 @@ async function writeFileAtomicInParent(
   mode: number,
   expectedExists: boolean,
   beforePublish: () => Promise<void>,
+  beforeTemp: (() => Promise<void>) | undefined,
   mutatedDirs: Set<string>,
   onDiskMutated: () => void,
 ): Promise<void> {
@@ -566,6 +567,7 @@ async function writeFileAtomicInParent(
   const tempPath = join(resolvedParent, `.pact-restore-${randomUUID()}.tmp`)
   let handle: Awaited<ReturnType<typeof open>> | undefined
   let tempOwned = true
+  await beforeTemp?.()
   try {
     handle = await open(
       tempPath,
@@ -762,6 +764,7 @@ export async function commitAndApplyDiskPlan(input: {
   signal: AbortSignal
   deadlineAt: number
   validatePlannedPaths?: ((plannedPaths: string[]) => void) | undefined
+  verifyBeforePublish?: (() => Promise<void>) | undefined
   captureProtectiveCheckpoint: () => Promise<SessionCheckpointRecord | null>
   onBeforeFirstWrite: (
     plannedPaths: string[],
@@ -883,6 +886,7 @@ export async function commitAndApplyDiskPlan(input: {
         ctx,
         del.path,
         async () => {
+          await input.verifyBeforePublish?.()
           checkApplyDeadline()
           await verifyExpectedLive(ctx, del, { fullHash: false, deletedPaths: deletedInPhase3 })
         },
@@ -894,6 +898,7 @@ export async function commitAndApplyDiskPlan(input: {
     }
     if (ctx.plannedEmptyDirs?.size) {
       checkApplyDeadline()
+      await input.verifyBeforePublish?.()
       await removePlannedEmptyDirs(
         ctx,
         ctx.plannedEmptyDirs,
@@ -922,9 +927,11 @@ export async function commitAndApplyDiskPlan(input: {
         item.mode ?? 0o644,
         item.expectedLive.exists || deletedInPhase3.has(item.path),
         async () => {
+          await input.verifyBeforePublish?.()
           checkApplyDeadline()
           await verifyExpectedLive(ctx, item, { fullHash: false, deletedPaths: deletedInPhase3 })
         },
+        input.verifyBeforePublish,
         mutatedDirs,
         markMutated,
       )
@@ -961,6 +968,7 @@ export async function executeRoundUndo(input: {
   targets: PersistedWorkspaceFileChange[]
   signal: AbortSignal
   deadlineAt: number
+  verifyBeforePublish?: (() => Promise<void>) | undefined
   captureProtectiveCheckpoint: () => Promise<SessionCheckpointRecord | null>
   onBeforeFirstWrite: (
     plannedPaths: string[],
@@ -1138,6 +1146,7 @@ export async function executeRoundUndo(input: {
     extraVerifyChecks: noopChecks,
     signal: input.signal,
     deadlineAt: input.deadlineAt,
+    verifyBeforePublish: input.verifyBeforePublish,
     captureProtectiveCheckpoint: input.captureProtectiveCheckpoint,
     onBeforeFirstWrite: input.onBeforeFirstWrite,
     ...(input.onDiskMutated ? { onDiskMutated: input.onDiskMutated } : {}),

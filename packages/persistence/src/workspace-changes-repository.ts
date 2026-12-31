@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, gte, inArray, lt, ne, or, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, gt, gte, inArray, lt, lte, ne, or, sql } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
 import { dirname, sep } from 'node:path'
 
@@ -22,9 +22,7 @@ import {
   workspaceChangesReadInputSchema,
   workspaceFileChangeSchema,
   type RuntimeAgentId,
-  type SessionChangeCheckpointState,
   type SessionChangeStepCursor,
-  type SessionChangeStep,
   type SessionChangeStepsListInput,
   type SessionChangeStepsPage,
   type SessionCheckpoint,
@@ -32,15 +30,12 @@ import {
   type WorkspaceChangeSet,
   type WorkspaceChangesPage,
   type WorkspaceChangesReadInput,
-  type WorkspaceFileChange,
   type WorkspaceUndoUnavailableCode,
 } from '@pact/contracts'
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
 import { appendAgentEvent } from './agent-event-journal.js'
-import { truncateUtf16Safe } from './conversation-repository/helpers.js'
-import { workspaceGenerationFor } from './live-predicates.js'
 import {
   agentEventJournal,
   agentRuns,
@@ -50,326 +45,59 @@ import {
   workspaceFileChanges,
   workspaceRestoreOps,
 } from './schema/index.js'
+import {
+  CROSS_HEAD_BEFORE_UNAVAILABLE_REASON,
+  CROSS_HEAD_UNDO_UNAVAILABLE_REASON,
+  type WorkspaceChangeSetRecord,
+  type SessionCheckpointRecord,
+  type PersistedWorkspaceFileChange,
+  type WorkspaceRestoreOpRecord,
+  aggregateWorkspaceFileStats,
+  stripInternalChangeSetFields,
+  buildWorkspaceChangeSetSummary,
+  parseJsonStringArray,
+  chunked,
+  toPublicSessionCheckpoint,
+  matchesPhysicalRoot,
+  sliceWorkspaceFilePage,
+  NOT_FORKED_SET_SQL,
+  FORKED_SET_SQL,
+  type CheckpointRoot,
+  EPOCH_EVENT,
+  epochJournalRunId,
+  type HistoricalStep,
+  type ChangeStepRow,
+  toChangeStep,
+  currentCheckpoints,
+} from './workspace-changes-repository-helpers.js'
+
+export {
+  CROSS_HEAD_BEFORE_UNAVAILABLE_REASON,
+  CROSS_HEAD_UNDO_UNAVAILABLE_REASON,
+  type WorkspaceChangeSetRecord,
+  type SessionCheckpointRecord,
+  type PersistedWorkspaceFileChange,
+  type WorkspaceRestoreOpRecord,
+  projectChangeSetGeneration,
+  buildWorkspaceChangeSetSummary,
+  compareUtf8Path,
+  toPublicSessionCheckpoint,
+  matchesPhysicalRoot,
+  paginateWorkspaceFileList,
+} from './workspace-changes-repository-helpers.js'
 
 const RECOVERABLE_SET_PAGE_ITEMS = 100
 const MAX_SKIPPED_PATHS_STORED = 256
 const PROTECTIVE_CHECKPOINT_RETENTION = 3
-
-export type WorkspaceChangeSetRecord = WorkspaceChangeSet & {
-  root: string
-  rootDevice: string | null
-  rootInode: string | null
-  preTreeOid: string | null
-  postTreeOid: string | null
-}
-
-export type SessionCheckpointRecord = SessionCheckpoint & {
-  rootDevice: string | null
-  rootInode: string | null
-  skippedPaths: string[]
-  incomplete: boolean
-}
-
-export type PersistedWorkspaceFileChange = WorkspaceFileChange & {
-  beforeBlobOid: string | null
-  afterBlobOid: string | null
-}
-
-export interface WorkspaceRestoreOpRecord {
-  id: string
-  projectId: string
-  sessionId: string
-  changeSetId: string | null
-  kind: 'undo' | 'checkpoint_restore' | 'hunk_reject'
-  status: 'applying' | 'recovery_required' | 'completed'
-  root: string
-  rootDevice: string | null
-  rootInode: string | null
-  protectiveCheckpointId: string | null
-  targetCheckpointId: string | null
-  targets: string[]
-  reason: string | null
-  createdAt: string
-  updatedAt: string
-}
-
-type WorkspaceChangesQueryDb = Pick<PactDrizzleDatabase, 'select'>
-
-interface WorkspaceFileSummaryStats {
-  visibleCount: number
-  undoableCount: number
-  notUndoneVisibleCount: number
-  incompleteCounts: boolean
-}
-
-function aggregateWorkspaceFileStats(
-  database: WorkspaceChangesQueryDb,
-  changeSetId: string,
-): WorkspaceFileSummaryStats {
-  const row = database
-    .select({
-      visibleCount: sql<number>`coalesce(sum(case when ${workspaceFileChanges.hidden} = 0 then 1 else 0 end), 0)`,
-      undoableCount: sql<number>`coalesce(sum(case when ${workspaceFileChanges.hidden} = 0 and ${workspaceFileChanges.undone} = 0 and ${workspaceFileChanges.reason} IS NULL then 1 else 0 end), 0)`,
-      notUndoneVisibleCount: sql<number>`coalesce(sum(case when ${workspaceFileChanges.hidden} = 0 and ${workspaceFileChanges.undone} = 0 then 1 else 0 end), 0)`,
-      incompleteCount: sql<number>`coalesce(sum(case when ${workspaceFileChanges.hidden} = 0 and (${workspaceFileChanges.additions} is null or ${workspaceFileChanges.deletions} is null) then 1 else 0 end), 0)`,
-    })
-    .from(workspaceFileChanges)
-    .where(eq(workspaceFileChanges.changeSetId, changeSetId))
-    .get()
-  return {
-    visibleCount: row?.visibleCount ?? 0,
-    undoableCount: row?.undoableCount ?? 0,
-    notUndoneVisibleCount: row?.notUndoneVisibleCount ?? 0,
-    incompleteCounts: (row?.incompleteCount ?? 0) > 0,
-  }
-}
-
-function firstUnavailableFileReason(
-  database: WorkspaceChangesQueryDb,
-  changeSetId: string,
-): string | null {
-  const row = database
-    .select({ reason: workspaceFileChanges.reason })
-    .from(workspaceFileChanges)
-    .where(
-      and(
-        eq(workspaceFileChanges.changeSetId, changeSetId),
-        eq(workspaceFileChanges.hidden, false),
-        eq(workspaceFileChanges.undone, false),
-        sql`${workspaceFileChanges.reason} IS NOT NULL`,
-      ),
-    )
-    .orderBy(asc(workspaceFileChanges.path))
-    .limit(1)
-    .get()
-  return row?.reason ?? null
-}
-
-function stripInternalChangeSetFields(row: typeof workspaceChangeSets.$inferSelect) {
-  const {
-    root,
-    rootDevice,
-    rootInode,
-    preTreeOid,
-    postTreeOid,
-    projectionPending: _projectionPending,
-    ...persisted
-  } = row
-  return { persisted, internal: { root, rootDevice, rootInode, preTreeOid, postTreeOid } }
-}
-
-export function projectChangeSetGeneration(
-  summary: WorkspaceChangeSet,
-  generation: number,
-): WorkspaceChangeSet {
-  const earlier = (summary.workspaceGeneration ?? 0) !== generation
-  const reason = earlier
-    ? 'Changes from an earlier workspace are read-only.'
-    : summary.undoUnavailableReason
-  return {
-    ...summary,
-    ...(earlier ? { undoableFileCount: 0 } : {}),
-    undoUnavailableReason: reason,
-    undoUnavailableCode: earlier ? 'earlier_workspace' : (summary.undoUnavailableCode ?? null),
-  }
-}
-
-/** Single authoritative summary builder shared by repository reads and publication validation. */
-export function buildWorkspaceChangeSetSummary(
-  database: WorkspaceChangesQueryDb,
-  row: typeof workspaceChangeSets.$inferSelect,
-): WorkspaceChangeSet {
-  const { persisted } = stripInternalChangeSetFields(row)
-  const stats = aggregateWorkspaceFileStats(database, row.id)
-  const roundWideBlocked =
-    persisted.state === 'undone' ||
-    persisted.state === 'recovery_required' ||
-    persisted.undoUnavailableReason !== null
-  const undoableFileCount = roundWideBlocked ? 0 : stats.undoableCount
-  const undoUnavailableReason =
-    persisted.undoUnavailableReason ??
-    (persisted.state !== 'undone' && stats.notUndoneVisibleCount > stats.undoableCount
-      ? (firstUnavailableFileReason(database, row.id) ??
-        'Complete Git snapshot versions are unavailable for Undo.')
-      : null)
-  const current = database
-    .select({ generation: sessions.workspaceGeneration })
-    .from(sessions)
-    .where(eq(sessions.id, row.sessionId))
-    .get()
-  return projectChangeSetGeneration(
-    workspaceChangeSetSchema.parse({
-      ...persisted,
-      undoableFileCount,
-      undoUnavailableReason,
-      undoUnavailableCode:
-        persisted.undoUnavailableCode ?? (undoUnavailableReason ? 'snapshot_unavailable' : null),
-      countsAvailable: !stats.incompleteCounts,
-    }),
-    current?.generation ?? -1,
-  )
-}
-
-function parseJsonStringArray(raw: string): string[] {
-  try {
-    const parsed: unknown = JSON.parse(raw)
-    if (!Array.isArray(parsed)) return []
-    return parsed.filter((item): item is string => typeof item === 'string')
-  } catch {
-    return []
-  }
-}
-
-function* chunked<T>(items: readonly T[], size = 128): Generator<T[]> {
-  for (let offset = 0; offset < items.length; offset += size) {
-    yield items.slice(offset, offset + size)
-  }
-}
-
-export function compareUtf8Path(a: string, b: string): number {
-  return Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'))
-}
-
-export function toPublicSessionCheckpoint(
-  row: SessionCheckpointRecord | typeof sessionCheckpoints.$inferSelect,
-): SessionCheckpoint {
-  const { rootDevice: _d, rootInode: _i, incomplete: _inc, ...rest } = row
-  const {
-    skippedPaths: _sp,
-    skippedPathsJson: _sj,
-    ...publicFields
-  } = rest as Record<string, unknown>
-  return sessionCheckpointSchema.parse(publicFields)
-}
-
-export function matchesPhysicalRoot(
-  storedDevice: string | null,
-  storedInode: string | null,
-  expectedDevice: string | null | undefined,
-  expectedInode: string | null | undefined,
-): boolean {
-  if (!storedDevice || !storedInode || !expectedDevice || !expectedInode) return true
-  return storedDevice === expectedDevice && storedInode === expectedInode
-}
-
-function sliceWorkspaceFilePage(
-  candidates: readonly WorkspaceFileChange[],
-  hasRowsBeyond: boolean,
-  buildEnvelope: (files: WorkspaceFileChange[], nextPath: string | null) => unknown,
-): { files: WorkspaceFileChange[]; nextPath: string | null } {
-  const encoder = new TextEncoder()
-  const files: WorkspaceFileChange[] = []
-  for (let index = 0; index < candidates.length; index += 1) {
-    const candidate = candidates[index]!
-    const hasMoreAfter = index < candidates.length - 1 || hasRowsBeyond
-    const candidateNext = hasMoreAfter ? candidate.path : null
-    const probe = [...files, candidate]
-    if (
-      encoder.encode(JSON.stringify(buildEnvelope(probe, candidateNext))).byteLength >
-        WORKSPACE_CHANGES_PAGE_BYTES &&
-      files.length > 0
-    ) {
-      break
-    }
-    files.push(candidate)
-  }
-  const hasMore = files.length < candidates.length || hasRowsBeyond
-  return { files, nextPath: hasMore ? (files.at(-1)?.path ?? null) : null }
-}
-
-export function paginateWorkspaceFileList(
-  allFiles: readonly WorkspaceFileChange[],
-  afterPath: string | undefined,
-  buildEnvelope: (files: WorkspaceFileChange[], nextPath: string | null) => unknown,
-): { files: WorkspaceFileChange[]; nextPath: string | null } {
-  const sorted = [...allFiles].toSorted((a, b) => compareUtf8Path(a.path, b.path))
-  const filtered =
-    afterPath === undefined
-      ? sorted
-      : sorted.filter((file) => compareUtf8Path(file.path, afterPath) > 0)
-  return sliceWorkspaceFilePage(
-    filtered.slice(0, WORKSPACE_CHANGE_PAGE_FILES),
-    filtered.length > WORKSPACE_CHANGE_PAGE_FILES,
-    buildEnvelope,
-  )
-}
+const AGED_OUT_REASON =
+  'This round aged out of the retained checkpoint window; its Git snapshot is no longer pinned for Undo.'
+const INTERRUPTED_RESTORE_PREFIX =
+  'A previous Undo or Checkpoint Restore did not confirm completion'
 
 /** Durable Git-ref checkpoint, round change-set, and restore-intent metadata; Utility owns Git subprocesses and disk I/O. */
-const NOT_FORKED_SET_SQL = sql`NOT EXISTS (SELECT 1 FROM ${agentRuns} r WHERE r.id=${workspaceChangeSets.runId} AND r.fork_source_run_id IS NOT NULL)`
-const FORKED_SET_SQL = sql`EXISTS (SELECT 1 FROM ${agentRuns} r WHERE r.id=${workspaceChangeSets.runId} AND r.fork_source_run_id IS NOT NULL)`
-
-type CheckpointRoot = { rootDevice: string; rootInode: string }
-
-type HistoricalStep = SessionChangeStep | (Omit<SessionChangeStep, 'state'> & { state: 'undone' })
-type ChangeStepRow = Omit<
-  HistoricalStep,
-  'promptSummary' | 'promptKind' | 'preCheckpointState' | 'postCheckpointState'
-> & {
-  rid: number
-  prompt_raw: string | null
-  terminal_attachments_json: string | null
-  conversation_attachments_json: string | null
-  has_images: number
-  alive_pre_cp_id: string | null
-  pre_cp_incomplete: number | null
-  alive_post_cp_id: string | null
-  post_cp_incomplete: number | null
-  post_sequence: number | null
-}
-
-function hasAttachments(json: string | null): boolean {
-  return json !== null && /^\s*\[\s*[^\s\]]/u.test(json)
-}
-
-function checkpointState(
-  aliveId: string | null,
-  incomplete: number | null,
-): SessionChangeCheckpointState {
-  return aliveId === null ? 'pruned' : incomplete ? 'incomplete' : 'available'
-}
-
-function toChangeStep({
-  rid: _rid,
-  prompt_raw,
-  terminal_attachments_json,
-  conversation_attachments_json,
-  has_images,
-  alive_pre_cp_id,
-  pre_cp_incomplete,
-  alive_post_cp_id,
-  post_cp_incomplete,
-  post_sequence: _sequence,
-  ...step
-}: ChangeStepRow): HistoricalStep {
-  const promptSummary = truncateUtf16Safe((prompt_raw ?? '').replace(/\s+/gu, ' ').trim(), 140)
-  const promptKind = promptSummary
-    ? 'text'
-    : has_images
-      ? 'image'
-      : hasAttachments(terminal_attachments_json)
-        ? 'terminal'
-        : hasAttachments(conversation_attachments_json)
-          ? 'conversation'
-          : 'empty'
-  return {
-    ...step,
-    promptSummary,
-    promptKind,
-    preCheckpointState: checkpointState(alive_pre_cp_id, pre_cp_incomplete),
-    postCheckpointState: checkpointState(alive_post_cp_id, post_cp_incomplete),
-  }
-}
-
-function currentCheckpoints(sessionId: string, root?: CheckpointRoot) {
-  return and(
-    eq(sessionCheckpoints.sessionId, sessionId),
-    eq(sessionCheckpoints.workspaceGeneration, workspaceGenerationFor(sessionId)),
-    root && eq(sessionCheckpoints.rootDevice, root.rootDevice),
-    root && eq(sessionCheckpoints.rootInode, root.rootInode),
-  )
-}
-
 export class WorkspaceChangesRepository {
+  static readonly CROSS_HEAD_BEFORE_UNAVAILABLE_REASON = CROSS_HEAD_BEFORE_UNAVAILABLE_REASON
+  static readonly CROSS_HEAD_UNDO_UNAVAILABLE_REASON = CROSS_HEAD_UNDO_UNAVAILABLE_REASON
   static readonly CONCURRENT_OVERLAP_REASON =
     'Another Session or Run overlapped in this Project concurrently; inspect or restore via Session Checkpoints instead of per-round Undo.'
 
@@ -389,6 +117,7 @@ export class WorkspaceChangesRepository {
   }
 
   recordCheckpoint(input: {
+    anchorSessionEpoch?: boolean
     id?: string
     sessionId: string
     projectId: string
@@ -453,6 +182,51 @@ export class WorkspaceChangesRepository {
       if (checkpoint.pinned) {
         this.assertPinLimitAvailable(checkpoint.sessionId)
       }
+      const runId = epochJournalRunId(
+        checkpoint.sessionId,
+        workspaceGeneration,
+        rootDevice,
+        rootInode,
+      )
+      const anchors: SessionCheckpoint[] = []
+      if (input.anchorSessionEpoch && checkpoint.kind !== 'protective_restore')
+        anchors.push(checkpoint)
+      if (
+        !input.anchorSessionEpoch &&
+        checkpoint.kind !== 'protective_restore' &&
+        checkpoint.headCommitOid !== null &&
+        !this.database
+          .get(sql`SELECT 1 FROM agent_event_journal WHERE session_id=${checkpoint.sessionId}
+            AND run_id=${runId} AND event_type=${EPOCH_EVENT} LIMIT 1`)
+      ) {
+        const root = rootDevice && rootInode ? { rootDevice, rootInode } : undefined
+        const existing = this.resolveSessionEpochBaseline(checkpoint.sessionId, root)
+        if (
+          existing.status === 'ok' &&
+          (existing.checkpoint.kind === 'task_baseline' || existing.reanchored) &&
+          existing.checkpoint.rootDevice === rootDevice &&
+          existing.checkpoint.rootInode === rootInode
+        ) {
+          anchors.push(existing.checkpoint)
+          // Legacy imports without a continuity decision can themselves cross a branch boundary.
+          if (input.anchorSessionEpoch === undefined) {
+            const prev = this.findLatestCheckpoint(checkpoint.sessionId, {
+              excludeProtective: true,
+              ...(root ? { root } : {}),
+            })
+            if (
+              prev?.headCommitOid &&
+              prev.headCommitOid !== checkpoint.headCommitOid &&
+              (prev.treeOid !== checkpoint.treeOid ||
+                prev.incomplete ||
+                incomplete ||
+                prev.skippedPaths.length ||
+                skippedPaths.length)
+            )
+              anchors.push(checkpoint)
+          }
+        }
+      }
       this.database
         .insert(sessionCheckpoints)
         .values({
@@ -463,6 +237,23 @@ export class WorkspaceChangesRepository {
           incomplete,
         })
         .run()
+      for (const anchor of anchors) {
+        appendAgentEvent(this.database, {
+          sessionId: checkpoint.sessionId,
+          runId,
+          eventType: EPOCH_EVENT,
+          payload: JSON.stringify({
+            version: 1,
+            checkpointId: anchor.id,
+            checkpointSequence: anchor.sequence,
+            headCommitOid: anchor.headCommitOid,
+            workspaceGeneration,
+            rootDevice,
+            rootInode,
+          }),
+          createdAt: checkpoint.createdAt,
+        })
+      }
     })
     return { ...checkpoint, rootDevice, rootInode, skippedPaths, incomplete }
   }
@@ -476,6 +267,33 @@ export class WorkspaceChangesRepository {
       )
       .get()
     return row ? WorkspaceChangesRepository.toCheckpointRecord(row) : undefined
+  }
+
+  // A surviving copy of the same tree cannot establish the original checkpoint's HEAD.
+  findUndoCheckpoints(record: WorkspaceChangeSetRecord, root: CheckpointRoot) {
+    const { preCheckpointId, postCheckpointId, preTreeOid, postTreeOid } = record
+    if (
+      !preCheckpointId ||
+      !postCheckpointId ||
+      preCheckpointId === postCheckpointId ||
+      !preTreeOid ||
+      !postTreeOid
+    )
+      return undefined
+    const resolve = (id: string, treeOid: string) => {
+      const cp = this.findCheckpoint(record.sessionId, id)
+      return cp &&
+        cp.projectId === record.projectId &&
+        (cp.workspaceGeneration ?? 0) === (record.workspaceGeneration ?? 0) &&
+        cp.rootDevice === root.rootDevice &&
+        cp.rootInode === root.rootInode &&
+        cp.treeOid === treeOid
+        ? cp
+        : undefined
+    }
+    const pre = resolve(preCheckpointId, preTreeOid)
+    const post = resolve(postCheckpointId, postTreeOid)
+    return pre && post ? { pre, post } : undefined
   }
 
   private recentChangeSteps(
@@ -513,8 +331,10 @@ export class WorkspaceChangesRepository {
           AND cp.sequence=${upToSequence}`)
       if (!cut) return []
       if (cut.kind === 'turn_settled') {
-        if (cut.rid === null || cut.closedAt === null) return []
-        atCheckpoint = sql`AND (created_at,rowid) <= (${cut.closedAt},${cut.rid})`
+        atCheckpoint =
+          cut.rid === null || cut.closedAt === null
+            ? sql`AND created_at <= ${cut.createdAt}`
+            : sql`AND (created_at,rowid) <= (${cut.closedAt},${cut.rid})`
       } else {
         // A non-step checkpoint cannot order rounds tied on its timestamp.
         atCheckpoint = sql`AND created_at < ${cut.createdAt}`
@@ -523,13 +343,21 @@ export class WorkspaceChangesRepository {
     return this.database.all<ChangeStepRow>(sql`
       WITH recent AS MATERIALIZED (
         SELECT id, run_id, pre_checkpoint_id, post_checkpoint_id, file_count,
-               additions, deletions, state, created_at, finalized_at, rowid AS rid
+               additions, deletions, state, created_at, finalized_at, undo_unavailable_reason, rowid AS rid
         FROM workspace_change_sets
         WHERE session_id = ${sessionId} AND workspace_generation = ${session.generation}
           ${upToSequence === undefined ? sql`AND state != 'undone'` : sql.empty()}
           AND state != 'recording' AND file_count > 0
           ${before}
           ${atCheckpoint}
+          ${
+            upToSequence === undefined
+              ? sql.empty()
+              : sql`AND NOT EXISTS (
+            SELECT 1 FROM session_checkpoints p
+            WHERE p.id = workspace_change_sets.post_checkpoint_id AND p.sequence > ${upToSequence}
+          ) AND NOT EXISTS (SELECT 1 FROM session_checkpoints pre WHERE pre.id=workspace_change_sets.pre_checkpoint_id AND pre.sequence >= ${upToSequence})`
+          }
         ORDER BY created_at DESC, rowid DESC
         LIMIT ${limit}
       )
@@ -542,6 +370,8 @@ export class WorkspaceChangesRepository {
              substr(cm.content, 1, 160) AS prompt_raw,
              cm.terminal_attachments_json, cm.conversation_attachments_json,
              EXISTS(SELECT 1 FROM conversation_message_images cmi WHERE cmi.message_id = cm.id LIMIT 1) AS has_images,
+             pre_cp.head_commit_oid AS pre_head_oid, post_cp.head_commit_oid AS post_head_oid,
+             pre_cp.sequence AS pre_sequence, r.undo_unavailable_reason AS undo_reason,
              pre_cp.id AS alive_pre_cp_id, pre_cp.incomplete AS pre_cp_incomplete,
              post_cp.id AS alive_post_cp_id, post_cp.incomplete AS post_cp_incomplete, post_cp.sequence AS post_sequence
       FROM recent r
@@ -557,18 +387,40 @@ export class WorkspaceChangesRepository {
     sessionId: string,
     maxSteps = SESSION_LINE_ORIGINS_MAX_CHECKPOINTS,
     upToSequence?: number,
+    afterSequence?: number,
   ) {
     const limit = Math.min(SESSION_LINE_ORIGINS_MAX_CHECKPOINTS, Math.trunc(maxSteps))
     if (!(limit > 0)) return []
+    const afterAnchorCreatedAt =
+      afterSequence === undefined
+        ? undefined
+        : this.database
+            .select({ createdAt: sessionCheckpoints.createdAt })
+            .from(sessionCheckpoints)
+            .where(
+              and(currentCheckpoints(sessionId), eq(sessionCheckpoints.sequence, afterSequence)),
+            )
+            .get()?.createdAt
     const steps: HistoricalStep[] = []
     for (const row of this.recentChangeSteps(sessionId, limit, undefined, upToSequence)) {
-      if (
-        upToSequence !== undefined &&
-        row.post_sequence !== null &&
-        row.post_sequence > upToSequence
-      )
-        break
-      steps.push(toChangeStep(row))
+      if (afterSequence !== undefined) {
+        if (row.post_sequence === null) {
+          // Keep a missing post image as a stop marker so tracing cannot jump to the baseline.
+          const inEpoch =
+            row.pre_sequence !== null
+              ? row.pre_sequence >= afterSequence
+              : afterAnchorCreatedAt !== undefined &&
+                (row.finalizedAt ?? row.createdAt) >= afterAnchorCreatedAt
+          if (inEpoch) steps.push(toChangeStep(row, afterSequence))
+          break
+        }
+        if (
+          row.post_sequence <= afterSequence ||
+          (row.pre_sequence !== null && row.pre_sequence < afterSequence)
+        )
+          break
+      }
+      steps.push(toChangeStep(row, afterSequence))
     }
     if (!steps.length) return []
     const files = this.database
@@ -642,20 +494,145 @@ export class WorkspaceChangesRepository {
   findBaselineCheckpoint(
     sessionId: string,
     root?: CheckpointRoot,
+    upToSequence?: number,
   ): SessionCheckpointRecord | undefined {
-    const row = this.database
-      .select()
+    const result = this.resolveSessionEpochBaseline(sessionId, root, upToSequence)
+    return result.status === 'ok' ? result.checkpoint : undefined
+  }
+
+  resolveSessionEpochBaseline(
+    sessionId: string,
+    root?: CheckpointRoot,
+    upToSequence?: number,
+  ):
+    | { status: 'ok'; checkpoint: SessionCheckpointRecord; reanchored: boolean }
+    | { status: 'empty' }
+    | { status: 'unavailable'; reason: string } {
+    const session = this.database
+      .select({ generation: sessions.workspaceGeneration })
+      .from(sessions)
+      .where(eq(sessions.id, sessionId))
+      .get()
+    if (!session) return { status: 'empty' }
+    const identity = root ?? this.findLatestCheckpoint(sessionId, { excludeProtective: true })
+    if (!identity) return { status: 'empty' }
+    const { rootDevice, rootInode } = identity
+    const events = this.database
+      .select({ payload: sql<string>`substr(${agentEventJournal.payload},1,4096)` })
+      .from(agentEventJournal)
+      .where(
+        and(
+          eq(agentEventJournal.sessionId, sessionId),
+          eq(
+            agentEventJournal.runId,
+            epochJournalRunId(sessionId, session.generation, rootDevice, rootInode),
+          ),
+          eq(agentEventJournal.eventType, EPOCH_EVENT),
+        ),
+      )
+      .orderBy(desc(agentEventJournal.sequence))
+      .limit(upToSequence === undefined ? 1 : 128)
+      .all()
+    if (events.length) {
+      const unavailable = {
+        status: 'unavailable',
+        reason: 'The current Session baseline checkpoint is no longer available.',
+      } as const
+      for (const event of events) {
+        let fact: unknown
+        try {
+          fact = JSON.parse(event.payload)
+        } catch {
+          continue
+        }
+        if (
+          !fact ||
+          typeof fact !== 'object' ||
+          !('version' in fact) ||
+          fact.version !== 1 ||
+          !('checkpointSequence' in fact) ||
+          typeof fact.checkpointSequence !== 'number' ||
+          (upToSequence !== undefined && fact.checkpointSequence > upToSequence)
+        )
+          continue
+        if (
+          !(
+            'checkpointId' in fact &&
+            'headCommitOid' in fact &&
+            'workspaceGeneration' in fact &&
+            'rootDevice' in fact &&
+            'rootInode' in fact
+          ) ||
+          typeof fact.checkpointId !== 'string' ||
+          fact.workspaceGeneration !== session.generation ||
+          fact.rootDevice !== rootDevice ||
+          fact.rootInode !== rootInode
+        )
+          return unavailable
+        const cp = this.findCheckpoint(sessionId, fact.checkpointId)
+        if (
+          !cp ||
+          cp.kind === 'protective_restore' ||
+          (cp.workspaceGeneration ?? 0) !== session.generation ||
+          cp.sequence !== fact.checkpointSequence ||
+          cp.headCommitOid !== fact.headCommitOid ||
+          cp.rootDevice !== rootDevice ||
+          cp.rootInode !== rootInode
+        )
+          return unavailable
+        return { status: 'ok', checkpoint: cp, reanchored: true }
+      }
+      return unavailable
+    }
+
+    // Older sessions have no epoch facts. Infer only discontinuities visible in retained snapshots.
+    const scope = rootDevice && rootInode ? { rootDevice, rootInode } : undefined
+    const rows = this.database
+      .select({
+        id: sessionCheckpoints.id,
+        kind: sessionCheckpoints.kind,
+        sequence: sessionCheckpoints.sequence,
+        treeOid: sessionCheckpoints.treeOid,
+        headCommitOid: sessionCheckpoints.headCommitOid,
+        incomplete: sessionCheckpoints.incomplete,
+        skipped: sql<number>`${sessionCheckpoints.skippedPathsJson} <> '[]'`,
+      })
       .from(sessionCheckpoints)
       .where(
-        and(currentCheckpoints(sessionId, root), ne(sessionCheckpoints.kind, 'protective_restore')),
+        and(
+          currentCheckpoints(sessionId, scope),
+          upToSequence === undefined ? undefined : lte(sessionCheckpoints.sequence, upToSequence),
+          ne(sessionCheckpoints.kind, 'protective_restore'),
+        ),
       )
-      .orderBy(
-        sql`case when ${sessionCheckpoints.kind} = 'task_baseline' then 0 else 1 end`,
-        asc(sessionCheckpoints.sequence),
-      )
-      .limit(1)
-      .get()
-    return row ? WorkspaceChangesRepository.toCheckpointRecord(row) : undefined
+      .orderBy(desc(sessionCheckpoints.sequence))
+      .limit(128)
+      .all()
+      .toReversed()
+    let anchor = rows.find((row) => row.kind === 'task_baseline') ?? rows[0]
+    if (!anchor) return { status: 'empty' }
+    let reanchored = false
+    let prev: (typeof rows)[number] | undefined
+    for (const curr of rows) {
+      // Legacy NULL can mean missing metadata. Compare consecutive known HEADs only.
+      if (curr.headCommitOid === null) continue
+      if (
+        curr.sequence > anchor.sequence &&
+        prev &&
+        prev.headCommitOid !== curr.headCommitOid &&
+        (prev.treeOid !== curr.treeOid ||
+          prev.incomplete ||
+          curr.incomplete ||
+          prev.skipped ||
+          curr.skipped)
+      ) {
+        anchor = curr
+        reanchored = true
+      }
+      prev = curr
+    }
+    const checkpoint = this.findCheckpoint(sessionId, anchor.id)
+    return checkpoint ? { status: 'ok', checkpoint, reanchored } : { status: 'empty' }
   }
 
   findLatestCheckpoint(
@@ -793,25 +770,23 @@ export class WorkspaceChangesRepository {
   ): SessionCheckpointRecord[] {
     const maxBatch = Math.max(1, Math.min(64, options.maxBatch ?? 64))
     const protectedIds = new Set<string>(options.extraProtectedIds)
+    const root =
+      options.rootDevice && options.rootInode
+        ? { rootDevice: options.rootDevice, rootInode: options.rootInode }
+        : undefined
     const pickAnchor = (filter: ReturnType<typeof eq>, ascending = false) =>
       this.database
         .select({ id: sessionCheckpoints.id, projectId: sessionCheckpoints.projectId })
         .from(sessionCheckpoints)
-        .where(
-          and(
-            currentCheckpoints(
-              sessionId,
-              options.rootDevice && options.rootInode
-                ? { rootDevice: options.rootDevice, rootInode: options.rootInode }
-                : undefined,
-            ),
-            filter,
-          ),
-        )
+        .where(and(currentCheckpoints(sessionId, root), filter))
         .orderBy(ascending ? asc(sessionCheckpoints.sequence) : desc(sessionCheckpoints.sequence))
         .limit(1)
         .get()
+    const resolvedEpoch = this.resolveSessionEpochBaseline(sessionId, root)
     const anchors = [
+      resolvedEpoch.status === 'ok' && resolvedEpoch.reanchored
+        ? resolvedEpoch.checkpoint
+        : undefined,
       pickAnchor(eq(sessionCheckpoints.kind, 'task_baseline'), true),
       pickAnchor(eq(sessionCheckpoints.kind, 'protective_restore')),
       pickAnchor(ne(sessionCheckpoints.kind, 'protective_restore')),
@@ -1009,8 +984,6 @@ export class WorkspaceChangesRepository {
   deleteCheckpoints(ids: string[]): WorkspaceChangeSet[] {
     if (ids.length === 0) return []
     const affectedIds = new Set<string>()
-    const agedOutReason =
-      'This round aged out of the retained checkpoint window; its Git snapshot is no longer pinned for Undo.'
     this.database.transaction(() => {
       const deleting: Array<{
         projectId: string
@@ -1019,7 +992,7 @@ export class WorkspaceChangesRepository {
         rootDevice: string | null
         rootInode: string | null
       }> = []
-      const directSetIds = new Set<string>()
+      const directSets = new Map<string, Partial<typeof workspaceChangeSets.$inferInsert>>()
       for (const chunk of chunked(ids)) {
         deleting.push(
           ...this.database
@@ -1035,7 +1008,13 @@ export class WorkspaceChangesRepository {
             .all(),
         )
         for (const r of this.database
-          .select({ id: workspaceChangeSets.id })
+          .select({
+            id: workspaceChangeSets.id,
+            state: workspaceChangeSets.state,
+            reason: workspaceChangeSets.undoUnavailableReason,
+            code: workspaceChangeSets.undoUnavailableCode,
+            forked: FORKED_SET_SQL,
+          })
           .from(workspaceChangeSets)
           .where(
             or(
@@ -1044,7 +1023,18 @@ export class WorkspaceChangesRepository {
             ),
           )
           .all()) {
-          directSetIds.add(r.id)
+          // ON DELETE SET NULL removes at least one of these exact checkpoint identities.
+          const lostIdentity = !r.forked && (r.state === 'ready' || r.state === 'mixed')
+          directSets.set(
+            r.id,
+            lostIdentity
+              ? {
+                  state: 'mixed',
+                  undoUnavailableReason: r.reason ?? AGED_OUT_REASON,
+                  undoUnavailableCode: r.code ?? 'snapshot_aged_out',
+                }
+              : {},
+          )
         }
       }
       if (deleting.length === 0) return
@@ -1169,16 +1159,16 @@ export class WorkspaceChangesRepository {
             degradedIds.add(setRow.id)
             this.bumpChangeSet(setRow.id, {
               state: 'mixed',
-              undoUnavailableReason: setRow.undoUnavailableReason ?? agedOutReason,
+              undoUnavailableReason: setRow.undoUnavailableReason ?? AGED_OUT_REASON,
               undoUnavailableCode: setRow.undoUnavailableCode ?? 'snapshot_aged_out',
             })
             affectedIds.add(setRow.id)
           }
         }
       }
-      for (const setId of directSetIds) {
+      for (const [setId, fields] of directSets) {
         if (degradedIds.has(setId)) continue
-        this.bumpChangeSet(setId, {})
+        this.bumpChangeSet(setId, fields)
         affectedIds.add(setId)
       }
     })
@@ -1417,8 +1407,7 @@ export class WorkspaceChangesRepository {
 
   /** Reconciles any `applying` restore ops left by a crash into `recovery_required` on startup (zero disk writes). */
   reconcileInterruptedRestoreOps(): WorkspaceChangeSet[] {
-    const reason =
-      'A previous Undo or Checkpoint Restore did not confirm completion before Pact exited. Inspect workspace files or restore from the protective checkpoint.'
+    const reason = `${INTERRUPTED_RESTORE_PREFIX} before Pact exited. Inspect workspace files or restore from the protective checkpoint.`
     return this.database
       .select({ id: workspaceRestoreOps.id })
       .from(workspaceRestoreOps)
@@ -1453,11 +1442,13 @@ export class WorkspaceChangesRepository {
     options?: { clearOrphanedApplying?: boolean; excludeOpId?: string | undefined },
   ): string[] {
     const updatedSetIds: string[] = []
+    const resolvedReasons = new Map<string, Set<string>>()
     const matches = (r: { rootDevice: string | null; rootInode: string | null }) =>
       matchesPhysicalRoot(r.rootDevice, r.rootInode, rootDevice, rootInode)
     const ops = this.database
       .select({
         id: workspaceRestoreOps.id,
+        changeSetId: workspaceRestoreOps.changeSetId,
         rootDevice: workspaceRestoreOps.rootDevice,
         rootInode: workspaceRestoreOps.rootInode,
         reason: workspaceRestoreOps.reason,
@@ -1474,6 +1465,11 @@ export class WorkspaceChangesRepository {
       .all()
     for (const op of ops) {
       if (op.id === options?.excludeOpId || !matches(op)) continue
+      if (op.changeSetId && op.reason !== null) {
+        const reasons = resolvedReasons.get(op.changeSetId) ?? new Set<string>()
+        reasons.add(op.reason)
+        resolvedReasons.set(op.changeSetId, reasons)
+      }
       this.database
         .update(workspaceRestoreOps)
         .set({
@@ -1485,11 +1481,7 @@ export class WorkspaceChangesRepository {
         .run()
     }
     const sets = this.database
-      .select({
-        id: workspaceChangeSets.id,
-        rootDevice: workspaceChangeSets.rootDevice,
-        rootInode: workspaceChangeSets.rootInode,
-      })
+      .select()
       .from(workspaceChangeSets)
       .where(
         and(
@@ -1502,16 +1494,53 @@ export class WorkspaceChangesRepository {
     for (const setRow of sets) {
       if (!matches(setRow)) continue
       const stats = aggregateWorkspaceFileStats(this.database, setRow.id)
+      let { undoUnavailableReason, undoUnavailableCode } = setRow
+      if (
+        undoUnavailableReason !== null &&
+        undoUnavailableCode === 'snapshot_unavailable' &&
+        undoUnavailableReason !== CROSS_HEAD_UNDO_UNAVAILABLE_REASON &&
+        (resolvedReasons.get(setRow.id)?.has(undoUnavailableReason) ||
+          undoUnavailableReason.startsWith(INTERRUPTED_RESTORE_PREFIX))
+      ) {
+        undoUnavailableReason = null
+        undoUnavailableCode = null
+      }
+      if (undoUnavailableReason === null) {
+        // Recovery projects historical metadata. Undo separately verifies distinct IDs, trees and refs.
+        const resolve = (id: string | null) => {
+          const cp = id && this.findCheckpoint(setRow.sessionId, id)
+          return cp &&
+            cp.projectId === setRow.projectId &&
+            (cp.workspaceGeneration ?? 0) === setRow.workspaceGeneration &&
+            matchesPhysicalRoot(
+              cp.rootDevice,
+              cp.rootInode,
+              rootDevice ?? setRow.rootDevice,
+              rootInode ?? setRow.rootInode,
+            )
+            ? cp
+            : undefined
+        }
+        const pre = resolve(setRow.preCheckpointId)
+        const post = resolve(setRow.postCheckpointId)
+        if (!pre || !post || !setRow.preTreeOid || !setRow.postTreeOid) {
+          undoUnavailableReason = AGED_OUT_REASON
+          undoUnavailableCode = 'snapshot_aged_out'
+        } else if (pre.headCommitOid !== post.headCommitOid) {
+          undoUnavailableReason = CROSS_HEAD_UNDO_UNAVAILABLE_REASON
+          undoUnavailableCode = 'snapshot_unavailable'
+        }
+      }
       const nextState =
         stats.visibleCount > 0 && stats.notUndoneVisibleCount === 0
           ? ('undone' as const)
-          : stats.undoableCount === stats.notUndoneVisibleCount
+          : undoUnavailableReason === null && stats.undoableCount === stats.notUndoneVisibleCount
             ? ('ready' as const)
             : ('mixed' as const)
       this.bumpChangeSet(setRow.id, {
         state: nextState,
-        undoUnavailableReason: null,
-        undoUnavailableCode: null,
+        undoUnavailableReason,
+        undoUnavailableCode,
       })
       updatedSetIds.push(setRow.id)
     }
@@ -1659,7 +1688,10 @@ export class WorkspaceChangesRepository {
       }
       const visible = parsedFiles.filter((file) => !file.hidden)
       const stats = aggregateWorkspaceFileStats(this.database, input.id)
-      const effectiveReason = current.undoUnavailableReason ?? roundWideReason
+      const crossHead = roundWideReason === CROSS_HEAD_UNDO_UNAVAILABLE_REASON
+      const effectiveReason = crossHead
+        ? roundWideReason
+        : (current.undoUnavailableReason ?? roundWideReason)
       const nextState =
         current.state === 'recovery_required'
           ? ('recovery_required' as const)
@@ -1679,7 +1711,11 @@ export class WorkspaceChangesRepository {
         undoUnavailableCode:
           nextState === 'undone' || effectiveReason === null
             ? null
-            : (current.undoUnavailableCode ?? input.undoUnavailableCode ?? 'snapshot_unavailable'),
+            : crossHead
+              ? 'snapshot_unavailable'
+              : (current.undoUnavailableCode ??
+                input.undoUnavailableCode ??
+                'snapshot_unavailable'),
         effectsUncertain: Boolean(current.effectsUncertain || input.effectsUncertain),
         finalizedAt: current.finalizedAt ?? new Date().toISOString(),
         projectionPending:
@@ -1690,7 +1726,10 @@ export class WorkspaceChangesRepository {
   }
 
   /** Drops an untouched 0-file recording row cleanly so read-only turns leave no ghost change set. */
-  discardEmptyRecording(id: string, reason: 'unchanged' | 'unstarted' = 'unchanged'): boolean {
+  discardEmptyRecording(
+    id: string,
+    reason: 'unchanged' | 'unstarted' | 'head_changed' = 'unchanged',
+  ): boolean {
     return this.database.transaction(() => {
       const r = this.find(id)
       if (!r || r.state !== 'recording') return false
@@ -2258,6 +2297,7 @@ export class WorkspaceChangesRepository {
     row: typeof workspaceFileChanges.$inferSelect,
   ): PersistedWorkspaceFileChange {
     const available = row.reason === null
+    const uncertainBefore = row.reason === CROSS_HEAD_BEFORE_UNAVAILABLE_REASON
     return {
       ...workspaceFileChangeSchema.parse({
         path: row.path,
@@ -2269,9 +2309,11 @@ export class WorkspaceChangesRepository {
         deletions: row.deletions,
         hidden: row.hidden,
         reason: row.reason,
-        beforeAvailable: available,
-        afterAvailable: available,
-        modeKnown: available,
+        beforeAvailable: uncertainBefore ? row.beforeBlobOid !== null : available,
+        afterAvailable: uncertainBefore
+          ? row.afterBlobOid !== null || row.kind === 'deleted'
+          : available,
+        modeKnown: uncertainBefore ? row.afterBlobOid !== null : available,
         undoStrategy: available ? 'three_way' : 'unavailable',
         undone: row.undone,
       }),
