@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { usesLegacyTsConfig } from './legacy-tsconfig'
+import { analyzeTsConfigCompatibility, usesLegacyTsConfig } from './legacy-tsconfig'
 
 const cleanups: Array<() => Promise<void>> = []
 
@@ -200,5 +200,91 @@ describe('usesLegacyTsConfig', () => {
     )
 
     expect(await usesLegacyTsConfig({ cwd: repoRoot, repoRoot })).toBe(true)
+  })
+
+  it('R07: detects legacy app/angular configs even when root tsconfig has 15+ modern references, prioritizes hintRelativePath, and reports indeterminate on budget exhaustion', async () => {
+    const repoRoot = await makeTempRepo()
+    const refs: Array<{ path: string }> = []
+    for (let i = 0; i < 15; i += 1) {
+      const refDir = join(repoRoot, `packages/mod-${i}`)
+      // oxlint-disable-next-line no-await-in-loop -- Small deterministic fixture creation.
+      await mkdir(refDir, { recursive: true })
+      // oxlint-disable-next-line no-await-in-loop -- Small deterministic fixture creation.
+      await writeFile(
+        join(refDir, 'tsconfig.json'),
+        JSON.stringify({ compilerOptions: { moduleResolution: 'bundler' } }),
+      )
+      refs.push({ path: `./packages/mod-${i}` })
+    }
+    await writeFile(
+      join(repoRoot, 'tsconfig.json'),
+      JSON.stringify({ files: [], references: refs }),
+    )
+    await writeFile(
+      join(repoRoot, 'tsconfig.app.json'),
+      JSON.stringify({
+        compilerOptions: { baseUrl: './src', moduleResolution: 'node' },
+      }),
+    )
+
+    // Root references MUST NOT starve tsconfig.app.json before finding baseUrl
+    expect(await analyzeTsConfigCompatibility({ cwd: repoRoot, repoRoot })).toBe('legacy')
+    expect(await usesLegacyTsConfig({ cwd: repoRoot, repoRoot })).toBe(true)
+
+    // Now make root & tsconfig.app modern, and place a legacy tsconfig under a nested subproject hinted by active file
+    await writeFile(
+      join(repoRoot, 'tsconfig.app.json'),
+      JSON.stringify({ compilerOptions: { moduleResolution: 'bundler' } }),
+    )
+    const nestedSub = join(repoRoot, 'apps/portal/src/app/+state')
+    await mkdir(nestedSub, { recursive: true })
+    await writeFile(
+      join(repoRoot, 'apps/portal/tsconfig.json'),
+      JSON.stringify({ compilerOptions: { baseUrl: './src' } }),
+    )
+    expect(
+      await analyzeTsConfigCompatibility(
+        { cwd: repoRoot, repoRoot },
+        undefined,
+        undefined,
+        'apps/portal/src/app/+state/selectors.ts',
+      ),
+    ).toBe('legacy')
+
+    // Exhausting the 32-file budget across 40 modern referenced projects MUST return 'indeterminate' (not 'modern')
+    const manyRefs: Array<{ path: string }> = []
+    for (let i = 0; i < 40; i += 1) {
+      const refDir = join(repoRoot, `libs/lib-${i}`)
+      // oxlint-disable-next-line no-await-in-loop -- Small deterministic fixture creation.
+      await mkdir(refDir, { recursive: true })
+      // oxlint-disable-next-line no-await-in-loop -- Small deterministic fixture creation.
+      await writeFile(
+        join(refDir, 'tsconfig.json'),
+        JSON.stringify({ compilerOptions: { moduleResolution: 'bundler' } }),
+      )
+      manyRefs.push({ path: `./libs/lib-${i}` })
+    }
+    await writeFile(
+      join(repoRoot, 'tsconfig.json'),
+      JSON.stringify({ files: [], references: manyRefs }),
+    )
+    expect(await analyzeTsConfigCompatibility({ cwd: repoRoot, repoRoot })).toBe('indeterminate')
+
+    // Depth > 6 extends chain truncation MUST return 'indeterminate' rather than falsely claiming 'modern'
+    const deepRepo = await makeTempRepo()
+    for (let d = 0; d <= 7; d += 1) {
+      const next = d < 7 ? `./tsconfig.d${d + 1}.json` : undefined
+      // oxlint-disable-next-line no-await-in-loop -- Sequential 8-level chain fixture.
+      await writeFile(
+        join(deepRepo, d === 0 ? 'tsconfig.json' : `tsconfig.d${d}.json`),
+        JSON.stringify({
+          ...(next ? { extends: next } : {}),
+          compilerOptions: d === 7 ? { baseUrl: './src' } : { strict: true },
+        }),
+      )
+    }
+    expect(await analyzeTsConfigCompatibility({ cwd: deepRepo, repoRoot: deepRepo })).toBe(
+      'indeterminate',
+    )
   })
 })

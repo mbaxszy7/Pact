@@ -38,6 +38,12 @@ function environment(dir: string, launch: Launch) {
   for (const key of [
     'SystemRoot',
     'WINDIR',
+    'SystemDrive',
+    'PATHEXT',
+    'COMSPEC',
+    'ProgramFiles',
+    'CommonProgramFiles',
+    'APPDATA',
     'LANG',
     'LC_ALL',
     'HOME',
@@ -60,6 +66,9 @@ interface Document {
   version: number
   hash: string
   owners: Set<string>
+  writeTail: Promise<void>
+  pendingHash?: string
+  pendingWrite?: Promise<boolean>
 }
 export class LanguageServerInstance {
   readonly generation = randomUUID()
@@ -78,8 +87,33 @@ export class LanguageServerInstance {
   private directory?: string
   private endInput?: () => void
   private readonly temp: Promise<string>
-  private readonly pending = new Map<CancellationTokenSource, number | undefined>()
-  private lastActivityAt = Date.now()
+  hasCompletedSemanticQuery = false
+  hintRelativePath: string | undefined
+  readonly verifiedConfigDirs = new Set<string>()
+  markConfigDirVerified(dirKey: string, revision = this.configRevision) {
+    if (revision !== this.configRevision) {
+      this.verifiedConfigDirs.clear()
+      this.configRevision = revision
+    }
+    if (this.verifiedConfigDirs.size < 64) this.verifiedConfigDirs.add(dirKey)
+  }
+  private readonly progressTokens = new Map<string | number, number>()
+  private pruneProgressTokens(now = Date.now()) {
+    for (const [token, updatedAt] of this.progressTokens)
+      if (now - updatedAt >= 120000) this.progressTokens.delete(token)
+  }
+  private readonly pending = new Map<
+    CancellationTokenSource,
+    { method: string; cancelledAt?: number }
+  >()
+  get pendingCount() {
+    return this.pending.size
+  }
+  get isProjectLoading() {
+    this.pruneProgressTokens()
+    return this.progressTokens.size > 0
+  }
+  private lastResponseOrProgressAt = Date.now()
   private watchdog: NodeJS.Timeout | undefined
   private exited: Promise<void> = Promise.resolve()
   constructor(
@@ -101,7 +135,7 @@ export class LanguageServerInstance {
     const stop = AbortSignal.any([
       signal,
       this.lifetime.signal,
-      AbortSignal.timeout(launch.serverId === 'java' ? 22000 : 10000),
+      AbortSignal.timeout(launch.serverId === 'java' ? 22000 : 20000),
     ])
     this.directory = await this.temp
     stop.throwIfAborted()
@@ -147,7 +181,8 @@ export class LanguageServerInstance {
     const listen = reader.listen.bind(reader)
     reader.listen = (callback) =>
       listen((message) => {
-        this.lastActivityAt = Date.now()
+        if (message && typeof message === 'object' && 'id' in message && !('method' in message))
+          this.lastResponseOrProgressAt = Date.now()
         try {
           callback(message)
         } finally {
@@ -176,6 +211,34 @@ export class LanguageServerInstance {
     )
     connection.onRequest('workspace/applyEdit', () => ({ applied: false }))
     connection.onRequest('window/workDoneProgress/create', () => null)
+    connection.onNotification(
+      '$/progress',
+      (params: { token?: unknown; value?: { kind?: unknown } }) => {
+        if (this.lifetime.signal.aborted) return
+        const token = params?.token
+        if (
+          !(typeof token === 'string' && token.length <= 1024) &&
+          !(typeof token === 'number' && Number.isSafeInteger(token))
+        )
+          return
+        const kind = params.value?.kind
+        const now = Date.now()
+        this.pruneProgressTokens(now)
+        if (kind === 'end') {
+          if (!this.progressTokens.delete(token)) return
+        } else {
+          if (kind !== 'begin' && kind !== 'report') return
+          if (
+            !this.progressTokens.has(token) &&
+            (kind === 'report' || this.progressTokens.size >= 64)
+          )
+            return
+          this.progressTokens.set(token, now)
+        }
+        this.lastResponseOrProgressAt = now
+        if (this.watchdog) this.checkCancelledRequests()
+      },
+    )
     connection.onRequest('client/registerCapability', () => null)
     connection.listen()
     child.stdout.pipe(guard)
@@ -191,6 +254,7 @@ export class LanguageServerInstance {
         workspaceFolders: [{ uri: rootUri, name: 'workspace' }],
         initializationOptions: launch.initializationOptions,
         capabilities: {
+          window: { workDoneProgress: true },
           general: { positionEncodings: ['utf-16'] },
           workspace: { configuration: true },
           textDocument: {
@@ -235,38 +299,75 @@ export class LanguageServerInstance {
     if (!this.ready && this.phase !== 'initializing') throw new Error('Unavailable server')
     const existing = this.documents.get(uri)
     if (!existing && this.documents.size >= 16) return false
-    const doc = existing ?? { version: 0, hash: '', owners: new Set<string>() }
+    const doc: Document = existing ?? {
+      version: 0,
+      hash: '',
+      owners: new Set(),
+      writeTail: Promise.resolve(),
+    }
     doc.owners.add(leaseId)
     this.documents.set(uri, doc)
-    if (doc.hash === hash) return true
-    doc.hash = hash
-    const version = ++doc.version
-    try {
-      const send = existing
-        ? this.connection!.sendNotification('textDocument/didChange', {
+    if (!doc.pendingWrite && doc.hash === hash) return true
+    if (doc.pendingWrite && doc.pendingHash === hash) return until(doc.pendingWrite, signal)
+
+    // A waiter can leave without cancelling a write shared by other owners.
+    const write = doc.writeTail
+      .then(async () => {
+        this.lifetime.signal.throwIfAborted()
+        if (doc.hash === hash) return true
+        const version = doc.version + 1
+        if (doc.version) {
+          await this.connection!.sendNotification('textDocument/didChange', {
             textDocument: { uri, version },
             contentChanges: [{ text }],
           })
-        : this.connection!.sendNotification('textDocument/didOpen', {
+        } else {
+          await this.connection!.sendNotification('textDocument/didOpen', {
             textDocument: { uri, languageId, text, version },
           })
-      void send.catch(() => this.close()).catch(() => undefined)
-      await until(send, signal)
-    } catch (error) {
-      if (!signal.aborted) void this.close().catch(() => undefined)
-      throw error
-    }
-    return true
+        }
+        doc.version = version
+        doc.hash = hash
+        return true
+      })
+      .finally(() => {
+        if (doc.pendingWrite === write) {
+          delete doc.pendingWrite
+          delete doc.pendingHash
+        }
+      })
+    doc.pendingHash = hash
+    doc.pendingWrite = write
+    doc.writeTail = write.then(
+      () => undefined,
+      () => {
+        void this.close().catch(() => undefined)
+      },
+    )
+    return until(write, signal)
   }
   async release(leaseId: string, keep = new Set<string>()) {
     const writes: Promise<void>[] = []
     for (const [uri, doc] of this.documents) {
       if (keep.has(uri) || !doc.owners.delete(leaseId) || doc.owners.size) continue
-      this.documents.delete(uri)
-      if (this.ready || this.phase === 'initializing')
-        writes.push(
-          this.connection!.sendNotification('textDocument/didClose', { textDocument: { uri } }),
-        )
+      // Keep the entry until close settles so a concurrent reopen joins the same tail.
+      const close = doc.writeTail.then(async () => {
+        if (doc.owners.size || this.lifetime.signal.aborted) return undefined
+        if (doc.version) {
+          doc.hash = ''
+          doc.version = 0
+          await this.connection!.sendNotification('textDocument/didClose', {
+            textDocument: { uri },
+          })
+        }
+        if (!doc.owners.size && this.documents.get(uri) === doc) {
+          this.documents.delete(uri)
+          this.lastUsed = Date.now()
+        }
+        return undefined
+      })
+      doc.writeTail = close
+      writes.push(close)
     }
     await until(Promise.all(writes), AbortSignal.timeout(1000)).catch(() => {
       void this.close().catch(() => undefined)
@@ -276,10 +377,18 @@ export class LanguageServerInstance {
     clearTimeout(this.watchdog)
     this.watchdog = undefined
     if (this.lifetime.signal.aborted) return
-    let oldest = Infinity
-    for (const at of this.pending.values()) if (at !== undefined) oldest = Math.min(oldest, at)
-    if (!Number.isFinite(oldest)) return
-    const remaining = Math.max(oldest, this.lastActivityAt) + 30000 - Date.now()
+    const grace = !this.hasCompletedSemanticQuery || this.isProjectLoading ? 60000 : 30000
+    let first = Infinity
+    for (const { cancelledAt } of this.pending.values()) {
+      if (cancelledAt === undefined) continue
+      first = Math.min(
+        first,
+        Math.max(cancelledAt, this.lastResponseOrProgressAt) + grace,
+        cancelledAt + 90000,
+      )
+    }
+    if (!Number.isFinite(first)) return
+    const remaining = first - Date.now()
     if (remaining <= 0) {
       void this.close().catch(() => undefined)
       return
@@ -291,10 +400,15 @@ export class LanguageServerInstance {
     signal.throwIfAborted()
     if (this.lifetime.signal.aborted) throw new Error('Server stopped')
     if (!this.ready || this.pending.size >= 16) throw new Error('Server busy')
+    if (
+      method === 'textDocument/hover' &&
+      [...this.pending.values()].filter((p) => p.method === method).length >= 4
+    )
+      throw new Error('Server busy')
     const stop = AbortSignal.any([signal, this.lifetime.signal])
     stop.throwIfAborted()
     const token = new CancellationTokenSource()
-    this.pending.set(token, undefined)
+    this.pending.set(token, { method })
     const cancel = () => token.cancel()
     stop.addEventListener('abort', cancel, { once: true })
     try {
@@ -311,11 +425,26 @@ export class LanguageServerInstance {
           token.dispose()
         })
         .catch(() => undefined)
-      return await until(work, stop)
+      const result = await until(work, stop)
+      if (
+        [
+          'textDocument/hover',
+          'textDocument/definition',
+          'textDocument/typeDefinition',
+          'textDocument/implementation',
+          'textDocument/references',
+          'textDocument/documentSymbol',
+          'workspace/symbol',
+        ].includes(method)
+      ) {
+        this.hasCompletedSemanticQuery = true
+        if (this.watchdog) this.checkCancelledRequests()
+      }
+      return result
     } catch (error) {
       if (signal.aborted) {
         if (!this.lifetime.signal.aborted && this.pending.has(token)) {
-          this.pending.set(token, Date.now())
+          this.pending.set(token, { method, cancelledAt: Date.now() })
           this.checkCancelledRequests()
         }
         signal.throwIfAborted()
@@ -336,6 +465,7 @@ export class LanguageServerInstance {
       return until(this.physical, deadline(Math.min(at, Date.now() + 4000)))
     }
     if (!this.closing) {
+      this.progressTokens.clear()
       this.phase = 'stopping'
       this.lifetime.abort()
       this.closing = this.shutdown(Math.min(at, Date.now() + 4000))
@@ -352,9 +482,11 @@ export class LanguageServerInstance {
       if (conn) {
         await until(
           Promise.all(
-            [...this.documents.keys()].map((uri) =>
-              conn.sendNotification('textDocument/didClose', { textDocument: { uri } }),
-            ),
+            [...this.documents].map(async ([uri, doc]) => {
+              await doc.writeTail
+              if (doc.version && !grace.aborted)
+                await conn.sendNotification('textDocument/didClose', { textDocument: { uri } })
+            }),
           ),
           grace,
         )

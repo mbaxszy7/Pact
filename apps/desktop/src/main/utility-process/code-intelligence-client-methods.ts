@@ -86,7 +86,7 @@ export abstract class CodeIntelligenceClientMethods extends CodeReviewClientMeth
     return this.transport.callResult(
       { ...owner, type: 'code-intelligence.locations.request', input },
       'code-intelligence.locations.response',
-      15000,
+      29000,
       'Unexpected code intelligence locations response.',
     )
   }
@@ -94,7 +94,7 @@ export abstract class CodeIntelligenceClientMethods extends CodeReviewClientMeth
     return this.transport.callResult(
       { ...owner, type: 'code-intelligence.hover.request', input },
       'code-intelligence.hover.response',
-      9000,
+      24000,
       'Unexpected code intelligence hover response.',
     )
   }
@@ -102,7 +102,7 @@ export abstract class CodeIntelligenceClientMethods extends CodeReviewClientMeth
     return this.transport.callResult(
       { ...owner, type: 'code-intelligence.symbols.request', input },
       'code-intelligence.symbols.response',
-      15000,
+      29000,
       'Unexpected code intelligence symbols response.',
     )
   }

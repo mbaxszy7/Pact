@@ -66,7 +66,11 @@ interface FakeEditor {
   revealLineInCenter: (line: number) => void
   revealLineInCenterIfOutsideViewport: (line: number) => void
   revealRangeInCenter: (range: { startLineNumber: number }) => void
-  createDecorationsCollection: () => { clear: () => void }
+  decorations: Array<{ range: unknown; options: Record<string, unknown> }>
+  decorationClearCount: number
+  createDecorationsCollection: (
+    entries?: Array<{ range: unknown; options: Record<string, unknown> }>,
+  ) => { clear: () => void }
   getDomNode: () => HTMLElement | null
   getScrolledVisiblePosition: () => { left: number; top: number; height: number }
   onDidChangeCursorPosition: (
@@ -93,6 +97,7 @@ const monacoHarness = vi.hoisted(() => {
   let syncEmitOnSetModel = false
   let originalEditor: FakeEditor
   let modifiedEditor: FakeEditor
+  let lastDiffEditorOptions: Record<string, unknown> | undefined
   let lastSavedViewState: { scrollTop: number; lineNumber: number } | null = null
   let restoredViewStates: Array<{ scrollTop: number; lineNumber: number }> = []
 
@@ -104,6 +109,8 @@ const monacoHarness = vi.hoisted(() => {
       scrollTop: 0,
       scrollLeft: 0,
       revealedLines: [],
+      decorations: [],
+      decorationClearCount: 0,
       cursorListeners: new Set(),
       selectionListeners: new Set(),
       scrollListeners: new Set(),
@@ -148,8 +155,14 @@ const monacoHarness = vi.hoisted(() => {
         editor.revealedLines.push(range.startLineNumber)
         editor.scrollTop = range.startLineNumber * 20
       },
-      createDecorationsCollection() {
-        return { clear: () => undefined }
+      createDecorationsCollection(entries = []) {
+        editor.decorations = [...entries]
+        return {
+          clear: () => {
+            editor.decorations = []
+            editor.decorationClearCount += 1
+          },
+        }
       },
       getDomNode: () => null,
       getScrolledVisiblePosition: () => ({ left: 80, top: 60, height: 20 }),
@@ -179,6 +192,7 @@ const monacoHarness = vi.hoisted(() => {
     currentModel = null
     lineChangesByPath = new Map()
     syncEmitOnSetModel = false
+    lastDiffEditorOptions = undefined
     lastSavedViewState = null
     restoredViewStates = []
     originalEditor = makeEditor()
@@ -225,6 +239,7 @@ const monacoHarness = vi.hoisted(() => {
     },
     getOriginalEditor: () => originalEditor,
     getModifiedEditor: () => modifiedEditor,
+    getLastDiffEditorOptions: () => lastDiffEditorOptions,
     getRestoredViewStates: () => restoredViewStates,
     api: {
       KeyCode: { F7: 65, DownArrow: 18, UpArrow: 16, KeyC: 33 },
@@ -321,53 +336,56 @@ const monacoHarness = vi.hoisted(() => {
         setModelLanguage: (model: FakeModel, language: string) => {
           model.language = language
         },
-        createDiffEditor: () => ({
-          getOriginalEditor: () => originalEditor,
-          getModifiedEditor: () => modifiedEditor,
-          getModel: () => currentModel,
-          setModel: (next: { original: FakeModel; modified: FakeModel } | null) => {
-            currentModel = next
-            if (next && syncEmitOnSetModel) {
-              emitDiffUpdate()
-              // Simulate Monaco firing an additional cursor selection event after sync diff update inside setModel.
-              modifiedEditor.setSelection({
-                startLineNumber: 1,
-                startColumn: 1,
-                endLineNumber: 1,
-                endColumn: 8,
-                isEmpty: () => false,
-                getEndPosition: () => ({ lineNumber: 1, column: 8 }),
-              })
-            }
-          },
-          getLineChanges: () => {
-            if (!currentModel) return null
-            const uriStr = currentModel.modified.uri.toString()
-            for (const [key, changes] of lineChangesByPath.entries()) {
-              if (uriStr.includes(key)) return changes
-            }
-            return []
-          },
-          onDidUpdateDiff: (cb: () => void) => {
-            diffListeners.add(cb)
-            return { dispose: () => diffListeners.delete(cb) }
-          },
-          saveViewState: () => {
-            lastSavedViewState = {
-              scrollTop: modifiedEditor.scrollTop,
-              lineNumber: modifiedEditor.position.lineNumber,
-            }
-            return lastSavedViewState
-          },
-          restoreViewState: (state: { scrollTop: number; lineNumber: number } | null) => {
-            if (!state) return
-            restoredViewStates.push(state)
-            modifiedEditor.scrollTop = state.scrollTop
-            modifiedEditor.position = { lineNumber: state.lineNumber, column: 1 }
-          },
-          updateOptions: vi.fn<() => void>(),
-          dispose: vi.fn<() => void>(),
-        }),
+        createDiffEditor: (_host: unknown, options?: Record<string, unknown>) => {
+          lastDiffEditorOptions = options
+          return {
+            getOriginalEditor: () => originalEditor,
+            getModifiedEditor: () => modifiedEditor,
+            getModel: () => currentModel,
+            setModel: (next: { original: FakeModel; modified: FakeModel } | null) => {
+              currentModel = next
+              if (next && syncEmitOnSetModel) {
+                emitDiffUpdate()
+                // Simulate Monaco firing an additional cursor selection event after sync diff update inside setModel.
+                modifiedEditor.setSelection({
+                  startLineNumber: 1,
+                  startColumn: 1,
+                  endLineNumber: 1,
+                  endColumn: 8,
+                  isEmpty: () => false,
+                  getEndPosition: () => ({ lineNumber: 1, column: 8 }),
+                })
+              }
+            },
+            getLineChanges: () => {
+              if (!currentModel) return null
+              const uriStr = currentModel.modified.uri.toString()
+              for (const [key, changes] of lineChangesByPath.entries()) {
+                if (uriStr.includes(key)) return changes
+              }
+              return []
+            },
+            onDidUpdateDiff: (cb: () => void) => {
+              diffListeners.add(cb)
+              return { dispose: () => diffListeners.delete(cb) }
+            },
+            saveViewState: () => {
+              lastSavedViewState = {
+                scrollTop: modifiedEditor.scrollTop,
+                lineNumber: modifiedEditor.position.lineNumber,
+              }
+              return lastSavedViewState
+            },
+            restoreViewState: (state: { scrollTop: number; lineNumber: number } | null) => {
+              if (!state) return
+              restoredViewStates.push(state)
+              modifiedEditor.scrollTop = state.scrollTop
+              modifiedEditor.position = { lineNumber: state.lineNumber, column: 1 }
+            },
+            updateOptions: vi.fn<() => void>(),
+            dispose: vi.fn<() => void>(),
+          }
+        },
       },
     },
   }
@@ -601,6 +619,53 @@ describe('ProjectDiffViewer Route A lifecycle & hunk sync (High #4, Medium #7)',
     })
     expect(queryPill()).toBeUndefined()
 
+    view.unmount()
+  })
+
+  it('R10 & R11: enables fixedOverflowWidgets, renders single overlay className without inlineClassName, collapses caret, and clears highlight on manual cursor move', () => {
+    monacoHarness.setSyncEmitOnSetModel(true)
+    const view = render(
+      <ProjectDiffViewer
+        path="src/link.ts"
+        before={'import type { Foo } from "pkg"\nexport const a = 1\n'}
+        after={'import type { Foo } from "pkg"\nexport const a = 2\n'}
+        beforeContentHash={'a'.repeat(64)}
+        afterContentHash={'b'.repeat(64)}
+        language="typescript"
+        location={{ lineStart: 1, lineEnd: 1, startColumn: 15, endColumn: 18 }}
+        openRequest={1}
+      />,
+    )
+
+    expect(monacoHarness.getLastDiffEditorOptions()?.fixedOverflowWidgets).toBe(true)
+    const mod = monacoHarness.getModifiedEditor()
+    expect(mod.decorations).toHaveLength(1)
+    expect(mod.decorations[0]?.options).toEqual({ className: 'pact-monaco-linked-range' })
+    expect(mod.getSelection()?.isEmpty()).toBe(true)
+    expect(mod.getSelection()?.startColumn).toBe(15)
+
+    // Manual cursor change clears the transient linked-range decoration
+    act(() => {
+      mod.setSelection(monacoHarness.makeSelection(2, 1, 2, 1))
+    })
+    expect(mod.decorations).toHaveLength(0)
+
+    // Single-point jump (startColumn without endColumn) collapses to caret with NO range decoration
+    view.rerender(
+      <ProjectDiffViewer
+        path="src/link.ts"
+        before={'import type { Foo } from "pkg"\nexport const a = 1\n'}
+        after={'import type { Foo } from "pkg"\nexport const a = 2\n'}
+        beforeContentHash={'a'.repeat(64)}
+        afterContentHash={'b'.repeat(64)}
+        language="typescript"
+        location={{ lineStart: 1, lineEnd: 1, startColumn: 15 }}
+        openRequest={2}
+      />,
+    )
+    expect(mod.decorations).toHaveLength(0)
+    expect(mod.getSelection()?.isEmpty()).toBe(true)
+    expect(mod.getSelection()?.startColumn).toBe(15)
     view.unmount()
   })
 })

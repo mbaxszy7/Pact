@@ -21,4 +21,38 @@ describe('file location Interface', () => {
     ).toEqual({ lineStart: 2, lineEnd: 2, startColumn: 3, endColumn: 3 })
     expect(resolveFileLocation({ lineStart: 1 }, 0, maxColumn)).toBeUndefined()
   })
+
+  it('R10: collapses single-line point jumps to a caret while preserving line-only and explicit ranges', () => {
+    // Point jump (e.g. Go to Definition, Quick Open, Go Back cursor restore) must NOT highlight to EOL
+    expect(resolveFileLocation({ lineStart: 1, startColumn: 4 }, 2, maxColumn)).toEqual({
+      lineStart: 1,
+      lineEnd: 1,
+      startColumn: 4,
+      endColumn: 4,
+    })
+    expect(resolveFileLocation({ lineStart: 1, lineEnd: 1, startColumn: 4 }, 2, maxColumn)).toEqual(
+      {
+        lineStart: 1,
+        lineEnd: 1,
+        startColumn: 4,
+        endColumn: 4,
+      },
+    )
+    // Line-only anchor still highlights the full line
+    expect(resolveFileLocation({ lineStart: 1 }, 2, maxColumn)).toEqual({
+      lineStart: 1,
+      lineEnd: 1,
+      startColumn: 1,
+      endColumn: 6,
+    })
+    // Explicit range (e.g. search hit) preserves exact startColumn..endColumn
+    expect(
+      resolveFileLocation({ lineStart: 1, lineEnd: 1, startColumn: 2, endColumn: 5 }, 2, maxColumn),
+    ).toEqual({
+      lineStart: 1,
+      lineEnd: 1,
+      startColumn: 2,
+      endColumn: 5,
+    })
+  })
 })

@@ -27,8 +27,10 @@ export function resolveFileLocation(
     Math.max(Math.trunc(location.startColumn ?? 1), 1),
     maxColumn(lineStart),
   )
+  const defaultEndColumn =
+    location.startColumn !== undefined && lineEnd === lineStart ? startColumn : maxColumn(lineEnd)
   const endColumn = Math.min(
-    Math.max(Math.trunc(location.endColumn ?? maxColumn(lineEnd)), 1),
+    Math.max(Math.trunc(location.endColumn ?? defaultEndColumn), 1),
     maxColumn(lineEnd),
   )
   return {

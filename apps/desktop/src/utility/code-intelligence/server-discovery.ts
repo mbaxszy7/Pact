@@ -18,9 +18,15 @@ import { OwnedProcessGroup } from '../owned-process-group'
 import { isPathInsideRoot } from '../workspace-changes/workspace-git'
 import { MissingDevelopmentDependency, resolveBundledResources } from './bundled-resources'
 import { discoverJava } from './jdtls'
-import { usesLegacyTsConfig } from './legacy-tsconfig'
+import { analyzeTsConfigCompatibility } from './legacy-tsconfig'
 import { deadline, until } from './limits'
-import { safePath, verifiedBytes, verifiedRead, type WorkspaceScope } from './workspace-scope'
+import {
+  identity,
+  safePath,
+  verifiedBytes,
+  verifiedRead,
+  type WorkspaceScope,
+} from './workspace-scope'
 
 const windows = process.platform === 'win32'
 const configName = /^(?:ts|js)config(?:\..+)?\.json$/iu
@@ -96,15 +102,6 @@ async function canonical(file: string, roots: readonly string[]) {
   const path = await realpath(file)
   if (!allowed(path, roots) || !(await regular(path))) throw new Error('Blocked executable')
   return path
-}
-async function fileDigest(file: string, signal: AbortSignal) {
-  const h = createHash('sha256')
-  signal.throwIfAborted()
-  await verifiedBytes(file, 256 * 1024 * 1024, undefined, (chunk) => {
-    signal.throwIfAborted()
-    h.update(chunk)
-  })
-  return h.digest('hex')
 }
 async function packageInfo(entry: string, name: string) {
   let dir = dirname(entry)
@@ -223,14 +220,48 @@ function probeLocations(...paths: (string | undefined)[]) {
 }
 
 export class ServerDiscovery {
+  private readonly life = new AbortController()
   private refreshedPath: string[] | undefined
+  private readonly digests = new Map<string, { stamp: string; hash: string }>()
+  private async fileDigest(file: string, signal: AbortSignal) {
+    const revision = this.revision
+    signal.throwIfAborted()
+    const stamp = identity(await lstat(file, { bigint: true }))
+    const cached = this.digests.get(file)
+    if (cached?.stamp === stamp && (await realpath(file)) === file) {
+      signal.throwIfAborted()
+      if (this.digests.get(file) === cached) {
+        this.digests.delete(file)
+        this.digests.set(file, cached)
+      }
+      return cached.hash
+    }
+    const h = createHash('sha256')
+    await verifiedBytes(file, 256 * 1024 * 1024, stamp, (chunk) => {
+      signal.throwIfAborted()
+      h.update(chunk)
+    })
+    const hash = h.digest('hex')
+    if (!this.disposed && revision === this.revision) {
+      this.digests.delete(file)
+      if (this.digests.size >= 32) this.digests.delete(this.digests.keys().next().value!)
+      this.digests.set(file, { stamp, hash })
+    }
+    return hash
+  }
   private readonly versions = new Map<string, { expires: number; major: number }>()
   private readonly probing = new Map<string, { group: OwnedProcessGroup; task: Promise<number> }>()
   private disposed = false
   private configSequence = 0
   private readonly configs = new Map<
     string,
-    { revision: number; classic?: boolean; watchers: Set<FSWatcher> }
+    {
+      revision: number
+      dirResults: Map<string, Promise<boolean>>
+      dependencies: Set<string>
+      watchers: Map<string, FSWatcher>
+      incomplete: boolean
+    }
   >()
 
   invalidateConfig(scope?: WorkspaceScope) {
@@ -241,58 +272,121 @@ export class ServerDiscovery {
     const snapshot = this.configs.get(scope.workspaceGeneration)
     if (
       snapshot &&
-      (!snapshot.watchers.size ||
-        documents.some((doc) => configName.test(basename(doc.relativePath))))
+      (snapshot.incomplete ||
+        (!snapshot.watchers.size && !snapshot.dirResults.size) ||
+        documents.some(
+          (doc) =>
+            configName.test(basename(doc.relativePath)) ||
+            snapshot.dependencies.has(join(scope.cwd, doc.relativePath)),
+        ))
     )
       this.dropConfig(scope.workspaceGeneration)
   }
   private dropConfig(key: string) {
     const snapshot = this.configs.get(key)
     this.configs.delete(key)
-    for (const watcher of snapshot?.watchers ?? []) watcher.close()
+    for (const watcher of snapshot?.watchers.values() ?? []) watcher.close()
   }
   configRevision(scope: WorkspaceScope) {
     const key = scope.workspaceGeneration
     let snapshot = this.configs.get(key)
     if (!snapshot) {
       if (this.configs.size >= 8) this.dropConfig(this.configs.keys().next().value!)
-      snapshot = { revision: ++this.configSequence, watchers: new Set() }
+      snapshot = {
+        revision: ++this.configSequence,
+        dirResults: new Map(),
+        dependencies: new Set(),
+        watchers: new Map(),
+        incomplete: false,
+      }
       this.configs.set(key, snapshot)
     }
     return snapshot.revision
   }
-  private async classic(scope: Context, signal: AbortSignal) {
+  private async classic(scope: Context, signal: AbortSignal, hintRelativePath?: string) {
     const key = scope.workspaceGeneration
     const snapshot = key ? this.configs.get(key) : undefined
-    if (!snapshot || !key) return usesLegacyTsConfig(scope, signal)
-    if (snapshot.classic !== undefined) return snapshot.classic
+    const dirKey = hintRelativePath ? dirname(hintRelativePath) : '.'
+    const cached = snapshot?.dirResults.get(dirKey)
+    if (cached) return until(cached, signal)
     const dependencies = new Set<string>()
-    const classic = await usesLegacyTsConfig(scope, signal, dependencies)
-    if (this.configs.get(key) !== snapshot || snapshot.classic !== undefined)
-      return snapshot.classic ?? classic
-    snapshot.classic = classic
-    // One watcher per distinct config directory (at most 12 plus cwd and root).
-    // A change retires the whole snapshot, including its watchers, exactly once.
-    const invalidate = () => {
-      if (this.configs.get(key) === snapshot) this.dropConfig(key)
-    }
-    for (const dir of new Set([scope.cwd, scope.repoRoot, ...[...dependencies].map(dirname)])) {
-      try {
-        const watcher = watch(dir, { persistent: false }, (_, name) => {
-          if (!name || configName.test(name) || dependencies.has(join(dir, name))) invalidate()
-        })
-        watcher.on('error', () => watcher.close())
-        watcher.once('close', () => snapshot.watchers.delete(watcher))
-        snapshot.watchers.add(watcher)
-      } catch {
-        // Unsupported filesystems still invalidate on document sync, settings writes and reprobe.
+    const ownSignal = AbortSignal.any([this.life.signal, AbortSignal.timeout(10000)])
+    const analyze = async () => {
+      const result = await analyzeTsConfigCompatibility(
+        scope,
+        ownSignal,
+        dependencies,
+        hintRelativePath,
+      )
+      const classic =
+        result === 'legacy' || (result === 'indeterminate' && (await angularWorkspace(scope)))
+      ownSignal.throwIfAborted()
+      if (!snapshot || !key || this.configs.get(key) !== snapshot) return classic
+      const invalidate = () => {
+        if (this.configs.get(key) === snapshot) this.dropConfig(key)
       }
+      for (const file of dependencies) {
+        if (snapshot.dependencies.size >= 16 * 32) {
+          snapshot.incomplete = true
+          break
+        }
+        snapshot.dependencies.add(file)
+      }
+      const dirs = new Set([scope.cwd, scope.repoRoot, ...[...dependencies].map(dirname)])
+      if (hintRelativePath) {
+        for (
+          let dir = dirname(resolve(scope.cwd, hintRelativePath));
+          isPathInsideRoot(dir, scope.cwd);
+          dir = dirname(dir)
+        ) {
+          dirs.add(dir)
+          if (dir === scope.cwd || dirname(dir) === dir) break
+        }
+      }
+      for (const dir of dirs) {
+        if (snapshot.watchers.has(dir)) continue
+        if (snapshot.watchers.size >= 64) {
+          snapshot.incomplete = true
+          break
+        }
+        try {
+          const watcher = watch(dir, { persistent: false }, (_, name) => {
+            if (
+              !name ||
+              configName.test(name) ||
+              name === 'angular.json' ||
+              snapshot.dependencies.has(join(dir, name))
+            )
+              invalidate()
+          })
+          watcher.on('error', () => {
+            snapshot.incomplete = true
+            snapshot.watchers.delete(dir)
+            watcher.close()
+          })
+          snapshot.watchers.set(dir, watcher)
+        } catch {
+          snapshot.incomplete = true
+        }
+      }
+      return classic
     }
-    return classic
+    const task = analyze()
+    if (snapshot) {
+      const results = snapshot.dirResults
+      if (results.size >= 16) results.delete(results.keys().next().value!)
+      results.set(dirKey, task)
+      void task.catch(() => {
+        if (results.get(dirKey) === task) results.delete(dirKey)
+      })
+    }
+    return until(task, signal)
   }
   async dispose(at: number) {
     this.disposed = true
+    this.life.abort()
     this.invalidateConfig()
+    this.digests.clear()
     this.versions.clear()
     await until(
       Promise.all(
@@ -331,6 +425,7 @@ export class ServerDiscovery {
       signal.throwIfAborted()
       this.refreshedPath = windowsPath(paths)
     }
+    this.digests.clear()
     this.versions.clear()
     this.revision++
   }
@@ -344,8 +439,7 @@ export class ServerDiscovery {
       .slice(0, 128)
   }
   private async nodeMajor(exe: string, signal: AbortSignal) {
-    const { mtimeMs, size } = await lstat(exe)
-    const key = JSON.stringify([exe, mtimeMs, size])
+    const key = JSON.stringify([exe, identity(await lstat(exe, { bigint: true }))])
     signal.throwIfAborted()
     if (this.disposed) throw new Error('Discovery disposed')
     const cached = this.versions.get(key)
@@ -368,12 +462,26 @@ export class ServerDiscovery {
         resolveVersion(0)
         void group.close().catch(() => group.settledAfterCloseTimeout())
       }
-      const timer = setTimeout(stop, 1500)
+      const timer = setTimeout(stop, 4000)
       try {
+        const env: NodeJS.ProcessEnv = {}
+        if (windows) {
+          for (const name of [
+            'SystemRoot',
+            'WINDIR',
+            'SystemDrive',
+            'PATHEXT',
+            'COMSPEC',
+            'TEMP',
+            'TMP',
+          ]) {
+            if (process.env[name] !== undefined) env[name] = process.env[name]
+          }
+        }
         const child = group.spawn(exe, ['-p', 'process.versions.node'], {
           windowsHide: true,
           cwd: dirname(exe),
-          env: windows ? { SystemRoot: process.env.SystemRoot } : {},
+          env,
         })
         child.stdout.on('error', stop)
         child.stderr.on('error', stop)
@@ -414,6 +522,7 @@ export class ServerDiscovery {
     scope: Context,
     node?: string,
     valid?: (entry: string) => Promise<boolean>,
+    signal?: AbortSignal,
   ) {
     const pkg = npmEntries[command]
     const python = command === 'pyright' || command === 'basedpyright'
@@ -429,14 +538,16 @@ export class ServerDiscovery {
     const candidates = dirs.flatMap((dir) => names.map((name) => join(dir, name)))
     if (pkg && node)
       candidates.push(join(dirname(node), windows ? 'node_modules' : '../lib/node_modules', pkg))
+    const seen = new Set<string>()
     for (const file of new Set(candidates)) {
+      signal?.throwIfAborted()
       if (this.managed(file)) continue
       // oxlint-disable-next-line no-await-in-loop -- Preserve PATH precedence and stop at the first suitable entry.
       const path = await canonical(file, scope.blockedRoots).catch(() => undefined)
       if (!path || this.managed(path) || (python && basename(path) !== 'langserver.index.js'))
         continue
-      // oxlint-disable-next-line no-await-in-loop -- Skip broken installations before changing providers.
-      if (valid && !(await valid(path).catch(() => false))) continue
+      if (seen.has(path)) continue
+      seen.add(path)
       if (!pkg) {
         if (
           // oxlint-disable-next-line no-await-in-loop -- Skip non-executable PATH entries.
@@ -458,6 +569,12 @@ export class ServerDiscovery {
           )
             continue
         }
+      }
+      if (valid) {
+        // oxlint-disable-next-line no-await-in-loop -- Preserve candidate precedence and cancellation.
+        const accepted = await valid(path).catch(() => false)
+        signal?.throwIfAborted()
+        if (!accepted) continue
       }
       return path
     }
@@ -519,6 +636,7 @@ export class ServerDiscovery {
     settings: CodeIntelligenceSettings,
     signal: AbortSignal,
     approve = false,
+    hintRelativePath?: string,
   ): Promise<Discovery> {
     const project = settings.projectOverrides.find(
       (p) => p.projectId === scope.projectId && p.serverId === d.id,
@@ -571,7 +689,7 @@ export class ServerDiscovery {
       )
     try {
       signal.throwIfAborted()
-      const classic = builtin && !approve && (await this.classic(scope, signal))
+      const classic = builtin && !approve && (await this.classic(scope, signal, hintRelativePath))
       const nodePin =
         !builtin || classic || approve
           ? (project?.nodeExecutablePath ?? base?.nodeExecutablePath)
@@ -593,21 +711,50 @@ export class ServerDiscovery {
         nodePin ? canonical(nodePin, scope.blockedRoots) : this.find('node', scope)
       let languagePackage: Awaited<ReturnType<typeof packageInfo>>
       if (builtin) {
-        const runtime = classic || nodePin ? await node() : undefined
+        let runtime: string | undefined
+        let compatible = false
+        if (nodePin) runtime = await node()
+        else if (classic) {
+          let first: string | undefined
+          const scanSignal = AbortSignal.any([signal, AbortSignal.timeout(4500)])
+          const scan = this.find(
+            'node',
+            scope,
+            undefined,
+            async (candidate) => {
+              if (
+                !permitted(candidate) ||
+                script.test(candidate) ||
+                (windows && !/\.exe$/iu.test(candidate))
+              )
+                return false
+              first ??= candidate
+              return (await this.nodeMajor(candidate, scanSignal)) >= 18
+            },
+            scanSignal,
+          )
+          runtime = await until(scan, scanSignal).catch((error) => {
+            signal.throwIfAborted()
+            if (!scanSignal.aborted) throw error
+            return undefined
+          })
+          compatible = !!runtime
+          runtime ??= first
+        }
         if (runtime) {
           if (!permitted(runtime)) return fail('blocked_by_policy')
           if (script.test(runtime) || (windows && !/\.exe$/iu.test(runtime)))
             return fail('invalid_executable')
           await access(runtime, constants.X_OK)
           status.nodeExecutablePath = runtime
-          nodeHash = await fileDigest(runtime, signal)
+          nodeHash = await this.fileDigest(runtime, signal)
           // Never execute a changed or unapproved pin, even for a version probe.
           if (nodePin) {
             nodeApproval = approvalHash([runtime], [nodeHash])
             if (!approve && approval !== nodeApproval) return fail('approval_invalidated')
           }
         }
-        const compatible = runtime && (await this.nodeMajor(runtime, signal)) >= 18
+        if (nodePin && runtime) compatible = (await this.nodeMajor(runtime, signal)) >= 18
         if (!compatible && (classic || nodePin)) {
           status.compatibilityIssue = runtime ? 'node_incompatible' : 'node_missing'
           if (nodePin) return fail('incompatible_version')
@@ -627,14 +774,14 @@ export class ServerDiscovery {
           args = [entry, '--stdio']
           initializationOptions = {
             disableAutomaticTypingAcquisition: true,
-            maxTsServerMemory: 1536,
+            maxTsServerMemory: 3072,
             plugins: [],
             tsserver: { path: legacy.tsserverPath, useSyntaxServer: 'never' },
             preferences: { includePackageJsonAutoImports: 'off' },
           }
           serverSettings = {
             typescript: {
-              tsserver: { maxTsServerMemory: 1536, pluginPaths: [] },
+              tsserver: { maxTsServerMemory: 3072, pluginPaths: [] },
               disableAutomaticTypeAcquisition: true,
             },
             javascript: { disableAutomaticTypeAcquisition: true },
@@ -765,7 +912,7 @@ export class ServerDiscovery {
       const hashes =
         bundled?.tsserverPath && nodeHash
           ? [nodeHash]
-          : await Promise.all(keys.map((file) => fileDigest(file, signal)))
+          : await Promise.all(keys.map((file) => this.fileDigest(file, signal)))
       const fingerprint = nodeApproval ?? approvalHash(keys, hashes)
       if (
         !approve &&
@@ -790,7 +937,7 @@ export class ServerDiscovery {
         }
         await Promise.all(
           keys.map(async (file, i) => {
-            if (!permitted(file) || (await fileDigest(file, stop)) !== hashes[i])
+            if (!permitted(file) || (await this.fileDigest(file, stop)) !== hashes[i])
               throw new Error('Server approval invalidated')
           }),
         )

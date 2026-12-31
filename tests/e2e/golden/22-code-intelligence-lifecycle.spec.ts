@@ -411,7 +411,24 @@ test('Legacy baseUrl/node10 TS 5.9 jumps, SlidersHorizontal Language Services me
     const fakeBinDir = await fixture.createProjectDirectory('fake-global-bin')
     await mkdir(join(projectRoot, 'src/app/workspace-dialog'), { recursive: true })
     await mkdir(join(projectRoot, 'src/app/task-board/services'), { recursive: true })
+    await mkdir(join(projectRoot, 'src/app/+core/models'), { recursive: true })
+    await mkdir(join(projectRoot, 'src/app/+state/integration'), { recursive: true })
     await mkdir(join(projectRoot, 'node_modules/primeng/api'), { recursive: true })
+
+    // Create 13 modern project references in root tsconfig.json to exercise R07 solution-style discovery
+    const solutionRefs: Array<{ path: string }> = []
+    for (let i = 0; i < 13; i += 1) {
+      const refDir = join(projectRoot, `packages/aux-${i}`)
+      // oxlint-disable-next-line no-await-in-loop -- Small deterministic E2E fixture creation.
+      await mkdir(refDir, { recursive: true })
+      // oxlint-disable-next-line no-await-in-loop -- Small deterministic E2E fixture creation.
+      await writeFile(
+        join(refDir, 'tsconfig.json'),
+        JSON.stringify({ compilerOptions: { moduleResolution: 'bundler' } }),
+        'utf8',
+      )
+      solutionRefs.push({ path: `./packages/aux-${i}` })
+    }
 
     await writeFile(
       join(projectRoot, 'package.json'),
@@ -434,11 +451,36 @@ test('Legacy baseUrl/node10 TS 5.9 jumps, SlidersHorizontal Language Services me
             baseUrl: './src',
             strict: true,
           },
+          references: solutionRefs,
           include: ['src/**/*.ts'],
         },
         null,
         2,
       ),
+      'utf8',
+    )
+    await writeFile(
+      join(projectRoot, 'src/app/+core/models/user.model.ts'),
+      'export interface User { firstName?: string; lastName?: string; loginName: string; }\n',
+      'utf8',
+    )
+    await writeFile(
+      join(projectRoot, 'src/app/+state/integration/integration.selectors.ts'),
+      'export const integrationConfig = { enabled: true };\n',
+      'utf8',
+    )
+    await writeFile(
+      join(projectRoot, 'src/app/+state/selectors.ts'),
+      [
+        "import { User } from 'app/+core/models/user.model';",
+        "import { integrationConfig } from './integration/integration.selectors';",
+        '',
+        'export const toDisplayName = (user?: User) => {',
+        "  if (!user || !integrationConfig.enabled) return '';",
+        '  return user.firstName ? user.firstName : user.loginName;',
+        '};',
+        '',
+      ].join('\n'),
       'utf8',
     )
     await writeFile(
@@ -793,22 +835,88 @@ test('Legacy baseUrl/node10 TS 5.9 jumps, SlidersHorizontal Language Services me
       'src/app/task-board/services/task-board-proxy.service.ts',
       { timeout: 10_000 },
     )
-    // Verify origin line restored (line 26, NOT line 1!)
+    // Verify origin line restored (line 26, NOT line 1!) and R10 point-jump produces ZERO fragmented linked-range pills!
     await expect(page.locator('[data-pact-code-review-status-bar]')).toContainText('第 26 行', {
       timeout: 10_000,
     })
+    await expect(page.locator('.monaco-editor .pact-monaco-linked-range')).toHaveCount(0)
     await maybeCaptureScreenshot(page, '04-baseurl-jump-and-nav-history-zh-light.png')
 
-    // 6. VS Code 1:1 Go Forward (`→`): steps forward through workspace-action-dialog.service.ts AND back into primeng/api/index.d.ts!
-    await page.locator('[data-pact-cr-history-forward]').click()
+    // 6. R10: Search hit jump renders ONE continuous .view-overlays .pact-monaco-linked-range box (zero inline token splitting!)
+    await page.locator('[data-pact-cr-rail-tab="search"]').click()
+    await page.locator('[data-pact-cr-text-search-input]').fill('WorkspaceActionDialogService')
+    const searchHit = page
+      .locator(
+        '[data-pact-cr-search-hit^="src/app/task-board/services/task-board-proxy.service.ts:"]',
+      )
+      .first()
+    await expect(searchHit).toBeVisible({ timeout: 10_000 })
+    await searchHit.click()
+    await expect(
+      page.locator('.monaco-editor .view-overlays .pact-monaco-linked-range'),
+    ).toHaveCount(1, { timeout: 10_000 })
+    await expect(page.locator('.monaco-editor .view-lines .pact-monaco-linked-range')).toHaveCount(
+      0,
+    )
+    await maybeCaptureScreenshot(page, '05-search-single-box-highlight-zh-light.png')
+
+    // 7. R11: Hovering line 1 ('primeng/api') renders .monaco-hover inside .overflowingContentWidgets UNCLIPPED above editor header!
+    const line1Token = page
+      .locator('.monaco-editor .view-lines span', { hasText: 'primeng/api' })
+      .first()
+    await expect(line1Token).toBeVisible({ timeout: 10_000 })
+    await line1Token.hover()
+    const line1Hover = page.locator('.overflowingContentWidgets .monaco-hover:not(.hidden)').first()
+    await expect(line1Hover).toBeVisible({ timeout: 10_000 })
+    const hoverBox = await line1Hover.boundingBox()
+    expect(hoverBox).not.toBeNull()
+    expect(hoverBox!.y).toBeGreaterThanOrEqual(0)
+    expect(hoverBox!.height).toBeGreaterThan(16)
+    await maybeCaptureScreenshot(page, '06-line1-hover-unclipped-zh-light.png')
+
+    // Capture English light & zh-Hans dark visual verification for line-1 unclipped hover + +state/selectors.ts relative/baseUrl jump!
+    await setAppLocale(page, 'en')
+    await page.mouse.move(10, 10)
+    await page.waitForTimeout(200)
+    await line1Token.hover()
+    await expect(line1Hover).toBeVisible({ timeout: 10_000 })
+    await maybeCaptureScreenshot(page, '07-line1-hover-unclipped-en-light.png')
+
+    await setAppTheme(page, 'dark')
+    await setAppLocale(page, 'zh-Hans')
+    await page.locator('[data-pact-cr-rail-tab="files"]').click()
+    await page.locator('[data-pact-cr-tree-item="src/app/+state"]').click()
+    await page.locator('[data-pact-cr-tree-item="src/app/+state/selectors.ts"]').click()
     await expect(page.locator('[data-pact-cr-active-path]')).toHaveText(
-      'src/app/workspace-dialog/workspace-action-dialog.service.ts',
+      'src/app/+state/selectors.ts',
+      { timeout: 10_000 },
+    )
+    const relSelectorToken = page
+      .locator('.monaco-editor .view-lines span', { hasText: /^integrationConfig$/u })
+      .first()
+    await expect(relSelectorToken).toBeVisible({ timeout: 10_000 })
+    await relSelectorToken.hover()
+    await expect(
+      page.locator('.overflowingContentWidgets .monaco-hover:not(.hidden)').first(),
+    ).toContainText('integrationConfig', { timeout: 10_000 })
+    await maybeCaptureScreenshot(page, '08-plus-state-selectors-hover-zh-dark.png')
+    await relSelectorToken.click({ modifiers: [triggerMod] })
+    await expect(page.locator('[data-pact-cr-active-path]')).toHaveText(
+      'src/app/+state/integration/integration.selectors.ts',
+      { timeout: 15_000 },
+    )
+
+    // 8. VS Code 1:1 Go Back & Go Forward from +state/integration/integration.selectors.ts back to +state/selectors.ts!
+    await page.locator('[data-pact-cr-history-back]').click()
+    await expect(page.locator('[data-pact-cr-active-path]')).toHaveText(
+      'src/app/+state/selectors.ts',
       { timeout: 10_000 },
     )
     await page.locator('[data-pact-cr-history-forward]').click()
-    await expect(page.locator('[data-pact-code-review-status-bar]')).toContainText('primeng', {
-      timeout: 10_000,
-    })
+    await expect(page.locator('[data-pact-cr-active-path]')).toHaveText(
+      'src/app/+state/integration/integration.selectors.ts',
+      { timeout: 10_000 },
+    )
   } finally {
     if (app) await quitPact(app)
     await fixture.dispose()

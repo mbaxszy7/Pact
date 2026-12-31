@@ -1239,4 +1239,539 @@ process.stdin.on('data', (chunk) => {
     expect(remoteHover2.hover?.markdown).not.toContain('/Users/alice')
     expect(remoteHover2.hover?.markdown).not.toContain(dir)
   }, 20000)
+
+  it('R01-R06: multiplexes queries without lease.tail blocking, frees cancelled hover slots under 40 cancellations, coalesces Cmd-hover->Cmd+Click definitions, and supports workDoneProgress', async () => {
+    const { dir, session, service } = await setupWorkspace()
+    const extDir = await realpath(await mkdtemp(join(tmpdir(), 'pact-sched-lsp-')))
+    cleanups.push(() => rm(extDir, { recursive: true, force: true }))
+
+    const metricsFile = join(extDir, 'metrics.json')
+    const serverScript = join(extDir, 'sched-lsp.mjs')
+    await writeFile(
+      serverScript,
+      `
+import { writeFileSync } from 'node:fs';
+let buf = Buffer.alloc(0);
+let defCalls = 0;
+let sawWorkDoneProgress = false;
+function saveMetrics() {
+  writeFileSync(${JSON.stringify(metricsFile)}, JSON.stringify({ defCalls, sawWorkDoneProgress }));
+}
+function send(msg) {
+  const json = JSON.stringify(msg);
+  process.stdout.write('Content-Length: ' + Buffer.byteLength(json) + '\\r\\n\\r\\n' + json);
+}
+process.stdin.on('data', (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  for (;;) {
+    const idx = buf.indexOf('\\r\\n\\r\\n');
+    if (idx < 0) break;
+    const m = /Content-Length:\\s*(\\d+)/i.exec(buf.subarray(0, idx).toString('utf8'));
+    if (!m) break;
+    const len = Number(m[1]);
+    if (buf.length < idx + 4 + len) break;
+    const msg = JSON.parse(buf.subarray(idx + 4, idx + 4 + len).toString('utf8'));
+    buf = buf.subarray(idx + 4 + len);
+    if (msg.method === 'initialize') {
+      sawWorkDoneProgress = Boolean(msg.params?.capabilities?.window?.workDoneProgress);
+      saveMetrics();
+      send({ jsonrpc: '2.0', id: msg.id, result: { capabilities: { hoverProvider: true, definitionProvider: true } } });
+    } else if (msg.method === 'initialized') {
+      send({ jsonrpc: '2.0', id: 'prog-1', method: 'window/workDoneProgress/create', params: { token: 'load-1' } });
+      send({ jsonrpc: '2.0', method: '$/progress', params: { token: 'load-1', value: { kind: 'begin', title: 'Loading' } } });
+      setTimeout(() => {
+        send({ jsonrpc: '2.0', method: '$/progress', params: { token: 'load-1', value: { kind: 'end' } } });
+      }, 120);
+    } else if (msg.method === 'textDocument/hover') {
+      setTimeout(() => {
+        send({ jsonrpc: '2.0', id: msg.id, result: { contents: 'slow hover' } });
+      }, 2500);
+    } else if (msg.method === 'textDocument/definition') {
+      defCalls += 1;
+      saveMetrics();
+      setTimeout(() => {
+        send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: [{
+            uri: msg.params.textDocument.uri,
+            range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } },
+          }],
+        });
+      }, 220);
+    } else if (msg.method === 'shutdown') {
+      send({ jsonrpc: '2.0', id: msg.id, result: null });
+    } else if (msg.method === 'exit') {
+      process.exit(0);
+    }
+  }
+});
+`,
+    )
+    await chmod(serverScript, 0o755)
+    const samplePath = 'src/sched.sched'
+    const sampleText = 'alpha\n'
+    const sampleHash = sha256(sampleText)
+    await writeFile(join(dir, samplePath), sampleText)
+
+    await service.configureCodeIntelligenceServer(
+      {
+        action: 'upsert_custom_server',
+        expectedRevision: 0,
+        sessionId: session.id,
+        server: {
+          id: 'sched-lsp',
+          displayName: 'Sched LSP',
+          languageIds: ['sched'],
+          fileExtensions: ['.sched'],
+          executablePath: serverScript,
+          nodeExecutablePath: process.execPath,
+          args: [],
+          enabled: true,
+          scope: 'global',
+          trustedWorkspace: true,
+        },
+      },
+      localCaller,
+    )
+
+    const attached = await service.attachCodeIntelligence({ sessionId: session.id }, localCaller)
+    // Coalesce 10 rapid sync calls on the same lease (R03)
+    const syncResults = await Promise.all(
+      Array.from({ length: 10 }, () =>
+        service.syncCodeIntelligenceDocuments(
+          {
+            sessionId: session.id,
+            leaseId: attached.leaseId,
+            documents: [
+              { relativePath: samplePath, expectedContentHash: sampleHash, sourceKind: 'file' },
+            ],
+          },
+          localCaller,
+        ),
+      ),
+    )
+    expect(syncResults.some((res) => res.synced.includes(samplePath))).toBe(true)
+
+    // Fire 40 rapid hovers (each preempting/cancelling the previous) — MUST NOT exhaust 24-slot service cap (R02)
+    const hoverPromises: Array<Promise<unknown>> = []
+    for (let i = 0; i < 40; i += 1) {
+      hoverPromises.push(
+        service
+          .readCodeHover(
+            {
+              sessionId: session.id,
+              leaseId: attached.leaseId,
+              operationId: `op-burst-hover-${i}`,
+              relativePath: samplePath,
+              contentHash: sampleHash,
+              sourceKind: 'file',
+              position: { line: 0, character: 1 },
+            },
+            localCaller,
+          )
+          .catch(() => null),
+      )
+    }
+
+    // Immediate Cmd-hover definition (#1) cancelled 40ms later, followed 25ms later by Cmd+Click definition (#2)
+    // MUST succeed without 'Code intelligence busy' AND coalesce into a SINGLE LSP definition call (R01, R02, R04)!
+    const defPreview = service
+      .queryCodeLocations(
+        {
+          sessionId: session.id,
+          leaseId: attached.leaseId,
+          operationId: 'op-def-preview',
+          kind: 'definition',
+          relativePath: samplePath,
+          contentHash: sampleHash,
+          sourceKind: 'file',
+          position: { line: 0, character: 2 },
+        },
+        localCaller,
+      )
+      .catch(() => null)
+    await new Promise((r) => setTimeout(r, 40))
+    await service.cancelCodeIntelligenceRequest(
+      { sessionId: session.id, leaseId: attached.leaseId, operationId: 'op-def-preview' },
+      localCaller,
+    )
+    await new Promise((r) => setTimeout(r, 25))
+    const defClick = await service.queryCodeLocations(
+      {
+        sessionId: session.id,
+        leaseId: attached.leaseId,
+        operationId: 'op-def-click',
+        kind: 'definition',
+        relativePath: samplePath,
+        contentHash: sampleHash,
+        sourceKind: 'file',
+        position: { line: 0, character: 2 },
+      },
+      localCaller,
+    )
+    expect(defClick.targets).toHaveLength(1)
+    await defPreview
+    await Promise.all(hoverPromises)
+
+    const { readFile } = await import('node:fs/promises')
+    expect(JSON.parse(await readFile(metricsFile, 'utf8'))).toEqual({
+      defCalls: 1,
+      sawWorkDoneProgress: true,
+    })
+  }, 20000)
+
+  it('R08 & R09: skips incompatible earlier Node < 18 in PATH for ts-legacy, and exposes failed startup phase with 3s anti-spin backoff', async () => {
+    const { dir, session, service } = await setupWorkspace()
+    const extDir = await realpath(await mkdtemp(join(tmpdir(), 'pact-node-fail-')))
+    cleanups.push(() => rm(extDir, { recursive: true, force: true }))
+
+    // 1. Multi-candidate Node >= 18 discovery: place fake Node v16.20.0 ahead of real Node in PATH
+    const oldNodeBin = join(extDir, 'old-node-bin')
+    await mkdir(oldNodeBin, { recursive: true })
+    const fakeOldNode = join(oldNodeBin, 'node')
+    await writeFile(fakeOldNode, '#!/bin/sh\necho "16.20.0"\n')
+    await chmod(fakeOldNode, 0o755)
+    await writeFile(
+      join(dir, 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { baseUrl: './src', moduleResolution: 'node' } }),
+    )
+
+    const prevPath = process.env.PATH
+    process.env.PATH = [oldNodeBin, prevPath ?? ''].join(process.platform === 'win32' ? ';' : ':')
+    try {
+      const reprobed = await service.reprobeCodeIntelligenceServer(
+        { sessionId: session.id, serverId: 'typescript', refreshPath: true },
+        localCaller,
+      )
+      const ts = reprobed.statuses.find((s) => s.serverId === 'typescript')
+      expect(ts?.engineKind).toBe('ts-legacy')
+      expect(ts?.compatibilityIssue).toBeUndefined()
+      expect(ts?.nodeExecutablePath).toBeTruthy()
+      expect(ts?.nodeExecutablePath).not.toBe(fakeOldNode)
+    } finally {
+      if (prevPath === undefined) delete process.env.PATH
+      else process.env.PATH = prevPath
+    }
+
+    // 2. Startup failure persistence (phase: 'failed') + 3s anti-spin backoff (R09)
+    const spawnCountFile = join(extDir, 'crash-count.txt')
+    const crashScript = join(extDir, 'crash-lsp.mjs')
+    await writeFile(
+      crashScript,
+      `
+import { appendFileSync } from 'node:fs';
+appendFileSync(${JSON.stringify(spawnCountFile)}, 'x');
+process.exit(1);
+`,
+    )
+    await chmod(crashScript, 0o755)
+    const failPath = 'src/fail.crash'
+    const failText = 'boom\n'
+    const failHash = sha256(failText)
+    await writeFile(join(dir, failPath), failText)
+
+    await service.configureCodeIntelligenceServer(
+      {
+        action: 'upsert_custom_server',
+        expectedRevision: 0,
+        sessionId: session.id,
+        server: {
+          id: 'crash-lsp',
+          displayName: 'Crash LSP',
+          languageIds: ['crash'],
+          fileExtensions: ['.crash'],
+          executablePath: crashScript,
+          nodeExecutablePath: process.execPath,
+          args: [],
+          enabled: true,
+          scope: 'global',
+          trustedWorkspace: true,
+        },
+      },
+      localCaller,
+    )
+
+    const attached = await service.attachCodeIntelligence({ sessionId: session.id }, localCaller)
+    const syncRes = await service.syncCodeIntelligenceDocuments(
+      {
+        sessionId: session.id,
+        leaseId: attached.leaseId,
+        documents: [{ relativePath: failPath, expectedContentHash: failHash, sourceKind: 'file' }],
+      },
+      localCaller,
+    )
+    expect(syncRes.unsupported).toEqual([{ relativePath: failPath, reason: 'server_unavailable' }])
+
+    const statusAfterCrash = await service.getCodeIntelligenceStatus(
+      { sessionId: session.id, leaseId: attached.leaseId },
+      localCaller,
+    )
+    expect(statusAfterCrash.statuses.find((s) => s.serverId === 'crash-lsp')?.phase).toBe('failed')
+
+    // Immediate hover during 3s backoff MUST NOT spawn a second crashing process!
+    const hoverDuringBackoff = await service.readCodeHover(
+      {
+        sessionId: session.id,
+        leaseId: attached.leaseId,
+        operationId: 'op-crash-backoff',
+        relativePath: failPath,
+        contentHash: failHash,
+        sourceKind: 'file',
+        position: { line: 0, character: 1 },
+      },
+      localCaller,
+    )
+    expect(hoverDuringBackoff.unsupportedReason).toBe('server_unavailable')
+    const { readFile } = await import('node:fs/promises')
+    expect((await readFile(spawnCountFile, 'utf8')).length).toBe(1)
+
+    // Explicit reprobe clears the failure record immediately
+    const cleared = await service.reprobeCodeIntelligenceServer(
+      { sessionId: session.id, serverId: 'crash-lsp' },
+      localCaller,
+    )
+    expect(cleared.statuses.find((s) => s.serverId === 'crash-lsp')?.phase).toBe('idle')
+  }, 20000)
+
+  it('F5 & F8: keeps ts-legacy monotone without thrashing across mixed modern/legacy subprojects and ignores non-executable node on PATH', async () => {
+    const { dir, session, service } = await setupWorkspace()
+    const extDir = await realpath(await mkdtemp(join(tmpdir(), 'pact-f5-f8-')))
+    cleanups.push(() => rm(extDir, { recursive: true, force: true }))
+
+    // Mixed monorepo: root is modern bundler, apps/legacy uses baseUrl, apps/modern uses bundler
+    await mkdir(join(dir, 'apps/legacy/src'), { recursive: true })
+    await mkdir(join(dir, 'apps/modern/src'), { recursive: true })
+    await writeFile(
+      join(dir, 'apps/legacy/tsconfig.json'),
+      JSON.stringify({ compilerOptions: { baseUrl: './src', moduleResolution: 'node' } }),
+    )
+    await writeFile(
+      join(dir, 'apps/modern/tsconfig.json'),
+      JSON.stringify({ compilerOptions: { moduleResolution: 'bundler' } }),
+    )
+    const legacyText = 'export const legacyVal = 1\n'
+    const modernText = 'export const modernVal = 2\n'
+    await writeFile(join(dir, 'apps/legacy/src/a.ts'), legacyText)
+    await writeFile(join(dir, 'apps/modern/src/b.ts'), modernText)
+
+    const attached = await service.attachCodeIntelligence({ sessionId: session.id }, localCaller)
+    await service.syncCodeIntelligenceDocuments(
+      {
+        sessionId: session.id,
+        leaseId: attached.leaseId,
+        documents: [
+          {
+            relativePath: 'apps/legacy/src/a.ts',
+            expectedContentHash: sha256(legacyText),
+            sourceKind: 'file',
+          },
+          {
+            relativePath: 'apps/modern/src/b.ts',
+            expectedContentHash: sha256(modernText),
+            sourceKind: 'file',
+          },
+        ],
+      },
+      localCaller,
+    )
+    const st1 = await service.getCodeIntelligenceStatus(
+      { sessionId: session.id, leaseId: attached.leaseId },
+      localCaller,
+    )
+    const gen1 = st1.statuses.find((s) => s.serverId === 'typescript')?.serverGeneration
+    expect(st1.statuses.find((s) => s.serverId === 'typescript')?.engineKind).toBe('ts-legacy')
+    expect(gen1).toBeTruthy()
+
+    // Querying modern subproject file MUST NOT downgrade/restart ts-legacy back to tsgo
+    await service.readCodeHover(
+      {
+        sessionId: session.id,
+        leaseId: attached.leaseId,
+        operationId: 'op-f5-modern',
+        relativePath: 'apps/modern/src/b.ts',
+        contentHash: sha256(modernText),
+        sourceKind: 'file',
+        position: { line: 0, character: 14 },
+      },
+      localCaller,
+    )
+    const st2 = await service.getCodeIntelligenceStatus(
+      { sessionId: session.id, leaseId: attached.leaseId },
+      localCaller,
+    )
+    expect(st2.statuses.find((s) => s.serverId === 'typescript')?.serverGeneration).toBe(gen1)
+
+    // F8: Non-executable `node` file as the ONLY entry on PATH falls back cleanly to builtin tsgo + node_missing (never invalid_executable)
+    const nonExecBin = join(extDir, 'non-exec-bin')
+    await mkdir(nonExecBin, { recursive: true })
+    const nonExecNode = join(nonExecBin, 'node')
+    await writeFile(nonExecNode, '#!/bin/sh\necho 20.0.0\n')
+    await chmod(nonExecNode, 0o644)
+    await writeFile(
+      join(dir, 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { baseUrl: './src', moduleResolution: 'node' } }),
+    )
+    const prevPath = process.env.PATH
+    process.env.PATH = nonExecBin
+    try {
+      const reprobed = await service.reprobeCodeIntelligenceServer(
+        { sessionId: session.id, serverId: 'typescript' },
+        localCaller,
+      )
+      const ts = reprobed.statuses.find((s) => s.serverId === 'typescript')
+      expect(ts?.availability).toBe('builtin')
+      expect(ts?.engineKind).toBe('tsgo')
+      expect(ts?.compatibilityIssue).toBe('node_missing')
+    } finally {
+      if (prevPath === undefined) delete process.env.PATH
+      else process.env.PATH = prevPath
+    }
+  }, 20000)
+
+  it('XHigh F1 & F5: serves concurrent File B query while File A sync is active and File B sync is pending, and caps hung PATH node scans inside attach budget', async () => {
+    const { dir, session, service } = await setupWorkspace()
+    const extDir = await realpath(await mkdtemp(join(tmpdir(), 'pact-xhigh-reg-')))
+    cleanups.push(() => rm(extDir, { recursive: true, force: true }))
+
+    // 1. Custom LSP with 400ms initialize delay so File A sync is in-flight when user switches to File B
+    const slowInitLsp = join(extDir, 'slow-init-lsp.mjs')
+    await writeFile(
+      slowInitLsp,
+      `
+let buf = Buffer.alloc(0);
+function send(msg) {
+  const json = JSON.stringify(msg);
+  process.stdout.write('Content-Length: ' + Buffer.byteLength(json) + '\\r\\n\\r\\n' + json);
+}
+process.stdin.on('data', (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  for (;;) {
+    const idx = buf.indexOf('\\r\\n\\r\\n');
+    if (idx < 0) break;
+    const m = /Content-Length:\\s*(\\d+)/i.exec(buf.subarray(0, idx).toString('utf8'));
+    if (!m) break;
+    const len = Number(m[1]);
+    if (buf.length < idx + 4 + len) break;
+    const msg = JSON.parse(buf.subarray(idx + 4, idx + 4 + len).toString('utf8'));
+    buf = buf.subarray(idx + 4 + len);
+    if (msg.method === 'initialize') {
+      setTimeout(() => {
+        send({ jsonrpc: '2.0', id: msg.id, result: { capabilities: { hoverProvider: true } } });
+      }, 350);
+    } else if (msg.method === 'textDocument/hover') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { contents: 'hover-ok:' + msg.params.textDocument.uri } });
+    } else if (msg.method === 'shutdown') {
+      send({ jsonrpc: '2.0', id: msg.id, result: null });
+    } else if (msg.method === 'exit') {
+      process.exit(0);
+    }
+  }
+});
+`,
+    )
+    await chmod(slowInitLsp, 0o755)
+    const fileA = 'src/file-a.switch'
+    const fileB = 'src/file-b.switch'
+    const textA = 'alpha\n'
+    const textB = 'beta\n'
+    await writeFile(join(dir, fileA), textA)
+    await writeFile(join(dir, fileB), textB)
+
+    await service.configureCodeIntelligenceServer(
+      {
+        action: 'upsert_custom_server',
+        expectedRevision: 0,
+        sessionId: session.id,
+        server: {
+          id: 'switch-lsp',
+          displayName: 'Switch LSP',
+          languageIds: ['switchlang'],
+          fileExtensions: ['.switch'],
+          executablePath: slowInitLsp,
+          nodeExecutablePath: process.execPath,
+          args: [],
+          enabled: true,
+          scope: 'global',
+          trustedWorkspace: true,
+        },
+      },
+      localCaller,
+    )
+
+    const attached = await service.attachCodeIntelligence({ sessionId: session.id }, localCaller)
+    // Start File A sync (holds syncActive during 350ms initialize), then immediately queue File B sync + query File B
+    const syncA = service.syncCodeIntelligenceDocuments(
+      {
+        sessionId: session.id,
+        leaseId: attached.leaseId,
+        documents: [
+          { relativePath: fileA, expectedContentHash: sha256(textA), sourceKind: 'file' },
+        ],
+      },
+      localCaller,
+    )
+    await new Promise((r) => setTimeout(r, 30))
+    const syncB = service.syncCodeIntelligenceDocuments(
+      {
+        sessionId: session.id,
+        leaseId: attached.leaseId,
+        documents: [
+          { relativePath: fileB, expectedContentHash: sha256(textB), sourceKind: 'file' },
+        ],
+      },
+      localCaller,
+    )
+    const hoverB = await service.readCodeHover(
+      {
+        sessionId: session.id,
+        leaseId: attached.leaseId,
+        operationId: 'op-hover-b',
+        relativePath: fileB,
+        contentHash: sha256(textB),
+        sourceKind: 'file',
+        position: { line: 0, character: 1 },
+      },
+      localCaller,
+    )
+    expect(hoverB.hover?.markdown).toContain('file-b.switch')
+    expect(hoverB.unsupportedReason).toBeUndefined()
+    await Promise.all([syncA, syncB])
+
+    // 2. Multiple hung `node` scripts in PATH MUST NOT exceed attachCodeIntelligence's 10s budget (F5)
+    const hungWs = await setupWorkspace()
+    const hungDirs: string[] = []
+    for (let i = 0; i < 3; i += 1) {
+      const binDir = join(extDir, `hung-node-${i}`)
+      // oxlint-disable-next-line no-await-in-loop -- Create 3 distinct hung PATH entries.
+      await mkdir(binDir, { recursive: true })
+      const bin = join(binDir, 'node')
+      // oxlint-disable-next-line no-await-in-loop -- Sequential fixture file creation.
+      await writeFile(bin, '#!/bin/sh\nsleep 30\n')
+      // oxlint-disable-next-line no-await-in-loop -- Executable permission for probe.
+      await chmod(bin, 0o755)
+      hungDirs.push(binDir)
+    }
+    await writeFile(
+      join(hungWs.dir, 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { baseUrl: './src', moduleResolution: 'node' } }),
+    )
+    const prevPath = process.env.PATH
+    process.env.PATH = hungDirs.join(process.platform === 'win32' ? ';' : ':')
+    try {
+      const startedAt = Date.now()
+      const hungAttach = await hungWs.service.attachCodeIntelligence(
+        { sessionId: hungWs.session.id },
+        localCaller,
+      )
+      expect(Date.now() - startedAt).toBeLessThan(8500)
+      const ts = hungAttach.statuses.find((s) => s.serverId === 'typescript')
+      expect(ts?.availability).toBe('builtin')
+      expect(ts?.engineKind).toBe('tsgo')
+      expect(ts?.compatibilityIssue).toBe('node_incompatible')
+    } finally {
+      if (prevPath === undefined) delete process.env.PATH
+      else process.env.PATH = prevPath
+    }
+  }, 20000)
 })

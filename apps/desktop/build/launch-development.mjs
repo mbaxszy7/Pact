@@ -343,6 +343,14 @@ try {
     autoMsvc: process.platform === 'win32',
   })
   cancellation.signal.throwIfAborted()
+  try {
+    require.resolve('typescript-language-server/package.json')
+    require.resolve('typescript-legacy/package.json')
+  } catch (cause) {
+    throw new Error('Missing desktop language server dependencies. Run pnpm install and retry.', {
+      cause,
+    })
+  }
   const vite = join(dirname(require.resolve('electron-vite/package.json')), 'bin/electron-vite.js')
   process.removeListener('SIGINT', interrupt)
   process.removeListener('SIGTERM', terminate)

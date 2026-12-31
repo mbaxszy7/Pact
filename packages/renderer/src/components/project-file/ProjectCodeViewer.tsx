@@ -523,6 +523,7 @@ export function ProjectCodeViewer({
         readOnly: true,
         domReadOnly: true,
         automaticLayout: true,
+        fixedOverflowWidgets: true,
         ariaLabel: tRef.current('file.code_viewer.aria_default'),
         accessibilitySupport: 'auto',
         contextmenu: true,
@@ -605,6 +606,10 @@ export function ProjectCodeViewer({
         )
       }
       selectionListener = currentEditor.onDidChangeCursorSelection(() => {
+        if (!programmaticSelectionRef.current) {
+          decorationsRef.current?.clear()
+          decorationsRef.current = undefined
+        }
         const pos = currentEditor.getPosition()
         if (pos) {
           onCursorPositionChangeRef.current?.({ line: pos.lineNumber, column: pos.column })
@@ -1193,6 +1198,7 @@ export function ProjectDiffViewer({
         useInlineViewWhenSpaceIsLimited:
           initialOptions.renderSideBySide && !initialOptions.forceVirtualizedSplit,
         renderSideBySideInlineBreakpoint: 560,
+        fixedOverflowWidgets: true,
         maxComputationTime: 2_000,
         diffAlgorithm: 'advanced',
         renderOverviewRuler: true,
@@ -1368,6 +1374,10 @@ export function ProjectDiffViewer({
         )
       }
       selectionListener = modifiedEditor.onDidChangeCursorSelection(() => {
+        if (!programmaticSelectionRef.current) {
+          locationDecorationsRef.current?.clear()
+          locationDecorationsRef.current = undefined
+        }
         const pos = modifiedEditor.getPosition()
         if (pos) {
           onCursorPositionChangeRef.current?.({ line: pos.lineNumber, column: pos.column })
@@ -1981,15 +1991,15 @@ function revealFileLocation(
   )
   if (!range.isEmpty()) {
     decorations.current = editor.createDecorationsCollection([
-      { range, options: { inlineClassName: 'pact-monaco-linked-range' } },
+      { range, options: { className: 'pact-monaco-linked-range' } },
     ])
   }
   editor.setSelection(
     new monaco.Selection(
       range.startLineNumber,
       range.startColumn,
-      range.endLineNumber,
-      range.endColumn,
+      range.startLineNumber,
+      range.startColumn,
     ),
   )
   editor.revealRangeInCenter(range, monaco.editor.ScrollType.Immediate)

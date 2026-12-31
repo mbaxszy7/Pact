@@ -105,6 +105,26 @@ export function mergeCodeServerStatuses(
   return [...map.values()]
 }
 
+function mergeSnapshotWithPushes(
+  nextStatuses: readonly CodeServerStatus[],
+  pushedStatuses: ReadonlyMap<string, { epoch: number; status: CodeServerStatus }>,
+  snapshotPushEpoch: number,
+): readonly CodeServerStatus[] {
+  const snapshotById = new Map(nextStatuses.map((item) => [item.serverId, item]))
+  const newerPushes = [...pushedStatuses.values()]
+    .filter((entry) => {
+      if (entry.epoch <= snapshotPushEpoch) return false
+      const snap = snapshotById.get(entry.status.serverId)
+      // Never let a stale runtime ready/starting push clobber a non-runnable authoritative snapshot.
+      if (snap && snap.availability !== 'builtin' && snap.availability !== 'available') {
+        return false
+      }
+      return true
+    })
+    .map((entry) => entry.status)
+  return newerPushes.length > 0 ? mergeCodeServerStatuses(nextStatuses, newerPushes) : nextStatuses
+}
+
 export function matchServerIdForPath(
   relativePath: string | undefined,
   customServers: readonly CustomCodeServer[],
@@ -165,6 +185,10 @@ export function useCodeIntelligence({
   const revisionRef = useRef(0)
   const revisionInitializedRef = useRef(false)
   const statusSeqRef = useRef(0)
+  const pushEpochRef = useRef(0)
+  const pushedStatusesRef = useRef<Map<string, { epoch: number; status: CodeServerStatus }>>(
+    new Map(),
+  )
   const reprobeInFlightRef = useRef(0)
   const mountedRef = useRef(true)
   useEffect(() => {
@@ -200,6 +224,7 @@ export function useCodeIntelligence({
     revisionInitializedRef.current = false
     revisionRef.current = 0
     workspaceGenRef.current = undefined
+    pushedStatusesRef.current.clear()
 
     void (async () => {
       setLoading(true)
@@ -224,6 +249,7 @@ export function useCodeIntelligence({
         setStatuses(attachRes.value.statuses)
 
         const reqSeq = ++statusSeqRef.current
+        const snapshotPushEpoch = pushEpochRef.current
         const statusRes = await window.pact.getCodeIntelligenceStatus?.({
           sessionId,
           leaseId: activeLease,
@@ -235,7 +261,13 @@ export function useCodeIntelligence({
             revisionInitializedRef.current = true
             revisionRef.current = statusRes.value.settingsRevision
             setSettingsRevision(statusRes.value.settingsRevision)
-            setStatuses(statusRes.value.statuses)
+            setStatuses(
+              mergeSnapshotWithPushes(
+                statusRes.value.statuses,
+                pushedStatusesRef.current,
+                snapshotPushEpoch,
+              ),
+            )
             setCustomServers(statusRes.value.customServers)
           }
         }
@@ -270,11 +302,16 @@ export function useCodeIntelligence({
         }
       }
       if (event.statuses && event.statuses.length > 0) {
+        const nextEpoch = ++pushEpochRef.current
+        for (const item of event.statuses) {
+          pushedStatusesRef.current.set(item.serverId, { epoch: nextEpoch, status: item })
+        }
         setStatuses((prev) => mergeCodeServerStatuses(prev, event.statuses!))
       }
       if (event.settingsRevision !== undefined && event.settingsRevision >= revisionRef.current) {
         applyRevision(event.settingsRevision)
         const reqSeq = ++statusSeqRef.current
+        const snapshotPushEpoch = pushEpochRef.current
         // Refresh full status snapshot when settings revision changes
         void window.pact
           .getCodeIntelligenceStatus?.({ sessionId, leaseId: leaseRef.current })
@@ -282,7 +319,13 @@ export function useCodeIntelligence({
             if (cancelled || !res?.ok || reqSeq !== statusSeqRef.current) return undefined
             if (res.value.settingsRevision < revisionRef.current) return undefined
             applyRevision(res.value.settingsRevision)
-            setStatuses(res.value.statuses)
+            setStatuses(
+              mergeSnapshotWithPushes(
+                res.value.statuses,
+                pushedStatusesRef.current,
+                snapshotPushEpoch,
+              ),
+            )
             setCustomServers(res.value.customServers)
             setSyncNonce((n) => n + 1)
             return undefined
@@ -333,6 +376,7 @@ export function useCodeIntelligence({
     }): Promise<ReprobeCodeIntelligenceServerResult | undefined> => {
       if (!sessionId) return undefined
       const reqSeq = ++statusSeqRef.current
+      const snapshotPushEpoch = pushEpochRef.current
       const startSessionId = sessionId
       reprobeInFlightRef.current += 1
       setReprobing(true)
@@ -344,8 +388,25 @@ export function useCodeIntelligence({
           ...(options?.restart ? { restart: true } : {}),
           ...(options?.testHandshake ? { testHandshake: true } : {}),
         })
-        if (res?.ok && reqSeq === statusSeqRef.current) {
-          setStatuses(res.value.statuses)
+        if (res?.ok && mountedRef.current && reqSeq === statusSeqRef.current) {
+          if (options?.restart || options?.refreshPath) {
+            for (const item of res.value.statuses) {
+              if (
+                (!options.serverId || item.serverId === options.serverId) &&
+                (item.phase === 'idle' ||
+                  (item.availability !== 'builtin' && item.availability !== 'available'))
+              ) {
+                pushedStatusesRef.current.delete(item.serverId)
+              }
+            }
+          }
+          setStatuses(
+            mergeSnapshotWithPushes(
+              res.value.statuses,
+              pushedStatusesRef.current,
+              snapshotPushEpoch,
+            ),
+          )
           if (options?.restart || options?.refreshPath) {
             setSyncNonce((n) => n + 1)
           }
@@ -367,12 +428,20 @@ export function useCodeIntelligence({
       input: ConfigureCodeServerDraft,
     ): Promise<{ ok: boolean; message?: string | undefined }> => {
       if (!revisionInitializedRef.current && sessionId) {
+        const preReqSeq = ++statusSeqRef.current
+        const prePushEpoch = pushEpochRef.current
         const preStatus = await window.pact
           .getCodeIntelligenceStatus?.({ sessionId, leaseId: leaseRef.current })
           .catch(() => undefined)
-        if (preStatus?.ok) {
+        if (preStatus?.ok && mountedRef.current && preReqSeq === statusSeqRef.current) {
           applyRevision(preStatus.value.settingsRevision)
-          setStatuses(preStatus.value.statuses)
+          setStatuses(
+            mergeSnapshotWithPushes(
+              preStatus.value.statuses,
+              pushedStatusesRef.current,
+              prePushEpoch,
+            ),
+          )
           setCustomServers(preStatus.value.customServers)
         }
       }
@@ -384,27 +453,41 @@ export function useCodeIntelligence({
       if (res?.ok) {
         applyRevision(res.value.revision)
         const reqSeq = ++statusSeqRef.current
+        const snapshotPushEpoch = pushEpochRef.current
         const refreshed = await window.pact
           .getCodeIntelligenceStatus?.({ sessionId, leaseId: leaseRef.current })
           .catch(() => undefined)
-        if (refreshed?.ok && reqSeq === statusSeqRef.current) {
+        if (refreshed?.ok && mountedRef.current && reqSeq === statusSeqRef.current) {
           if (refreshed.value.settingsRevision >= revisionRef.current) {
             applyRevision(refreshed.value.settingsRevision)
-            setStatuses(refreshed.value.statuses)
+            setStatuses(
+              mergeSnapshotWithPushes(
+                refreshed.value.statuses,
+                pushedStatusesRef.current,
+                snapshotPushEpoch,
+              ),
+            )
             setCustomServers(refreshed.value.customServers)
           }
         }
-        setSyncNonce((n) => n + 1)
+        if (mountedRef.current) setSyncNonce((n) => n + 1)
         return { ok: true }
       }
       // Refresh revision on CAS conflict so next retry succeeds cleanly
       const reqSeq = ++statusSeqRef.current
+      const snapshotPushEpoch = pushEpochRef.current
       const statusRes = await window.pact
         .getCodeIntelligenceStatus?.({ sessionId, leaseId: leaseRef.current })
         .catch(() => undefined)
-      if (statusRes?.ok && reqSeq === statusSeqRef.current) {
+      if (statusRes?.ok && mountedRef.current && reqSeq === statusSeqRef.current) {
         applyRevision(statusRes.value.settingsRevision)
-        setStatuses(statusRes.value.statuses)
+        setStatuses(
+          mergeSnapshotWithPushes(
+            statusRes.value.statuses,
+            pushedStatusesRef.current,
+            snapshotPushEpoch,
+          ),
+        )
         setCustomServers(statusRes.value.customServers)
       }
       return {

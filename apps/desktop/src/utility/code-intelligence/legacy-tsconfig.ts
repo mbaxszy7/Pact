@@ -25,25 +25,33 @@ function relativeConfig(path: unknown): path is string {
   )
 }
 
-export async function usesLegacyTsConfig(
+export type TsConfigCompatibility = 'legacy' | 'modern' | 'indeterminate'
+
+export async function analyzeTsConfigCompatibility(
   scope: Pick<WorkspaceScope, 'cwd' | 'repoRoot'>,
   signal?: AbortSignal,
   dependencies?: Set<string>,
-) {
+  hintRelativePath?: string,
+): Promise<TsConfigCompatibility> {
   type Options = { baseUrl?: unknown; moduleResolution?: unknown }
-  const resolved = new Map<string, Options | undefined>()
-  const pendingReferences = new Map<string, unknown[]>()
-  const projects = new Map<string, Options>()
-  const inherited = new Set<string>()
-  const referenced = new Set<string>()
-  let remaining = 12
+  type Resolution = { options: Options; complete: boolean }
+  const resolved = new Map<string, Resolution | undefined>()
+  let incomplete = false
+  const referenceQueue: Array<{ file: string; depth: number; paths: unknown[] }> = []
+  const projects = new Set<string>()
+  let remaining = 32
+  let budgetExhausted = false
   const checked = new Map<string, string | undefined>()
   const inside = (path: string) => safePath(path) && isPathInsideRoot(path, scope.repoRoot)
   async function candidate(path: string) {
     signal?.throwIfAborted()
     if (checked.has(path)) return checked.get(path)
     // Bound failed probes separately from the shared content budget.
-    if (!remaining || checked.size >= 1024 || !inside(path)) return undefined
+    if (!inside(path)) return undefined
+    if (!remaining || checked.size >= 1024) {
+      budgetExhausted = true
+      return undefined
+    }
     const file = await realpath(path).catch(() => undefined)
     const result =
       file && inside(file) && (await lstat(file).catch(() => undefined))?.isFile()
@@ -55,7 +63,10 @@ export async function usesLegacyTsConfig(
   const parsed = new Map<string, ReturnType<typeof parseConfig>>()
   async function read(file: string) {
     if (parsed.has(file)) return parsed.get(file)
-    if (!remaining) return undefined
+    if (!remaining) {
+      budgetExhausted = true
+      return undefined
+    }
     remaining--
     parsed.set(file, undefined)
     try {
@@ -74,7 +85,7 @@ export async function usesLegacyTsConfig(
       .split('/')
       .slice(0, spec.startsWith('@') ? 2 : 1)
       .join('/')
-    for (let root = dir; remaining && inside(root); root = dirname(root)) {
+    for (let root = dir; inside(root) && !budgetExhausted; root = dirname(root)) {
       const target = join(root, 'node_modules', spec)
       // oxlint-disable-next-line no-await-in-loop -- Resolve the nearest installation first.
       const direct = (await candidate(target)) ?? (await candidate(target + '.json'))
@@ -100,98 +111,104 @@ export async function usesLegacyTsConfig(
     }
     return undefined
   }
-  async function visit(
-    file: string,
-    depth = 0,
-    expandReferences = true,
-  ): Promise<Options | undefined> {
+  async function resolveLink(file: string, path: unknown, reference: boolean) {
+    if (!relativeConfig(path)) return undefined
+    const spec = path.replaceAll('\\', '/')
+    if (!reference && !spec.startsWith('.')) return packageConfig(dirname(file), spec)
+    const target = resolve(dirname(file), spec)
+    if (!inside(target)) return undefined
+    if (target.endsWith('.json')) return candidate(target)
+    const directory = join(target, 'tsconfig.json')
+    return reference
+      ? ((await candidate(directory)) ?? candidate(target + '.json'))
+      : ((await candidate(target + '.json')) ?? candidate(directory))
+  }
+
+  // Resolve inheritance independently. Only actual projects enqueue references.
+  async function optionsFor(file: string, depth: number): Promise<Resolution | undefined> {
     signal?.throwIfAborted()
-    const options: Options = {}
-    if (resolved.has(file)) {
-      if (expandReferences) await expand()
-      return resolved.get(file)
-    }
-    if (!remaining || depth > 6) return undefined
-    resolved.set(file, undefined) // Break cycles while computing inherited options.
+    if (resolved.has(file)) return resolved.get(file)
+    resolved.set(file, undefined)
     const config = await read(file)
     if (!config || typeof config !== 'object') return undefined
-    async function follow(path: unknown, reference: boolean) {
-      if (depth >= 6 || !relativeConfig(path)) return
-      const spec = path.replaceAll('\\', '/')
-      const fromPackage = !reference && !spec.startsWith('.')
-      const target = fromPackage
-        ? await packageConfig(dirname(file), spec)
-        : resolve(dirname(file), spec)
-      if (!target || !inside(target)) return
-      const names =
-        fromPackage || target.endsWith('.json')
-          ? [target]
-          : reference
-            ? [join(target, 'tsconfig.json'), target + '.json']
-            : [target + '.json', join(target, 'tsconfig.json')]
-      for (const nameCandidate of names) {
-        // oxlint-disable-next-line no-await-in-loop -- Check both logical and canonical containment.
-        const name = await candidate(nameCandidate)
-        if (!name) continue
-        // oxlint-disable-next-line no-await-in-loop -- Stop at the first resolvable relative config.
-        const result = await visit(name, depth + 1, reference)
-        if (!result) continue
-        if (reference) {
-          referenced.add(name)
-          projects.set(name, result)
-        } else {
-          inherited.add(name)
-          Object.assign(options, result)
+    const options: Options = {}
+    const bases = Array.isArray(config.extends) ? config.extends : [config.extends]
+    let basesComplete = depth < 6 || !bases.some(relativeConfig)
+    if (depth < 6) {
+      for (const base of bases) {
+        // oxlint-disable-next-line no-await-in-loop -- Later bases override earlier ones.
+        const name = await resolveLink(file, base, false)
+        // oxlint-disable-next-line no-await-in-loop -- Resolve the whole base before the child.
+        const parent = name && (await optionsFor(name, depth + 1))
+        if (parent) {
+          Object.assign(options, parent.options)
+          if (!parent.complete) basesComplete = false
         }
-        break
+        if (budgetExhausted) {
+          basesComplete = false
+          break
+        }
       }
     }
-    const bases = Array.isArray(config?.extends) ? config.extends : [config?.extends]
-    for (const base of bases.slice(0, 12)) {
-      // oxlint-disable-next-line no-await-in-loop -- Later bases override earlier ones.
-      await follow(base, false)
-    }
-    for (const key of ['baseUrl', 'moduleResolution'] as const)
-      if (Object.hasOwn(config?.compilerOptions ?? {}, key))
+    if (!basesComplete) incomplete = true
+    for (const key of ['baseUrl', 'moduleResolution'] as const) {
+      if (Object.hasOwn(config.compilerOptions ?? {}, key))
         options[key] = config.compilerOptions[key]
-    resolved.set(file, options)
-    // A base can later be visited as a project. Expand its references only in that role.
-    if (Array.isArray(config?.references))
-      pendingReferences.set(
-        file,
-        config.references.slice(0, 12).map((ref: { path?: unknown } | null) => ref?.path),
-      )
-    if (expandReferences) await expand()
-    return options
-
-    async function expand() {
-      const paths = pendingReferences.get(file)
-      if (!paths || depth >= 6) return
-      pendingReferences.delete(file)
-      for (const path of paths) {
-        // oxlint-disable-next-line no-await-in-loop -- Share the same read budget across independent projects.
-        await follow(path, true)
-      }
+      else if (!basesComplete) delete options[key]
+    }
+    const result = { options, complete: basesComplete }
+    if (basesComplete || !budgetExhausted) resolved.set(file, result)
+    else resolved.delete(file)
+    return result
+  }
+  async function visitProject(file: string | undefined, depth = 0) {
+    if (!file || projects.has(file)) return false
+    projects.add(file)
+    const options = (await optionsFor(file, depth))?.options
+    if (!options) return false
+    if (
+      typeof options.baseUrl === 'string' ||
+      (typeof options.moduleResolution === 'string' &&
+        /^(?:node|node10|classic)$/iu.test(options.moduleResolution))
+    )
+      return true
+    const paths = parsed.get(file)?.references
+    if (Array.isArray(paths) && paths.length) {
+      if (depth < 6) referenceQueue.push({ file, depth, paths })
+      else incomplete = true
+    }
+    return false
+  }
+  async function scanEntries(dir: string, names: string[]) {
+    for (const name of names) {
+      // oxlint-disable-next-line no-await-in-loop -- Prioritize nearby entries within the read budget.
+      if (await visitProject(await candidate(join(dir, name)))) return true
+    }
+    return false
+  }
+  if (hintRelativePath) {
+    for (
+      let dir = dirname(resolve(scope.cwd, hintRelativePath));
+      isPathInsideRoot(dir, scope.cwd);
+      dir = dirname(dir)
+    ) {
+      // oxlint-disable-next-line no-await-in-loop -- Walk outward from the active document.
+      if (await scanEntries(dir, ['tsconfig.json', 'tsconfig.app.json', 'jsconfig.json']))
+        return 'legacy'
+      if (dir === scope.cwd || dirname(dir) === dir || budgetExhausted) break
     }
   }
-  for (
-    let dir = scope.cwd;
-    remaining && isPathInsideRoot(dir, scope.repoRoot);
-    dir = dirname(dir)
-  ) {
-    for (const name of [
-      'tsconfig.json',
-      'jsconfig.json',
-      'tsconfig.app.json',
-      'src/tsconfig.app.json',
-    ]) {
-      // oxlint-disable-next-line no-await-in-loop -- Probe each project entry in priority order.
-      const file = await candidate(join(dir, name))
-      if (!file) continue
-      // oxlint-disable-next-line no-await-in-loop -- Prefer nearby projects within the read budget.
-      const options = await visit(file)
-      if (options) projects.set(file, options)
-    }
+  for (let dir = scope.cwd; inside(dir); dir = dirname(dir)) {
+    if (
+      // oxlint-disable-next-line no-await-in-loop -- Scan roots before draining solution references.
+      await scanEntries(dir, [
+        'tsconfig.json',
+        'jsconfig.json',
+        'tsconfig.app.json',
+        'src/tsconfig.app.json',
+      ])
+    )
+      return 'legacy'
     // oxlint-disable-next-line no-await-in-loop -- Angular config paths are relative to this workspace.
     const angular = await candidate(join(dir, 'angular.json'))
     if (angular) {
@@ -212,28 +229,31 @@ export async function usesLegacyTsConfig(
         }
       }
       for (const entry of entries) {
-        if (!remaining) break
-        // oxlint-disable-next-line no-await-in-loop -- Reuse already visited projects and their effective options.
-        const file = await candidate(entry)
-        if (!file) continue
-        // oxlint-disable-next-line no-await-in-loop -- An explicit Angular target is an independent project.
-        const options = await visit(file)
-        if (options) {
-          referenced.add(file)
-          projects.set(file, options)
-        }
+        // oxlint-disable-next-line no-await-in-loop -- Angular targets are independent projects.
+        if (await visitProject(await candidate(entry))) return 'legacy'
+        if (budgetExhausted) break
       }
     }
-    if (dir === scope.repoRoot || dirname(dir) === dir) break
+    if (dir === scope.repoRoot || dirname(dir) === dir || budgetExhausted) break
   }
-  for (const [file, options] of projects) {
-    if (inherited.has(file) && !referenced.has(file)) continue
-    if (
-      typeof options.baseUrl === 'string' ||
-      (typeof options.moduleResolution === 'string' &&
-        /^(?:node|node10|classic)$/iu.test(options.moduleResolution))
-    )
-      return true
+  for (const { file, depth, paths } of referenceQueue) {
+    for (const ref of paths) {
+      if (budgetExhausted) return 'indeterminate'
+      if (!ref || typeof ref !== 'object' || !('path' in ref)) continue
+      // oxlint-disable-next-line no-await-in-loop -- Breadth-first, sharing the root read budget.
+      if (await visitProject(await resolveLink(file, ref.path, true), depth + 1)) return 'legacy'
+    }
   }
-  return false
+  return budgetExhausted || incomplete ? 'indeterminate' : 'modern'
+}
+
+export async function usesLegacyTsConfig(
+  scope: Pick<WorkspaceScope, 'cwd' | 'repoRoot'>,
+  signal?: AbortSignal,
+  dependencies?: Set<string>,
+  hintRelativePath?: string,
+): Promise<boolean> {
+  return (
+    (await analyzeTsConfigCompatibility(scope, signal, dependencies, hintRelativePath)) === 'legacy'
+  )
 }
