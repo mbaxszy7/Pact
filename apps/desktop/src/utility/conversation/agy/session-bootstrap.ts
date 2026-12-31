@@ -20,6 +20,7 @@ import type {
   AgyAcpConnection,
   AgyIngress,
   AgyOrderedSessionStream,
+  AgyPermissionScope,
   AgyPoolLease,
   AgySessionCloseFailureReason,
 } from '../agy-acp-connection'
@@ -1310,6 +1311,17 @@ export class AgySessionBootstrapper {
     },
   ): Promise<void> {
     const sessionStream = options?.sessionStream
+    // Forward earlier replay without treating it as evidence for this mode change.
+    while (true) {
+      const item = sessionStream?.shift()
+      if (!item) break
+      if (item.kind === 'end')
+        throw new PermissionModeRejectedError('Antigravity closed before the mode change.')
+      if (item.kind === 'notification') options?.onMetadataNotification?.(item.message, item.seq)
+      else if (item.kind === 'server_request') options?.onServerRequest?.(item)
+      else options?.onReplySeq?.(item.seq)
+    }
+    let observedMode: unknown
     const op = connection.requestOwned(
       'session/set_mode',
       { sessionId, modeId },
@@ -1323,7 +1335,23 @@ export class AgySessionBootstrapper {
       ? await this.runWithConcurrentReplayDrain(
           op.result,
           sessionStream,
-          (note, seq) => options?.onMetadataNotification?.(note, seq),
+          (note, seq) => {
+            options?.onMetadataNotification?.(note, seq)
+            if (!isPlainObject(note) || note.method !== 'session/update') return
+            const frame = validateAgyFrame(
+              { kind: 'notification', seq: seq ?? 0, message: note },
+              sessionId,
+              undefined,
+              undefined,
+            )
+            if (
+              frame.sessionAttribution === 'matching' &&
+              frame.sessionUpdate === 'current_mode_update'
+            ) {
+              const mode = frame.payload?.currentModeId ?? frame.payload?.modeId
+              if (mode !== undefined) observedMode = mode
+            }
+          },
           (_reply, seq) => {
             if (seq !== undefined) options?.onReplySeq?.(seq)
           },
@@ -1333,7 +1361,13 @@ export class AgySessionBootstrapper {
       : await op.result
     const error = Reflect.get(response, 'error')
     const result = Reflect.get(response, 'result')
-    if (error || !isPlainObject(result)) {
+    if (
+      error ||
+      !isPlainObject(result) ||
+      (result.currentModeId !== undefined && result.currentModeId !== modeId) ||
+      (result.modeId !== undefined && result.modeId !== modeId) ||
+      (observedMode !== undefined && observedMode !== modeId)
+    ) {
       throw new PermissionModeRejectedError(
         `Antigravity rejected permission mode "${modeId}"${
           error ? `: ${safeNativePermissionText(JSON.stringify(error), 200)}` : '.'
@@ -1372,10 +1406,10 @@ export class AgySessionBootstrapper {
     } = params
     const drainOptions = { sessionStream, onMetadataNotification, onReplySeq, onServerRequest }
 
-    if (readOnlyStage && !roleReadOnly) {
-      if (descriptor.availableModes && !descriptor.availableModes.includes('plan')) {
+    if (readOnlyStage || roleReadOnly) {
+      if (!descriptor.availableModes?.includes('plan')) {
         throw new PermissionModeRejectedError(
-          'Antigravity does not advertise native Plan mode required for read-only collaboration stages.',
+          'Antigravity does not advertise native Plan mode required for read-only turns.',
         )
       }
       await this.setAndConfirmSessionMode(connection, sessionId, 'plan', signal, drainOptions)
@@ -1385,7 +1419,7 @@ export class AgySessionBootstrapper {
       return
     }
 
-    // Non-frozen stage (including `roleReadOnly`): ALWAYS retire stale `plan` mode explicitly before any prompt!
+    // Retire Pact's Plan mode before the next writable prompt.
     const needsPlanRetirement =
       sessionState.enteredPlanModeByPact ||
       sessionState.currentModeId === 'plan' ||
@@ -1399,7 +1433,7 @@ export class AgySessionBootstrapper {
       return
     }
 
-    if (permissionMode === 'auto' || (roleReadOnly && permissionMode === 'full')) {
+    if (permissionMode === 'auto') {
       if (descriptor.availableModes && !descriptor.availableModes.includes('auto')) {
         throw new PermissionModeRejectedError(
           'Antigravity does not offer Auto permission mode for this session.',
@@ -2339,6 +2373,13 @@ export class AgySessionBootstrapper {
     effortKnown: boolean,
     permissionMode: SessionPermissionMode,
     readOnly = false,
+    permissionScope: AgyPermissionScope = !readOnly && permissionMode === 'full'
+      ? 'full'
+      : 'standard',
+    confirmedModeId = readOnly ? 'plan' : permissionMode === 'auto' ? 'auto' : 'default',
+    readOnlyTier: 'none' | 'role_read_only' | 'strict_frozen' = readOnly ? 'strict_frozen' : 'none',
+    rawPermissionMode: SessionPermissionMode = permissionMode,
+    allowStrictReadOnlyLocalReads = false,
   ): RunEffectiveExecutionSettings | undefined {
     if (!effortKnown) {
       return undefined
@@ -2351,7 +2392,11 @@ export class AgySessionBootstrapper {
           effort,
           speed: 'native',
           permissionMode,
-          ...(readOnly ? { readOnly: true } : {}),
+          permissionScope,
+          confirmedModeId,
+          readOnlyTier,
+          rawPermissionMode,
+          allowStrictReadOnlyLocalReads,
         }),
       )
       .digest('hex')

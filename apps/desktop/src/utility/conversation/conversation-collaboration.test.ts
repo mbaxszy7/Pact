@@ -2007,6 +2007,28 @@ describe('Explicit Plan questions', () => {
     expect(workflowIds).not.toContain(inheritedIds[1])
 
     for (const [agentId, source] of [['codex', boundary(ask)]] as const) {
+      const idMap: Array<[string, string]> = [
+        ...new Map<string, [string, string]>([
+          [source.nativeTurnId, [source.nativeTurnId, source.nativeTurnId] as [string, string]],
+          ...history.runs
+            .filter(
+              (run) =>
+                run.agentId === agentId &&
+                run.forkSourceRunId != null &&
+                run.nativeSessionId === source.nativeSessionId &&
+                run.bindingGeneration === source.bindingGeneration &&
+                run.nativeTurnId != null &&
+                run.status === 'completed',
+            )
+            .map(
+              (run) =>
+                [run.nativeTurnId!, [run.nativeTurnId!, run.nativeTurnId!]] as [
+                  string,
+                  [string, string],
+                ],
+            ),
+        ]).values(),
+      ]
       const evidence = {
         version: 'pact-native-fork-v1' as const,
         sourceNativeSessionId: source.nativeSessionId,
@@ -2014,7 +2036,7 @@ describe('Explicit Plan questions', () => {
         sourceCutId: source.nativeCutId,
         sourcePrefixHash: source.prefixHash,
         candidatePrefixHash: source.prefixHash,
-        idMap: [[source.nativeTurnId, source.nativeTurnId] as [string, string]],
+        idMap,
         model: session.settings.lead.model,
         effort: session.settings.lead.effort,
         permissionMode: 'ask' as const,

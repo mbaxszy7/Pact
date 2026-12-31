@@ -2,11 +2,11 @@ import { and, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from 'drizzle-
 import { randomUUID } from 'node:crypto'
 
 import {
+  clampCrossSessionPermissionMode,
   crossSessionReadOnlyEscalation,
   LEAD_ROLE_ID,
   nativePermissionRequestSchema,
   originCrossSessionSchema,
-  permissionModePrivilegeRank,
   projectAssistantDisplayText,
   SESSION_CONTROL_INBOX_MAX_ITEMS,
   SESSION_CONTROL_MAX_HOP_DEPTH,
@@ -15,7 +15,6 @@ import {
   type LinkedTargetPendingPermission,
   type LinkedTargetSessionLiveState,
   type OriginCrossSession,
-  type SessionPermissionMode,
 } from '@pact/contracts'
 
 import type { PactDrizzleDatabase } from '../drizzle-database.js'
@@ -67,17 +66,6 @@ export function sessionHasActiveWritableRoleTx(
       .limit(1)
       .get(),
   )
-}
-
-function lowerPrivilegeMode(
-  a: SessionPermissionMode | undefined,
-  b: SessionPermissionMode | undefined,
-): SessionPermissionMode {
-  const modeA = a ?? 'ask'
-  const modeB = b ?? 'ask'
-  return permissionModePrivilegeRank(modeA, false) <= permissionModePrivilegeRank(modeB, false)
-    ? modeA
-    : modeB
 }
 
 function writeSealedBodyTx(
@@ -249,9 +237,9 @@ export function coalesceCrossSessionQueuedInput(
       ...existingOrigin,
       hopDepth: Math.max(existingOrigin.hopDepth, validatedIncoming.hopDepth),
       crossProject: existingOrigin.crossProject || validatedIncoming.crossProject,
-      sourcePermissionMode: lowerPrivilegeMode(
-        existingOrigin.sourcePermissionMode,
-        validatedIncoming.sourcePermissionMode,
+      sourcePermissionMode: clampCrossSessionPermissionMode(
+        existingOrigin.sourcePermissionMode ?? 'ask',
+        validatedIncoming.sourcePermissionMode ?? 'ask',
       ),
       ...(existingOrigin.sourceReadOnly || validatedIncoming.sourceReadOnly
         ? { sourceReadOnly: true }

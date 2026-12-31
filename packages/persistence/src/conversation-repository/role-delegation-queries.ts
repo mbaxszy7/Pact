@@ -416,7 +416,7 @@ export function resolveWriteDelegationApprovalBaseKind(input: {
   if (isEffectiveFullDelegationPermission(input)) {
     return undefined
   }
-  const runMode = input.parentRunPermissionMode ?? input.leadPermissionMode
+  const runMode = input.parentRunPermissionMode ?? 'ask'
   const effectiveGitAuto =
     input.isGitRepo &&
     (input.leadPermissionMode === 'full' || input.leadPermissionMode === 'auto') &&
@@ -433,21 +433,19 @@ export function resolveWriteDelegationApprovalBaseKind(input: {
   return 'write_git'
 }
 
-export function evaluateApprovalBaseKindTx(
+export function evaluateWriteApprovalTx(
   transaction: DbHandle,
   delegation: Pick<
     RoleDelegationSummary,
     | 'sessionId'
     | 'parentRunId'
     | 'rootUserMessageId'
-    | 'capability'
     | 'targetRoleId'
     | 'targetRoleRevision'
     | 'targetAgentId'
   >,
   isGitRepo: boolean,
-): RoleDelegationApprovalBaseKind | undefined {
-  if (delegation.capability === 'read_only') return undefined
+): RoleDelegationApprovalBaseKind | 'full' | undefined {
   const leadSettings = transaction
     .select({
       autoApproveWriteGrantsJson: sessions.autoApproveWriteGrantsJson,
@@ -474,12 +472,12 @@ export function evaluateApprovalBaseKindTx(
   const leadPermissionMode =
     leadSettings.leadPermissionMode ?? defaultLeadPermissionMode(leadSettings.leadAgentId)
   const parentRunPermissionMode = leadSettings.parentMode ?? undefined
+  // Full and a regular grant both skip routine approval, but only Full forbids risk prompts.
+  if (isEffectiveFullDelegationPermission({ leadPermissionMode, parentRunPermissionMode }))
+    return 'full'
   const limitDisabled = leadSettings.delegationLimitDisabled
-  // Only Git edits outside effective Full access can hit the six-start checkpoint.
   const writeUsed =
-    isGitRepo &&
-    !limitDisabled &&
-    !isEffectiveFullDelegationPermission({ leadPermissionMode, parentRunPermissionMode })
+    isGitRepo && !limitDisabled
       ? countRootDelegationUsageTx(
           transaction,
           delegation.sessionId,

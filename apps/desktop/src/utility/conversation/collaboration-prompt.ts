@@ -1,5 +1,6 @@
 import type {
   AgentCollaborationSourceCapability,
+  AgentPromptEnvelope,
   RunSessionControlPort,
   RunPactSkillPort,
 } from '@pact/agent-runtime'
@@ -324,11 +325,27 @@ export function collaborationInstructions(
     .join('\n')
 }
 
+export const CLAUDE_FROZEN_SKILL_MESSAGE =
+  'Claude native Skills are unavailable during this read-only or planning stage. Use a Pact Universal Skill or invoke the native Skill in a regular conversation.'
+
+export function hasClaudeNativeSkill(invocation: AgentPromptEnvelope['skillInvocation']): boolean {
+  return invocation?.bindings.some((binding) => binding.agentId === 'claude') === true
+}
+
+export const CLAUDE_SUBAGENT_TOOLS = ['Agent', 'Task'] as const
+
+export function isClaudeSubagentTool(name: string): boolean {
+  return CLAUDE_SUBAGENT_TOOLS.some((tool) => tool === name)
+}
+
+export const CLAUDE_STRICT_FROZEN_READ_ONLY_TOOLS = ['Read', 'Grep', 'Glob', 'LS'] as const
+
+export function isClaudeStrictFrozenReadOnlyTool(name: string): boolean {
+  return CLAUDE_STRICT_FROZEN_READ_ONLY_TOOLS.some((tool) => tool === name)
+}
+
 export const CLAUDE_READ_ONLY_TOOLS = [
-  'Read',
-  'Grep',
-  'Glob',
-  'LS',
+  ...CLAUDE_STRICT_FROZEN_READ_ONLY_TOOLS,
   'WebSearch',
   'WebFetch',
 ] as const
@@ -394,8 +411,7 @@ const CLAUDE_READ_ONLY_ALLOWED_AGENT_MODES: ReadonlySet<string> = new Set(['defa
 
 const CLAUDE_READ_ONLY_SUBAGENT_DEFINITION = {
   description: 'Read-only research subagent for parallel workspace inspection.',
-  tools: [...CLAUDE_READ_ONLY_TOOLS],
-  disallowedTools: [...CLAUDE_READ_ONLY_DISALLOWED_TOOLS, 'Agent', 'mcp__*'],
+  disallowedTools: [...CLAUDE_READ_ONLY_DISALLOWED_TOOLS, ...CLAUDE_SUBAGENT_TOOLS, 'mcp__*'],
   prompt:
     'Read-only research subagent. Inspect files and search the workspace without modifying files, running shell commands, invoking MCP tools, or spawning further subagents.',
   permissionMode: 'default' as const,
@@ -407,10 +423,13 @@ const CLAUDE_READ_ONLY_SUBAGENT_DEFINITION = {
  * Overrides both Pact's canonical read-only subagent type and built-in read-only aliases so untrusted
  * project definitions cannot shadow them with worktree isolation, elevated modes, or write tools.
  */
-export function buildClaudeReadOnlySubagentDefinitions() {
+export function buildClaudeReadOnlySubagentDefinitions(options?: { strictFrozen?: boolean }) {
+  const tools = options?.strictFrozen
+    ? CLAUDE_STRICT_FROZEN_READ_ONLY_TOOLS
+    : CLAUDE_READ_ONLY_TOOLS
   const clone = () => ({
     ...CLAUDE_READ_ONLY_SUBAGENT_DEFINITION,
-    tools: [...CLAUDE_READ_ONLY_SUBAGENT_DEFINITION.tools],
+    tools: [...tools],
     disallowedTools: [...CLAUDE_READ_ONLY_SUBAGENT_DEFINITION.disallowedTools],
   })
   return {
@@ -531,8 +550,8 @@ export function validateReadOnlyClaudeAgentInput(
   return { ok: true, normalizedInput }
 }
 
-export const CLAUDE_WORKFLOW_READ_ONLY_TOOLS = [
-  ...CLAUDE_READ_ONLY_TOOLS,
+export const CLAUDE_STRICT_FROZEN_WORKFLOW_TOOLS = [
+  ...CLAUDE_STRICT_FROZEN_READ_ONLY_TOOLS,
   'TodoWrite',
   'AskUserQuestion',
 ] as const
@@ -554,8 +573,8 @@ export function collaborationToolAllowed(
 ): boolean {
   const builtInAllowed: readonly string[] =
     options.allowWorkflowInteraction === false
-      ? CLAUDE_READ_ONLY_TOOLS
-      : CLAUDE_WORKFLOW_READ_ONLY_TOOLS
+      ? CLAUDE_STRICT_FROZEN_READ_ONLY_TOOLS
+      : CLAUDE_STRICT_FROZEN_WORKFLOW_TOOLS
   const mcpAllowed = [
     'read_collaboration_source',
     'publish_session_title',

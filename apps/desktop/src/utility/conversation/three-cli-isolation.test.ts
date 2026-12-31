@@ -980,15 +980,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
     expect(advisorOpts?.permissionMode).toBe('default')
     expect(advisorOpts?.allowDangerouslySkipPermissions).toBeUndefined()
     expect(advisorOpts?.strictMcpConfig).toBe(true)
-    expect(advisorOpts?.tools).toEqual([
-      'Read',
-      'Grep',
-      'Glob',
-      'LS',
-      'WebSearch',
-      'WebFetch',
-      'Agent',
-    ])
+    expect(advisorOpts?.tools).toEqual(['Read', 'Grep', 'Glob', 'LS', 'Agent', 'Task'])
     expect(advisorOpts?.disallowedTools).toEqual(
       expect.arrayContaining([
         'Bash',
@@ -1012,9 +1004,9 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       'pact_read_only',
     ])
     for (const def of Object.values(advisorOpts?.agents ?? {})) {
-      expect(def.tools).toEqual(['Read', 'Grep', 'Glob', 'LS', 'WebSearch', 'WebFetch'])
+      expect(def.tools).toEqual(['Read', 'Grep', 'Glob', 'LS'])
       expect(def.disallowedTools).toEqual(
-        expect.arrayContaining(['Bash', 'Write', 'Edit', 'Agent', 'mcp__*']),
+        expect.arrayContaining(['Bash', 'Write', 'Edit', 'Agent', 'Task', 'mcp__*']),
       )
       expect(def.permissionMode).toBe('default')
       expect(def.background).toBe(false)
@@ -1319,15 +1311,13 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       expect(planOpts?.permissionMode).toBe('plan')
       expect(planOpts?.allowDangerouslySkipPermissions).toBeUndefined()
       expect(planOpts?.strictMcpConfig).toBe(true)
-      expect(planOpts?.disallowedTools).toEqual(['Agent', 'EnterWorktree', 'ExitWorktree'])
+      expect(planOpts?.disallowedTools).toEqual(['Agent', 'Task', 'EnterWorktree', 'ExitWorktree'])
       expect(planOpts?.agents).toBeUndefined()
       expect(planOpts?.tools).toEqual([
         'Read',
         'Grep',
         'Glob',
         'LS',
-        'WebSearch',
-        'WebFetch',
         'TodoWrite',
         'AskUserQuestion',
         'Write',
@@ -2859,7 +2849,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
               ...(sandbox === 'read-only'
                 ? { sandbox: { type: 'readOnly', networkAccess: false } }
                 : {
-                    sandbox: { type: 'workspaceWrite', networkAccess: false },
+                    sandbox: { type: 'workspaceWrite', writableRoots: [], networkAccess: false },
                     activePermissionProfile: { id: ':workspace' },
                   }),
             },
@@ -2887,7 +2877,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
               ...(sandbox === 'read-only'
                 ? { sandbox: { type: 'readOnly', networkAccess: false } }
                 : {
-                    sandbox: { type: 'workspaceWrite', networkAccess: false },
+                    sandbox: { type: 'workspaceWrite', writableRoots: [], networkAccess: false },
                     activePermissionProfile: { id: ':workspace' },
                   }),
             },
@@ -3310,7 +3300,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
                 : sandbox === 'read-only'
                   ? { sandbox: { type: 'readOnly', networkAccess: false } }
                   : {
-                      sandbox: { type: 'workspaceWrite', networkAccess: false },
+                      sandbox: { type: 'workspaceWrite', writableRoots: [], networkAccess: false },
                       activePermissionProfile: { id: ':workspace' },
                     }),
             },
@@ -7130,7 +7120,8 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
             params: { threadId: tid, turn: { id: turnId } },
           })
           if (codexStarts.length === 2) {
-            // Under ask mode: send both fileChange (must be denied) and commandExecution (must bubble to user)
+            // Under ask mode: fileChange (801), unsandboxed command escalation (802), write permissions (803),
+            // and legacy execCommandApproval (805) MUST be denied; pure networkApprovalContext (804) bubbles.
             harness.send({
               jsonrpc: '2.0',
               id: 801,
@@ -7159,6 +7150,28 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
                 turnId,
                 itemId: 'perm-write-1',
                 permissions: { fileSystem: { write: [join(cwd, 'src/hack.ts')] } },
+              },
+            })
+            harness.send({
+              jsonrpc: '2.0',
+              id: 804,
+              method: 'item/commandExecution/requestApproval',
+              params: {
+                threadId: tid,
+                turnId,
+                itemId: 'net-1',
+                networkApprovalContext: { host: 'api.github.com', protocol: 'https' },
+              },
+            })
+            harness.send({
+              jsonrpc: '2.0',
+              id: 805,
+              method: 'execCommandApproval',
+              params: {
+                conversationId: tid,
+                callId: 'legacy-cmd-1',
+                command: ['python', 'jk.py', 'status'],
+                cwd,
               },
             })
             setTimeout(() => {
@@ -7204,7 +7217,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
     })
 
     try {
-      // Codex Run 1: roleReadOnly + full -> workspace-write + networkAccess:true + user_ext NOT disabled
+      // Codex Run 1: roleReadOnly + full -> readOnly + networkAccess:true + user_ext NOT disabled
       await collectEvents(
         codexAdapter.run(
           {
@@ -7231,7 +7244,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
           new AbortController().signal,
         ),
       )
-      // Codex Run 2: roleReadOnly + ask -> fileChange denied, commandExecution bubbled
+      // Codex Run 2: roleReadOnly + ask -> fileChange & unsandboxed command escalations denied; pure networkApprovalContext bubbles
       await collectEvents(
         codexAdapter.run(
           {
@@ -7266,8 +7279,10 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       const fullCfg = getField(codexStarts[0], 'config')
       expect(getField(fullCfg, 'mcp_servers.user_ext.enabled')).toBeUndefined()
       expect(codexApprovalReplies.find((r) => r.id === 801)?.error).toBeDefined()
-      expect(codexApprovalReplies.find((r) => r.id === 802)?.error).toBeUndefined()
+      expect(codexApprovalReplies.find((r) => r.id === 802)?.error).toBeDefined()
       expect(codexApprovalReplies.find((r) => r.id === 803)?.error).toBeDefined()
+      expect(codexApprovalReplies.find((r) => r.id === 804)?.error).toBeUndefined()
+      expect(codexApprovalReplies.find((r) => r.id === 805)?.error).toBeDefined()
       expect(codexPermSpy).toHaveBeenCalledTimes(1)
     } finally {
       await codexAdapter.dispose()
@@ -7760,8 +7775,8 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         ),
       )
       expect(pool.poolSnapshot().every((p) => p.permissionScope === 'standard')).toBe(true)
-      expect(agySetModes).toContainEqual({ sessionId: 'agy-m2-rolero', modeId: 'auto' })
-      expect(agySetModes.some((m) => m.modeId === 'plan')).toBe(false)
+      expect(agySetModes).toContainEqual({ sessionId: 'agy-m2-rolero', modeId: 'plan' })
+      expect(agySetModes.some((m) => m.modeId === 'auto')).toBe(false)
       expect(agyPermOutcomes).toContainEqual({
         id: 9101,
         outcome: { outcome: { outcome: 'selected', optionId: 'reject_once' } },

@@ -40,6 +40,10 @@ import { resolveAgyAppDataDir } from './agy-native-storage'
 import { AgyLifecycleCoordinator } from './agy/fork-and-rebuild'
 import { AgyNotificationProjector } from './agy/notification-projector'
 import { agyElicitationRequest } from './agy/permission-and-elicitation'
+import {
+  confirmedAgySkillFiles,
+  extractAllowedAgyBuiltinSkillFiles,
+} from './agy/role-readonly-guard'
 import { AgySessionBootstrapper } from './agy/session-bootstrap'
 import { AgyTurnSession } from './agy/turn-session'
 import {
@@ -358,6 +362,7 @@ export class AgyAgentAdapter implements AgentAdapter {
         reason: 'Antigravity reached the maximum in-Turn steer input limit (63).',
       }
     }
+    let selectedFiles: readonly string[] = []
     if (steerInput.promptEnvelope.skillInvocation) {
       const hasAgySkill = steerInput.promptEnvelope.skillInvocation.bindings.some(
         (b) => b.agentId === 'agy',
@@ -365,7 +370,15 @@ export class AgyAgentAdapter implements AgentAdapter {
       if (hasAgySkill) {
         try {
           const catalog = await this.discoverSkills(activeRun.connection.canonicalCwd, signal)
-          bindAgySkillSelections(steerInput.promptEnvelope.skillInvocation.bindings, catalog)
+          const bound = bindAgySkillSelections(
+            steerInput.promptEnvelope.skillInvocation.bindings,
+            catalog,
+          )
+          selectedFiles = extractAllowedAgyBuiltinSkillFiles(
+            bound,
+            activeRun.cwd,
+            this.runtime.appDataDirs,
+          )
         } catch (error) {
           return {
             status: 'rejected',
@@ -383,6 +396,7 @@ export class AgyAgentAdapter implements AgentAdapter {
     activeRun.steeringInFlight = true
     const entry: AgySteerEntry = {
       request: steerInput,
+      ...(selectedFiles.length ? { selectedSkillFiles: selectedFiles } : {}),
       dispatched: false,
       consumed: false,
       settled: false,
@@ -593,6 +607,8 @@ export class AgyAgentAdapter implements AgentAdapter {
       steerInput.recordDispatch('accepted')
       steerInput.recordConsumption(steerInput.inputId)
       entry.consumptionPersisted = true
+      if (selectedFiles.length && this.runtime.activeRuns.get(steerInput.runId) === activeRun)
+        confirmedAgySkillFiles(activeRun)
       return { status: 'accepted' }
     } finally {
       entry.settled = true

@@ -127,15 +127,17 @@ export interface CodexAdapterRuntime {
         controller: AbortController
       }
     | undefined
-  featureProbe: { stop: () => void; task: Promise<string[]> } | undefined
+  featureProbe: { stop: () => void; task: Promise<CodexFeatureInventory> } | undefined
   processCwd: string | undefined
   processStorageRoot: string | undefined
   processEnvironmentKey: string | undefined
   connectionProcess: ChildProcessWithoutNullStreams | undefined
   nativeInspection:
     | {
+        signal: AbortSignal
         controller: AbortController
         connection: CodexAppServerConnection | undefined
+        closing?: Promise<void>
         task: Promise<unknown>
       }
     | undefined
@@ -203,7 +205,16 @@ export interface CodexAdapterRuntime {
   readonly lifecycle: CodexLifecycleCoordinatorPort
 }
 
+export interface CodexNativePermissionBaseline {
+  readonly approvalPolicy: string | object
+  readonly approvalsReviewer: 'user' | 'auto_review'
+  readonly sandboxPolicy: object
+  readonly permissionProfile: string | null
+}
+
 export interface CodexToolConfig {
+  resolveStartupPolicy?: ((message: object) => object) | undefined
+  rememberNative?: ((baseline: CodexNativePermissionBaseline) => void) | undefined
   config: object
   nativePolicy: object
   settingsPolicy?: object | undefined
@@ -261,6 +272,8 @@ export interface CodexConnectionManagerPort {
     signal: AbortSignal,
     permissionMode?: SessionPermissionMode,
     options?: {
+      readonly freshThread?: boolean | undefined
+      readonly targetThreadId?: string | undefined
       readonly serverName?: PactMcpServerName | undefined
       readonly readOnly?: boolean | undefined
       readonly strictFrozenReadOnly?: boolean | undefined
@@ -282,10 +295,14 @@ export interface CodexConnectionManagerPort {
     storageRoot?: string,
     env?: NodeJS.ProcessEnv,
     signal?: AbortSignal,
-    options?: { readonly ephemeral?: boolean | undefined },
+    options?: {
+      readonly ephemeral?: boolean | undefined
+      readonly disableProbeFeatures?: boolean | undefined
+    },
   ): Promise<{
     child: ChildProcessWithoutNullStreams
     close: (deadlineAt?: number) => Promise<void>
+    disabledProbeFeatures: readonly string[]
     physicalWitness: (ownerId: string) => Promise<import('@pact/contracts').DecisionPhysicalWitness>
     isReleased?: (() => boolean) | undefined
     whenReleased?: (() => Promise<void>) | undefined
@@ -304,6 +321,7 @@ export interface CodexConnectionManagerPort {
     baselineMessage?: object,
     background?: NativeBackground,
     onBarrierSettled?: () => void,
+    freshReadOnlyNative?: boolean,
   ): Promise<object>
 }
 
@@ -367,12 +385,18 @@ export function classifyCodexRpcError(
   return new AgentExecutionError(classified.kind, sanitized, classified.retryable)
 }
 
+export interface CodexPermissionProbe {
+  readonly baseline: CodexNativePermissionBaseline
+  readonly probeThreadId: string
+}
+
 export interface CodexLifecycleCoordinatorPort {
-  readWindowsDefaultPermissionSettings(
+  readNativeDefaultPermissionSettings(
     live: CodexAppServerConnection,
-    targetThreadId: string,
     signal: AbortSignal,
-  ): Promise<object>
+    configDigest: string,
+    options?: { readOnly: boolean },
+  ): Promise<CodexPermissionProbe>
 }
 
 export function relayPermissionInputFromRun(input: AgentRunInput): CodexRelayPermissionInput {
@@ -1060,7 +1084,14 @@ export function* resolvedModelEvent(configuration: {
   }
 }
 
-export function interruptArgs(inventory: string): string[] {
+type ProbeFeature = 'hooks' | 'plugins' | 'remote_plugin'
+export interface CodexFeatureInventory {
+  readonly args: readonly string[]
+  readonly probeDisableFeatures: readonly ProbeFeature[]
+}
+
+export function parseCodexFeatures(inventory: string): CodexFeatureInventory {
+  const disabled = new Set<ProbeFeature>()
   let offset = 0,
     count = 0,
     entries = 0,
@@ -1078,6 +1109,12 @@ export function interruptArgs(inventory: string): string[] {
       )
     if (!entry) throw new Error('Invalid native feature.')
     entries += 1
+    const name = entry[1]
+    if (
+      entry[2] !== 'removed' &&
+      (name === 'hooks' || name === 'plugins' || name === 'remote_plugin')
+    )
+      disabled.add(name)
     const feature = { enabled: entry[3] === 'true', stage: entry[2]! }
     if (entry[1] === 'code_mode_host') {
       if (host) throw new Error('Duplicate native host feature.')
@@ -1088,74 +1125,186 @@ export function interruptArgs(inventory: string): string[] {
     }
   }
   if (!entries) throw new Error('Empty native feature inventory.')
-  if (!host?.enabled) return ['app-server']
-  if (host.stage === 'removed' || !interruption || interruption.stage === 'removed')
+  if (
+    host?.enabled &&
+    (host.stage === 'removed' || !interruption || interruption.stage === 'removed')
+  )
     throw new Error('Native host interruption is unavailable.')
-  return ['--enable', 'code_mode_interrupt', 'app-server']
+  return Object.freeze({
+    args: Object.freeze(
+      host?.enabled ? ['--enable', 'code_mode_interrupt', 'app-server'] : ['app-server'],
+    ),
+    probeDisableFeatures: Object.freeze([...disabled]),
+  })
+}
+
+export function codexSettingsDigest(value: object): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify(value, (_key, entry: unknown) =>
+        entry && typeof entry === 'object' && !Array.isArray(entry)
+          ? Object.fromEntries(
+              Object.entries(entry).toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+            )
+          : entry,
+      ),
+    )
+    .digest('hex')
+}
+
+function validApprovalPolicy(value: unknown): value is string | object {
+  if (typeof value === 'string')
+    return ['untrusted', 'on-failure', 'on-request', 'never'].includes(value)
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    Array.isArray(value) ||
+    Object.keys(value).length !== 1
+  )
+    return false
+  const granular: unknown = Reflect.get(value, 'granular')
+  return (
+    !!granular &&
+    typeof granular === 'object' &&
+    !Array.isArray(granular) &&
+    Object.keys(granular).length > 0 &&
+    Object.values(granular).every((flag) => typeof flag === 'boolean')
+  )
+}
+
+export function nativeBaselineAllowsNetwork(sandbox: object): boolean {
+  const type = Reflect.get(sandbox, 'type')
+  const network = Reflect.get(sandbox, 'networkAccess')
+  return (
+    type === 'dangerFullAccess' ||
+    (type === 'externalSandbox' ? network === 'enabled' : network === true)
+  )
+}
+
+function validNativeSandbox(sandbox: object): boolean {
+  const network = Reflect.get(sandbox, 'networkAccess')
+  switch (Reflect.get(sandbox, 'type')) {
+    case 'dangerFullAccess':
+      return true
+    case 'externalSandbox':
+      return network === 'enabled' || network === 'restricted'
+    case 'readOnly':
+      return typeof network === 'boolean'
+    case 'workspaceWrite': {
+      const roots = Reflect.get(sandbox, 'writableRoots')
+      return (
+        typeof network === 'boolean' &&
+        Array.isArray(roots) &&
+        roots.every((root) => typeof root === 'string' && root.length > 0) &&
+        ['excludeTmpdirEnvVar', 'excludeSlashTmp'].every(
+          (key) => !Object.hasOwn(sandbox, key) || typeof Reflect.get(sandbox, key) === 'boolean',
+        )
+      )
+    }
+    default:
+      return false
+  }
+}
+
+export function validatedNativeBaseline(
+  approvalPolicy: unknown,
+  approvalsReviewer: unknown,
+  sandbox: unknown,
+  permissionProfile: unknown,
+): CodexNativePermissionBaseline | undefined {
+  if (
+    !validApprovalPolicy(approvalPolicy) ||
+    (approvalsReviewer !== 'user' && approvalsReviewer !== 'auto_review') ||
+    !sandbox ||
+    typeof sandbox !== 'object' ||
+    Array.isArray(sandbox) ||
+    !validNativeSandbox(sandbox) ||
+    (permissionProfile !== null &&
+      (typeof permissionProfile !== 'string' || !permissionProfile.trim())) ||
+    !profileMatchesSandbox(permissionProfile, sandbox)
+  )
+    return undefined
+  const baseline = {
+    approvalPolicy,
+    approvalsReviewer,
+    sandboxPolicy: sandbox,
+    permissionProfile,
+  } satisfies CodexNativePermissionBaseline
+  return Buffer.byteLength(JSON.stringify(baseline)) <= 64 * 1024 ? baseline : undefined
+}
+
+export function profileMatchesSandbox(id: unknown, sandbox: unknown): boolean {
+  if (!sandbox || typeof sandbox !== 'object') return id == null
+  const type = Reflect.get(sandbox, 'type')
+  if (id === ':workspace') return type === 'workspaceWrite'
+  if (id === ':read-only') return type === 'readOnly'
+  if (id === ':danger-full-access') return type === 'dangerFullAccess'
+  return true
+}
+
+export function permissionReadback(message: object): CodexNativePermissionBaseline {
+  const result = Reflect.get(message, 'result')
+  const profile = result?.activePermissionProfile
+  const baseline = validatedNativeBaseline(
+    result?.approvalPolicy,
+    result?.approvalsReviewer,
+    normalizeSandboxPolicy(result?.sandbox),
+    profile == null ? null : (profile.id ?? undefined),
+  )
+  if (!baseline || Reflect.get(message, 'error'))
+    throw new AgentExecutionError(
+      'runtime_incompatible',
+      'Codex did not return its actual native permissions. No task was submitted.',
+      false,
+    )
+  return baseline
 }
 
 export function confirmPermissionMode(
   message: object,
   mode?: SessionPermissionMode,
   readOnly = false,
-): void {
-  const result = Reflect.get(message, 'result')
-  const sandbox = result && Reflect.get(result, 'sandbox')
-  const actualSandbox = sandbox && Reflect.get(sandbox, 'type')
+): CodexNativePermissionBaseline {
+  const actual = permissionReadback(message)
+  const type = Reflect.get(actual.sandboxPolicy, 'type')
   if (readOnly) {
     if (
-      !result ||
-      Reflect.get(result, 'approvalPolicy') !== 'never' ||
-      Reflect.get(result, 'approvalsReviewer') !== 'user' ||
-      actualSandbox !== 'readOnly' ||
-      Reflect.get(sandbox, 'networkAccess') !== false
-    ) {
+      actual.approvalPolicy !== 'never' ||
+      actual.approvalsReviewer !== 'user' ||
+      type !== 'readOnly' ||
+      nativeBaselineAllowsNetwork(actual.sandboxPolicy)
+    )
       throw new AgentExecutionError(
         'runtime_incompatible',
         'Codex did not confirm read-only sandbox permissions. No task was submitted.',
         false,
       )
-    }
-    return
-  }
-  if (!mode || mode === 'native') {
-    if (
-      !result ||
-      Reflect.get(result, 'approvalPolicy') == null ||
-      Reflect.get(result, 'approvalsReviewer') == null ||
-      !Reflect.get(result, 'sandbox')
-    )
-      throw new AgentExecutionError(
-        'runtime_incompatible',
-        'Codex did not return its actual native permissions. No task was submitted.',
-        false,
-      )
-    return
-  }
-  if (
-    !result ||
-    Reflect.get(result, 'approvalPolicy') !== (mode === 'full' ? 'never' : 'on-request') ||
-    Reflect.get(result, 'approvalsReviewer') !== (mode === 'auto' ? 'auto_review' : 'user') ||
-    (mode === 'full'
-      ? actualSandbox !== 'dangerFullAccess'
-      : Reflect.get(Reflect.get(result, 'activePermissionProfile') ?? {}, 'id') !== ':workspace')
+  } else if (
+    mode &&
+    mode !== 'native' &&
+    (actual.approvalPolicy !== (mode === 'full' ? 'never' : 'on-request') ||
+      actual.approvalsReviewer !== (mode === 'auto' ? 'auto_review' : 'user') ||
+      (mode === 'full'
+        ? type !== 'dangerFullAccess'
+        : actual.permissionProfile !== ':workspace' || type !== 'workspaceWrite'))
   )
     throw new AgentExecutionError(
       'runtime_incompatible',
       'Codex did not confirm the selected permission mode. No task was submitted; check native policy or choose another mode.',
       false,
     )
+  return actual
 }
 
-export function permissionReadback(message: object): object {
-  const result = Reflect.get(message, 'result')
-  const profile = Reflect.get(result, 'activePermissionProfile')
+// Keep the comparison-only sandbox off both settings/update and turn/start.
+export function permissionParams(policy: object | undefined): object | undefined {
+  if (!policy || !Object.hasOwn(policy, 'expectedSandboxPolicy')) return policy
   return {
-    approvalPolicy: Reflect.get(result, 'approvalPolicy'),
-    approvalsReviewer: Reflect.get(result, 'approvalsReviewer'),
-    sandboxPolicy: normalizeSandboxPolicy(Reflect.get(result, 'sandbox')),
-    permissionProfile:
-      profile && typeof profile === 'object' ? (Reflect.get(profile, 'id') ?? null) : null,
+    approvalPolicy: Reflect.get(policy, 'approvalPolicy'),
+    approvalsReviewer: Reflect.get(policy, 'approvalsReviewer'),
+    ...(Reflect.get(policy, 'permissions') == null
+      ? { sandboxPolicy: Reflect.get(policy, 'expectedSandboxPolicy') }
+      : { permissions: Reflect.get(policy, 'permissions') }),
   }
 }
 
@@ -1164,8 +1313,8 @@ export function samePermissionPolicy(actual: unknown, expected: object): boolean
     !actual ||
     typeof actual !== 'object' ||
     Array.isArray(actual) ||
-    Reflect.get(expected, 'approvalPolicy') == null ||
-    Reflect.get(expected, 'approvalsReviewer') == null ||
+    !validApprovalPolicy(Reflect.get(expected, 'approvalPolicy')) ||
+    !['user', 'auto_review'].includes(Reflect.get(expected, 'approvalsReviewer')) ||
     !isDeepStrictEqual(
       Reflect.get(actual, 'approvalPolicy'),
       Reflect.get(expected, 'approvalPolicy'),
@@ -1174,27 +1323,23 @@ export function samePermissionPolicy(actual: unknown, expected: object): boolean
   )
     return false
   const sandbox = Reflect.get(actual, 'sandboxPolicy')
+  const active = Reflect.get(actual, 'activePermissionProfile')
   if (
     !sandbox ||
     typeof sandbox !== 'object' ||
     Array.isArray(sandbox) ||
-    typeof Reflect.get(sandbox, 'type') !== 'string' ||
-    !['dangerFullAccess', 'readOnly', 'externalSandbox', 'workspaceWrite'].includes(
-      Reflect.get(sandbox, 'type'),
-    )
+    !validNativeSandbox(sandbox) ||
+    !profileMatchesSandbox(active?.id, sandbox) ||
+    (active != null && (typeof active.id !== 'string' || !active.id.trim()))
   )
     return false
   const profile = Reflect.get(expected, 'permissions')
-  if (typeof profile === 'string' && profile) {
-    const activeProfile = Reflect.get(actual, 'activePermissionProfile')
-    return (
-      activeProfile != null &&
-      typeof activeProfile === 'object' &&
-      !Array.isArray(activeProfile) &&
-      Reflect.get(activeProfile, 'id') === profile
-    )
-  }
+  const expectedSandbox = Reflect.get(expected, 'expectedSandboxPolicy')
+  if (expectedSandbox !== undefined)
+    return (active?.id ?? null) === (profile ?? null) && sameSandboxPolicy(sandbox, expectedSandbox)
+  if (typeof profile === 'string') return profile === ':workspace' && active?.id === profile
   return (
+    active?.id == null &&
     Reflect.get(expected, 'sandboxPolicy') != null &&
     Reflect.get(actual, 'sandboxPolicy') != null &&
     sameSandboxPolicy(Reflect.get(actual, 'sandboxPolicy'), Reflect.get(expected, 'sandboxPolicy'))
@@ -1783,15 +1928,7 @@ export function buildCodexRecoverySettings(
     effort: { known: true, value: applied.effort },
     speed: applied.speed,
     permissionMode: input.permissionMode ?? 'native',
-    configurationSha256: createHash('sha256')
-      .update(
-        JSON.stringify(applied, (_key, value: unknown) =>
-          value && typeof value === 'object' && !Array.isArray(value)
-            ? Object.fromEntries(Object.entries(value).toSorted(([a], [b]) => a.localeCompare(b)))
-            : value,
-        ),
-      )
-      .digest('hex'),
+    configurationSha256: codexSettingsDigest(applied),
     provenance: 'codex_thread_configuration',
   }
 }
@@ -1875,7 +2012,9 @@ export function buildCodexTurnStartParams(params: {
         omitCompactRoster ? { omitCompactRoster: true } : undefined,
       ),
     ],
-    ...(workflow || readOnly ? phasePolicy : {}),
+    ...(readOnly || (workflow && (input.permissionMode ?? 'native') !== 'native')
+      ? permissionParams(phasePolicy)
+      : {}),
     model: modeModel,
     effort: input.effort ?? modeEffort ?? null,
     collaborationMode: {

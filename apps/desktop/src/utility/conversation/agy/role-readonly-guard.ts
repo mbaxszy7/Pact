@@ -9,6 +9,8 @@ import {
   sep,
 } from 'node:path'
 
+import { SKILL_CATALOG_ITEMS, type SkillBinding } from '@pact/contracts'
+
 import { hasUnsafeGlobTraversal } from '../local-read-glob'
 import { collectAgyTargetPaths } from '../native-file-changes'
 import { mergeArgsFingerprints } from './frame-validator'
@@ -16,6 +18,7 @@ import {
   asString,
   isPlainObject,
   type AgyToolState,
+  type ActiveAgyRun,
   type CompactArgsFingerprint,
   type ValidatedAgyFrame,
 } from './types'
@@ -92,6 +95,7 @@ const AGY_GENERIC_PATH_KEYS = [
   'path',
   'file_path',
   'filePath',
+  'FilePath',
   'File',
   'file',
   'AbsolutePath',
@@ -107,6 +111,16 @@ const AGY_GENERIC_PATH_KEYS = [
 ] as const
 
 const AGY_PATH_ARRAY_KEYS = ['Paths', 'paths', 'SearchPaths', 'search_paths'] as const
+
+export const AGY_PATH_ARGUMENT_KEYS: ReadonlySet<string> = new Set([
+  ...AGY_UNAMBIGUOUS_MOVE_SOURCE_KEYS,
+  ...AGY_GENERIC_MOVE_SOURCE_KEYS,
+  ...AGY_UNAMBIGUOUS_MOVE_DEST_KEYS,
+  ...AGY_GENERIC_MOVE_DEST_KEYS,
+  ...AGY_GENERIC_TARGET_KEYS,
+  ...AGY_GENERIC_PATH_KEYS,
+  ...AGY_PATH_ARRAY_KEYS,
+])
 
 const AGY_STRICT_LOCAL_READ_TOOL_NAMES = new Set([
   'read_file',
@@ -224,7 +238,7 @@ function hasForbiddenAgyLocalReadArgOrTitle(
 const AGY_MAX_OBSERVED_TARGET_PATHS = 64
 const AGY_MAX_OBSERVED_MOVE_ENDPOINTS = 32
 
-function extractAgyPathEvidenceFromArgs(argsObj: Record<string, unknown>): {
+export function extractAgyPathEvidenceFromArgs(argsObj: Record<string, unknown>): {
   readonly paths: string[]
   readonly moveSourcePaths: string[]
   readonly moveDestPaths: string[]
@@ -880,6 +894,83 @@ function normalizePathForAppDataContainment(
   return platform === 'win32' || platform === 'darwin' ? candidate.toLowerCase() : candidate
 }
 
+// Recheck the physical file at admission and immediately before the permission reply.
+// Only the app-data root itself may be an alias (e.g. /tmp on macOS).
+function builtinSkillFile(
+  target: string,
+  cwd: string,
+  appDataDirs: readonly string[],
+): string | undefined {
+  if (
+    !isAbsolute(target) ||
+    isUnsafeAgyLocalReadPathSyntax(target) ||
+    Buffer.byteLength(target) > 4096 ||
+    target.split(/[\\/]/u).includes('..') ||
+    basename(target).toLowerCase() !== 'skill.md'
+  )
+    return undefined
+  const abs = resolvePath(target)
+  const normalizedTarget = normalizePathForAppDataContainment(abs)
+  for (const dir of appDataDirs) {
+    if (!isAbsolute(dir) || isUnsafeAgyLocalReadPathSyntax(dir)) continue
+    try {
+      const root = realpathSync(dir)
+      const base = [resolvePath(cwd, dir), root]
+        .map((path) => normalizePathForAppDataContainment(path))
+        .find((path) => isRelativeInsideRoot(join(path, 'builtin', 'skills'), normalizedTarget))
+      if (!base) continue
+      const expected = join(root, relative(base, normalizedTarget))
+      const lexicalEntry = join(realpathSync(dirname(abs)), basename(abs))
+      const canonicalTarget = realpathSync(abs)
+      const stat = lstatSync(abs)
+      if (
+        !stat.isFile() ||
+        stat.nlink !== 1 ||
+        Buffer.byteLength(canonicalTarget) > 4096 ||
+        isUnsafeAgyLocalReadPathSyntax(canonicalTarget) ||
+        normalizePathForAppDataContainment(lexicalEntry) !==
+          normalizePathForAppDataContainment(expected) ||
+        normalizePathForAppDataContainment(canonicalTarget) !==
+          normalizePathForAppDataContainment(expected)
+      )
+        return undefined
+      return canonicalTarget
+    } catch {
+      // A missing file or inaccessible root cannot establish a grant.
+    }
+  }
+  return undefined
+}
+
+export function extractAllowedAgyBuiltinSkillFiles(
+  boundSkills: readonly SkillBinding[],
+  cwd: string,
+  appDataDirs: readonly string[],
+): readonly string[] {
+  const files = new Set<string>()
+  let candidates = 0
+  for (const skill of boundSkills) {
+    if (skill.agentId !== 'agy' || skill.source !== 'system' || !skill.path) continue
+    if (++candidates > SKILL_CATALOG_ITEMS * 2) break
+    const file = builtinSkillFile(skill.path, cwd, appDataDirs)
+    if (file) files.add(file)
+  }
+  return Object.freeze([...files])
+}
+
+// An echoed input may settle before its Steer RPC returns. Promote each grant only
+// after the consumption barrier, keeping earlier permission waits on their own snapshot.
+export function confirmedAgySkillFiles(run: ActiveAgyRun): readonly string[] {
+  for (const entry of run.steeredInputs.values()) {
+    if (!entry.selectedSkillFiles || !entry.consumed || !entry.consumptionPersisted) continue
+    run.allowedExactReadFiles = Object.freeze([
+      ...new Set([...(run.allowedExactReadFiles ?? []), ...entry.selectedSkillFiles]),
+    ])
+    delete entry.selectedSkillFiles
+  }
+  return run.allowedExactReadFiles ?? []
+}
+
 export function isTargetInsideAnyAgyAppDataDir(
   rawTarget: string,
   cwd: string,
@@ -946,6 +1037,8 @@ export function isAgyToolStateDisallowedStrictLocalRead(
   cwd: string,
   appDataDirs: readonly string[],
   requireCwdInterior = false,
+  allowedExactReadFiles?: readonly string[],
+  requireExactReadFile = false,
 ): boolean {
   if (
     state.denyPendingPermissions ||
@@ -971,6 +1064,8 @@ export function isAgyToolStateDisallowedStrictLocalRead(
     cwd,
     appDataDirs,
     requireCwdInterior,
+    allowedExactReadFiles,
+    requireExactReadFile,
   )
 }
 
@@ -1003,6 +1098,8 @@ export function isAgyStrictReadOnlyAllowedLocalRead(
   appDataDirs: readonly string[],
   existingTool?: AgyToolState,
   requireCwdInterior = false,
+  allowedExactReadFiles?: readonly string[],
+  requireExactReadFile = false,
 ): boolean {
   if (
     !isPlainObject(toolCall) ||
@@ -1072,7 +1169,29 @@ export function isAgyStrictReadOnlyAllowedLocalRead(
     }
     for (const val of extracted.paths) candidatePaths.add(val)
   }
-  return allowedLocalReadPaths(verifiedName, candidatePaths, cwd, appDataDirs, requireCwdInterior)
+  return allowedLocalReadPaths(
+    verifiedName,
+    candidatePaths,
+    cwd,
+    appDataDirs,
+    requireCwdInterior,
+    allowedExactReadFiles,
+    requireExactReadFile,
+  )
+}
+
+function matchesSelectedSkillFile(allowed: string, file: string): boolean {
+  if (allowed === file) return true
+  if (normalizePathForAppDataContainment(allowed) !== normalizePathForAppDataContainment(file))
+    return false
+  // A case-sensitive volume may contain two distinct Skills differing only in case.
+  try {
+    const selected = lstatSync(allowed, { bigint: true })
+    const actual = lstatSync(file, { bigint: true })
+    return selected.isFile() && selected.dev === actual.dev && selected.ino === actual.ino
+  } catch {
+    return false
+  }
 }
 
 function allowedLocalReadPaths(
@@ -1081,7 +1200,23 @@ function allowedLocalReadPaths(
   cwd: string,
   appDataDirs: readonly string[],
   requireCwdInterior: boolean,
+  allowedExactReadFiles: readonly string[] | undefined,
+  requireExactReadFile: boolean,
 ): boolean {
+  if (
+    allowedExactReadFiles?.length &&
+    candidatePaths.size > 0 &&
+    AGY_SINGLE_FILE_READ_TOOL_NAMES.has(verifiedName)
+  ) {
+    const files = Array.from(candidatePaths, (target) => builtinSkillFile(target, cwd, appDataDirs))
+    if (
+      allowedExactReadFiles.some((allowed) =>
+        files.every((file) => file && matchesSelectedSkillFile(allowed, file)),
+      )
+    )
+      return true
+  }
+  if (requireExactReadFile) return false
   if (requireCwdInterior && !AGY_STRICT_LOCAL_READ_TOOL_NAMES.has(verifiedName)) return false
   if (candidatePaths.size === 0) return false
   if (requireCwdInterior) {
@@ -1114,6 +1249,7 @@ export function isAgyCwdInteriorAllowedLocalRead(
   cwd: string,
   appDataDirs: readonly string[],
   existingTool?: AgyToolState,
+  allowedExactReadFiles?: readonly string[],
 ): boolean {
   return isAgyStrictReadOnlyAllowedLocalRead(
     exactToolName,
@@ -1124,5 +1260,6 @@ export function isAgyCwdInteriorAllowedLocalRead(
     appDataDirs,
     existingTool,
     true,
+    allowedExactReadFiles,
   )
 }

@@ -2226,7 +2226,6 @@ function InteractiveComposerIsland({
                         visible={visible && !nativePresentationSuspended && !inputTakeover}
                         onSave={onSaveSessionPermission}
                         onNotice={onNotice}
-                        onOpenSessionSettings={onOpenSessionSettings}
                       />
                       {onSaveSessionSpeed ? (
                         <>

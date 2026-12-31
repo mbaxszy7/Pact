@@ -1,3 +1,4 @@
+import { eq } from 'drizzle-orm'
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { linkSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'
@@ -26,6 +27,7 @@ import {
   LEAD_ROLE_ID,
 } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
+import { roleDelegations } from '@pact/persistence/schema'
 
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation.js'
@@ -859,11 +861,7 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
         answer: 'Delegating part 2 to @coder.',
       },
       {
-        editFile: { path: 'part2.ts', content: 'export const part2 = 2\n' },
-        answer: 'Wrote part2.ts.',
-      },
-      {
-        answer: 'Both parts implemented via @coder.',
+        answer: 'Part 1 implemented via @coder; part 2 blocked without approval prompt under Full.',
       },
     )
     expect(
@@ -878,32 +876,30 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
       ).ok,
     ).toBe(true)
 
-    // The first edit changed the checkout covered by plan review. Full access cannot renew that evidence.
-    const pending = () => f.db.conversationRepository.findPendingDelegationForSession(f.sessionId)
-    await vi.waitFor(() => expect(pending()?.status).toBe('awaiting_approval'), { timeout: 5500 })
-    expect(harness.runs.filter((r) => r.roleSlug === 'coder')).toHaveLength(1)
-    const approval = pending()!
-    expect(
-      (
-        await f.flow.respondRoleDelegation({
-          sessionId: f.sessionId,
-          delegationId: approval.id,
-          expectedPromptId: approval.approvalPrompt!.promptId,
-          decision: 'allow_once',
-        })
-      ).ok,
-    ).toBe(true)
+    // The first edit changed the checkout covered by plan review. Under double Full access,
+    // unverified workspace review evidence must settle blocked (0 awaiting_approval cards).
     await f.waitForIdle()
+    expect(f.db.conversationRepository.findPendingDelegationForSession(f.sessionId)).toBeUndefined()
+    const delegations = f.db.drizzle
+      .select()
+      .from(roleDelegations)
+      .where(eq(roleDelegations.sessionId, f.sessionId))
+      .all()
+    expect(delegations).toHaveLength(2)
+    expect(delegations.find((d) => d.goal === 'Write part1.ts')?.status).toBe('completed')
+    const secondDelegation = delegations.find((d) => d.goal === 'Write part2.ts')
+    expect(secondDelegation?.status).toBe('failed')
+    expect(secondDelegation?.declineCode).toBe('dispatch_failed')
+    expect(secondDelegation?.declineReason).toMatch(/Full access|workspace/iu)
 
-    // Both specialist delegations completed, and Lead stayed read_only on every turn:
-    // frozen /plan stage clamped to 'ask' + strictFrozenReadOnly, while implement coordinator inherits 'full'.
+    // Lead stayed read_only on every turn: frozen /plan clamped to 'ask', implement coordinator inherits 'full'.
     const leadRuns = harness.runs.filter((r) => (r.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID)
     for (const run of leadRuns) {
       expect(run.turnWriteAccess).toBe('read_only')
       expect(run.permissionMode).toBe(run.strictFrozenReadOnly ? 'ask' : 'full')
     }
     const coderRuns = harness.runs.filter((r) => r.roleSlug === 'coder')
-    expect(coderRuns).toHaveLength(2)
+    expect(coderRuns).toHaveLength(1)
 
     // 4. Review code runs Chief Advisor cleanly
     const afterImpl = f.db.conversationRepository.collaboration(f.sessionId)!

@@ -79,11 +79,11 @@ function menuProps(): MenuProps {
 
 function openMenu(index = 0): HTMLElement {
   const buttons = screen.getAllByRole('button', {
-    name: /^Lead permissions for the next task:/u,
+    name: /^Session permissions for the next task:/u,
   })
   fireEvent.click(buttons[index]!)
   // jsdom has the UA hidden-popover style but not native activation behavior.
-  const panels = screen.getAllByLabelText<HTMLDivElement>('Lead permissions')
+  const panels = screen.getAllByLabelText<HTMLDivElement>('Session permissions')
   const panel = panels[index]!
   fireEvent(panel, Object.assign(new Event('beforetoggle'), { newState: 'open' }))
   panel.style.display = 'block'
@@ -129,7 +129,7 @@ it('saves independent Agent choices, including native inheritance and native Aut
   )
   openMenu(1)
   fireEvent.click(claude.getByRole('button', { name: /^Full access/u }))
-  expect(claude.getByText('Enable Full access for Lead?')).toBeDefined()
+  expect(claude.getByText('Enable Full access for this session?')).toBeDefined()
   fireEvent.click(claude.getByRole('button', { name: 'Enable Full access' }))
   await waitFor(() =>
     expect(props.onSave).toHaveBeenLastCalledWith({
@@ -197,7 +197,9 @@ it('revoking Full access and enabling it again needs a fresh confirmation at the
   fireEvent.click(screen.getByRole('button', { name: /^Ask for approval/u }))
   await waitFor(() =>
     expect(
-      screen.getByRole('button', { name: 'Lead permissions for the next task: Ask for approval' }),
+      screen.getByRole('button', {
+        name: 'Session permissions for the next task: Ask for approval',
+      }),
     ).toBeDefined(),
   )
   expect(props.onSave).toHaveBeenCalledWith(
@@ -303,7 +305,7 @@ it('mounts the permission control after the Composer, outside its input surface'
   )
   const composer = screen.getByRole('combobox', { name: 'Message' })
   const permission = screen.getByRole('button', {
-    name: 'Lead permissions for the next task: Native settings',
+    name: 'Session permissions for the next task: Native settings',
   })
   expect(composer.compareDocumentPosition(permission) & Node.DOCUMENT_POSITION_FOLLOWING).toBe(
     Node.DOCUMENT_POSITION_FOLLOWING,
@@ -397,7 +399,7 @@ it.each([true, false])(
       </QueryClientProvider>,
     )
     await screen.findByRole('button', {
-      name: 'Lead permissions for the next task: Native settings',
+      name: 'Session permissions for the next task: Native settings',
     })
     openMenu()
     fireEvent.click(screen.getByRole('button', { name: /^Full access/u }))
@@ -410,8 +412,8 @@ it.each([true, false])(
     expect(
       screen.getByRole('button', {
         name: readbackSucceeds
-          ? 'Lead permissions for the next task: Full access'
-          : 'Lead permissions for the next task: Native settings',
+          ? 'Session permissions for the next task: Full access'
+          : 'Session permissions for the next task: Native settings',
       }),
     ).toBeDefined()
     expect(getSessionPage).toHaveBeenCalledExactlyOnceWith({
@@ -428,25 +430,54 @@ it.each([true, false])(
   },
 )
 
-it('renders a quiet Read-only trigger opening Session settings when Lead is read_only, and reads turnWriteAccess for active runs', () => {
+it('keeps PermissionMenu interactive with honest notices on all-read-only main sessions, supports Full confirmation, hides it on Side Chats, and reads turnWriteAccess for active runs', async () => {
   const props = menuProps()
   props.session.settings.lead.capability = 'read_only'
-  const onOpenSessionSettings = vi.fn<() => void>()
-  const { rerender } = render(
-    <PermissionMenu {...props} onOpenSessionSettings={onOpenSessionSettings} />,
+  const { rerender } = render(<PermissionMenu {...props} />)
+
+  const panel = openMenu()
+  expect(panel.querySelector('[data-pact-permission-all-readonly-notice]')?.textContent).toContain(
+    'All roles are read-only',
+  )
+  const infoButton = within(panel).getByRole('button', { name: 'Permission details' })
+  const tooltip = panel.querySelector('[data-pact-permission-info-tooltip]')
+  expect(tooltip).not.toBeNull()
+  expect(panel.querySelector('[data-pact-permission-all-readonly-detail]')?.textContent).toContain(
+    'All roles are read-only. Changing permissions does not enable direct file-editing tools.',
+  )
+  expect(panel.querySelector('[data-pact-permission-readonly-disclaimer]')?.textContent).toContain(
+    'Read-only roles cannot use direct file-editing tools. Commands, Skills, and external tools may still change files under the selected permissions.',
+  )
+  // Pressing Escape on the info icon dismisses the tooltip without closing the popover,
+  // and focusing/hovering restores it.
+  fireEvent.keyDown(infoButton, { key: 'Escape' })
+  expect(panel.querySelector('[data-pact-permission-info-tooltip]')).toBeNull()
+  fireEvent.focus(infoButton)
+  expect(panel.querySelector('[data-pact-permission-info-tooltip]')).not.toBeNull()
+  fireEvent.keyDown(infoButton, { key: 'Escape' })
+  expect(panel.querySelector('[data-pact-permission-info-tooltip]')).toBeNull()
+  fireEvent.mouseEnter(infoButton.parentElement!)
+  expect(panel.querySelector('[data-pact-permission-info-tooltip]')).not.toBeNull()
+
+  fireEvent.click(within(panel).getByRole('button', { name: /^Full access/u }))
+  expect(within(panel).getByText('Enable Full access for this session?')).toBeDefined()
+  fireEvent.click(within(panel).getByRole('button', { name: 'Enable Full access' }))
+  await waitFor(() =>
+    expect(props.onSave).toHaveBeenCalledWith({
+      sessionId: props.session.id,
+      agentId: 'codex',
+      mode: 'full',
+      expectedRevision: 1,
+      confirmedFullAccess: true,
+    }),
   )
 
-  const trigger = screen.getByRole('button', { name: /Read-only/u })
-  expect(trigger.hasAttribute('data-pact-lead-readonly-trigger')).toBe(true)
-  expect(screen.queryByRole('button', { name: /^Lead permissions for the next task:/u })).toBeNull()
-  fireEvent.click(trigger)
-  expect(onOpenSessionSettings).toHaveBeenCalledTimes(1)
-
-  // When Lead is switched back to write while an in-flight read-only run is active, the menu
-  // reflects the current run's turnWriteAccess === 'read_only'.
+  // An ordinary non-workflow read-only run MUST NOT claim planning/review blocks all changes
+  // (avoiding contradiction with readonly_disclaimer right beneath it); only frozen planning/review
+  // collaboration stages show current_task_ro.
   const writeSession = session()
   writeSession.settings.lead.capability = 'write'
-  const runningReadOnly: AgentRun = {
+  const runningOrdinaryReadOnly: AgentRun = {
     contextMode: 'clean_brief',
     id: crypto.randomUUID(),
     sessionId: writeSession.id,
@@ -466,9 +497,88 @@ it('renders a quiet Read-only trigger opening Session settings when Lead is read
     createdAt: writeSession.createdAt,
     updatedAt: writeSession.updatedAt,
   }
-  rerender(<PermissionMenu {...props} session={writeSession} run={runningReadOnly} />)
-  const panel = openMenu()
-  expect(panel.textContent).toMatch(/Project changes are blocked/iu)
+  rerender(<PermissionMenu {...props} session={writeSession} run={runningOrdinaryReadOnly} />)
+  const ordinaryPanel = openMenu()
+  expect(ordinaryPanel.querySelector('[data-pact-permission-all-readonly-notice]')).toBeNull()
+  expect(
+    ordinaryPanel.querySelector('[data-pact-permission-readonly-disclaimer]')?.textContent,
+  ).toContain('Read-only roles cannot use direct file-editing tools.')
+  expect(ordinaryPanel.textContent).not.toMatch(/Project changes are blocked/iu)
+
+  const runningPlanWorkflow: AgentRun = {
+    ...runningOrdinaryReadOnly,
+    collaboration: {
+      taskId: crypto.randomUUID(),
+      kind: 'plan',
+      stage: 'plan',
+    },
+  }
+  rerender(<PermissionMenu {...props} session={writeSession} run={runningPlanWorkflow} />)
+  const workflowPanel = openMenu()
+  expect(workflowPanel.textContent).toMatch(/Project changes are blocked/iu)
+
+  // Side Chat still hides PermissionMenu completely inside ConversationView/ComposerIsland.
+  cleanup()
+  const sideChatSession: CollaborationSession = {
+    ...props.session,
+    parentSessionId: crypto.randomUUID(),
+  }
+  const noop = vi.fn<() => void>()
+  const complete = vi.fn<() => Promise<boolean>>().mockResolvedValue(true)
+  const load = vi.fn<() => Promise<void>>().mockResolvedValue(undefined)
+  render(
+    <ConversationView
+      session={sideChatSession}
+      visible
+      composer=""
+      loading={false}
+      sending={false}
+      stopping={false}
+      agentActionsEnabled
+      onSaveSessionPermission={props.onSave}
+      onNotice={props.onNotice}
+      history={{
+        protectReading: noop,
+        readingPositionLost: false,
+        loadingPage: false,
+        gapRecoveryPending: false,
+        draftLimitExceeded: false,
+        draftsLoading: false,
+        draftError: false,
+        retryDrafts: noop,
+        retryComments: noop,
+        retryRead: noop,
+        oversizedActivities: {},
+        loadOlder: load,
+        loadLatest: load,
+        recoverFromGap: load,
+        historyResyncToken: 0,
+        ensureMessage: load,
+        loadActivities: load,
+        loadRunArtifacts: load,
+        closeRunArtifacts: noop,
+        loadMoreActivityBody: noop,
+      }}
+      onComposerChange={noop}
+      onComposerMentionChange={noop}
+      onSend={complete}
+      onSaveCommentDraft={complete}
+      onRemoveCommentDraft={complete}
+      onStop={complete}
+      onUndoWorkspaceChanges={complete}
+      onRespondNativeInput={complete}
+      nativeInputDrafts={{}}
+      onNativeInputDraftChange={noop}
+      onRespondNativePermission={complete}
+      onOpenWorkspaceChanges={noop}
+      onPrepareWorkspaceChanges={() => 1}
+      onOpenProjectFile={noop}
+      onOpenComment={noop}
+    />,
+  )
+  expect(
+    screen.queryByRole('button', { name: /^Session permissions for the next task:/u }),
+  ).toBeNull()
 })
 
 it('preserves effectiveDefaultPermissionMode from getSessionSettings across saveSettings and guards host switches without extra renderer probes', async () => {
@@ -601,4 +711,21 @@ it('preserves effectiveDefaultPermissionMode from getSessionSettings across save
   expect(staleResult).toBeUndefined()
   expect(getProjectSessionDefaultsEditorState).toHaveBeenCalledTimes(0)
   client.clear()
+})
+
+it('uses viewport-safe flip-block anchor positioning and max-height clamping on the PermissionMenu info tooltip', () => {
+  render(<PermissionMenu {...menuProps()} />)
+  const infoButton = screen.getByRole('button', { name: 'Permission details', hidden: true })
+  const tooltip = document.querySelector<HTMLElement>('[data-pact-permission-info-tooltip]')
+  expect(tooltip).toBeTruthy()
+  expect(infoButton.style.getPropertyValue('anchor-name')).toMatch(/^--permissions-.*-info$/u)
+  expect(tooltip?.style.getPropertyValue('position-anchor')).toBe(
+    infoButton.style.getPropertyValue('anchor-name'),
+  )
+  expect(tooltip?.style.getPropertyValue('position-try-fallbacks')).toContain('flip-block')
+  const card = tooltip?.firstElementChild instanceof HTMLElement ? tooltip.firstElementChild : null
+  expect(card?.style.getPropertyValue('max-height')).toContain('50dvh')
+  expect(tooltip?.className).toContain('fixed')
+  expect(card?.className).toContain('overflow-y-auto')
+  expect(infoButton.parentElement?.parentElement?.className).toContain('shrink-0')
 })

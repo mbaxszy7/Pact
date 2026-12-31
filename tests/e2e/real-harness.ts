@@ -429,7 +429,7 @@ export async function selectRealAskPermission(
     `button[popovertarget="permissions-${activeSessionId}-${agentId}"]`,
   )
   await expect(trigger).toBeVisible()
-  const expectedAria = 'Lead permissions for the next task: Ask for approval'
+  const expectedAria = 'Session permissions for the next task: Ask for approval'
   if ((await trigger.getAttribute('aria-label')) !== expectedAria) {
     await trigger.click()
     const menu = context.page.locator(`#permissions-${activeSessionId}-${agentId}`)

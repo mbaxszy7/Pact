@@ -13,16 +13,17 @@ import {
   CODEX_FEATURE_PROBE_TIMEOUT_MS,
   codexCapabilityError,
   codexCapabilityTimeoutError,
-  interruptArgs,
+  type CodexFeatureInventory,
+  parseCodexFeatures,
 } from './types'
 
 interface CachedCodexFeatureProbe {
-  readonly args: readonly string[]
+  readonly inventory: CodexFeatureInventory
   readonly expiresAt: number
 }
 
 interface ProbeWaiter {
-  readonly resolve: (args: string[]) => void
+  readonly resolve: (args: CodexFeatureInventory) => void
   readonly reject: (error: unknown) => void
   readonly cleanup: () => void
 }
@@ -72,7 +73,7 @@ export function codexFeatureProbeCacheKey(
   }
 }
 
-export function readCachedCodexFeatureProbe(key: string): string[] | undefined {
+export function readCachedCodexFeatureProbe(key: string): CodexFeatureInventory | undefined {
   const entry = codexFeatureProbeCache.get(key)
   if (!entry) return undefined
   if (entry.expiresAt <= Date.now()) {
@@ -81,10 +82,10 @@ export function readCachedCodexFeatureProbe(key: string): string[] | undefined {
   }
   codexFeatureProbeCache.delete(key)
   codexFeatureProbeCache.set(key, entry)
-  return [...entry.args]
+  return entry.inventory
 }
 
-function writeCachedCodexFeatureProbe(key: string, args: readonly string[]): void {
+function writeCachedCodexFeatureProbe(key: string, args: CodexFeatureInventory): void {
   const now = Date.now()
   for (const [existingKey, existing] of codexFeatureProbeCache) {
     if (existing.expiresAt <= now) codexFeatureProbeCache.delete(existingKey)
@@ -96,7 +97,7 @@ function writeCachedCodexFeatureProbe(key: string, args: readonly string[]): voi
     codexFeatureProbeCache.delete(oldest)
   }
   codexFeatureProbeCache.set(key, {
-    args: [...args],
+    inventory: args,
     expiresAt: now + CODEX_FEATURE_PROBE_CACHE_TTL_MS,
   })
 }
@@ -104,7 +105,7 @@ function writeCachedCodexFeatureProbe(key: string, args: readonly string[]): voi
 function spawnCodexFeatureProbeAttempt(
   launch: (args: string[]) => ChildProcessWithoutNullStreams,
 ): {
-  readonly task: Promise<string[]>
+  readonly task: Promise<CodexFeatureInventory>
   readonly stop: () => void
   readonly isUnconfirmedExit: () => boolean
   readonly processClosed: Promise<void>
@@ -131,7 +132,7 @@ function spawnCodexFeatureProbeAttempt(
   const processClosed = new Promise<void>((resolve) => {
     markProcessClosed = resolve
   })
-  const task = new Promise<string[]>((resolve, reject) => {
+  const task = new Promise<CodexFeatureInventory>((resolve, reject) => {
     const decoder = new TextDecoder('utf-8', { fatal: true })
     let stdout = '',
       bytes = 0,
@@ -201,7 +202,7 @@ function spawnCodexFeatureProbeAttempt(
         )
       else {
         try {
-          resolve(interruptArgs(stdout + decoder.decode()))
+          resolve(parseCodexFeatures(stdout + decoder.decode()))
         } catch {
           reject(
             codexCapabilityError(
@@ -303,13 +304,13 @@ export class CodexFeatureProbeOwner {
     signal?: AbortSignal,
     onSettled?: (detachedEarly: boolean) => void,
   ): {
-    readonly task: Promise<string[]>
+    readonly task: Promise<CodexFeatureInventory>
     readonly stop: () => void
   } {
     let settled = false
-    let resolveWaiter!: (args: string[]) => void
+    let resolveWaiter!: (args: CodexFeatureInventory) => void
     let rejectWaiter!: (error: unknown) => void
-    const task = new Promise<string[]>((resolve, reject) => {
+    const task = new Promise<CodexFeatureInventory>((resolve, reject) => {
       resolveWaiter = resolve
       rejectWaiter = reject
     })
@@ -320,7 +321,7 @@ export class CodexFeatureProbeOwner {
     }
     const settle = (
       outcome:
-        | { readonly ok: true; readonly args: string[] }
+        | { readonly ok: true; readonly args: CodexFeatureInventory }
         | { readonly ok: false; readonly error: unknown },
       detachedEarly: boolean,
     ): void => {
@@ -379,7 +380,7 @@ export class CodexFeatureProbeOwner {
     this.physicalReleasedDeferred.resolve()
   }
 
-  private commitSuccess(args: readonly string[]): void {
+  private commitSuccess(args: CodexFeatureInventory): void {
     if (this.key && codexFeatureProbeOwners.get(this.key) === this) {
       writeCachedCodexFeatureProbe(this.key, args)
     }
@@ -387,8 +388,8 @@ export class CodexFeatureProbeOwner {
     this.resolveAllWaiters(args)
   }
 
-  private resolveAllWaiters(args: readonly string[]): void {
-    for (const waiter of Array.from(this.waiters)) waiter.resolve([...args])
+  private resolveAllWaiters(args: CodexFeatureInventory): void {
+    for (const waiter of Array.from(this.waiters)) waiter.resolve(args)
   }
 
   private rejectAllWaiters(error: unknown): void {

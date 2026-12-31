@@ -102,6 +102,49 @@ export const realCases = [
     scenario: 'claude-live-edits',
   },
   {
+    path: 'tests/e2e/real/10-side-chat-live-collab.spec.ts',
+    title:
+      'real Claude side chat inherits Ask mode with zero permission popups on cwd read + read_parent_session + send_parent_message and delivers @Main takeaway',
+    tier: 'core',
+    scenario: 'side-chat',
+  },
+  {
+    path: 'tests/e2e/real/10-side-chat-live-collab.spec.ts',
+    title:
+      'real Codex side chat inherits Ask mode with zero permission popups on cwd read + read_parent_session + send_parent_message and delivers @Main takeaway',
+    tier: 'extended',
+    scenario: 'side-chat',
+  },
+  {
+    path: 'tests/e2e/real/11-permission-modes-matrix.spec.ts',
+    title:
+      'real Claude and Codex Full access executes file write and shell command with zero approval prompts after UI confirmation',
+    tier: 'extended',
+    scenario: 'permissions',
+  },
+  {
+    path: 'tests/e2e/real/11-permission-modes-matrix.spec.ts',
+    title:
+      'real Claude and Codex Auto mode completes benign workspace write under native auto classification with zero approval prompts',
+    tier: 'extended',
+    scenario: 'permissions',
+  },
+  {
+    path: 'tests/e2e/real/11-permission-modes-matrix.spec.ts',
+    title:
+      'real Codex Native settings avoids config.toml project trust pollution and Read-only Lead under Full access reads cwd and read_pact_skill without direct file-edit tools while /plan stays frozen',
+    tier: 'extended',
+    scenario: 'permissions',
+  },
+  {
+    path: 'tests/e2e/real/11-permission-modes-matrix.spec.ts',
+    title:
+      'opt-in real AGY Full access, Read-only Lead, and Side Chat live permission inheritance complete with zero approval prompts and deliver @Main takeaway',
+    tier: 'extended',
+    optIn: 'PACT_E2E_REAL_AGY_COLLAB',
+    scenario: 'permissions',
+  },
+  {
     path: 'tests/e2e/real/agy-collaboration.spec.ts',
     title:
       'opt-in real Primary agy authors multi-round Brain Plans v1 and v2 while Secondary codex reviews plans, implements after cold restart, and agy reviews code',

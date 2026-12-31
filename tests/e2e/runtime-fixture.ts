@@ -2063,7 +2063,7 @@ for await (const line of lines) {
     if (params.effort) native(params.threadId).reasoningEffort = params.effort
     persist()
     send({ id: request.id, result: {} })
-    send({ method: 'thread/settings/updated', params: { threadId: params.threadId, threadSettings: { ...(params.model ? { model: params.model, effort: params.effort } : {}), approvalPolicy: params.approvalPolicy, approvalsReviewer: params.approvalsReviewer, sandboxPolicy: params.sandboxPolicy ?? (params.permissions === ':workspace' ? { type: 'workspaceWrite', writableRoots: [] } : { type: 'dangerFullAccess' }), ...(params.permissions ? { activePermissionProfile: { id: params.permissions } } : {}) } } })
+    send({ method: 'thread/settings/updated', params: { threadId: params.threadId, threadSettings: { ...(params.model ? { model: params.model, effort: params.effort } : {}), approvalPolicy: params.approvalPolicy, approvalsReviewer: params.approvalsReviewer, sandboxPolicy: params.sandboxPolicy ?? (params.permissions === ':workspace' ? { type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false } : params.permissions === ':read-only' ? { type: 'readOnly', networkAccess: false } : { type: 'dangerFullAccess' }), ...(params.permissions ? { activePermissionProfile: { id: params.permissions } } : {}) } } })
   }
   else if(scenario==='scheduling' && request.params?.threadId==='silent-cold' && ['thread/read','thread/turns/list','thread/items/list'].includes(request.method)){
     note('probe')
@@ -2091,7 +2091,8 @@ for await (const line of lines) {
     rows[0] = { type: 'session_meta', payload: { id: childId, history_mode: 'legacy', forked_from_id: sourceId } }
     writeFileSync(child.path, rows.map((record) => JSON.stringify(record) + '\\n').join('')); persist()
     if(scenario==='scheduling'){writeFileSync(child.path+'.facts',JSON.stringify({...child,config:{}}));note('fork',{cut:request.params.lastTurnId})}
-    send({ id: request.id, result: { thread: threadView(childId), model: child.model, reasoningEffort: child.reasoningEffort, approvalPolicy: request.params.approvalPolicy ?? 'on-request', approvalsReviewer: 'user', sandbox: { type: 'dangerFullAccess' } } })
+    const forkSandbox = request.params.permissions === ':workspace' ? { type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false } : request.params.sandbox === 'read-only' || request.params.permissions === ':read-only' ? { type: 'readOnly', networkAccess: false } : { type: 'dangerFullAccess' }
+    send({ id: request.id, result: { thread: threadView(childId), model: child.model, reasoningEffort: child.reasoningEffort, approvalPolicy: request.params.approvalPolicy ?? 'on-request', approvalsReviewer: request.params.approvalsReviewer ?? 'user', sandbox: forkSandbox, ...(request.params.permissions ? { activePermissionProfile: { id: request.params.permissions } } : {}) } })
   } else if (request.method === 'thread/start' || request.method === 'thread/resume') {
     if (request.method === 'thread/resume' && request.params.excludeTurns !== true) throw new Error('Unbounded native resume fixture request.')
     if(scenario==='scheduling'&&request.method==='thread/resume'&&request.params.threadId==='occupied-reader'){
@@ -2109,7 +2110,8 @@ for await (const line of lines) {
     if (request.method === 'thread/start') state.threadStarts += 1
     native(threadId); persist()
     if (request.params.config) native(threadId).config = request.params.config
-    send({ id: request.id, result: { thread: threadView(threadId), model: native(threadId).model, reasoningEffort: native(threadId).reasoningEffort, approvalPolicy: request.params.approvalPolicy ?? 'on-request', approvalsReviewer: request.params.approvalsReviewer ?? 'user', sandbox: { type: 'dangerFullAccess' }, ...(request.params.permissions ? { activePermissionProfile: { id: request.params.permissions } } : {}) } })
+    const threadSandbox = request.params.permissions === ':workspace' ? { type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false } : request.params.sandbox === 'read-only' || request.params.permissions === ':read-only' ? { type: 'readOnly', networkAccess: false } : { type: 'dangerFullAccess' }
+    send({ id: request.id, result: { thread: threadView(threadId), model: native(threadId).model, reasoningEffort: native(threadId).reasoningEffort, approvalPolicy: request.params.approvalPolicy ?? 'on-request', approvalsReviewer: request.params.approvalsReviewer ?? 'user', sandbox: threadSandbox, ...(request.params.permissions ? { activePermissionProfile: { id: request.params.permissions } } : {}) } })
   } else if (request.method === 'thread/inject_items') {
     appendFileSync(native(request.params.threadId).path, request.params.items.map((payload) => JSON.stringify({ type: 'response_item', payload }) + '\\n').join('')); persist()
     send({ id: request.id, result: {} })

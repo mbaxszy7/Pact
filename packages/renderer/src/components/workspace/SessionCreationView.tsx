@@ -24,7 +24,6 @@ import { useI18n } from '../../i18n/LocaleProvider'
 import {
   DefaultPermissionCard,
   formatDefaultPermissionLabel,
-  settingsHaveWritableRole,
 } from '../settings/session/DefaultPermissionCard'
 import {
   deriveAgentAvailability,
@@ -194,11 +193,7 @@ export function SessionCreationView({
     !effectiveSettings || isLeadInstructionsWithinBudget(effectiveSettings)
   const isProjectDefaults = editorState?.defaultsSource === 'project'
   const baselinePermissionMode = editorState?.current?.settings.permissionMode
-  const customHasWritableRole = effectiveSettings
-    ? settingsHaveWritableRole(effectiveSettings)
-    : false
-  const customPermissionIsFull =
-    scope === 'custom' && customHasWritableRole && effectiveSettings?.permissionMode === 'full'
+  const customPermissionIsFull = scope === 'custom' && effectiveSettings?.permissionMode === 'full'
   const isFullAccessConfirmed =
     fullAccessConfirmed ?? (!saveAsProjectDefaults && baselinePermissionMode === 'full')
   const needsFullAccessConfirmation = customPermissionIsFull && !isFullAccessConfirmed
@@ -457,11 +452,8 @@ export function SessionCreationView({
                 ) {
                   return
                 }
-                const normalized = normalizeSessionSettingsForSave(effectiveSettings)
                 const payload: DefaultSessionSettings =
-                  scope === 'custom' && !customHasWritableRole
-                    ? { lead: normalized.lead, roles: normalized.roles }
-                    : normalized
+                  normalizeSessionSettingsForSave(effectiveSettings)
                 const createOptions: SessionCreateOptions = {
                   ...(scope === 'custom' && saveAsProjectDefaults
                     ? { saveAsProjectDefaults: true }

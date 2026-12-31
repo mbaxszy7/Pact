@@ -222,6 +222,9 @@ export function wrapClaudeLiveSessionHooks(
                 live.owner.isControlRevoked() ||
                 (turn?.expectedBackgroundHandoff &&
                   turn.turnWriteAccess === 'read_only' &&
+                  (live.startupWriteCapable ||
+                    turn.strictFrozenReadOnly !== false ||
+                    turn.roleCapability !== 'read_only') &&
                   (!enableBlockOnFailure ||
                     !isClaudeLiveHandoffToolAllowed(hook.tool_name, hook.agent_id)))
               ) {
@@ -299,6 +302,7 @@ export interface ClaudePendingSuccessor {
 }
 
 export interface ClaudeLiveSessionOwner {
+  readonly policy: Pick<ClaudeTurnPolicy, 'nativePlanning'>
   isControlRevoked(): boolean
   canSubmitSuccessor(): boolean
   submitSuccessor(request: PostTerminalSuccessor): Promise<void>
@@ -502,6 +506,7 @@ export class ClaudeLiveSession {
     codeTrail = Boolean(policy.codeTrailToolName),
     skillProposals = Boolean(policy.skillProposalToolNames?.length),
   ): ClaudeSessionReuseSignature | undefined {
+    if (this.owner?.policy?.nativePlanning || policy.nativePlanning) return undefined
     if (!policy.persistentEligible || (!this.startupWriteCapable && !policy.effectiveReadOnly))
       return undefined
     if (policy.requireBlockingReadOnlyHook && !this.blockingHooks) return undefined
@@ -1109,7 +1114,9 @@ export async function acquireClaudeLiveSession(params: {
               input.host?.lifecycle?.prepareBackgroundHandoff,
               hasSkills ? () => existing.skillCatalogVersion === verifiedCatalogVersion : undefined,
             )
-        } catch {
+        } catch (error) {
+          if (error instanceof AgentExecutionError && error.kind === 'permission_blocked')
+            throw error
           throwIfCancelled()
           throw new ClaudeHandoffUnavailableError(
             'Claude background handoff could not be committed. Your message was not sent.',

@@ -12,6 +12,7 @@ import {
   nativePermissionActionSchema,
   nativePermissionRequestSchema,
 } from './native-permissions.js'
+import { intersectPermissionModes } from './roles.js'
 import {
   runtimeAgentIdSchema,
   sessionActivitySchema,
@@ -112,34 +113,18 @@ export const SESSION_CONTROL_ALL_LEAD_TOOL_NAMES = [
 
 export type SessionControlLeadToolName = (typeof SESSION_CONTROL_ALL_LEAD_TOOL_NAMES)[number]
 
-/** Monotonic privilege lattice: read_only (0) < ask | native (1) < auto (2) < full (3). */
-export function permissionModePrivilegeRank(
-  mode: SessionPermissionMode,
-  readOnly = false,
-): 0 | 1 | 2 | 3 {
-  if (readOnly) return 0
-  if (mode === 'full') return 3
-  if (mode === 'auto') return 2
-  return 1
-}
-
-/**
- * 2D cross-session privilege partial-order check:
- * - Permission mode rank (`ask`/`native` = 1, `auto` = 2, `full` = 3) applies independently of
- *   `readOnly` because non-frozen `roleReadOnly` inherits `auto`/`full` shell & MCP access.
- * - Write capability is also an independent escalation axis (`readOnly` -> `write`).
- * Returns true if `target` strictly exceeds `source` on either axis.
- */
+/** Steer cannot change the active Run's permission mode or expand write access. */
 export function crossSessionTargetExceedsSourcePrivilege(input: {
   readonly sourceMode: SessionPermissionMode
   readonly sourceReadOnly?: boolean | undefined
   readonly targetMode: SessionPermissionMode
   readonly targetReadOnly?: boolean | undefined
+  readonly sameDomain?: boolean | undefined
 }): boolean {
-  const sourceModeRank = permissionModePrivilegeRank(input.sourceMode, false)
-  const targetModeRank = permissionModePrivilegeRank(input.targetMode, false)
-  if (targetModeRank > sourceModeRank) return true
-  return Boolean(input.sourceReadOnly) && !input.targetReadOnly
+  const clamped = clampCrossSessionPermissionMode(input.targetMode, input.sourceMode, {
+    sameDomain: input.sameDomain,
+  })
+  return clamped !== input.targetMode || crossSessionReadOnlyEscalation(input)
 }
 
 /**
@@ -153,22 +138,15 @@ export function crossSessionReadOnlyEscalation(input: {
   return Boolean(input.sourceReadOnly) && !input.targetReadOnly
 }
 
-/**
- * Clamps a single target Run's permissionMode to no higher than the authorizing source Run's mode.
- * - Preserves `targetMode` when `rank(targetMode) <= rank(sourceMode)` so peer-rank modes
- *   (`ask` <-> `native`) never cause unnecessary live-session restarts or Codex native errors.
- * - Normalizes `native` -> `ask` when downgrading a higher-privilege target so Codex never rejects
- *   `thread/settings/update` on an already-loaded thread without an explicit user config policy.
- */
+/** Only a side chat and its parent share the same Native permission settings. */
 export function clampCrossSessionPermissionMode(
   targetMode: SessionPermissionMode,
   sourceMode: SessionPermissionMode | undefined,
+  options?: { readonly sameDomain?: boolean | undefined },
 ): SessionPermissionMode {
   if (!sourceMode) return targetMode
-  const targetRank = permissionModePrivilegeRank(targetMode, false)
-  const sourceRank = permissionModePrivilegeRank(sourceMode, false)
-  if (targetRank <= sourceRank) return targetMode
-  return sourceMode === 'native' ? 'ask' : sourceMode
+  const combined = intersectPermissionModes(targetMode, sourceMode)
+  return combined === 'native' && options?.sameDomain !== true ? 'ask' : combined
 }
 
 /**
@@ -181,9 +159,7 @@ export function clampCreatedSessionPermissionMode(
   sourceReadOnly = false,
 ): SessionPermissionMode {
   if (sourceReadOnly) return 'ask'
-  const targetRank = permissionModePrivilegeRank(targetProjectDefault, false)
-  const sourceRank = permissionModePrivilegeRank(sourceEffectivePermission, false)
-  return targetRank <= sourceRank ? targetProjectDefault : sourceEffectivePermission
+  return clampCrossSessionPermissionMode(targetProjectDefault, sourceEffectivePermission)
 }
 
 /**

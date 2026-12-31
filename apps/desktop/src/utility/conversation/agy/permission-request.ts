@@ -70,6 +70,7 @@ export interface AgyPermissionRequestContext {
   readOnlyStage: boolean
   roleReadOnly?: boolean | undefined
   allowStrictReadOnlyLocalReads?: boolean | undefined
+  allowedExactReadFiles?: readonly string[] | undefined
   planModeStage: boolean
   permissionMode: SessionPermissionMode
   permissionWait: NativePermissionWait
@@ -123,6 +124,7 @@ export async function handleAgyPermissionRequest(
     readOnlyStage,
     roleReadOnly = false,
     allowStrictReadOnlyLocalReads = false,
+    allowedExactReadFiles,
     planModeStage,
     permissionMode,
     permissionWait,
@@ -518,11 +520,32 @@ export async function handleAgyPermissionRequest(
       cwd,
       runtime.appDataDirs,
       tools.get(validTcId),
+      allowedExactReadFiles,
     )
+  const autoAllowAutoExactSkillRead =
+    !readOnlyStage &&
+    !roleReadOnly &&
+    permissionMode === 'auto' &&
+    Boolean(allowedExactReadFiles?.length) &&
+    validTcId !== undefined &&
+    isAgyStrictReadOnlyAllowedLocalRead(
+      exactToolName,
+      params.toolCall,
+      validated,
+      effectivePermArgsEvidence,
+      cwd,
+      runtime.appDataDirs,
+      tools.get(validTcId),
+      false,
+      allowedExactReadFiles,
+      true,
+    )
+  const requireExactReadFile =
+    autoAllowAutoExactSkillRead || (readOnlyStage && !allowStrictReadOnlyLocalReads)
   const autoAllowStrictLocalRead =
     readOnlyStage &&
     !roleReadOnly &&
-    allowStrictReadOnlyLocalReads &&
+    (allowStrictReadOnlyLocalReads || Boolean(allowedExactReadFiles?.length)) &&
     isAgyStrictReadOnlyAllowedLocalRead(
       exactToolName,
       params.toolCall,
@@ -531,6 +554,9 @@ export async function handleAgyPermissionRequest(
       cwd,
       runtime.appDataDirs,
       validTcId !== undefined ? tools.get(validTcId) : undefined,
+      false,
+      allowedExactReadFiles,
+      requireExactReadFile,
     )
   if (readOnlyStage && !roleReadOnly && !autoAllowStrictLocalRead) {
     if (existingTracked) existingTracked.denyPendingPermissions = true
@@ -601,7 +627,9 @@ export async function handleAgyPermissionRequest(
           NonNullable<NonNullable<AgentRunInput['host']>['interactions']>['requestPermission']
         >
       }
-  if (autoAllowRoleReadOnlyFull || autoAllowStrictLocalRead || autoAllowCwdRead) {
+  const autoAllowLocalRead =
+    autoAllowStrictLocalRead || autoAllowCwdRead || autoAllowAutoExactSkillRead
+  if (autoAllowRoleReadOnlyFull || autoAllowLocalRead) {
     const allowOnceOptionId = findAllowOnceOptionId(params.options)
     if (
       !activeRun ||
@@ -628,7 +656,9 @@ export async function handleAgyPermissionRequest(
     }
     let card: ReturnType<typeof buildAgyPermissionCard>
     try {
-      card = preBuiltCard ?? buildAgyPermissionCard(params, cwd, validated)
+      card = sameExecExistingTool
+        ? buildAgyPermissionCard(params, cwd, validated, sameExecExistingTool)
+        : (preBuiltCard ?? buildAgyPermissionCard(params, cwd, validated))
     } catch {
       await denyPermission()
       return
@@ -695,8 +725,13 @@ export async function handleAgyPermissionRequest(
       trackedToolState,
       isFenceCurrent: isAutoAllowFenceCurrent,
       allowOnceOptionId: resolvedDispatch.allowOnceOptionId,
-      ...(autoAllowStrictLocalRead || autoAllowCwdRead
-        ? { strictLocalReadAppDataDirs: runtime.appDataDirs, requireCwdInterior: autoAllowCwdRead }
+      ...(autoAllowLocalRead
+        ? {
+            strictLocalReadAppDataDirs: runtime.appDataDirs,
+            requireCwdInterior: autoAllowCwdRead,
+            allowedExactReadFiles,
+            requireExactReadFile,
+          }
         : {}),
     })
   }

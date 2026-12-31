@@ -702,33 +702,45 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
 
   // PermissionMenu
   'conversation.permission.native.label': '原生设置',
-  'conversation.permission.native.desc': '沿用 CLI 本身的权限配置。',
-  'conversation.permission.ask.label': '执行前询问',
-  'conversation.permission.ask.desc': '当操作需要授权时向你确认。',
-  'conversation.permission.auto.label': '自动审批',
-  'conversation.permission.auto.desc': '由原生审查器评估并处理审批请求。',
+  'conversation.permission.native.desc': '沿用各 CLI 自身的权限设置',
+  'conversation.permission.native.detail':
+    '原生设置：沿用各 CLI 自身的权限配置，部分操作可能直接执行。',
+  'conversation.permission.ask.label': '请求批准',
+  'conversation.permission.ask.desc': 'CLI 需要批准时询问你',
+  'conversation.permission.ask.detail': '请求批准：CLI 需要批准时询问你，已放行的操作可直接执行。',
+  'conversation.permission.auto.label': '自动',
+  'conversation.permission.auto.desc': '由各 CLI 自动审批可放行操作',
+  'conversation.permission.auto.detail':
+    '自动：由各 CLI 自动处理可判断的审批，部分操作仍会询问你。',
   'conversation.permission.full.label': '完全访问',
-  'conversation.permission.full.desc': '不弹出工具审批提示，任务及原生策略限制仍然生效。',
-  'conversation.permission.readonly_title':
-    '主 Agent 处于只读协调模式，代码修改会委派给可写角色。点击打开会话设置。',
-  'conversation.permission.readonly_aria': '主 Agent 权限：只读。打开会话设置',
+  'conversation.permission.full.desc': '不显示工具审批提示',
+  'conversation.permission.full.detail':
+    '完全访问：不显示工具审批提示；角色、任务和原生策略限制仍生效。',
+  'conversation.permission.info_aria': '权限详细说明',
+  'conversation.permission.info_title': '权限说明',
+  'conversation.permission.all_readonly_notice': '所有角色均为只读',
+  'conversation.permission.all_readonly_detail':
+    '所有角色均为只读。切换权限不会启用直接文件编辑工具。',
+  'conversation.permission.readonly_disclaimer':
+    '只读角色不能使用直接文件编辑工具。命令、Skills 和外部工具仍按所选权限运行，可能产生文件更改。',
   'conversation.permission.current_task': '当前任务：{mode}。',
   'conversation.permission.current_task_ro':
     '当前任务：{mode}。当前规划或审查任务期间禁止修改项目文件。',
   'conversation.permission.save_failed': '权限修改未确认生效，请核对刷新后的状态再试。',
   'conversation.permission.trigger_title': '下次任务权限：{mode}。',
   'conversation.permission.trigger_title_with_scope': '下次任务权限：{mode}。{scope}',
-  'conversation.permission.trigger_aria': '{role} 下次任务权限：{mode}',
+  'conversation.permission.trigger_aria': '下次任务会话权限：{mode}',
   'conversation.permission.pending_next': '待生效 · 下次任务',
-  'conversation.permission.menu_aria': '{role} 权限',
-  'conversation.permission.confirm_full_title': '为 {role} 开启完全访问？',
+  'conversation.permission.menu_heading': '会话权限',
+  'conversation.permission.menu_aria': '会话权限',
+  'conversation.permission.confirm_full_title': '为此会话开启完全访问？',
   'conversation.permission.confirm_full_desc':
-    '允许在未经提前询问的情况下修改文件及访问项目外网络。内置安全限制、方案确认与提问交互仍然生效。',
-  'conversation.permission.confirm_full_scope': '对当前会话及其侧边对话中的 {role} 生效。',
+    '不再弹出工具审批提示；角色、任务、原生策略限制及方案与提问交互仍生效。',
+  'conversation.permission.confirm_full_scope': '对当前会话及其侧边对话生效。',
   'conversation.permission.enable_full_aria': '开启完全访问',
   'conversation.permission.enable': '开启',
-  'conversation.permission.applies_next': '将在下次任务生效。{scope}',
-  'conversation.permission.current_unchanged': '当前运行中的任务不受影响。',
+  'conversation.permission.applies_next': '下次任务生效 · {scope}',
+  'conversation.permission.current_unchanged': '当前任务不变',
 
   // SpeedMenu
   'conversation.speed_menu.native.label': '原生',
@@ -1341,7 +1353,6 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.terminal.snapshot_empty': '空输出',
   'conversation.terminal.attach_context': '附加上下文',
   'conversation.terminal.attach_context_aria': '将终端上下文附加到输入框',
-  'conversation.permission.writable_roles': '可写角色',
 
   // Context & multi-role usage observability (4A)
   'conversation.usage.trigger_aria': '上下文与用量：{summary}',

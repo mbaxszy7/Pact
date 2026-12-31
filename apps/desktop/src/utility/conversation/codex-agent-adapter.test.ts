@@ -2145,7 +2145,7 @@ describe('Codex Agent lifecycle', () => {
                   threadId: 'thread-1',
                   approvalPolicy: 'on-request',
                   approvalsReviewer: 'user',
-                  sandboxPolicy: nativeSandbox,
+                  permissions: ':read-only',
                 },
               ]
             : [],
@@ -2220,6 +2220,7 @@ describe('Codex Agent lifecycle', () => {
               result: {
                 config: {
                   approval_policy: 'on-request',
+                  approvals_reviewer: 'user',
                   sandbox_mode: 'workspace-write',
                   ...(table === 'null'
                     ? { sandbox_workspace_write: null }
@@ -2267,16 +2268,7 @@ describe('Codex Agent lifecycle', () => {
         expect(Reflect.get(params, 'threadId')).toBe('thread-1')
         expect(
           Reflect.get(Reflect.get(params, 'config') as object, 'sandbox_workspace_write'),
-        ).toEqual(
-          table === 'custom'
-            ? {
-                writable_roots: [resolvePath('/project'), resolvePath('/extra')],
-                network_access: true,
-                exclude_tmpdir_env_var: true,
-                exclude_slash_tmp: false,
-              }
-            : undefined,
-        )
+        ).toBeUndefined()
       } finally {
         await adapter.dispose()
       }
@@ -2307,6 +2299,7 @@ describe('Codex Agent lifecycle', () => {
             result: {
               config: {
                 approval_policy: 'on-request',
+                approvals_reviewer: 'user',
                 sandbox_mode: 'workspace-write',
                 sandbox_workspace_write: null,
               },
@@ -2437,7 +2430,13 @@ describe('Codex Agent lifecycle', () => {
         if (method === 'config/read') {
           respond({
             id,
-            result: { config: { approval_policy: 'on-request', sandbox_mode: 'workspace-write' } },
+            result: {
+              config: {
+                approval_policy: 'on-request',
+                approvals_reviewer: 'user',
+                sandbox_mode: 'workspace-write',
+              },
+            },
           })
           return true
         }
@@ -5288,6 +5287,14 @@ function fakeCodexProcess(
           },
         })
       } else if (method === 'thread/settings/update') {
+        const requestedPermissions = Reflect.get(params, 'permissions')
+        const resolvedSandbox =
+          Reflect.get(params, 'sandboxPolicy') ??
+          (requestedPermissions === ':read-only'
+            ? { type: 'readOnly', networkAccess: false }
+            : requestedPermissions === ':workspace'
+              ? { type: 'workspaceWrite', writableRoots: [], networkAccess: false }
+              : undefined)
         send({ id, result: {} })
         send({
           method: 'thread/settings/updated',
@@ -5296,7 +5303,10 @@ function fakeCodexProcess(
             threadSettings: {
               approvalPolicy: Reflect.get(params, 'approvalPolicy'),
               approvalsReviewer: Reflect.get(params, 'approvalsReviewer'),
-              sandboxPolicy: Reflect.get(params, 'sandboxPolicy'),
+              sandboxPolicy: resolvedSandbox,
+              ...(typeof requestedPermissions === 'string'
+                ? { activePermissionProfile: { id: requestedPermissions, extends: null } }
+                : {}),
             },
           },
         })
@@ -5906,7 +5916,7 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
                 reasoningEffort: 'high',
                 approvalPolicy: 'on-request',
                 approvalsReviewer: 'user',
-                sandbox: { type: 'workspaceWrite', writableRoots: [] },
+                sandbox: { type: 'workspaceWrite', writableRoots: [], networkAccess: false },
                 thread: { id: 'th-wave6a-1' },
               },
             })
@@ -6074,7 +6084,7 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
                 reasoningEffort: 'high',
                 approvalPolicy: 'on-request',
                 approvalsReviewer: 'user',
-                sandbox: { type: 'workspaceWrite', writableRoots: [] },
+                sandbox: { type: 'workspaceWrite', writableRoots: [], networkAccess: false },
                 thread: { id: 'th-shared-hook' },
               },
             })
@@ -6102,7 +6112,7 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
                   reasoningEffort: 'high',
                   approvalPolicy: 'on-request',
                   approvalsReviewer: 'user',
-                  sandbox: { type: 'workspaceWrite', writableRoots: [] },
+                  sandbox: { type: 'workspaceWrite', writableRoots: [], networkAccess: false },
                   thread: { id: 'th-shared-hook' },
                 },
               })
@@ -6246,7 +6256,7 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
                 reasoningEffort: undefined,
                 approvalPolicy: 'on-request',
                 approvalsReviewer: 'user',
-                sandbox: { type: 'workspaceWrite', writableRoots: [] },
+                sandbox: { type: 'workspaceWrite', writableRoots: [], networkAccess: false },
                 thread: { id: 'th-no-model' },
               },
             })
@@ -6274,7 +6284,7 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
                 approvalsReviewer: 'user',
                 sandbox:
                   resumeCount === 1
-                    ? { type: 'workspaceWrite', writableRoots: [] }
+                    ? { type: 'workspaceWrite', writableRoots: [], networkAccess: false }
                     : { type: 'dangerFullAccess' },
                 thread: { id: String(params['threadId']) },
               },
@@ -6505,7 +6515,7 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
                 reasoningEffort: 'high',
                 approvalPolicy: 'on-request',
                 approvalsReviewer: 'user',
-                sandbox: { type: 'workspaceWrite', writableRoots: [] },
+                sandbox: { type: 'workspaceWrite', writableRoots: [], networkAccess: false },
                 thread: { id: 'th-preack-iso' },
               },
             })
@@ -6532,7 +6542,7 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
                   reasoningEffort: 'high',
                   approvalPolicy: 'on-request',
                   approvalsReviewer: 'user',
-                  sandbox: { type: 'workspaceWrite', writableRoots: [] },
+                  sandbox: { type: 'workspaceWrite', writableRoots: [], networkAccess: false },
                   thread: { id: 'th-preack-iso' },
                 },
               })
@@ -6658,7 +6668,7 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
                 reasoningEffort: 'high',
                 approvalPolicy: 'on-request',
                 approvalsReviewer: 'user',
-                sandbox: { type: 'workspaceWrite', writableRoots: [] },
+                sandbox: { type: 'workspaceWrite', writableRoots: [], networkAccess: false },
                 thread: { id: 'th-clean-stop-c2' },
               },
             })
@@ -6894,7 +6904,7 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
               reasoningEffort: 'high',
               approvalPolicy: 'on-request',
               approvalsReviewer: 'user',
-              sandbox: { type: 'workspaceWrite', writableRoots: [] },
+              sandbox: { type: 'workspaceWrite', writableRoots: [], networkAccess: false },
               thread: { id: 'th-b3' },
             },
           })
@@ -7869,6 +7879,2131 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
     } finally {
       vi.useRealTimers()
       await adapter.dispose()
+    }
+  })
+})
+
+describe('Phase 2 Codex Native baseline, :workspace validation & readOnly escalation guards (R08-R12)', () => {
+  it('R08/R09: clean empty-config Native runs 3 turns without no-op updates, restores baseline across Full->Native, and invalidates cache on config drift', async () => {
+    const startParams: object[] = []
+    const settingsUpdates: object[] = []
+    let turnCount = 0
+    let currentConfig: Record<string, unknown> = {
+      approval_policy: null,
+      approvals_reviewer: null,
+      sandbox_mode: null,
+      default_permissions: null,
+      hooks: null,
+      mcp_servers: {},
+      plugins: {},
+    }
+    let threadPolicy: {
+      approvalPolicy: string
+      approvalsReviewer: 'user' | 'auto_review'
+      sandbox: object
+      activePermissionProfile: { id: string; extends: null } | null
+    } = {
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'auto_review',
+      sandbox: { type: 'readOnly', networkAccess: false },
+      activePermissionProfile: { id: ':read-only', extends: null },
+    }
+    let probeCount = 0
+    const adapter = new CodexAgentAdapter('/fake/codex', () => {
+      const isProbe = probeCount > 0
+      probeCount += 1
+      return fakeCodexProcess(
+        (request, respond, notify) => {
+          const id = Reflect.get(request, 'id')
+          const method = String(Reflect.get(request, 'method'))
+          if (method === 'initialize') respond({ id, result: {} })
+          else if (method === 'turn/start') {
+            turnCount += 1
+            const turnId = `turn-r08-${turnCount}`
+            respond({ id, result: { turn: { id: turnId } } })
+            notify({
+              method: 'turn/completed',
+              params: { threadId: 'th-r08', turn: { id: turnId, status: 'completed' } },
+            })
+          }
+        },
+        (request, respond, notify) => {
+          const id = Reflect.get(request, 'id')
+          const method = String(Reflect.get(request, 'method'))
+          const params = (Reflect.get(request, 'params') ?? {}) as Record<string, unknown>
+          if (method === 'config/read') {
+            respond({ id, result: { config: currentConfig } })
+            return true
+          }
+          if (method === 'hooks/list') {
+            respond({
+              id,
+              result: { data: [{ cwd: '/project', hooks: [], warnings: [], errors: [] }] },
+            })
+            return true
+          }
+          if (method === 'thread/start') {
+            if (!isProbe) startParams.push(params)
+            const tid = isProbe ? 'th-r08-probe' : 'th-r08'
+            respond({
+              id,
+              result: {
+                thread: {
+                  id: tid,
+                  ephemeral: Boolean(params['ephemeral']),
+                  cwd: String(params['cwd']),
+                },
+                model: 'gpt-test',
+                reasoningEffort: 'medium',
+                approvalPolicy: threadPolicy.approvalPolicy,
+                approvalsReviewer: threadPolicy.approvalsReviewer,
+                sandbox: threadPolicy.sandbox,
+                activePermissionProfile: threadPolicy.activePermissionProfile,
+              },
+            })
+            return true
+          }
+          if (method === 'thread/resume') {
+            respond({
+              id,
+              result: {
+                thread: { id: String(params['threadId']) },
+                model: 'gpt-test',
+                reasoningEffort: 'medium',
+                approvalPolicy: threadPolicy.approvalPolicy,
+                approvalsReviewer: threadPolicy.approvalsReviewer,
+                sandbox: threadPolicy.sandbox,
+                activePermissionProfile: threadPolicy.activePermissionProfile,
+              },
+            })
+            return true
+          }
+          if (method === 'thread/settings/update') {
+            settingsUpdates.push(params)
+            const nextProfile =
+              typeof params['permissions'] === 'string'
+                ? { id: params['permissions'], extends: null }
+                : null
+            const nextSandbox =
+              params['permissions'] === ':read-only'
+                ? { type: 'readOnly', networkAccess: false }
+                : (params['sandboxPolicy'] ?? { type: 'dangerFullAccess' })
+            threadPolicy = {
+              approvalPolicy: String(params['approvalPolicy']),
+              approvalsReviewer: params['approvalsReviewer'] as 'user' | 'auto_review',
+              sandbox: nextSandbox,
+              activePermissionProfile: nextProfile,
+            }
+            respond({ id, result: {} })
+            notify({
+              method: 'thread/settings/updated',
+              params: {
+                threadId: String(params['threadId']),
+                threadSettings: {
+                  approvalPolicy: threadPolicy.approvalPolicy,
+                  approvalsReviewer: threadPolicy.approvalsReviewer,
+                  sandboxPolicy: threadPolicy.sandbox,
+                  activePermissionProfile: threadPolicy.activePermissionProfile,
+                },
+              },
+            })
+            return true
+          }
+          return false
+        },
+      )
+    })
+
+    try {
+      // Turn 1 (fresh Native): omits permission overrides and records baseline (:read-only + auto_review).
+      await collectRun(adapter, { permissionMode: 'native' })
+      expect(startParams).toHaveLength(1)
+      expect(Reflect.get(startParams[0]!, 'approvalPolicy')).toBeUndefined()
+      expect(Reflect.get(startParams[0]!, 'approvalsReviewer')).toBeUndefined()
+      expect(Reflect.get(startParams[0]!, 'sandbox')).toBeUndefined()
+      expect(Reflect.get(startParams[0]!, 'permissions')).toBeUndefined()
+      expect(settingsUpdates).toHaveLength(0)
+
+      // Turns 2 & 3 (resumed Native): match remembered baseline without no-op thread/settings/update.
+      await collectRun(adapter, { nativeSessionId: 'th-r08', permissionMode: 'native' })
+      await collectRun(adapter, { nativeSessionId: 'th-r08', permissionMode: 'native' })
+      expect(settingsUpdates).toHaveLength(0)
+      expect(probeCount).toBe(1)
+
+      // Turn 4 (Full): updates thread to dangerFullAccess + never + user.
+      await collectRun(adapter, { nativeSessionId: 'th-r08', permissionMode: 'full' })
+      expect(settingsUpdates).toHaveLength(1)
+      expect(settingsUpdates[0]).toMatchObject({
+        approvalPolicy: 'never',
+        approvalsReviewer: 'user',
+        sandboxPolicy: { type: 'dangerFullAccess' },
+      })
+
+      // Turn 5 (back to Native): restores measured :read-only + auto_review baseline via update.
+      await collectRun(adapter, { nativeSessionId: 'th-r08', permissionMode: 'native' })
+      expect(settingsUpdates).toHaveLength(2)
+      expect(settingsUpdates[1]).toMatchObject({
+        approvalPolicy: 'on-request',
+        approvalsReviewer: 'auto_review',
+        permissions: ':read-only',
+      })
+      expect(Reflect.get(settingsUpdates[1]!, 'expectedSandboxPolicy')).toBeUndefined()
+
+      // Turn 6 (config drift): changing config/read invalidates cached baseline and forces fresh probe.
+      // Keep :read-only profile on win32 (strict Windows probe contract) while verifying drift on every OS.
+      currentConfig = {
+        ...currentConfig,
+        approval_policy: 'untrusted',
+      }
+      threadPolicy =
+        process.platform === 'win32'
+          ? {
+              approvalPolicy: 'untrusted',
+              approvalsReviewer: 'user',
+              sandbox: { type: 'readOnly', networkAccess: false },
+              activePermissionProfile: { id: ':read-only', extends: null },
+            }
+          : {
+              approvalPolicy: 'untrusted',
+              approvalsReviewer: 'auto_review',
+              sandbox: { type: 'dangerFullAccess' },
+              activePermissionProfile: null,
+            }
+      await collectRun(adapter, { nativeSessionId: 'th-r08', permissionMode: 'native' })
+      expect(probeCount).toBe(2)
+      expect(turnCount).toBe(6)
+    } finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('R10: rejects contradictory :workspace + dangerFullAccess receipts across start, resume, settings/updated, custom profile mismatch, and occupied fork', async () => {
+    // 1. Fresh Ask thread returning :workspace + dangerFullAccess must fail before turn/start.
+    {
+      let turns = 0
+      const child = fakeCodexProcess(
+        (request, respond) => {
+          const id = Reflect.get(request, 'id')
+          const method = String(Reflect.get(request, 'method'))
+          if (method === 'initialize') respond({ id, result: {} })
+          else if (method === 'turn/start') turns += 1
+        },
+        (request, respond) => {
+          const id = Reflect.get(request, 'id')
+          if (Reflect.get(request, 'method') === 'thread/start') {
+            respond({
+              id,
+              result: {
+                thread: { id: 'th-bad-start' },
+                model: 'gpt-test',
+                reasoningEffort: 'medium',
+                approvalPolicy: 'on-request',
+                approvalsReviewer: 'user',
+                sandbox: { type: 'dangerFullAccess' },
+                activePermissionProfile: { id: ':workspace', extends: null },
+              },
+            })
+            return true
+          }
+          return false
+        },
+      )
+      const adapter = new CodexAgentAdapter('/fake/codex', () => child)
+      try {
+        await expect(collectRun(adapter, { permissionMode: 'ask' })).rejects.toThrow(
+          /actual native permissions|selected permission mode/u,
+        )
+        expect(turns).toBe(0)
+      } finally {
+        await adapter.dispose()
+      }
+    }
+
+    // 2. Resumed thread returning :workspace + dangerFullAccess is rejected in applyPermissionSettings.
+    {
+      let turns = 0
+      const child = fakeCodexProcess(
+        (request, respond) => {
+          const id = Reflect.get(request, 'id')
+          const method = String(Reflect.get(request, 'method'))
+          if (method === 'initialize') respond({ id, result: {} })
+          else if (method === 'turn/start') turns += 1
+        },
+        (request, respond) => {
+          const id = Reflect.get(request, 'id')
+          if (Reflect.get(request, 'method') === 'thread/resume') {
+            respond({
+              id,
+              result: {
+                thread: { id: 'th-bad-resume' },
+                model: 'gpt-test',
+                reasoningEffort: 'medium',
+                approvalPolicy: 'on-request',
+                approvalsReviewer: 'user',
+                sandbox: { type: 'dangerFullAccess' },
+                activePermissionProfile: { id: ':workspace', extends: null },
+              },
+            })
+            return true
+          }
+          return false
+        },
+      )
+      const adapter = new CodexAgentAdapter('/fake/codex', () => child)
+      try {
+        await expect(
+          collectRun(adapter, { nativeSessionId: 'th-bad-resume', permissionMode: 'ask' }),
+        ).rejects.toThrow(/contradicts its sandbox/u)
+        expect(turns).toBe(0)
+      } finally {
+        await adapter.dispose()
+      }
+    }
+
+    // 3. Custom named profile with same id ('corp-profile') but drifted sandbox is rejected.
+    {
+      let turnCount = 0
+      let resumeSandbox: object = {
+        type: 'workspaceWrite',
+        writableRoots: [],
+        networkAccess: false,
+      }
+      const child = fakeCodexProcess(
+        (request, respond, notify) => {
+          const id = Reflect.get(request, 'id')
+          const method = String(Reflect.get(request, 'method'))
+          if (method === 'initialize') respond({ id, result: {} })
+          else if (method === 'turn/start') {
+            turnCount += 1
+            respond({ id, result: { turn: { id: `turn-corp-${turnCount}` } } })
+            notify({
+              method: 'turn/completed',
+              params: {
+                threadId: 'th-corp',
+                turn: { id: `turn-corp-${turnCount}`, status: 'completed' },
+              },
+            })
+          }
+        },
+        (request, respond, notify) => {
+          const id = Reflect.get(request, 'id')
+          const method = String(Reflect.get(request, 'method'))
+          if (method === 'config/read') {
+            respond({
+              id,
+              result: {
+                config: {
+                  default_permissions: 'corp-profile',
+                  approval_policy: 'on-request',
+                  approvals_reviewer: 'user',
+                },
+              },
+            })
+            return true
+          }
+          if (method === 'thread/start') {
+            respond({
+              id,
+              result: {
+                thread: { id: 'th-corp' },
+                model: 'gpt-test',
+                reasoningEffort: 'medium',
+                approvalPolicy: 'on-request',
+                approvalsReviewer: 'user',
+                sandbox: { type: 'workspaceWrite', writableRoots: [], networkAccess: false },
+                activePermissionProfile: { id: 'corp-profile', extends: null },
+              },
+            })
+            return true
+          }
+          if (method === 'thread/resume') {
+            respond({
+              id,
+              result: {
+                thread: { id: 'th-corp' },
+                model: 'gpt-test',
+                reasoningEffort: 'medium',
+                approvalPolicy: 'on-request',
+                approvalsReviewer: 'user',
+                sandbox: resumeSandbox,
+                activePermissionProfile: { id: 'corp-profile', extends: null },
+              },
+            })
+            return true
+          }
+          if (method === 'thread/settings/update') {
+            respond({ id, result: {} })
+            notify({
+              method: 'thread/settings/updated',
+              params: {
+                threadId: 'th-corp',
+                threadSettings: {
+                  approvalPolicy: 'on-request',
+                  approvalsReviewer: 'user',
+                  sandboxPolicy: { type: 'dangerFullAccess' },
+                  activePermissionProfile: { id: 'corp-profile', extends: null },
+                },
+              },
+            })
+            return true
+          }
+          return false
+        },
+      )
+      const adapter = new CodexAgentAdapter('/fake/codex', () => child)
+      try {
+        await collectRun(adapter, { permissionMode: 'native' })
+        resumeSandbox = { type: 'dangerFullAccess' }
+        await expect(
+          collectRun(adapter, { nativeSessionId: 'th-corp', permissionMode: 'native' }),
+        ).rejects.toThrow(/did not match/u)
+        expect(turnCount).toBe(1)
+      } finally {
+        await adapter.dispose()
+      }
+    }
+
+    // 4. Occupied fork enforces applyPermissionSettings and still unloads forked thread on rejection.
+    {
+      let unsubscribedThread: string | undefined
+      const child = fakeCodexProcess(
+        (request, respond) => {
+          if (Reflect.get(request, 'method') === 'initialize')
+            respond({ id: Reflect.get(request, 'id'), result: {} })
+        },
+        (request, respond) => {
+          const id = Reflect.get(request, 'id')
+          const method = String(Reflect.get(request, 'method'))
+          const params = (Reflect.get(request, 'params') ?? {}) as Record<string, unknown>
+          if (method === 'thread/fork') {
+            respond({
+              id,
+              result: {
+                thread: { id: 'th-forked-bad' },
+                model: 'gpt-test',
+                reasoningEffort: 'medium',
+                approvalPolicy: 'on-request',
+                approvalsReviewer: 'user',
+                sandbox: { type: 'dangerFullAccess' },
+                activePermissionProfile: { id: ':workspace', extends: null },
+              },
+            })
+            return true
+          }
+          if (method === 'thread/unsubscribe') {
+            unsubscribedThread = String(params['threadId'])
+            respond({ id, result: { status: 'notLoaded' } })
+            return true
+          }
+          return false
+        },
+      )
+      const adapter = new CodexAgentAdapter('/fake/codex', () => child)
+      try {
+        await expect(
+          adapter.forkOccupiedThread(
+            {
+              nativeSessionId: 'th-occupied',
+              cwd: '/project',
+              permissionMode: 'ask',
+            },
+            new AbortController().signal,
+          ),
+        ).rejects.toThrow(/contradicts its sandbox/u)
+        expect(unsubscribedThread).toBe('th-forked-bad')
+      } finally {
+        await adapter.dispose()
+      }
+    }
+  })
+
+  it.skipIf(process.platform === 'win32')(
+    'R11: fresh roleReadOnly + Native starts directly without a probe, caches readOnlyPolicy separately from writable baseline, preserves external MCP, and handles exact :read-only no-op',
+    async () => {
+      const liveStarts: Array<Record<string, unknown>> = []
+      const liveResumes: Array<Record<string, unknown>> = []
+      const probeStarts: Array<Record<string, unknown>> = []
+      const roleSettingsUpdates: Array<Record<string, unknown>> = []
+      let spawns = 0
+      let turnSeq = 0
+      const adapter = new CodexAgentAdapter('/fake/codex', () => {
+        spawns += 1
+        const isProbe = spawns === 2
+        return fakeCodexProcess(
+          (request, respond, notify) => {
+            const id = Reflect.get(request, 'id')
+            const method = String(Reflect.get(request, 'method'))
+            if (method === 'initialize') respond({ id, result: {} })
+            else if (method === 'turn/start') {
+              const params = (Reflect.get(request, 'params') ?? {}) as Record<string, unknown>
+              const tid = String(params['threadId'])
+              const turnId = `turn-${tid}-${++turnSeq}`
+              respond({ id, result: { turn: { id: turnId } } })
+              notify({
+                method: 'turn/completed',
+                params: { threadId: tid, turn: { id: turnId, status: 'completed' } },
+              })
+            }
+          },
+          (request, respond, notify) => {
+            const id = Reflect.get(request, 'id')
+            const method = String(Reflect.get(request, 'method'))
+            const params = (Reflect.get(request, 'params') ?? {}) as Record<string, unknown>
+            if (method === 'config/read') {
+              respond({
+                id,
+                result: {
+                  config: {
+                    approval_policy: 'on-request',
+                    approvals_reviewer: null,
+                    sandbox_mode: 'workspace-write',
+                    sandbox_workspace_write: { network_access: true },
+                    hooks: null,
+                    mcp_servers: { user_ext: { url: 'http://127.0.0.1:9999' } },
+                    plugins: {},
+                  },
+                },
+              })
+              return true
+            }
+            if (method === 'hooks/list') {
+              respond({
+                id,
+                result: { data: [{ cwd: '/project', hooks: [], warnings: [], errors: [] }] },
+              })
+              return true
+            }
+            if (method === 'thread/start') {
+              if (isProbe) {
+                probeStarts.push(params)
+                respond({
+                  id,
+                  result: {
+                    thread: {
+                      id: 'th-probe-writable',
+                      ephemeral: true,
+                      cwd: String(params['cwd']),
+                    },
+                    model: 'gpt-test',
+                    reasoningEffort: 'medium',
+                    approvalPolicy: 'on-request',
+                    approvalsReviewer: 'auto_review',
+                    sandbox: {
+                      type: 'workspaceWrite',
+                      writableRoots: [],
+                      networkAccess: true,
+                      excludeTmpdirEnvVar: false,
+                      excludeSlashTmp: false,
+                    },
+                    activePermissionProfile: null,
+                  },
+                })
+                return true
+              }
+              liveStarts.push(params)
+              const isRo = params['sandbox'] === 'read-only'
+              respond({
+                id,
+                result: {
+                  thread: { id: isRo ? 'th-role-ro' : 'th-writable-after' },
+                  model: 'gpt-test',
+                  reasoningEffort: 'medium',
+                  approvalPolicy: 'on-request',
+                  approvalsReviewer: isRo ? 'user' : 'auto_review',
+                  sandbox: isRo
+                    ? { type: 'readOnly', networkAccess: false }
+                    : {
+                        type: 'workspaceWrite',
+                        writableRoots: [],
+                        networkAccess: true,
+                        excludeTmpdirEnvVar: false,
+                        excludeSlashTmp: false,
+                      },
+                  activePermissionProfile: null,
+                },
+              })
+              return true
+            }
+            if (method === 'thread/resume') {
+              liveResumes.push(params)
+              const tid = String(params['threadId'])
+              respond({
+                id,
+                result: {
+                  thread: { id: tid },
+                  model: 'gpt-test',
+                  reasoningEffort: 'medium',
+                  approvalPolicy: 'on-request',
+                  approvalsReviewer: tid === 'th-role-ro' ? 'user' : 'auto_review',
+                  sandbox: { type: 'readOnly', networkAccess: true },
+                  activePermissionProfile: null,
+                },
+              })
+              return true
+            }
+            if (method === 'thread/settings/update') {
+              roleSettingsUpdates.push(params)
+              respond({ id, result: {} })
+              notify({
+                method: 'thread/settings/updated',
+                params: {
+                  threadId: String(params['threadId']),
+                  threadSettings: {
+                    approvalPolicy: params['approvalPolicy'],
+                    approvalsReviewer: params['approvalsReviewer'],
+                    sandboxPolicy: params['sandboxPolicy'],
+                  },
+                },
+              })
+              return true
+            }
+            return false
+          },
+        )
+      })
+
+      try {
+        // Turn 1: fresh roleReadOnly + Native starts directly with ONLY sandbox:'read-only' (0 probes!),
+        // preserves external MCP on role thread, inherits approvalPolicy/approvalsReviewer from readback,
+        // and updates networkAccess:true from sandbox_workspace_write.network_access.
+        await collectRun(adapter, {
+          permissionMode: 'native',
+          roleCapability: 'read_only',
+          turnWriteAccess: 'read_only',
+          strictFrozenReadOnly: false,
+        })
+        expect(probeStarts).toHaveLength(0)
+        expect(spawns).toBe(1)
+        expect(liveStarts).toHaveLength(1)
+        expect(liveStarts[0]).toMatchObject({ sandbox: 'read-only' })
+        expect(liveStarts[0]!['approvalPolicy']).toBeUndefined()
+        expect(liveStarts[0]!['approvalsReviewer']).toBeUndefined()
+        expect(
+          Reflect.get(liveStarts[0]!['config'] as object, 'mcp_servers.user_ext.enabled'),
+        ).toBeUndefined()
+        expect(roleSettingsUpdates).toHaveLength(1)
+        expect(roleSettingsUpdates[0]).toMatchObject({
+          threadId: 'th-role-ro',
+          approvalPolicy: 'on-request',
+          approvalsReviewer: 'user',
+          sandboxPolicy: { type: 'readOnly', networkAccess: true },
+        })
+
+        // Turn 2: persistent read-only Lead 2nd turn reuses cached readOnlyPolicy (0 probes, 0 updates).
+        await collectRun(adapter, {
+          nativeSessionId: 'th-role-ro',
+          permissionMode: 'native',
+          roleCapability: 'read_only',
+          turnWriteAccess: 'read_only',
+          strictFrozenReadOnly: false,
+        })
+        expect(probeStarts).toHaveLength(0)
+        expect(spawns).toBe(1)
+        expect(roleSettingsUpdates).toHaveLength(1)
+
+        // Turn 3: RESUMED writable Native turn must NOT reuse Turn 1's readOnlyPolicy; it runs the
+        // writable probe (disabling external MCPs in probe only) and restores workspaceWrite + auto_review!
+        await collectRun(adapter, {
+          nativeSessionId: 'th-writable-existing',
+          permissionMode: 'native',
+        })
+        expect(probeStarts).toHaveLength(1)
+        expect(
+          Reflect.get(probeStarts[0]!['config'] as object, 'mcp_servers.user_ext.enabled'),
+        ).toBe(false)
+        expect(spawns).toBe(2)
+        expect(liveResumes).toHaveLength(2)
+        expect(roleSettingsUpdates).toHaveLength(2)
+        expect(roleSettingsUpdates[1]).toMatchObject({
+          threadId: 'th-writable-existing',
+          approvalPolicy: 'on-request',
+          approvalsReviewer: 'auto_review',
+          sandboxPolicy: {
+            type: 'workspaceWrite',
+            writableRoots: [],
+            networkAccess: true,
+            excludeTmpdirEnvVar: false,
+            excludeSlashTmp: false,
+          },
+        })
+
+        // Turn 4: fresh writable Native turn omits overrides cleanly.
+        await collectRun(adapter, { permissionMode: 'native' })
+        expect(liveStarts).toHaveLength(2)
+        expect(liveStarts[1]!['sandbox']).toBeUndefined()
+        expect(liveStarts[1]!['approvalPolicy']).toBeUndefined()
+      } finally {
+        await adapter.dispose()
+      }
+
+      // Part B: fresh roleReadOnly + Native returning activePermissionProfile ':read-only' with
+      // sandbox_mode: null (networkAccess: false) must treat the readback as an exact no-op
+      // (0 thread/settings/update calls, zero notification timeout).
+      let noOpUpdates = 0
+      const noOpAdapter = new CodexAgentAdapter('/fake/codex', () =>
+        fakeCodexProcess(
+          (request, respond, notify) => {
+            const id = Reflect.get(request, 'id')
+            const method = String(Reflect.get(request, 'method'))
+            if (method === 'initialize') respond({ id, result: {} })
+            else if (method === 'turn/start') {
+              respond({ id, result: { turn: { id: 'turn-ro-noop' } } })
+              notify({
+                method: 'turn/completed',
+                params: {
+                  threadId: 'th-ro-noop',
+                  turn: { id: 'turn-ro-noop', status: 'completed' },
+                },
+              })
+            }
+          },
+          (request, respond) => {
+            const id = Reflect.get(request, 'id')
+            const method = String(Reflect.get(request, 'method'))
+            if (method === 'config/read') {
+              respond({
+                id,
+                result: {
+                  config: {
+                    approval_policy: null,
+                    approvals_reviewer: null,
+                    sandbox_mode: null,
+                    hooks: null,
+                    mcp_servers: {},
+                    plugins: {},
+                  },
+                },
+              })
+              return true
+            }
+            if (method === 'thread/start') {
+              respond({
+                id,
+                result: {
+                  thread: { id: 'th-ro-noop' },
+                  model: 'gpt-test',
+                  reasoningEffort: 'medium',
+                  approvalPolicy: 'on-request',
+                  approvalsReviewer: 'user',
+                  sandbox: { type: 'readOnly', networkAccess: false },
+                  activePermissionProfile: { id: ':read-only', extends: null },
+                },
+              })
+              return true
+            }
+            if (method === 'thread/settings/update') {
+              noOpUpdates += 1
+              respond({ id, result: {} })
+              return true
+            }
+            return false
+          },
+        ),
+      )
+      try {
+        await collectRun(noOpAdapter, {
+          permissionMode: 'native',
+          roleCapability: 'read_only',
+          turnWriteAccess: 'read_only',
+          strictFrozenReadOnly: false,
+        })
+        expect(noOpUpdates).toBe(0)
+      } finally {
+        await noOpAdapter.dispose()
+      }
+    },
+  )
+
+  it('R12: roleReadOnly rejects modern & legacy escalations (including writeStdin and combined network+additionalPermissions) while Windows probe rejects non-:read-only receipts', async () => {
+    const replies: Array<{ id: unknown; error?: unknown; result?: unknown }> = []
+    const permSpy = vi
+      .fn<
+        (req: {
+          readonly actions?:
+            | ReadonlyArray<{ readonly id: string; readonly kind: string }>
+            | undefined
+        }) => Promise<string>
+      >()
+      .mockImplementation((req) =>
+        Promise.resolve(req.actions?.find((action) => action.kind === 'allow')?.id ?? 'allow_once'),
+      )
+    const child = fakeCodexProcess(
+      (request, respond, notify) => {
+        const id = Reflect.get(request, 'id')
+        const method = String(Reflect.get(request, 'method'))
+        if (method === 'initialize') respond({ id, result: {} })
+        else if (method === 'turn/start') {
+          respond({ id, result: { turn: { id: 'turn-r12' } } })
+          // 1. writeStdin command approval -> denied
+          notify({
+            id: 901,
+            method: 'item/commandExecution/requestApproval',
+            params: {
+              threadId: 'th-r12',
+              turnId: 'turn-r12',
+              itemId: 'stdin-1',
+              kind: 'writeStdin',
+              networkApprovalContext: { host: 'api.example.com', protocol: 'https' },
+            },
+          })
+          // 2. networkApprovalContext combined with additionalPermissions -> denied
+          notify({
+            id: 902,
+            method: 'item/commandExecution/requestApproval',
+            params: {
+              threadId: 'th-r12',
+              turnId: 'turn-r12',
+              itemId: 'combo-1',
+              networkApprovalContext: { host: 'api.example.com', protocol: 'https' },
+              additionalPermissions: { fileSystem: { read: ['/tmp'] } },
+            },
+          })
+          // 3. legacy applyPatchApproval -> denied
+          notify({
+            id: 903,
+            method: 'applyPatchApproval',
+            params: {
+              conversationId: 'th-r12',
+              callId: 'patch-1',
+              fileChanges: { '/project/a.ts': { type: 'update' } },
+            },
+          })
+          // 4. pure read-only item/permissions/requestApproval -> allowed to bubble
+          notify({
+            id: 904,
+            method: 'item/permissions/requestApproval',
+            params: {
+              threadId: 'th-r12',
+              turnId: 'turn-r12',
+              itemId: 'perm-ro-1',
+              permissions: { fileSystem: { read: ['/project/README.md'] } },
+            },
+          })
+          setTimeout(() => {
+            notify({
+              method: 'turn/completed',
+              params: { threadId: 'th-r12', turn: { id: 'turn-r12', status: 'completed' } },
+            })
+          }, 30)
+        }
+      },
+      (request, respond) => {
+        const id = Reflect.get(request, 'id')
+        const method = Reflect.get(request, 'method')
+        if (!method) {
+          replies.push({
+            id,
+            error: Reflect.get(request, 'error'),
+            result: Reflect.get(request, 'result'),
+          })
+          return true
+        }
+        if (method === 'thread/start') {
+          respond({
+            id,
+            result: {
+              thread: { id: 'th-r12' },
+              model: 'gpt-test',
+              reasoningEffort: 'medium',
+              approvalPolicy: 'on-request',
+              approvalsReviewer: 'user',
+              sandbox: { type: 'readOnly', networkAccess: true },
+            },
+          })
+          return true
+        }
+        return false
+      },
+    )
+    const adapter = new CodexAgentAdapter('/fake/codex', () => child)
+    try {
+      await collectRun(adapter, {
+        permissionMode: 'ask',
+        roleCapability: 'read_only',
+        turnWriteAccess: 'read_only',
+        strictFrozenReadOnly: false,
+        host: { interactions: { requestPermission: permSpy } },
+      })
+      expect(replies.find((entry) => entry.id === 901)?.error).toBeDefined()
+      expect(replies.find((entry) => entry.id === 902)?.error).toBeDefined()
+      expect(replies.find((entry) => entry.id === 903)?.error).toBeDefined()
+      expect(replies.find((entry) => entry.id === 904)?.error).toBeUndefined()
+      expect(permSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      await adapter.dispose()
+    }
+
+    // Windows strict probe: refuses non-:read-only receipt AND succeeds cleanly on exact :read-only recovery.
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true })
+    let winSpawns = 0
+    let winProbeStarts = 0
+    const winAdapter = new CodexAgentAdapter('/fake/codex', () => {
+      winSpawns += 1
+      return fakeCodexProcess(
+        (request, respond) => {
+          if (Reflect.get(request, 'method') === 'initialize')
+            respond({ id: Reflect.get(request, 'id'), result: {} })
+        },
+        (request, respond) => {
+          const id = Reflect.get(request, 'id')
+          const method = String(Reflect.get(request, 'method'))
+          const params = (Reflect.get(request, 'params') ?? {}) as Record<string, unknown>
+          if (method === 'config/read') {
+            respond({
+              id,
+              result: {
+                config: {
+                  approval_policy: null,
+                  approvals_reviewer: null,
+                  sandbox_mode: null,
+                  hooks: null,
+                  mcp_servers: {},
+                  plugins: {},
+                },
+              },
+            })
+            return true
+          }
+          if (method === 'hooks/list') {
+            respond({
+              id,
+              result: { data: [{ cwd: '/project', hooks: [], warnings: [], errors: [] }] },
+            })
+            return true
+          }
+          if (method === 'thread/start') {
+            winProbeStarts += 1
+            respond({
+              id,
+              result: {
+                thread: { id: 'th-win-probe', ephemeral: true, cwd: String(params['cwd']) },
+                model: 'gpt-test',
+                reasoningEffort: 'medium',
+                approvalPolicy: 'on-request',
+                approvalsReviewer: 'user',
+                sandbox: { type: 'workspaceWrite', writableRoots: [], networkAccess: false },
+                activePermissionProfile: { id: ':workspace', extends: null },
+              },
+            })
+            return true
+          }
+          return false
+        },
+      )
+    })
+    let winOkSpawns = 0
+    const winOkUpdates: object[] = []
+    const winOkAdapter = new CodexAgentAdapter('/fake/codex', () => {
+      winOkSpawns += 1
+      return fakeCodexProcess(
+        (request, respond, notify) => {
+          const id = Reflect.get(request, 'id')
+          const method = String(Reflect.get(request, 'method'))
+          if (method === 'initialize') respond({ id, result: {} })
+          else if (method === 'turn/start') {
+            respond({ id, result: { turn: { id: 'turn-win-ok' } } })
+            notify({
+              method: 'turn/completed',
+              params: {
+                threadId: 'th-win-ok',
+                turn: { id: 'turn-win-ok', status: 'completed' },
+              },
+            })
+          }
+        },
+        (request, respond) => {
+          const id = Reflect.get(request, 'id')
+          const method = String(Reflect.get(request, 'method'))
+          const params = (Reflect.get(request, 'params') ?? {}) as Record<string, unknown>
+          if (method === 'config/read') {
+            respond({
+              id,
+              result: {
+                config: {
+                  approval_policy: null,
+                  approvals_reviewer: null,
+                  sandbox_mode: null,
+                  hooks: null,
+                  mcp_servers: {},
+                  plugins: {},
+                },
+              },
+            })
+            return true
+          }
+          if (method === 'hooks/list') {
+            respond({
+              id,
+              result: { data: [{ cwd: '/project', hooks: [], warnings: [], errors: [] }] },
+            })
+            return true
+          }
+          if (method === 'thread/start') {
+            respond({
+              id,
+              result: {
+                thread: { id: 'th-win-probe-ok', ephemeral: true, cwd: String(params['cwd']) },
+                model: 'gpt-test',
+                reasoningEffort: 'medium',
+                approvalPolicy: 'on-request',
+                approvalsReviewer: 'user',
+                sandbox: { type: 'readOnly', networkAccess: false },
+                activePermissionProfile: { id: ':read-only', extends: null },
+              },
+            })
+            return true
+          }
+          if (method === 'thread/settings/update') {
+            winOkUpdates.push(params)
+            return false
+          }
+          return false
+        },
+      )
+    })
+    try {
+      await expect(
+        collectRun(winAdapter, { nativeSessionId: 'th-win-existing', permissionMode: 'native' }),
+      ).rejects.toThrow(/Native default permissions could not be safely resolved/u)
+      expect(winSpawns).toBe(2)
+      expect(winProbeStarts).toBe(1)
+
+      await collectRun(winOkAdapter, { nativeSessionId: 'th-win-ok', permissionMode: 'native' })
+      expect(winOkSpawns).toBe(2)
+      expect(winOkUpdates).toEqual([
+        {
+          threadId: 'th-win-ok',
+          approvalPolicy: 'on-request',
+          approvalsReviewer: 'user',
+          permissions: ':read-only',
+        },
+      ])
+    } finally {
+      if (originalPlatform) Object.defineProperty(process, 'platform', originalPlatform)
+      await winAdapter.dispose()
+      await winOkAdapter.dispose()
+    }
+  })
+
+  it('F2: Stop-then-Retry during slow inspection close and concurrent waiter abort never poison sibling turns', async () => {
+    // Part A: Turn 1 aborts while inspection process delays physical close; Turn 2 immediately retries and succeeds.
+    let spawns = 0
+    let releaseFirstClose!: () => void
+    const firstProbeEntered = Promise.withResolvers<void>()
+    const adapter = new CodexAgentAdapter('/fake/codex', () => {
+      spawns += 1
+      const currentSpawn = spawns
+      const child = fakeCodexProcess(
+        (request, respond, notify) => {
+          const id = Reflect.get(request, 'id')
+          const method = String(Reflect.get(request, 'method'))
+          if (method === 'initialize') respond({ id, result: {} })
+          else if (method === 'turn/start') {
+            respond({ id, result: { turn: { id: 'turn-f2-retry' } } })
+            notify({
+              method: 'turn/completed',
+              params: {
+                threadId: 'th-f2-retry',
+                turn: { id: 'turn-f2-retry', status: 'completed' },
+              },
+            })
+          }
+        },
+        (request, respond) => {
+          const id = Reflect.get(request, 'id')
+          const method = String(Reflect.get(request, 'method'))
+          const params = (Reflect.get(request, 'params') ?? {}) as Record<string, unknown>
+          if (method === 'config/read') {
+            respond({
+              id,
+              result: {
+                config: {
+                  approval_policy: null,
+                  approvals_reviewer: null,
+                  sandbox_mode: null,
+                  hooks: null,
+                  mcp_servers: {},
+                  plugins: {},
+                },
+              },
+            })
+            return true
+          }
+          if (method === 'hooks/list') {
+            respond({
+              id,
+              result: { data: [{ cwd: '/project', hooks: [], warnings: [], errors: [] }] },
+            })
+            return true
+          }
+          if (method === 'thread/start') {
+            if (currentSpawn === 2) {
+              firstProbeEntered.resolve()
+              return true // hang first probe until cancelled
+            }
+            respond({
+              id,
+              result: {
+                thread: {
+                  id: `th-f2-probe-${currentSpawn}`,
+                  ephemeral: true,
+                  cwd: String(params['cwd']),
+                },
+                model: 'gpt-test',
+                reasoningEffort: 'medium',
+                approvalPolicy: 'on-request',
+                approvalsReviewer: 'user',
+                sandbox: { type: 'readOnly', networkAccess: false },
+                activePermissionProfile: { id: ':read-only', extends: null },
+              },
+            })
+            return true
+          }
+          return false
+        },
+      )
+      return {
+        child,
+        close: async () => {
+          if (currentSpawn === 2) {
+            await new Promise<void>((resolve) => {
+              releaseFirstClose = resolve
+            })
+          }
+          Object.assign(child, { exitCode: 0 })
+          child.emit('exit', 0, null)
+          child.emit('close', 0, null)
+        },
+      }
+    })
+
+    try {
+      const c1 = new AbortController()
+      const turn1 = collectRun(
+        adapter,
+        { nativeSessionId: 'th-f2-retry', permissionMode: 'native' },
+        c1.signal,
+      )
+      await firstProbeEntered.promise
+      c1.abort()
+      await expect(turn1).rejects.toMatchObject({ kind: 'user_stopped' })
+
+      // Launch Turn 2 immediately while Turn 1's inspection close is still pending.
+      const turn2 = collectRun(adapter, {
+        nativeSessionId: 'th-f2-retry',
+        permissionMode: 'native',
+      })
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      releaseFirstClose()
+      await turn2
+      expect(spawns).toBe(3)
+    } finally {
+      await adapter.dispose()
+    }
+
+    // Part B: Two concurrent callers share entry.pending; Caller 1 aborts while Caller 2 succeeds.
+    let sharedSpawns = 0
+    let respondSharedProbe!: () => void
+    const sharedProbeStarted = Promise.withResolvers<void>()
+    const sharedAdapter = new CodexAgentAdapter('/fake/codex', () => {
+      sharedSpawns += 1
+      const currentSpawn = sharedSpawns
+      return fakeCodexProcess(
+        (request, respond, notify) => {
+          const id = Reflect.get(request, 'id')
+          const method = String(Reflect.get(request, 'method'))
+          if (method === 'initialize') respond({ id, result: {} })
+          else if (method === 'turn/start') {
+            respond({ id, result: { turn: { id: 'turn-f2-shared' } } })
+            notify({
+              method: 'turn/completed',
+              params: {
+                threadId: 'th-f2-b',
+                turn: { id: 'turn-f2-shared', status: 'completed' },
+              },
+            })
+          }
+        },
+        (request, respond) => {
+          const id = Reflect.get(request, 'id')
+          const method = String(Reflect.get(request, 'method'))
+          const params = (Reflect.get(request, 'params') ?? {}) as Record<string, unknown>
+          if (method === 'config/read') {
+            respond({
+              id,
+              result: {
+                config: {
+                  approval_policy: null,
+                  approvals_reviewer: null,
+                  sandbox_mode: null,
+                  hooks: null,
+                  mcp_servers: {},
+                  plugins: {},
+                },
+              },
+            })
+            return true
+          }
+          if (method === 'hooks/list') {
+            respond({
+              id,
+              result: { data: [{ cwd: '/project', hooks: [], warnings: [], errors: [] }] },
+            })
+            return true
+          }
+          if (method === 'thread/start' && currentSpawn === 2) {
+            sharedProbeStarted.resolve()
+            respondSharedProbe = () => {
+              respond({
+                id,
+                result: {
+                  thread: { id: 'th-f2-shared-probe', ephemeral: true, cwd: String(params['cwd']) },
+                  model: 'gpt-test',
+                  reasoningEffort: 'medium',
+                  approvalPolicy: 'on-request',
+                  approvalsReviewer: 'user',
+                  sandbox: { type: 'readOnly', networkAccess: false },
+                  activePermissionProfile: { id: ':read-only', extends: null },
+                },
+              })
+            }
+            return true
+          }
+          if (method === 'thread/fork') {
+            respond({
+              id,
+              result: {
+                thread: { id: 'th-f2-forked' },
+                model: 'gpt-test',
+                reasoningEffort: 'medium',
+                approvalPolicy: 'on-request',
+                approvalsReviewer: 'user',
+                sandbox: { type: 'readOnly', networkAccess: false },
+                activePermissionProfile: { id: ':read-only', extends: null },
+              },
+            })
+            return true
+          }
+          if (method === 'thread/unsubscribe') {
+            respond({ id, result: { status: 'notLoaded' } })
+            return true
+          }
+          return false
+        },
+      )
+    })
+
+    try {
+      const caller1Abort = new AbortController()
+      const caller1 = sharedAdapter.forkOccupiedThread(
+        { nativeSessionId: 'th-f2-a', cwd: '/project', permissionMode: 'native' },
+        caller1Abort.signal,
+      )
+      await sharedProbeStarted.promise
+      const caller2 = collectRun(sharedAdapter, {
+        nativeSessionId: 'th-f2-b',
+        permissionMode: 'native',
+      })
+      await new Promise((resolve) => setTimeout(resolve, 15))
+      caller1Abort.abort()
+      await expect(caller1).rejects.toMatchObject({ kind: 'user_stopped' })
+      respondSharedProbe()
+      await caller2
+      expect(sharedSpawns).toBe(2)
+    } finally {
+      await sharedAdapter.dispose()
+    }
+  })
+
+  it('F3: cold Ask->Native clears sticky :workspace profile and snake_case granular approval_policy falls through to probe', async () => {
+    // Part A: Cold Ask first turn -> switch to Native with explicit sandbox_mode=workspace-write
+    // where thread/resume still carries activePermissionProfile: ':workspace'. Must send thread/settings/update!
+    const updates: Array<Record<string, unknown>> = []
+    let turnNum = 0
+    const child = fakeCodexProcess(
+      (request, respond, notify) => {
+        const id = Reflect.get(request, 'id')
+        const method = String(Reflect.get(request, 'method'))
+        if (method === 'initialize') respond({ id, result: {} })
+        else if (method === 'turn/start') {
+          turnNum += 1
+          respond({ id, result: { turn: { id: `turn-f3-${turnNum}` } } })
+          notify({
+            method: 'turn/completed',
+            params: {
+              threadId: 'th-f3-sticky',
+              turn: { id: `turn-f3-${turnNum}`, status: 'completed' },
+            },
+          })
+        }
+      },
+      (request, respond, notify) => {
+        const id = Reflect.get(request, 'id')
+        const method = String(Reflect.get(request, 'method'))
+        const params = (Reflect.get(request, 'params') ?? {}) as Record<string, unknown>
+        if (method === 'config/read') {
+          respond({
+            id,
+            result: {
+              config: {
+                approval_policy: 'on-request',
+                approvals_reviewer: 'user',
+                sandbox_mode: 'workspace-write',
+              },
+            },
+          })
+          return true
+        }
+        if (method === 'thread/start') {
+          respond({
+            id,
+            result: {
+              thread: { id: 'th-f3-sticky' },
+              model: 'gpt-test',
+              reasoningEffort: 'medium',
+              approvalPolicy: 'on-request',
+              approvalsReviewer: 'user',
+              sandbox: { type: 'workspaceWrite', writableRoots: [], networkAccess: false },
+              activePermissionProfile: { id: ':workspace', extends: null },
+            },
+          })
+          return true
+        }
+        if (method === 'thread/resume') {
+          respond({
+            id,
+            result: {
+              thread: { id: 'th-f3-sticky' },
+              model: 'gpt-test',
+              reasoningEffort: 'medium',
+              approvalPolicy: 'on-request',
+              approvalsReviewer: 'user',
+              sandbox: { type: 'workspaceWrite', writableRoots: [], networkAccess: false },
+              activePermissionProfile: { id: ':workspace', extends: null },
+            },
+          })
+          return true
+        }
+        if (method === 'thread/settings/update') {
+          updates.push(params)
+          respond({ id, result: {} })
+          notify({
+            method: 'thread/settings/updated',
+            params: {
+              threadId: 'th-f3-sticky',
+              threadSettings: {
+                approvalPolicy: params['approvalPolicy'],
+                approvalsReviewer: params['approvalsReviewer'],
+                sandboxPolicy: params['sandboxPolicy'],
+                activePermissionProfile: null,
+              },
+            },
+          })
+          return true
+        }
+        return false
+      },
+    )
+    const adapter = new CodexAgentAdapter('/fake/codex', () => child)
+    try {
+      await collectRun(adapter, { permissionMode: 'ask' })
+      await collectRun(adapter, { nativeSessionId: 'th-f3-sticky', permissionMode: 'native' })
+      expect(updates).toHaveLength(1)
+      expect(updates[0]).toMatchObject({
+        threadId: 'th-f3-sticky',
+        approvalPolicy: 'on-request',
+        approvalsReviewer: 'user',
+        sandboxPolicy: { type: 'workspaceWrite', writableRoots: [], networkAccess: false },
+      })
+      expect(updates[0]!['permissions']).toBeUndefined()
+      expect(updates[0]!['expectedSandboxPolicy']).toBeUndefined()
+    } finally {
+      await adapter.dispose()
+    }
+  })
+
+  it.skipIf(process.platform === 'win32')(
+    'F3 Part B: TOML snake_case granular approval_policy bypasses configuredBaseline and probes canonical camelCase approvalPolicy',
+    async () => {
+      let granSpawns = 0
+      const granUpdates: Array<Record<string, unknown>> = []
+      const granAdapter = new CodexAgentAdapter('/fake/codex', () => {
+        granSpawns += 1
+        return fakeCodexProcess(
+          (request, respond, notify) => {
+            const id = Reflect.get(request, 'id')
+            const method = String(Reflect.get(request, 'method'))
+            if (method === 'initialize') respond({ id, result: {} })
+            else if (method === 'turn/start') {
+              respond({ id, result: { turn: { id: 'turn-gran' } } })
+              notify({
+                method: 'turn/completed',
+                params: {
+                  threadId: 'th-gran',
+                  turn: { id: 'turn-gran', status: 'completed' },
+                },
+              })
+            }
+          },
+          (request, respond, notify) => {
+            const id = Reflect.get(request, 'id')
+            const method = String(Reflect.get(request, 'method'))
+            const params = (Reflect.get(request, 'params') ?? {}) as Record<string, unknown>
+            if (method === 'config/read') {
+              respond({
+                id,
+                result: {
+                  config: {
+                    approval_policy: { granular: { sandbox_approval: true } },
+                    approvals_reviewer: 'user',
+                    sandbox_mode: 'workspace-write',
+                    hooks: null,
+                    mcp_servers: {},
+                    plugins: {},
+                  },
+                },
+              })
+              return true
+            }
+            if (method === 'hooks/list') {
+              respond({
+                id,
+                result: { data: [{ cwd: '/project', hooks: [], warnings: [], errors: [] }] },
+              })
+              return true
+            }
+            if (method === 'thread/start') {
+              respond({
+                id,
+                result: {
+                  thread: { id: 'th-gran-probe', ephemeral: true, cwd: String(params['cwd']) },
+                  model: 'gpt-test',
+                  reasoningEffort: 'medium',
+                  approvalPolicy: { granular: { sandboxApproval: true } },
+                  approvalsReviewer: 'user',
+                  sandbox: { type: 'workspaceWrite', writableRoots: [], networkAccess: false },
+                  activePermissionProfile: null,
+                },
+              })
+              return true
+            }
+            if (method === 'thread/settings/update') {
+              granUpdates.push(params)
+              respond({ id, result: {} })
+              notify({
+                method: 'thread/settings/updated',
+                params: {
+                  threadId: 'th-gran',
+                  threadSettings: {
+                    approvalPolicy: params['approvalPolicy'],
+                    approvalsReviewer: params['approvalsReviewer'],
+                    sandboxPolicy: params['sandboxPolicy'],
+                    activePermissionProfile: null,
+                  },
+                },
+              })
+              return true
+            }
+            return false
+          },
+        )
+      })
+      try {
+        await collectRun(granAdapter, { nativeSessionId: 'th-gran', permissionMode: 'native' })
+        expect(granSpawns).toBe(2)
+        expect(granUpdates).toHaveLength(1)
+        expect(granUpdates[0]!['approvalPolicy']).toEqual({ granular: { sandboxApproval: true } })
+      } finally {
+        await granAdapter.dispose()
+      }
+    },
+  )
+
+  it('F4: auto-fork rejects contradictory :workspace + dangerFullAccess before commit and awaits thread/unsubscribe before run() rejects', async () => {
+    const order: string[] = []
+    const commitSpy = vi
+      .fn<() => { readonly ok: true; readonly bindingGeneration: number }>()
+      .mockReturnValue({ ok: true, bindingGeneration: 1 })
+    const child = fakeCodexProcess(
+      (request, respond) => {
+        if (Reflect.get(request, 'method') === 'initialize')
+          respond({ id: Reflect.get(request, 'id'), result: {} })
+      },
+      (request, respond) => {
+        const id = Reflect.get(request, 'id')
+        const method = String(Reflect.get(request, 'method'))
+        const params = (Reflect.get(request, 'params') ?? {}) as Record<string, unknown>
+        if (method === 'thread/read') {
+          respond({
+            id,
+            result: {
+              thread: { id: String(params['threadId']), status: { type: 'idle' } },
+            },
+          })
+          return true
+        }
+        if (method === 'thread/resume') {
+          respond({
+            id,
+            error: {
+              code: -32600,
+              message: 'thread th-occupied-f4 already has an active writer',
+            },
+          })
+          return true
+        }
+        if (method === 'thread/fork') {
+          respond({
+            id,
+            result: {
+              thread: { id: 'th-autofork-bad' },
+              model: 'gpt-test',
+              reasoningEffort: 'medium',
+              approvalPolicy: 'on-request',
+              approvalsReviewer: 'user',
+              sandbox: { type: 'dangerFullAccess' },
+              activePermissionProfile: { id: ':workspace', extends: null },
+            },
+          })
+          return true
+        }
+        if (method === 'thread/unsubscribe') {
+          setTimeout(() => {
+            order.push(`unsubscribe:${String(params['threadId'])}`)
+            respond({ id, result: { status: 'notLoaded' } })
+          }, 25)
+          return true
+        }
+        return false
+      },
+    )
+    const adapter = new CodexAgentAdapter('/fake/codex', () => child)
+    try {
+      await expect(
+        collectRun(adapter, {
+          nativeSessionId: 'th-occupied-f4',
+          permissionMode: 'ask',
+          host: {
+            lifecycle: {
+              commitOccupiedForkRebind: commitSpy,
+            },
+          },
+        }),
+      ).rejects.toThrow(/contradicts its sandbox/u)
+      order.push('run_rejected')
+      expect(commitSpy).not.toHaveBeenCalled()
+      expect(order).toEqual(['unsubscribe:th-autofork-bad', 'run_rejected'])
+    } finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('Final Gate S1-2: reschedules 5-minute idle disconnect after delayed inspection release and early forkOccupiedThread failure', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      // Part 1: Delayed native inspection reader release after abort (with NO retry) MUST close idle main connection after 5 min.
+      let spawns = 0
+      let mainClosed = false
+      let releaseInspectionClose!: () => void
+      const inspectionStarted = Promise.withResolvers<void>()
+      const adapter = new CodexAgentAdapter('/fake/codex', () => {
+        spawns += 1
+        const currentSpawn = spawns
+        const child = fakeCodexProcess(
+          (request, respond, notify) => {
+            const id = Reflect.get(request, 'id')
+            const method = String(Reflect.get(request, 'method'))
+            if (method === 'initialize') respond({ id, result: {} })
+            else if (method === 'turn/start') {
+              respond({ id, result: { turn: { id: 'turn-s1-2' } } })
+              notify({
+                method: 'turn/completed',
+                params: { threadId: 'th-s1-2', turn: { id: 'turn-s1-2', status: 'completed' } },
+              })
+            }
+          },
+          (request, respond) => {
+            const id = Reflect.get(request, 'id')
+            const method = String(Reflect.get(request, 'method'))
+            if (method === 'config/read') {
+              respond({
+                id,
+                result: {
+                  config: {
+                    approval_policy: null,
+                    approvals_reviewer: null,
+                    sandbox_mode: null,
+                    hooks: null,
+                    mcp_servers: {},
+                    plugins: {},
+                  },
+                },
+              })
+              return true
+            }
+            if (method === 'hooks/list') {
+              respond({
+                id,
+                result: { data: [{ cwd: '/project', hooks: [], warnings: [], errors: [] }] },
+              })
+              return true
+            }
+            if (method === 'thread/resume') {
+              respond({
+                id,
+                result: {
+                  thread: { id: 'th-s1-2' },
+                  model: 'gpt-test',
+                  reasoningEffort: 'medium',
+                  approvalPolicy: 'on-request',
+                  approvalsReviewer: 'user',
+                  sandbox: {
+                    type: 'workspaceWrite',
+                    writableRoots: ['/project'],
+                    networkAccess: false,
+                  },
+                  activePermissionProfile: { id: ':workspace', extends: null },
+                },
+              })
+              return true
+            }
+            if (method === 'thread/start' && currentSpawn === 2) {
+              inspectionStarted.resolve()
+              return true
+            }
+            return false
+          },
+        )
+        return {
+          child,
+          close: async () => {
+            if (currentSpawn === 1) mainClosed = true
+            if (currentSpawn === 2) {
+              await new Promise<void>((resolve) => {
+                releaseInspectionClose = resolve
+              })
+            }
+            Object.assign(child, { exitCode: 0 })
+            child.emit('exit', 0, null)
+            child.emit('close', 0, null)
+          },
+        }
+      })
+
+      try {
+        // Warm main connection first via Ask turn so main connection exists before Native probe aborts.
+        await collectRun(adapter, { nativeSessionId: 'th-s1-2', permissionMode: 'ask' })
+        const ac = new AbortController()
+        const abortedRun = collectRun(
+          adapter,
+          { nativeSessionId: 'th-s1-2', permissionMode: 'native' },
+          ac.signal,
+        )
+        await inspectionStarted.promise
+        ac.abort()
+        await expect(abortedRun).rejects.toMatchObject({ kind: 'user_stopped' })
+        // Before inspection finishes closing, main connection must stay open even past 5 minutes.
+        await vi.advanceTimersByTimeAsync(5 * 60_000 + 1_000)
+        expect(mainClosed).toBe(false)
+        // Once delayed inspection physically releases, idle disconnect MUST be rescheduled and close after 5 min!
+        releaseInspectionClose()
+        await vi.advanceTimersByTimeAsync(50)
+        await vi.advanceTimersByTimeAsync(5 * 60_000 + 1_000)
+        expect(mainClosed).toBe(true)
+      } finally {
+        await adapter.dispose()
+      }
+
+      // Part 2: Early forkOccupiedThread failure (before candidate thread creation) MUST still schedule 5-min idle disconnect.
+      let forkConnClosed = false
+      const forkAdapter = new CodexAgentAdapter('/fake/codex', () => {
+        const child = fakeCodexProcess(
+          (request, respond) => {
+            if (String(Reflect.get(request, 'method')) === 'initialize') {
+              respond({ id: Reflect.get(request, 'id'), result: {} })
+            }
+          },
+          (request, respond) => {
+            const id = Reflect.get(request, 'id')
+            const method = String(Reflect.get(request, 'method'))
+            if (method === 'thread/fork') {
+              respond({ id, error: { code: -32_000, message: 'fork rejected early' } })
+              return true
+            }
+            return false
+          },
+        )
+        return {
+          child,
+          close: async () => {
+            forkConnClosed = true
+            Object.assign(child, { exitCode: 0 })
+            child.emit('exit', 0, null)
+            child.emit('close', 0, null)
+          },
+        }
+      })
+      try {
+        await expect(
+          forkAdapter.forkOccupiedThread(
+            {
+              cwd: '/tmp/pact-s1-2-fork',
+              nativeSessionId: 'th-src',
+              model: null,
+              effort: null,
+              permissionMode: 'ask',
+            },
+            new AbortController().signal,
+          ),
+        ).rejects.toThrow(/fork rejected early/u)
+        expect(forkConnClosed).toBe(false)
+        await vi.advanceTimersByTimeAsync(5 * 60_000 + 1_000)
+        expect(forkConnClosed).toBe(true)
+      } finally {
+        await forkAdapter.dispose()
+      }
+
+      // Part 3 (S1-R2-2): If connection A detaches while delayed inspection is still closing and
+      // replacement connection B completes an Ask run, releasing the delayed inspection MUST still
+      // schedule 5-minute idle disconnect on connection B.
+      let crossSpawns = 0
+      let connAChild!: ReturnType<typeof fakeCodexProcess>
+      let connBClosed = false
+      let releaseCrossInspection!: () => void
+      const crossInspectionStarted = Promise.withResolvers<void>()
+      const crossAdapter = new CodexAgentAdapter('/fake/codex', () => {
+        crossSpawns += 1
+        const currentSpawn = crossSpawns
+        const child = fakeCodexProcess(
+          (request, respond, notify) => {
+            const id = Reflect.get(request, 'id')
+            const method = String(Reflect.get(request, 'method'))
+            if (method === 'initialize') respond({ id, result: {} })
+            else if (method === 'turn/start') {
+              respond({ id, result: { turn: { id: `turn-cross-${currentSpawn}` } } })
+              notify({
+                method: 'turn/completed',
+                params: {
+                  threadId: 'th-cross',
+                  turn: { id: `turn-cross-${currentSpawn}`, status: 'completed' },
+                },
+              })
+            }
+          },
+          (request, respond) => {
+            const id = Reflect.get(request, 'id')
+            const method = String(Reflect.get(request, 'method'))
+            if (method === 'config/read') {
+              respond({
+                id,
+                result: {
+                  config: {
+                    approval_policy: null,
+                    approvals_reviewer: null,
+                    sandbox_mode: null,
+                    hooks: null,
+                    mcp_servers: {},
+                    plugins: {},
+                  },
+                },
+              })
+              return true
+            }
+            if (method === 'hooks/list') {
+              respond({
+                id,
+                result: { data: [{ cwd: '/project', hooks: [], warnings: [], errors: [] }] },
+              })
+              return true
+            }
+            if (method === 'thread/resume') {
+              respond({
+                id,
+                result: {
+                  thread: { id: 'th-cross' },
+                  model: 'gpt-test',
+                  reasoningEffort: 'medium',
+                  approvalPolicy: 'on-request',
+                  approvalsReviewer: 'user',
+                  sandbox: {
+                    type: 'workspaceWrite',
+                    writableRoots: ['/project'],
+                    networkAccess: false,
+                  },
+                  activePermissionProfile: { id: ':workspace', extends: null },
+                },
+              })
+              return true
+            }
+            if (method === 'thread/start' && currentSpawn === 2) {
+              crossInspectionStarted.resolve()
+              return true
+            }
+            return false
+          },
+        )
+        if (currentSpawn === 1) connAChild = child
+        return {
+          child,
+          close: async () => {
+            if (currentSpawn === 3) connBClosed = true
+            if (currentSpawn === 2) {
+              await new Promise<void>((resolve) => {
+                releaseCrossInspection = resolve
+              })
+            }
+            Object.assign(child, { exitCode: 0 })
+            child.emit('exit', 0, null)
+            child.emit('close', 0, null)
+          },
+        }
+      })
+      try {
+        // Spawn 1 (connA): warm Ask turn
+        await collectRun(crossAdapter, { nativeSessionId: 'th-cross', permissionMode: 'ask' })
+        // Spawn 2 (inspection): start Native probe and abort while inspection close is held
+        const acCross = new AbortController()
+        const abortedCross = collectRun(
+          crossAdapter,
+          { nativeSessionId: 'th-cross', permissionMode: 'native' },
+          acCross.signal,
+        )
+        await crossInspectionStarted.promise
+        acCross.abort()
+        await expect(abortedCross).rejects.toMatchObject({ kind: 'user_stopped' })
+        // Drop connA while inspection is still open, then run Ask on replacement connB (Spawn 3)
+        Object.assign(connAChild, { exitCode: 1 })
+        connAChild.emit('exit', 1, null)
+        connAChild.emit('close', 1, null)
+        await vi.advanceTimersByTimeAsync(10)
+        await collectRun(crossAdapter, { nativeSessionId: 'th-cross', permissionMode: 'ask' })
+        expect(crossSpawns).toBe(3)
+        // While inspection is held, connB must stay open past 5 min (hasActiveBackgroundWork is true)
+        await vi.advanceTimersByTimeAsync(5 * 60_000 + 1_000)
+        expect(connBClosed).toBe(false)
+        // Releasing delayed inspection MUST reschedule idle disconnect on connB (not only connA)
+        releaseCrossInspection()
+        await vi.advanceTimersByTimeAsync(50)
+        await vi.advanceTimersByTimeAsync(5 * 60_000 + 1_000)
+        expect(connBClosed).toBe(true)
+      } finally {
+        await crossAdapter.dispose()
+      }
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('omits turn-level permission overrides on writable Native workflows, preserves explicit Windows :workspace cold resume, and releases POSIX late-exit nativeInspection via active recheck', async () => {
+    // 1. Writable Native workflow (`implement`) sends zero settings/update and zero turn/start permission overrides.
+    const seenMethods: string[] = []
+    let capturedTurnParams: Record<string, unknown> | undefined
+    const child = fakeCodexProcess(
+      (request, respond, notify) => {
+        const id = Reflect.get(request, 'id')
+        const method = String(Reflect.get(request, 'method'))
+        seenMethods.push(method)
+        if (method === 'initialize') {
+          respond({ id, result: { userAgent: 'pact/0.180.0' } })
+        } else if (method === 'turn/start') {
+          capturedTurnParams = Reflect.get(request, 'params') as Record<string, unknown>
+          respond({ id, result: { turn: { id: 'turn-native-wf' } } })
+          notify({
+            method: 'turn/completed',
+            params: {
+              threadId: 'th-native-wf',
+              turn: { id: 'turn-native-wf', status: 'completed' },
+            },
+          })
+        }
+      },
+      (request, respond) => {
+        const id = Reflect.get(request, 'id')
+        const method = String(Reflect.get(request, 'method'))
+        seenMethods.push(method)
+        if (method === 'config/read') {
+          respond({
+            id,
+            result: {
+              config: {
+                approval_policy: 'on-request',
+                approvals_reviewer: 'user',
+                sandbox_mode: 'workspace-write',
+                sandbox_workspace_write: { writable_roots: [], network_access: false },
+              },
+            },
+          })
+          return true
+        }
+        if (method === 'thread/resume') {
+          respond({
+            id,
+            result: {
+              thread: { id: 'th-native-wf' },
+              model: 'gpt-test',
+              reasoningEffort: 'medium',
+              approvalPolicy: 'on-request',
+              approvalsReviewer: 'user',
+              sandbox: {
+                type: 'workspaceWrite',
+                writableRoots: [],
+                networkAccess: false,
+                excludeTmpdirEnvVar: false,
+                excludeSlashTmp: false,
+              },
+            },
+          })
+          return true
+        }
+        return false
+      },
+    )
+    const wfAdapter = new CodexAgentAdapter('/fake/codex', forkingFactory(child))
+    try {
+      const wfInput = planRunInput('codex')
+      const { sourceGrant: _sg, ...wfEnvelope } = wfInput.promptEnvelope
+      const implAuth = {
+        ...wfEnvelope.collaborationAuthorization!,
+        stage: 'implement' as const,
+      }
+      await collectRun(wfAdapter, {
+        ...wfInput,
+        nativeSessionId: 'th-native-wf',
+        permissionMode: 'native',
+        promptEnvelope: {
+          ...wfEnvelope,
+          collaborationAuthorization: implAuth,
+          collaboration: {
+            ...wfEnvelope.collaboration!,
+            stage: 'implement',
+            authorization: implAuth,
+          },
+        },
+      })
+      expect(seenMethods).not.toContain('thread/settings/update')
+      expect(capturedTurnParams).toBeDefined()
+      expect(Reflect.has(capturedTurnParams!, 'approvalPolicy')).toBe(false)
+      expect(Reflect.has(capturedTurnParams!, 'approvalsReviewer')).toBe(false)
+      expect(Reflect.has(capturedTurnParams!, 'sandboxPolicy')).toBe(false)
+      expect(Reflect.has(capturedTurnParams!, 'permissions')).toBe(false)
+    } finally {
+      await wfAdapter.dispose()
+    }
+
+    // 2. Explicit Windows default_permissions=':workspace' cold resume resolves via configuredBaseline without failing probe.
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true })
+    let winSpawns = 0
+    const winAdapter = new CodexAgentAdapter('/fake/codex', () => {
+      winSpawns++
+      return fakeCodexProcess(
+        (request, respond, notify) => {
+          const id = Reflect.get(request, 'id')
+          const method = String(Reflect.get(request, 'method'))
+          if (method === 'initialize') {
+            respond({ id, result: { userAgent: 'pact/0.180.0' } })
+          } else if (method === 'turn/start') {
+            respond({ id, result: { turn: { id: 'turn-win-ws' } } })
+            notify({
+              method: 'turn/completed',
+              params: {
+                threadId: 'th-win-ws',
+                turn: { id: 'turn-win-ws', status: 'completed' },
+              },
+            })
+          }
+        },
+        (request, respond) => {
+          const id = Reflect.get(request, 'id')
+          const method = String(Reflect.get(request, 'method'))
+          if (method === 'config/read') {
+            respond({
+              id,
+              result: {
+                config: {
+                  approval_policy: 'on-request',
+                  approvals_reviewer: 'user',
+                  default_permissions: ':workspace',
+                  sandbox_workspace_write: { writable_roots: [], network_access: false },
+                },
+              },
+            })
+            return true
+          }
+          if (method === 'thread/resume') {
+            respond({
+              id,
+              result: {
+                thread: { id: 'th-win-ws' },
+                model: 'gpt-test',
+                reasoningEffort: 'medium',
+                approvalPolicy: 'on-request',
+                approvalsReviewer: 'user',
+                sandbox: {
+                  type: 'workspaceWrite',
+                  writableRoots: [],
+                  networkAccess: false,
+                  excludeTmpdirEnvVar: false,
+                  excludeSlashTmp: false,
+                },
+                activePermissionProfile: { id: ':workspace', extends: null },
+              },
+            })
+            return true
+          }
+          return false
+        },
+      )
+    })
+    try {
+      await collectRun(winAdapter, {
+        nativeSessionId: 'th-win-ws',
+        permissionMode: 'native',
+      })
+      expect(winSpawns).toBe(1)
+    } finally {
+      await winAdapter.dispose()
+      Object.defineProperty(process, 'platform', originalPlatform)
+    }
+
+    // 3. POSIX late helper exit on nativeInspection settles via active recheck without new work and restores idle disconnect.
+    vi.useFakeTimers()
+    try {
+      let spawns = 0
+      let helperGone = false
+      let releasedResolver: (() => void) | undefined
+      const whenHelperReleased = new Promise<void>((resolve) => {
+        releasedResolver = resolve
+      })
+      let mainClosed = false
+      const inspectionStarted = Promise.withResolvers<void>()
+      const lateAdapter = new CodexAgentAdapter('/fake/codex', () => {
+        const current = ++spawns
+        const proc = fakeCodexProcess(
+          (request, respond, notify) => {
+            const id = Reflect.get(request, 'id')
+            const method = String(Reflect.get(request, 'method'))
+            if (method === 'initialize') {
+              respond({ id, result: { userAgent: 'pact/0.180.0' } })
+            } else if (method === 'turn/start') {
+              respond({ id, result: { turn: { id: `turn-late-${current}` } } })
+              notify({
+                method: 'turn/completed',
+                params: {
+                  threadId: 'th-late',
+                  turn: { id: `turn-late-${current}`, status: 'completed' },
+                },
+              })
+            }
+          },
+          (request, respond) => {
+            const id = Reflect.get(request, 'id')
+            const method = String(Reflect.get(request, 'method'))
+            if (method === 'config/read') {
+              respond({
+                id,
+                result: {
+                  config: {
+                    approval_policy: null,
+                    approvals_reviewer: null,
+                    sandbox_mode: null,
+                    hooks: null,
+                    mcp_servers: {},
+                    plugins: {},
+                  },
+                },
+              })
+              return true
+            }
+            if (method === 'hooks/list') {
+              respond({
+                id,
+                result: { data: [{ cwd: '/project', hooks: [], warnings: [], errors: [] }] },
+              })
+              return true
+            }
+            if (method === 'thread/resume') {
+              respond({
+                id,
+                result: {
+                  thread: { id: 'th-late' },
+                  model: 'gpt-test',
+                  reasoningEffort: 'medium',
+                  approvalPolicy: 'on-request',
+                  approvalsReviewer: 'user',
+                  sandbox: {
+                    type: 'workspaceWrite',
+                    writableRoots: ['/project'],
+                    networkAccess: false,
+                  },
+                  activePermissionProfile: { id: ':workspace', extends: null },
+                },
+              })
+              return true
+            }
+            if (method === 'thread/start' && current === 2) {
+              inspectionStarted.resolve()
+              return true
+            }
+            return false
+          },
+        )
+        if (current === 2) {
+          return {
+            child: proc,
+            close: async () => {
+              Object.assign(proc, { exitCode: 0 })
+              proc.emit('exit', 0, null)
+              proc.emit('close', 0, null)
+              throw new Error('POSIX helper still alive at close deadline')
+            },
+            isReleased: () => {
+              if (helperGone) releasedResolver?.()
+              return helperGone
+            },
+            whenReleased: () => whenHelperReleased,
+            needsReleaseProbe: true,
+          }
+        }
+        return {
+          child: proc,
+          close: async () => {
+            if (current === 1) mainClosed = true
+            Object.assign(proc, { exitCode: 0 })
+            proc.emit('exit', 0, null)
+            proc.emit('close', 0, null)
+          },
+        }
+      })
+      try {
+        await collectRun(lateAdapter, { nativeSessionId: 'th-late', permissionMode: 'ask' })
+        const ac = new AbortController()
+        const aborted = collectRun(
+          lateAdapter,
+          { nativeSessionId: 'th-late', permissionMode: 'native' },
+          ac.signal,
+        )
+        await inspectionStarted.promise
+        ac.abort()
+        await expect(aborted).rejects.toMatchObject({ kind: 'user_stopped' })
+        await vi.advanceTimersByTimeAsync(20)
+        // Helper still alive -> adapter cannot evict or idle-close main connection yet.
+        expect(lateAdapter.hasActiveBackgroundWork()).toBe(true)
+        // Helper exits later with zero new events or new work -> active recheck clears nativeInspection!
+        helperGone = true
+        await vi.advanceTimersByTimeAsync(2_000)
+        expect(lateAdapter.hasActiveBackgroundWork()).toBe(false)
+        // Idle timer was rescheduled on main connection once inspection finalized.
+        await vi.advanceTimersByTimeAsync(5 * 60_000 + 1_000)
+        expect(mainClosed).toBe(true)
+      } finally {
+        helperGone = true
+        releasedResolver?.()
+        await lateAdapter.dispose()
+      }
+    } finally {
+      vi.useRealTimers()
     }
   })
 })

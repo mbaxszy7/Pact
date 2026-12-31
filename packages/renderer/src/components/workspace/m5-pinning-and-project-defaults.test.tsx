@@ -732,7 +732,7 @@ describe('M5-2: ProjectDefaultsView & SessionCreationView', () => {
     )
 
     expect(screen.getByText('Use App defaults')).toBeTruthy()
-    expect(screen.getByText('Ask')).toBeTruthy()
+    expect(screen.getByText('Ask for approval')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: 'Create Session' }))
     expect(onCreate).toHaveBeenCalledWith(appDefaultsSettings)
   })

@@ -127,6 +127,8 @@ export class RoleDelegationCoordinator {
       DELEGATION_PREP_TIMEOUT_REASON,
     )
     this.execution = new RoleDelegationExecution({
+      observeBlockedDelegationSettlement: (delegation) =>
+        this.observeBlockedDelegationSettlement(delegation),
       core: this.core,
       breakerPauses: this.breakerPauses,
       dispatchingDelegationIds: this.dispatchingDelegationIds,
@@ -707,6 +709,42 @@ export class RoleDelegationCoordinator {
         })
         if (cancelled.patch && !this.core.disposed) this.core.publish(cancelled.patch)
       }
+    }
+  }
+
+  private observeBlockedDelegationSettlement(
+    delegation: NonNullable<
+      ReturnType<ConversationRuntimeCore['conversations']['getRoleDelegation']>
+    >,
+  ): void {
+    recordDelegationDiagnostic(this.core, {
+      phase: 'blocked',
+      level: 'warn',
+      sessionId: delegation.sessionId,
+      runId: delegation.parentRunId,
+      delegationId: delegation.id,
+      agentId: delegation.targetAgentId,
+      stage: 'evaluate',
+      reason:
+        delegation.declineCode === 'background_work_unconfirmed'
+          ? 'background_work_unconfirmed'
+          : 'dispatch_failed',
+    })
+    const autoPaused = this.core.observeBreakerDelegationSettlement(
+      delegation.sessionId,
+      delegation.id,
+      delegation.targetRoleSlug,
+      'failed',
+      { fanoutBatchId: delegation.fanoutBatchId },
+    )
+    if (autoPaused) {
+      this.enqueueSessionAdvance(
+        delegation.sessionId,
+        this.delegationAdvanceIdentity(delegation, 'pause'),
+        () => this.handleAutoPausedSettlement(delegation),
+      )
+    } else {
+      void this.advanceAfterDelegationSettlement(delegation, { viaQueue: true })
     }
   }
 
@@ -1654,7 +1692,9 @@ export class RoleDelegationCoordinator {
       })
       const published = this.core.publish(outcome.patch)
 
-      if (outcome.action === 'declined') {
+      if (outcome.action === 'blocked') {
+        this.observeBlockedDelegationSettlement(outcome.delegation)
+      } else if (outcome.action === 'declined') {
         void this.advanceAfterDelegationSettlement(outcome.delegation, { viaQueue: true })
       } else if (outcome.action === 'stale_cancelled' || outcome.delegation.status === 'approved') {
         // Durable approval is the receipt. The normal fair reconciler owns dispatch,

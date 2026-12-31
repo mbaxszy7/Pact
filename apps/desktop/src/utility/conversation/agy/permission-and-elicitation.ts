@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { basename, isAbsolute, relative } from 'node:path'
+import { isAbsolute, relative, resolve, sep } from 'node:path'
 
 import type {
   AgentCollaborationSourceReader,
@@ -35,9 +35,19 @@ import type { AgyRunMcpServer } from './peer-mcp-server'
 import { AgentExecutionError } from '../agent-execution-error'
 import { buildSourceInstructions, collaborationInstructions } from '../collaboration-prompt'
 import { cutoffSourceNavigator } from '../frozen-source-reader'
+import { collectAgyTargetPaths } from '../native-file-changes'
 import { agyPromptInput, nativeImagePreparationBytes } from '../native-image-content'
-import { nativeApprovalDisplayFits, safeNativePermissionText } from '../native-permission-wait'
-import { validateAgyFrame } from './frame-validator'
+import {
+  formatRedactedApprovalArguments,
+  nativeApprovalDisplayFits,
+  safeNativePermissionText,
+} from '../native-permission-wait'
+import { mergePlainArgsRecords, validateAgyFrame } from './frame-validator'
+import {
+  classifyAgyFileOperation,
+  confirmedAgySkillFiles,
+  extractAgyPathEvidenceFromArgs,
+} from './role-readonly-guard'
 import {
   AGY_PLAN_SUBMISSION_INSTRUCTIONS,
   AGY_READ_ONLY_STAGE_INSTRUCTIONS,
@@ -190,53 +200,264 @@ export function findAllowOnceOptionId(options: unknown): string | undefined {
   return undefined
 }
 
+function displayApprovalPath(path: string, cwd: string): string {
+  if (path.split(/[\\/]/u).includes('..')) return isAbsolute(path) ? path : cwd + sep + path
+  const absolute = isAbsolute(path) ? path : resolve(cwd, path)
+  const local = relative(cwd, absolute)
+  return isAbsolute(local) || local === '..' || local.startsWith(`..${sep}`)
+    ? absolute
+    : local || '.'
+}
+
+const localFileTools = new Set([
+  'write_file',
+  'write_to_file',
+  'edit_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'delete_file',
+  'move_file',
+  'rename_file',
+  'write',
+  'edit',
+  'delete',
+  'move',
+  'rename',
+  'mv',
+])
+const localReadTools = new Set([
+  'ls',
+  'read_file',
+  'view_file',
+  'view_file_outline',
+  'view_code_item',
+  'read',
+  'list_dir',
+  'list_directory',
+])
+const localSearchTools = new Set(['find_by_name', 'grep_search', 'search_files', 'glob', 'grep'])
+
+function agyApprovalDetails(
+  toolCall: Record<string, unknown>,
+  toolName: string,
+  cwd: string,
+  validated: ValidatedAgyFrame,
+  tracked?: AgyToolState,
+) {
+  const wrapper = validated.mcpWrapper
+  const wrapped = wrapper?.kind === 'valid' ? wrapper : undefined
+  const evidence = wrapped?.argsEvidence ?? validated.argsEvidence
+  const incoming = wrapped
+    ? (wrapped.unwrappedArgs ?? {})
+    : evidence.kind === 'present'
+      ? evidence.args
+      : {}
+  const merged = mergePlainArgsRecords(tracked?.mergedArgs, incoming)
+  const args = merged.kind === 'ok' ? merged.args : incoming
+  const lines = [`Tool: ${toolName}`]
+  let complete =
+    merged.kind === 'ok' &&
+    !tracked?.argsConflicted &&
+    !tracked?.toolIdentityConflicted &&
+    !tracked?.denyPendingPermissions &&
+    !validated.explicitToolNameInvalid &&
+    wrapper?.kind !== 'invalid' &&
+    validated.argsEvidence.kind !== 'invalid_or_conflict' &&
+    evidence.kind !== 'invalid_or_conflict'
+  const name = toolName.trim().toLowerCase()
+  const hasToolIdentity = Boolean(
+    validated.explicitToolName ||
+    tracked?.explicitToolName ||
+    wrapped ||
+    asString(toolCall.name)?.trim() ||
+    asString(toolCall.title)?.trim(),
+  )
+  if (!name || !hasToolIdentity) complete = false
+  const kind = asString(toolCall.kind)?.trim().toLowerCase() ?? tracked?.observedKind
+  const identity =
+    (validated.explicitToolName || tracked?.explicitToolName) && name.startsWith('mcp__')
+      ? toolName.slice(5).split('__')
+      : (validated.explicitToolName || tracked?.explicitToolName) && toolName.includes('/')
+        ? toolName.split('/')
+        : undefined
+  const server =
+    wrapped?.serverName ??
+    identity?.[0] ??
+    asString(args.ServerName ?? args.serverName ?? args.server_name)
+  const tool =
+    wrapped?.toolName ??
+    (identity
+      ? identity.slice(1).join(name.startsWith('mcp__') ? '__' : '/')
+      : asString(args.ToolName ?? args.toolName ?? args.tool_name))
+  const mcp = Boolean(
+    wrapper ||
+    identity ||
+    name === 'call_mcp_tool' ||
+    name.startsWith('mcp__') ||
+    server !== undefined ||
+    tool !== undefined,
+  )
+  // Only the outer ACP locations and content have file semantics for arbitrary MCP calls.
+  const collected = collectAgyTargetPaths(
+    mcp ? { locations: toolCall.locations, content: toolCall.content } : toolCall,
+  )
+  const showPaths = (label: string, values: Iterable<string>) => {
+    const displayed = new Set(Array.from(values, (value) => displayApprovalPath(value, cwd)))
+    for (const path of displayed) lines.push(`${label}: ${path}`)
+    return displayed.size
+  }
+  if (tracked) {
+    const prior = collectAgyTargetPaths({ locations: tracked.locations, content: tracked.content })
+    collected.paths.push(...prior.paths)
+    if (!prior.complete) complete = false
+  }
+  if (!collected.complete) complete = false
+  if (mcp) {
+    if (server) lines.push(`MCP server: ${server}`)
+    if (tool) lines.push(`MCP tool: ${tool}`)
+    showPaths('Path', collected.paths)
+    const formatted = formatRedactedApprovalArguments(args)
+    lines.push(`Arguments: ${formatted.text}`)
+    return {
+      rawDetail: lines.join('\n'),
+      complete: complete && Boolean(server?.trim() && tool?.trim()) && formatted.complete,
+    }
+  }
+
+  const scalar = (label: string, ...keys: string[]) => {
+    const values = new Set<string>()
+    for (const key of keys) {
+      if (!Object.hasOwn(args, key) || args[key] === undefined) continue
+      const value = asString(args[key])
+      if (!value?.trim()) {
+        complete = false
+        continue
+      }
+      values.add(value)
+    }
+    if (values.size > 1) complete = false
+    for (const value of values) lines.push(`${label}: ${value}`)
+    return values.size > 0
+  }
+  const command = scalar('Command', 'CommandLine', 'commandLine', 'command', 'cmd')
+  scalar(
+    'Working directory',
+    'Cwd',
+    'cwd',
+    'WorkingDirectory',
+    'workingDirectory',
+    'working_directory',
+  )
+  const paths = extractAgyPathEvidenceFromArgs(args)
+  const targets = new Set([
+    ...paths.paths,
+    ...collected.paths,
+    ...(tracked?.observedTargetPaths ?? []),
+  ])
+  const sourcePaths = [...paths.moveSourcePaths, ...(tracked?.observedMoveSourcePaths ?? [])]
+  const destPaths = [...paths.moveDestPaths, ...(tracked?.observedMoveDestPaths ?? [])]
+  const sources = showPaths('Source', sourcePaths)
+  const destinations = showPaths('Destination', destPaths)
+  const endpoints = new Set([...sourcePaths, ...destPaths])
+  showPaths(
+    'Path',
+    [...targets].filter((path) => !endpoints.has(path)),
+  )
+  const url = scalar('URL', 'Url', 'url', 'Uri', 'uri')
+  const query = scalar('Query', 'Query', 'query', 'searchQuery', 'SearchQuery', 'search_query')
+  const pattern = scalar('Pattern', 'Pattern', 'pattern')
+  const glob = scalar('Glob', 'Glob', 'glob')
+  const operation = classifyAgyFileOperation({
+    verifiedName: name,
+    verifiedKind: undefined,
+    hasDiff: false,
+    hasUnambiguousMoveKey: paths.hasUnambiguousMoveKey,
+    hasGenericMoveKey: paths.hasGenericMoveKey,
+  })
+  const move = operation.isMoveOrRename || kind === 'move' || kind === 'rename'
+  const fileTool = operation.isFileEditTool || ['write', 'edit', 'delete'].includes(name)
+  const commandTool = ['run_command', 'execute_command', 'bash', 'shell'].includes(name)
+  const fetchTool = ['fetch_url', 'read_url_content', 'web_fetch'].includes(name)
+  const searchTool = ['web_search', 'search_web'].includes(name)
+  if (
+    tracked?.observedTargetEvidenceIncomplete ||
+    !paths.complete ||
+    ((localReadTools.has(name) || kind === 'read') && !targets.size) ||
+    ((localSearchTools.has(name) || kind === 'search') &&
+      !(targets.size || pattern || query || glob)) ||
+    ((fileTool || ['write', 'edit', 'delete'].includes(kind ?? '')) && !targets.size) ||
+    (move && (sources !== 1 || destinations !== 1)) ||
+    (!move &&
+      (fileTool || localReadTools.has(name)) &&
+      new Set(Array.from(targets, (path) => displayApprovalPath(path, cwd))).size > 1) ||
+    ((commandTool || kind === 'execute') && !command) ||
+    ((fetchTool || kind === 'fetch') && !url) ||
+    (searchTool && !query)
+  )
+    complete = false
+
+  // Only a known built-in name makes the extracted targets sufficient for approval.
+  const builtIn =
+    (validated.explicitToolName || tracked?.explicitToolName) &&
+    (commandTool ||
+      fetchTool ||
+      searchTool ||
+      localFileTools.has(name) ||
+      localReadTools.has(name) ||
+      localSearchTools.has(name))
+  if (!builtIn) {
+    const formatted = formatRedactedApprovalArguments(args)
+    complete &&= formatted.complete
+    lines.push(`Arguments: ${formatted.text}`)
+  }
+  return { rawDetail: lines.join('\n'), complete }
+}
+
 export function buildAgyPermissionCard(
   params: Record<string, unknown>,
   cwd: string,
   validated?: ValidatedAgyFrame,
+  tracked?: AgyToolState,
 ): {
   request: Omit<NativePermissionRequest, 'id' | 'createdAt'>
   responses: Map<string, object>
   allowDecisionIds: ReadonlySet<string>
 } {
   const toolCall = isPlainObject(params.toolCall) ? params.toolCall : {}
-  const validatedToolName =
-    validated?.explicitToolName ??
-    (validated?.mcpWrapper?.kind === 'valid' ? validated.mcpWrapper.canonicalToolName : undefined)
-  const toolName =
-    validatedToolName ?? asString(toolCall.name) ?? asString(toolCall.title) ?? 'tool'
+  let toolName = asString(toolCall.name) || asString(toolCall.title) || 'tool'
+  let rawDetail: string
+  let complete: boolean
+  try {
+    validated ??= validateAgyFrame(
+      {
+        kind: 'server_request',
+        seq: 0,
+        rpcId: 0,
+        method: 'session/request_permission',
+        message: { params },
+      },
+      undefined,
+      undefined,
+      undefined,
+    )
+    toolName =
+      validated.mcpWrapper?.kind === 'valid'
+        ? validated.mcpWrapper.canonicalToolName
+        : (asString(toolCall.name) ??
+          validated.explicitToolName ??
+          tracked?.explicitToolName ??
+          toolName)
+    const details = agyApprovalDetails(toolCall, toolName, cwd, validated, tracked)
+    rawDetail = details.rawDetail
+    complete = details.complete
+  } catch {
+    // Non-JSON payloads cannot authorize a call, but the native request still needs a reply.
+    rawDetail = `Tool: ${toolName}\nArguments: [unrepresentable arguments]`
+    complete = false
+  }
   const rawTitle = asString(toolCall.title) ?? `Antigravity wants to run ${toolName}`
   const title = safeNativePermissionText(rawTitle, 240) || 'Antigravity permission request'
-
-  const validatedArgs =
-    validated?.mcpWrapper?.kind === 'valid'
-      ? validated.mcpWrapper.unwrappedArgs
-      : validated?.argsEvidence.kind === 'present'
-        ? validated.argsEvidence.args
-        : undefined
-  const args =
-    validatedArgs ??
-    (isPlainObject(toolCall.args)
-      ? toolCall.args
-      : isPlainObject(toolCall.rawInput)
-        ? toolCall.rawInput
-        : undefined)
-  const detailLines: string[] = [`Tool: ${toolName}`]
-  if (args) {
-    const command = asString(args.CommandLine ?? args.command)
-    const targetPath = asString(args.Path ?? args.path ?? args.file_path ?? args.filePath)
-    if (command) detailLines.push(`Command: ${command}`)
-    if (targetPath) {
-      const displayPath = isAbsolute(targetPath)
-        ? relative(cwd, targetPath) || basename(targetPath)
-        : targetPath
-      detailLines.push(`Path: ${displayPath}`)
-    }
-  }
-  const rawDetail = detailLines.join('\n')
-  const detailComplete = nativeApprovalDisplayFits(rawDetail, 2048)
-  const detail = safeNativePermissionText(rawDetail, 2048)
-
+  const detailComplete = complete && nativeApprovalDisplayFits(rawDetail, 2048)
   const allowOnceOptionId = detailComplete ? findAllowOnceOptionId(params.options) : undefined
   const rejectOnceOptionId = findRejectOnceOptionId(params.options)
 
@@ -270,32 +491,37 @@ export function buildAgyPermissionCard(
   })
   responses.set('agy-cancel', { outcome: { outcome: 'cancelled' } })
 
-  // Validate against public contract budget; never expose `allow_always` (`kind: 'rule'`).
-  nativePermissionRequestSchema.parse({
-    id: randomUUID(),
-    kind: 'approval',
+  const request = {
+    kind: 'approval' as const,
     title,
-    detail,
+    detail: safeNativePermissionText(rawDetail, 2048),
     actions,
     defaultToNo: true,
+  }
+  const identity = {
+    id: randomUUID(),
+    operationId: randomUUID(),
     createdAt: new Date().toISOString(),
-  })
-
-  const allowDecisionIds = new Set<string>(
+  }
+  if (
+    !detailComplete ||
+    !nativePermissionRequestSchema.safeParse({ ...request, ...identity }).success
+  ) {
+    if (allowOnceOptionId) {
+      actions.shift()
+      responses.delete('agy-allow-once')
+    }
+    const reason = complete
+      ? 'the complete details exceed the display budget'
+      : 'the tool target or arguments are missing or invalid'
+    request.detail =
+      safeNativePermissionText(rawDetail, 320) + `\nApproval is disabled because ${reason}.`
+  }
+  nativePermissionRequestSchema.parse({ ...request, ...identity })
+  const allowDecisionIds = new Set(
     actions.filter((action) => action.kind === 'allow').map((action) => action.id),
   )
-
-  return {
-    request: {
-      kind: 'approval',
-      title,
-      detail,
-      actions,
-      defaultToNo: true,
-    },
-    responses,
-    allowDecisionIds,
-  }
+  return { request, responses, allowDecisionIds }
 }
 
 function choicesFromAgySchema(
@@ -555,6 +781,10 @@ export function buildAgyTurnSystemAppend(params: {
       pushHostPart(buildSourceInstructions(mcpServer.sourceCapability))
     }
   }
+  if (roleReadOnly && !readOnlyStage && !planModeStage)
+    pushHostPart(
+      'This is an ordinary read-only consultation. Answer directly or run read-only diagnostics. Write an implementation plan file only if the user explicitly requests one.',
+    )
   const trimmedRoleInstructions = roleInstructions?.trim()
   if (trimmedRoleInstructions) {
     systemAppendParts.push(
@@ -700,6 +930,29 @@ export class AgyTurnInteractionRouter {
     { readonly executionId?: string | undefined; readonly arrivedUnscoped: boolean }
   >()
   private activePermissionRequests = 0
+
+  get allowStrictReadOnlyLocalReads(): boolean {
+    const delegatedWfStage = this.host.input.promptEnvelope.delegatedWorkflowSources?.stage
+    const hasFrozenDelegatedWf = Boolean(
+      delegatedWfStage && !['implement', 'repair', 'collaborate'].includes(delegatedWfStage),
+    )
+    const hasWorkflowStage = Boolean(
+      this.host.input.promptEnvelope.collaboration ||
+      this.host.input.promptEnvelope.collaborationAuthorization,
+    )
+    return (
+      this.host.readOnlyStage &&
+      !this.host.roleReadOnly &&
+      !this.host.planModeStage &&
+      !this.host.askOnlyStage &&
+      !hasWorkflowStage &&
+      !hasFrozenDelegatedWf &&
+      !this.host.input.isSideChat &&
+      this.host.input.permissionMode === 'full' &&
+      this.host.input.runPurpose !== 'incremental_triage' &&
+      this.host.input.runPurpose !== 'delegation_clarification'
+    )
+  }
 
   constructor(private readonly host: AgyTurnInteractionRouterHost) {}
 
@@ -948,25 +1201,6 @@ export class AgyTurnInteractionRouter {
     const isExecutionStillOwned = (): boolean => this.isExecutionOwned(interactionMeta)
 
     if (method === 'session/request_permission') {
-      const delegatedWfStage = this.host.input.promptEnvelope.delegatedWorkflowSources?.stage
-      const hasFrozenDelegatedWf = Boolean(
-        delegatedWfStage && !['implement', 'repair', 'collaborate'].includes(delegatedWfStage),
-      )
-      const hasWorkflowStage = Boolean(
-        this.host.input.promptEnvelope.collaboration ||
-        this.host.input.promptEnvelope.collaborationAuthorization,
-      )
-      const allowStrictReadOnlyLocalReads =
-        this.host.readOnlyStage &&
-        !this.host.roleReadOnly &&
-        !this.host.planModeStage &&
-        !this.host.askOnlyStage &&
-        !hasWorkflowStage &&
-        !hasFrozenDelegatedWf &&
-        !this.host.input.isSideChat &&
-        this.host.input.permissionMode === 'full' &&
-        this.host.input.runPurpose !== 'incremental_triage' &&
-        this.host.input.runPurpose !== 'delegation_clarification'
       this.host.runtime.projector
         .handlePermissionRequest({
           connection,
@@ -989,7 +1223,8 @@ export class AgyTurnInteractionRouter {
           onBrainPlanWriteApproved: this.host.onBrainPlanWriteApproved,
           readOnlyStage: this.host.readOnlyStage,
           roleReadOnly: this.host.roleReadOnly,
-          allowStrictReadOnlyLocalReads,
+          allowStrictReadOnlyLocalReads: this.allowStrictReadOnlyLocalReads,
+          allowedExactReadFiles: activeRun ? confirmedAgySkillFiles(activeRun) : undefined,
           planModeStage: this.host.planModeStage,
           permissionMode: this.host.permissionMode,
           permissionWait,

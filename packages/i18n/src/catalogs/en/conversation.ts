@@ -787,17 +787,28 @@ export const enConversationCatalog = {
 
   // PermissionMenu
   'conversation.permission.native.label': 'Native settings',
-  'conversation.permission.native.desc': 'Use your native permission configuration.',
+  'conversation.permission.native.desc': "Follow each CLI's own rules",
+  'conversation.permission.native.detail':
+    "Native settings: uses each CLI's own rules; some actions may run without asking.",
   'conversation.permission.ask.label': 'Ask for approval',
-  'conversation.permission.ask.desc': 'Ask when an action needs your permission.',
+  'conversation.permission.ask.desc': 'Ask when CLI requires approval',
+  'conversation.permission.ask.detail':
+    'Ask for approval: prompts when the CLI requires approval; already allowed actions run directly.',
   'conversation.permission.auto.label': 'Auto',
-  'conversation.permission.auto.desc': 'Let the native reviewer assess approval requests.',
+  'conversation.permission.auto.desc': 'Auto-approve safe actions',
+  'conversation.permission.auto.detail':
+    'Auto: lets each CLI handle approvals automatically when possible; some actions may still prompt.',
   'conversation.permission.full.label': 'Full access',
-  'conversation.permission.full.desc':
-    'No tool-approval prompts. Task and native policy limits still apply.',
-  'conversation.permission.readonly_title':
-    'Lead is in Read-only coordinator mode. Code changes are delegated to writable roles. Click to open Session settings.',
-  'conversation.permission.readonly_aria': 'Lead access: Read-only. Open Session settings',
+  'conversation.permission.full.desc': 'No tool approval prompts',
+  'conversation.permission.full.detail':
+    'Full access: no tool approval prompts; role, task, and native policy limits still apply.',
+  'conversation.permission.info_aria': 'Permission details',
+  'conversation.permission.info_title': 'Permission details',
+  'conversation.permission.all_readonly_notice': 'All roles are read-only',
+  'conversation.permission.all_readonly_detail':
+    'All roles are read-only. Changing permissions does not enable direct file-editing tools.',
+  'conversation.permission.readonly_disclaimer':
+    'Read-only roles cannot use direct file-editing tools. Commands, Skills, and external tools may still change files under the selected permissions.',
   'conversation.permission.current_task': 'Current task: {mode}.',
   'conversation.permission.current_task_ro':
     'Current task: {mode}. Project changes are blocked during this planning or review task.',
@@ -806,18 +817,18 @@ export const enConversationCatalog = {
   'conversation.permission.trigger_title': 'Permissions for the next task: {mode}.',
   'conversation.permission.trigger_title_with_scope':
     'Permissions for the next task: {mode}. {scope}',
-  'conversation.permission.trigger_aria': '{role} permissions for the next task: {mode}',
+  'conversation.permission.trigger_aria': 'Session permissions for the next task: {mode}',
   'conversation.permission.pending_next': 'Pending · next task',
-  'conversation.permission.menu_aria': '{role} permissions',
-  'conversation.permission.confirm_full_title': 'Enable Full access for {role}?',
+  'conversation.permission.menu_heading': 'Session permissions',
+  'conversation.permission.menu_aria': 'Session permissions',
+  'conversation.permission.confirm_full_title': 'Enable Full access for this session?',
   'conversation.permission.confirm_full_desc':
-    'Allow file edits and network access beyond this project without asking first. Built-in safety limits and plan or question prompts still apply.',
-  'conversation.permission.confirm_full_scope':
-    'Applies to {role} in this session and its side chats.',
+    'Skips tool approval prompts. Role, task, native policy limits, and plan/question prompts still apply.',
+  'conversation.permission.confirm_full_scope': 'Applies to this session and its side chats.',
   'conversation.permission.enable_full_aria': 'Enable Full access',
   'conversation.permission.enable': 'Enable',
-  'conversation.permission.applies_next': 'Applies to the next task. {scope}',
-  'conversation.permission.current_unchanged': 'Current work is unchanged.',
+  'conversation.permission.applies_next': 'Next task · {scope}',
+  'conversation.permission.current_unchanged': 'Current unchanged',
 
   // SpeedMenu
   'conversation.speed_menu.native.label': 'Native',
@@ -1507,7 +1518,6 @@ export const enConversationCatalog = {
   'conversation.terminal.snapshot_empty': 'Empty output',
   'conversation.terminal.attach_context': 'Attach context',
   'conversation.terminal.attach_context_aria': 'Attach terminal context to Composer',
-  'conversation.permission.writable_roles': 'Writable roles',
 
   // Context & multi-role usage observability (4A)
   'conversation.usage.trigger_aria': 'Context and usage: {summary}',

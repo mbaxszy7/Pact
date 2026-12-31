@@ -3378,4 +3378,776 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
       { timeout: 5_000 },
     )
   })
+
+  it('Phase 1 (R06/R07): double Full (including read-only Lead) skips write approval prompts, while unconfirmedPriorWrite and unverified review evidence block cleanly without awaiting_approval cards', async () => {
+    // 1. Read-only Lead + double Full in non-Git directory: skips write_non_git approval completely (0 prompts).
+    const roLeadFull = await createFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'codex',
+      extraRoles: [makeCustomRole({ slug: 'coder', capability: 'write', agentId: 'codex' })],
+      projectKind: 'directory',
+      initGitOnDisk: false,
+    })
+    const createdRo = roLeadFull.db.sessionRepository.find(roLeadFull.sessionId)!
+    roLeadFull.db.sessionRepository.saveSettings(roLeadFull.sessionId, {
+      lead: { ...createdRo.settings.lead, capability: 'read_only' },
+      roles: createdRo.settings.roles
+        .filter((r) => !r.retiredAt)
+        .map((r) => ({
+          id: r.id,
+          slug: r.slug,
+          isBuiltin: r.isBuiltin,
+          displayName: r.displayName,
+          specialty: r.specialty,
+          capability: r.capability,
+          agentId: r.agentId,
+          model: r.model,
+          effort: r.effort,
+          speed: r.speed,
+          instructions: r.instructions,
+          position: r.position,
+        })),
+    })
+    const roLeadAfterSettings = roLeadFull.db.sessionRepository.find(roLeadFull.sessionId)!
+    roLeadFull.db.sessionRepository.savePermission({
+      sessionId: roLeadFull.sessionId,
+      agentId: 'claude',
+      mode: 'full',
+      expectedRevision: roLeadAfterSettings.settingsRevision,
+      confirmedFullAccess: true,
+    })
+    harness.queue.push(
+      { delegate: { roleSlug: 'coder', goal: 'Edit README', doneCriteria: 'Updated' } },
+      { answer: 'Coder edited README.' },
+      { answer: 'Read-only Lead wrapped up.' },
+    )
+    expect((await roLeadFull.flow.send(roLeadFull.makeSendInput('Delegate edit'))).ok).toBe(true)
+    await vi.waitFor(
+      () => {
+        const list = roLeadFull.db.conversationRepository.listDelegationsForSession(
+          roLeadFull.sessionId,
+        )
+        expect(list).toHaveLength(1)
+        expect(list[0]?.status).toBe('completed')
+      },
+      { timeout: 5_000 },
+    )
+    expect(
+      roLeadFull.db.conversationRepository.listDelegationsForSession(roLeadFull.sessionId)[0]
+        ?.approvalPrompt,
+    ).toBeUndefined()
+
+    // 2. Double Full + unconfirmedPriorWrite: MUST block cleanly without creating awaiting_approval card or blind overwrite!
+    const unconfirmedFix = await createFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'codex',
+      extraRoles: [makeCustomRole({ slug: 'coder', capability: 'write', agentId: 'codex' })],
+      projectKind: 'git',
+      initGitOnDisk: true,
+    })
+    const uBeforePerm = unconfirmedFix.db.sessionRepository.find(unconfirmedFix.sessionId)!
+    unconfirmedFix.db.sessionRepository.savePermission({
+      sessionId: unconfirmedFix.sessionId,
+      agentId: 'claude',
+      mode: 'full',
+      expectedRevision: uBeforePerm.settingsRevision,
+      confirmedFullAccess: true,
+    })
+    const uRepo = unconfirmedFix.db.conversationRepository
+    const uCoder = unconfirmedFix.db.sessionRepository
+      .find(unconfirmedFix.sessionId)!
+      .settings.roles.find((r) => r.slug === 'coder')!
+    const priorWrite = uRepo.beginRun({
+      sessionId: unconfirmedFix.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Interrupted prior edit',
+      agentId: uCoder.agentId,
+      roleId: uCoder.id,
+      roleSlug: uCoder.slug,
+      roleDisplayName: uCoder.displayName,
+      roleCapability: 'write',
+      turnWriteAccess: 'write',
+      rolePersistence: 'persistent',
+      settingsRevision: unconfirmedFix.db.sessionRepository.find(unconfirmedFix.sessionId)!
+        .settingsRevision,
+      model: null,
+      effort: null,
+      commentIds: [],
+      expectedCommentsRevision: 0,
+    }).run
+    uRepo.applyEvent(unconfirmedFix.sessionId, priorWrite.id, {
+      type: 'session.started',
+      agentId: 'codex',
+      nativeSessionId: 'unconfirmed-coder-full',
+    })
+    uRepo.recordDispatch(priorWrite.id, 'accepted', 'unconfirmed-coder-full', randomUUID())
+    uRepo.recordNativeEffects(priorWrite.id, 'pending')
+    uRepo.recoverInterruptedRuns()
+    uRepo.setContinuation(
+      unconfirmedFix.sessionId,
+      'codex',
+      'recovery_required',
+      'unknown',
+      1,
+      undefined,
+      uCoder.id,
+    )
+    const runsBeforeUnconfirmed = harness.runs.length
+    harness.queue.push(
+      { delegate: { roleSlug: 'coder', goal: 'Edit after crash', doneCriteria: 'Done' } },
+      { answer: 'Lead handled blocked delegation.' },
+    )
+    expect((await unconfirmedFix.flow.send(unconfirmedFix.makeSendInput('Try edit'))).ok).toBe(true)
+    await vi.waitFor(
+      () => {
+        const del = uRepo.listDelegationsForSession(unconfirmedFix.sessionId)[0]
+        expect(del?.status).toBe('failed')
+      },
+      { timeout: 5_000 },
+    )
+    const uDel = uRepo.listDelegationsForSession(unconfirmedFix.sessionId)[0]!
+    expect(uDel.status).toBe('failed')
+    expect(uDel.declineCode).toBe('background_work_unconfirmed')
+    expect(uDel.declineReason).toMatch(/previous write by this role is unconfirmed/iu)
+    expect(uDel.approvalPrompt).toBeUndefined()
+    expect(
+      harness.runs.slice(runsBeforeUnconfirmed).filter((r) => r.roleId === uCoder.id),
+    ).toHaveLength(0)
+
+    // 3. Double Full + unverified workspace_review_evidence (verified=0) through real RoleDelegationExecution
+    //    (including a provenBackgroundReader parent with nativeEffectsState='pending' — Finding 3):
+    //    MUST settle once as 'failed' without creating a write_git approval card or spinning!
+    const unverifiedFix = await createFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'codex',
+      extraRoles: [makeCustomRole({ slug: 'coder', capability: 'write', agentId: 'codex' })],
+      projectKind: 'git',
+      initGitOnDisk: true,
+    })
+    const vBeforePerm = unverifiedFix.db.sessionRepository.find(unverifiedFix.sessionId)!
+    unverifiedFix.db.sessionRepository.savePermission({
+      sessionId: unverifiedFix.sessionId,
+      agentId: 'claude',
+      mode: 'full',
+      expectedRevision: vBeforePerm.settingsRevision,
+      confirmedFullAccess: true,
+    })
+    const vRepo = unverifiedFix.db.conversationRepository
+    const vSession = unverifiedFix.db.sessionRepository.find(unverifiedFix.sessionId)!
+    const vParent = vRepo.beginRun({
+      sessionId: unverifiedFix.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Parent Full run',
+      agentId: 'claude',
+      roleId: LEAD_ROLE_ID,
+      model: null,
+      effort: null,
+      settingsRevision: vSession.settingsRevision,
+      expectedCommentsRevision: 0,
+      commentIds: [],
+    }).run
+    expect(vParent.permissionMode).toBe('full')
+    vRepo.applyEvent(unverifiedFix.sessionId, vParent.id, {
+      agentId: 'claude',
+      type: 'session.started',
+      nativeSessionId: 'parent-full-bg-reader',
+    })
+    vRepo.recordDispatch(vParent.id, 'accepted', 'parent-full-bg-reader', randomUUID())
+    const vEnq = vRepo.enqueueRoleDelegation({
+      sessionId: unverifiedFix.sessionId,
+      parentRunId: vParent.id,
+      rootUserMessageId: vParent.userMessageId,
+      nativeCallId: randomUUID(),
+      roleSlug: 'coder',
+      goal: 'Edit under unverified evidence',
+      doneCriteria: 'Done',
+    })
+    if (!vEnq.ok) throw new Error('expected delegation enqueue ok')
+    vRepo.applyEvent(unverifiedFix.sessionId, vParent.id, {
+      agentId: 'claude',
+      type: 'turn.completed',
+      turnId: vParent.id,
+      outcome: 'completed',
+    })
+    vRepo.recordNativeEffects(vParent.id, 'pending')
+    vRepo.writes.save({
+      runId: vParent.id,
+      checkoutId: unverifiedFix.directory,
+      formal: true,
+      delivery: 'delivered',
+      verified: false,
+    })
+    const vCore: unknown = Reflect.get(unverifiedFix.flow, 'core')
+    const vDelegations: unknown =
+      vCore && typeof vCore === 'object' ? Reflect.get(vCore, 'delegations') : undefined
+    const vExec: unknown =
+      vDelegations && typeof vDelegations === 'object'
+        ? Reflect.get(vDelegations, 'execution')
+        : undefined
+    const vFreshness: unknown =
+      vCore && typeof vCore === 'object' ? Reflect.get(vCore, 'freshness') : undefined
+    const vGate: unknown =
+      vCore && typeof vCore === 'object' ? Reflect.get(vCore, 'gate') : undefined
+    if (
+      !vExec ||
+      typeof vExec !== 'object' ||
+      !vFreshness ||
+      typeof vFreshness !== 'object' ||
+      !vGate ||
+      typeof vGate !== 'object'
+    )
+      throw new Error('expected delegation execution internals')
+    const origBgAdm: unknown = Reflect.get(vGate, 'delegationBackgroundAdmission')
+    const origReval: unknown = Reflect.get(vFreshness, 'revalidate')
+    const vDispatchFn: unknown = Reflect.get(vExec, 'dispatchApprovedSpecialist')
+    if (typeof vDispatchFn !== 'function') throw new Error('expected dispatchApprovedSpecialist')
+    // Simulate provenBackgroundReader (admitsDelegationBackground -> clear) while parent is pending,
+    // and revalidate keeping verified=0 so checkApprovalTx triggers inside dispatchApprovedSpecialist!
+    Reflect.set(vGate, 'delegationBackgroundAdmission', () => ({ kind: 'clear' }))
+    Reflect.set(vFreshness, 'revalidate', async () => undefined)
+    try {
+      await Reflect.apply(vDispatchFn, vExec, [vEnq.delegationId, { mode: 'auto' }])
+    } finally {
+      Reflect.set(vFreshness, 'revalidate', origReval)
+      Reflect.set(vGate, 'delegationBackgroundAdmission', origBgAdm)
+    }
+    const vDel = vRepo.getRoleDelegation(vEnq.delegationId)!
+    expect(vDel.status).toBe('failed')
+    expect(vDel.approvalPrompt).toBeUndefined()
+    expect(vDel.declineReason).toMatch(/Workspace review evidence is unverified/iu)
+
+    // 4. Finding 1: Full parent -> switch Lead to Ask -> unconfirmedPriorWrite card -> switch back to Full ->
+    //    existing card MUST stay approvable and launch cleanly (not wedge or fail); changed risk MUST still block!
+    const toggleFix = await createFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'codex',
+      extraRoles: [makeCustomRole({ slug: 'coder', capability: 'write', agentId: 'codex' })],
+      projectKind: 'git',
+      initGitOnDisk: true,
+    })
+    const tRepo = toggleFix.db.conversationRepository
+    const tCoder = toggleFix.db.sessionRepository
+      .find(toggleFix.sessionId)!
+      .settings.roles.find((r) => r.slug === 'coder')!
+    toggleFix.db.sessionRepository.savePermission({
+      sessionId: toggleFix.sessionId,
+      agentId: 'claude',
+      mode: 'full',
+      expectedRevision: toggleFix.db.sessionRepository.find(toggleFix.sessionId)!.settingsRevision,
+      confirmedFullAccess: true,
+    })
+    const tPrior = tRepo.beginRun({
+      sessionId: toggleFix.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Prior interrupted write',
+      agentId: tCoder.agentId,
+      roleId: tCoder.id,
+      roleSlug: tCoder.slug,
+      roleDisplayName: tCoder.displayName,
+      roleCapability: 'write',
+      turnWriteAccess: 'write',
+      rolePersistence: 'persistent',
+      settingsRevision: toggleFix.db.sessionRepository.find(toggleFix.sessionId)!.settingsRevision,
+      model: null,
+      effort: null,
+      commentIds: [],
+      expectedCommentsRevision: 0,
+    }).run
+    tRepo.applyEvent(toggleFix.sessionId, tPrior.id, {
+      type: 'session.started',
+      agentId: 'codex',
+      nativeSessionId: 'toggle-coder-thread',
+    })
+    tRepo.recordDispatch(tPrior.id, 'accepted', 'toggle-coder-thread', randomUUID())
+    tRepo.recordNativeEffects(tPrior.id, 'pending')
+    tRepo.recoverInterruptedRuns()
+    tRepo.setContinuation(
+      toggleFix.sessionId,
+      'codex',
+      'recovery_required',
+      'unknown',
+      1,
+      undefined,
+      tCoder.id,
+    )
+    const tParent = tRepo.beginRun({
+      sessionId: toggleFix.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Full parent run before toggle',
+      agentId: 'claude',
+      roleId: LEAD_ROLE_ID,
+      model: null,
+      effort: null,
+      settingsRevision: toggleFix.db.sessionRepository.find(toggleFix.sessionId)!.settingsRevision,
+      expectedCommentsRevision: tRepo.read(toggleFix.sessionId).commentsRevision,
+      commentIds: [],
+    }).run
+    expect(tParent.permissionMode).toBe('full')
+    const tEnq = tRepo.enqueueRoleDelegation({
+      sessionId: toggleFix.sessionId,
+      parentRunId: tParent.id,
+      rootUserMessageId: tParent.userMessageId,
+      nativeCallId: randomUUID(),
+      roleSlug: 'coder',
+      goal: 'Edit after toggle',
+      doneCriteria: 'Done',
+    })
+    if (!tEnq.ok) throw new Error('expected tEnq ok')
+    tRepo.applyEvent(toggleFix.sessionId, tParent.id, {
+      agentId: 'claude',
+      type: 'turn.completed',
+      turnId: tParent.id,
+      outcome: 'completed',
+    })
+    tRepo.recordNativeEffects(tParent.id, 'settled')
+    // Switch Lead to Ask -> prepares awaiting_approval card with unconfirmedPriorWrite risk fingerprint.
+    toggleFix.db.sessionRepository.savePermission({
+      sessionId: toggleFix.sessionId,
+      agentId: 'claude',
+      mode: 'ask',
+      expectedRevision: toggleFix.db.sessionRepository.find(toggleFix.sessionId)!.settingsRevision,
+      confirmedFullAccess: false,
+    })
+    const tPrepared = tRepo.prepareDelegationApproval(tEnq.delegationId, true)
+    expect(tPrepared?.delegation.status).toBe('awaiting_approval')
+    expect(tPrepared?.delegation.approvalPrompt?.unconfirmedPriorWrite).toBe(true)
+    const tPromptId = tPrepared!.delegation.approvalPrompt!.promptId
+    // Switch Lead back to Full -> user clicking allow_once MUST succeed (not wedge!).
+    toggleFix.db.sessionRepository.savePermission({
+      sessionId: toggleFix.sessionId,
+      agentId: 'claude',
+      mode: 'full',
+      expectedRevision: toggleFix.db.sessionRepository.find(toggleFix.sessionId)!.settingsRevision,
+      confirmedFullAccess: true,
+    })
+    harness.queue.push({ answer: 'Coder finished after toggle.' }, { answer: 'Lead wrapped.' })
+    const approvedAfterToggle = await toggleFix.flow.respondRoleDelegation({
+      sessionId: toggleFix.sessionId,
+      delegationId: tEnq.delegationId,
+      expectedPromptId: tPromptId,
+      decision: 'allow_once',
+    })
+    expect(approvedAfterToggle.ok).toBe(true)
+    await vi.waitFor(
+      () => expect(tRepo.getRoleDelegation(tEnq.delegationId)?.status).toBe('completed'),
+      { timeout: 5_000 },
+    )
+
+    // 5. Finding 2: freshness.revalidate throwing abort timeout MUST settle once as failed (prep_timeout) without spinning!
+    const abortFix = await createFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'codex',
+      extraRoles: [makeCustomRole({ slug: 'coder', capability: 'write', agentId: 'codex' })],
+      projectKind: 'git',
+      initGitOnDisk: true,
+    })
+    abortFix.db.sessionRepository.savePermission({
+      sessionId: abortFix.sessionId,
+      agentId: 'claude',
+      mode: 'full',
+      expectedRevision: abortFix.db.sessionRepository.find(abortFix.sessionId)!.settingsRevision,
+      confirmedFullAccess: true,
+    })
+    const aRepo = abortFix.db.conversationRepository
+    const aParent = aRepo.beginRun({
+      sessionId: abortFix.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Parent for revalidate timeout',
+      agentId: 'claude',
+      roleId: LEAD_ROLE_ID,
+      model: null,
+      effort: null,
+      settingsRevision: abortFix.db.sessionRepository.find(abortFix.sessionId)!.settingsRevision,
+      expectedCommentsRevision: 0,
+      commentIds: [],
+    }).run
+    const aEnq = aRepo.enqueueRoleDelegation({
+      sessionId: abortFix.sessionId,
+      parentRunId: aParent.id,
+      rootUserMessageId: aParent.userMessageId,
+      nativeCallId: randomUUID(),
+      roleSlug: 'coder',
+      goal: 'Edit during revalidate timeout',
+      doneCriteria: 'Done',
+    })
+    if (!aEnq.ok) throw new Error('expected aEnq ok')
+    aRepo.applyEvent(abortFix.sessionId, aParent.id, {
+      agentId: 'claude',
+      type: 'turn.completed',
+      turnId: aParent.id,
+      outcome: 'completed',
+    })
+    aRepo.recordNativeEffects(aParent.id, 'settled')
+    aRepo.writes.save({
+      runId: aParent.id,
+      checkoutId: abortFix.directory,
+      formal: true,
+      delivery: 'delivered',
+      verified: true,
+    })
+    const aCore: unknown = Reflect.get(abortFix.flow, 'core')
+    const aDelegations: unknown =
+      aCore && typeof aCore === 'object' ? Reflect.get(aCore, 'delegations') : undefined
+    const aExec: unknown =
+      aDelegations && typeof aDelegations === 'object'
+        ? Reflect.get(aDelegations, 'execution')
+        : undefined
+    const aFreshness: unknown =
+      aCore && typeof aCore === 'object' ? Reflect.get(aCore, 'freshness') : undefined
+    if (!aExec || typeof aExec !== 'object' || !aFreshness || typeof aFreshness !== 'object')
+      throw new Error('expected abort delegation execution internals')
+    const origAReval: unknown = Reflect.get(aFreshness, 'revalidate')
+    const aDispatchFn: unknown = Reflect.get(aExec, 'dispatchApprovedSpecialist')
+    if (typeof aDispatchFn !== 'function') throw new Error('expected dispatchApprovedSpecialist')
+    Reflect.set(aFreshness, 'revalidate', async () => {
+      throw new Error('revalidation_io_failure')
+    })
+    try {
+      await Reflect.apply(aDispatchFn, aExec, [aEnq.delegationId, { mode: 'auto' }])
+    } finally {
+      Reflect.set(aFreshness, 'revalidate', origAReval)
+    }
+    const aDel = aRepo.getRoleDelegation(aEnq.delegationId)!
+    expect(aDel.status).toBe('failed')
+    expect(aDel.declineReason).toContain('revalidation_io_failure')
+  })
+
+  it('Final Gate S1-1: Full->Ask->Full unconfirmedPriorWrite card settles failed (not approved/zombie) when Git undo is lost or risk fingerprint changes', async () => {
+    const fix = await createFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'codex',
+      extraRoles: [makeCustomRole({ slug: 'coder', capability: 'write', agentId: 'codex' })],
+      projectKind: 'git',
+      initGitOnDisk: true,
+    })
+    const repo = fix.db.conversationRepository
+    const coder = fix.db.sessionRepository
+      .find(fix.sessionId)!
+      .settings.roles.find((r) => r.slug === 'coder')!
+
+    const setLeadMode = (mode: 'ask' | 'full') => {
+      const cur = fix.db.sessionRepository.find(fix.sessionId)!
+      fix.db.sessionRepository.savePermission({
+        sessionId: fix.sessionId,
+        agentId: 'claude',
+        mode,
+        expectedRevision: cur.settingsRevision,
+        confirmedFullAccess: mode === 'full',
+      })
+    }
+
+    // 1. Seed unconfirmed prior write on @coder, then enqueue 3 delegations on a Full parent run and settle parent
+    setLeadMode('full')
+    const sFull = fix.db.sessionRepository.find(fix.sessionId)!
+    const prior = repo.beginRun({
+      sessionId: fix.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Prior crashed write',
+      agentId: 'codex',
+      roleId: coder.id,
+      roleSlug: coder.slug,
+      roleDisplayName: coder.displayName,
+      roleCapability: 'write',
+      turnWriteAccess: 'write',
+      rolePersistence: 'persistent',
+      model: null,
+      effort: null,
+      settingsRevision: sFull.settingsRevision,
+      expectedCommentsRevision: repo.read(fix.sessionId).commentsRevision,
+      commentIds: [],
+    }).run
+    repo.applyEvent(fix.sessionId, prior.id, {
+      type: 'session.started',
+      agentId: 'codex',
+      nativeSessionId: 'prior-s1-1',
+    })
+    repo.recordDispatch(prior.id, 'accepted', 'prior-s1-1', randomUUID())
+    repo.recordNativeEffects(prior.id, 'pending')
+    repo.recoverInterruptedRuns()
+    repo.setContinuation(
+      fix.sessionId,
+      'codex',
+      'recovery_required',
+      'unknown',
+      1,
+      undefined,
+      coder.id,
+    )
+
+    const enqueueOnNewFullParent = (goal: string): string => {
+      setLeadMode('full')
+      const parent = repo.beginRun({
+        sessionId: fix.sessionId,
+        clientMessageId: randomUUID(),
+        content: `Parent Full run: ${goal}`,
+        agentId: 'claude',
+        roleId: LEAD_ROLE_ID,
+        model: null,
+        effort: null,
+        settingsRevision: fix.db.sessionRepository.find(fix.sessionId)!.settingsRevision,
+        expectedCommentsRevision: repo.read(fix.sessionId).commentsRevision,
+        commentIds: [],
+      }).run
+      const enq = repo.enqueueRoleDelegation({
+        sessionId: fix.sessionId,
+        parentRunId: parent.id,
+        rootUserMessageId: parent.userMessageId,
+        nativeCallId: randomUUID(),
+        roleSlug: 'coder',
+        goal,
+        doneCriteria: 'Done',
+      })
+      if (!enq.ok) throw new Error(`expected enqueue ok for ${goal}: ${enq.message}`)
+      repo.applyEvent(fix.sessionId, parent.id, {
+        agentId: 'claude',
+        type: 'turn.completed',
+        turnId: parent.id,
+        outcome: 'completed',
+      })
+      repo.recordNativeEffects(parent.id, 'settled')
+      return enq.delegationId
+    }
+
+    // 2. Switch Lead to Ask and prepare Git-with-Undo unconfirmedPriorWrite card (noGitUndo omitted)
+    const delId1 = enqueueOnNewFullParent('Edit after Git loss')
+    setLeadMode('ask')
+    const prepared1 = repo.prepareDelegationApproval(delId1, true)
+    expect(prepared1?.delegation.status).toBe('awaiting_approval')
+    expect(prepared1?.delegation.approvalPrompt?.baseKind).toBe('write_git')
+    expect(prepared1?.delegation.approvalPrompt?.unconfirmedPriorWrite).toBe(true)
+    expect(prepared1?.delegation.approvalPrompt?.noGitUndo).not.toBe(true)
+    const promptId1 = prepared1!.delegation.approvalPrompt!.promptId
+
+    // 3. Switch Lead back to Full, then lose Git undo (isGitRepo: false) BEFORE user clicks allow_once!
+    //    Old Git-with-Undo card MUST NOT approve; it MUST settle cleanly to 'failed' with no zombie card!
+    setLeadMode('full')
+    const dec1 = repo.recordDelegationDecision({
+      sessionId: fix.sessionId,
+      delegationId: delId1,
+      expectedPromptId: promptId1,
+      decision: 'allow_once',
+      isGitRepo: false,
+    })
+    expect(dec1.action).toBe('blocked')
+    expect(dec1.delegation.status).toBe('failed')
+    expect(dec1.delegation.declineCode).toBe('background_work_unconfirmed')
+    expect(dec1.delegation.declineReason).toMatch(/previous write by this role is unconfirmed/iu)
+    expect(dec1.delegation.approvalPrompt).toBeUndefined()
+
+    // 4. Second delegation: approved under Git-with-Undo, then Git is lost BEFORE beginDelegatedSpecialistRun!
+    const delId2 = enqueueOnNewFullParent('Edit losing Git before start')
+    setLeadMode('ask')
+    const prepared2 = repo.prepareDelegationApproval(delId2, true)!
+    const approved2 = repo.recordDelegationDecision({
+      sessionId: fix.sessionId,
+      delegationId: delId2,
+      expectedPromptId: prepared2.delegation.approvalPrompt!.promptId,
+      decision: 'allow_once',
+      isGitRepo: true,
+    })
+    expect(approved2.action).toBe('approved')
+    setLeadMode('full')
+    const started2 = repo.beginDelegatedSpecialistRun({
+      delegationId: delId2,
+      authorization: { mode: 'user_approved', isGitRepo: false },
+    })
+    expect(started2.ok).toBe(false)
+    if (started2.ok) throw new Error('expected blocked result')
+    expect(started2.reason).toBe('dispatch_failed')
+    expect(started2.delegation.status).toBe('failed')
+    expect(started2.delegation.declineCode).toBe('background_work_unconfirmed')
+    expect(started2.delegation.approvalPrompt).toBeUndefined()
+
+    // 5. Third delegation: riskFingerprint changes while awaiting_approval under Full->Ask->Full ->
+    //    submitting old promptId settles 'failed' instead of throwing and leaving awaiting_approval stuck!
+    const delId3 = enqueueOnNewFullParent('Edit with changed risk fingerprint')
+    setLeadMode('ask')
+    const prepared3 = repo.prepareDelegationApproval(delId3, true)!
+    const promptId3 = prepared3.delegation.approvalPrompt!.promptId
+    // Change bindingWriteGate riskFingerprint via updated executor/native identity on the unsettled prior write!
+    repo.recordDispatch(prior.id, 'accepted', 'prior-s1-1-changed', randomUUID())
+    setLeadMode('full')
+    const dec3 = repo.recordDelegationDecision({
+      sessionId: fix.sessionId,
+      delegationId: delId3,
+      expectedPromptId: promptId3,
+      decision: 'allow_once',
+      isGitRepo: true,
+    })
+    expect(dec3.action).toBe('blocked')
+    expect(dec3.delegation.status).toBe('failed')
+    expect(dec3.delegation.declineCode).toBe('background_work_unconfirmed')
+    expect(dec3.delegation.approvalPrompt).toBeUndefined()
+  })
+
+  it('Final Gate S1-R2-1: repeated double-Full blocked write delegations observe loop breaker, auto-pause Lead resume, and align delegation.failed event reason', async () => {
+    const fix = await createFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'codex',
+      extraRoles: [makeCustomRole({ slug: 'coder', capability: 'write', agentId: 'codex' })],
+      projectKind: 'git',
+      initGitOnDisk: true,
+    })
+    const repo = fix.db.conversationRepository
+    const coder = fix.db.sessionRepository
+      .find(fix.sessionId)!
+      .settings.roles.find((r) => r.slug === 'coder')!
+
+    fix.flow.respondLoopBreaker({
+      sessionId: fix.sessionId,
+      action: 'set_auto_pause',
+      autoPauseEnabled: true,
+    })
+
+    const setLeadMode = (mode: 'ask' | 'full') => {
+      const cur = fix.db.sessionRepository.find(fix.sessionId)!
+      fix.db.sessionRepository.savePermission({
+        sessionId: fix.sessionId,
+        agentId: 'claude',
+        mode,
+        expectedRevision: cur.settingsRevision,
+        confirmedFullAccess: mode === 'full',
+      })
+    }
+
+    // Seed an unconfirmed prior write on @coder so subsequent double-Full writes block immediately
+    setLeadMode('full')
+    const sFull = fix.db.sessionRepository.find(fix.sessionId)!
+    const prior = repo.beginRun({
+      sessionId: fix.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Prior unconfirmed write',
+      agentId: 'codex',
+      roleId: coder.id,
+      roleSlug: coder.slug,
+      roleDisplayName: coder.displayName,
+      roleCapability: 'write',
+      turnWriteAccess: 'write',
+      rolePersistence: 'persistent',
+      model: null,
+      effort: null,
+      settingsRevision: sFull.settingsRevision,
+      expectedCommentsRevision: repo.read(fix.sessionId).commentsRevision,
+      commentIds: [],
+    }).run
+    repo.applyEvent(fix.sessionId, prior.id, {
+      type: 'session.started',
+      agentId: 'codex',
+      nativeSessionId: 'prior-s1-r2-1',
+    })
+    repo.recordDispatch(prior.id, 'accepted', 'prior-s1-r2-1', randomUUID())
+    repo.recordNativeEffects(prior.id, 'pending')
+    repo.recoverInterruptedRuns()
+    repo.setContinuation(
+      fix.sessionId,
+      'codex',
+      'recovery_required',
+      'unknown',
+      1,
+      undefined,
+      coder.id,
+    )
+
+    const enqueueFullWrite = (goal: string): { delegationId: string; parentRunId: string } => {
+      setLeadMode('full')
+      const parent = repo.beginRun({
+        sessionId: fix.sessionId,
+        clientMessageId: randomUUID(),
+        content: `Parent Full run: ${goal}`,
+        agentId: 'claude',
+        roleId: LEAD_ROLE_ID,
+        model: null,
+        effort: null,
+        settingsRevision: fix.db.sessionRepository.find(fix.sessionId)!.settingsRevision,
+        expectedCommentsRevision: repo.read(fix.sessionId).commentsRevision,
+        commentIds: [],
+      }).run
+      const enq = repo.enqueueRoleDelegation({
+        sessionId: fix.sessionId,
+        parentRunId: parent.id,
+        rootUserMessageId: parent.userMessageId,
+        nativeCallId: randomUUID(),
+        roleSlug: 'coder',
+        goal,
+        doneCriteria: 'Done',
+      })
+      if (!enq.ok) throw new Error(`expected enqueue ok: ${enq.message}`)
+      repo.applyEvent(fix.sessionId, parent.id, {
+        agentId: 'claude',
+        type: 'turn.completed',
+        turnId: parent.id,
+        outcome: 'completed',
+      })
+      repo.recordNativeEffects(parent.id, 'settled')
+      return { delegationId: enq.delegationId, parentRunId: parent.id }
+    }
+
+    const coreObj: unknown = Reflect.get(fix.flow, 'core')
+    const delegationsObj: unknown =
+      coreObj && typeof coreObj === 'object' ? Reflect.get(coreObj, 'delegations') : undefined
+    const execObj: unknown =
+      delegationsObj && typeof delegationsObj === 'object'
+        ? Reflect.get(delegationsObj, 'execution')
+        : undefined
+    const dispatchFn: unknown =
+      execObj && typeof execObj === 'object'
+        ? Reflect.get(execObj, 'dispatchApprovedSpecialist')
+        : undefined
+    const readBreakerState = (): unknown => {
+      const fn: unknown =
+        coreObj && typeof coreObj === 'object'
+          ? Reflect.get(coreObj, 'loopBreakerState')
+          : undefined
+      return typeof fn === 'function' ? Reflect.apply(fn, coreObj, [fix.sessionId]) : undefined
+    }
+    if (typeof dispatchFn !== 'function') throw new Error('expected dispatchApprovedSpecialist')
+
+    // 1st double-Full blocked write via dispatchApprovedSpecialist (pre-slot prepareApproval blocked path)
+    const first = enqueueFullWrite('First blocked edit')
+    await Reflect.apply(dispatchFn, execObj, [first.delegationId, { mode: 'auto' }])
+    expect(repo.getRoleDelegation(first.delegationId)?.status).toBe('failed')
+    expect(repo.getRoleDelegation(first.delegationId)?.declineCode).toBe(
+      'background_work_unconfirmed',
+    )
+
+    // Verify delegation.failed event payload aligns with declineCode ('background_work_unconfirmed')
+    const failedEvent = fix.db.drizzle
+      .select({ payload: agentEventJournal.payload })
+      .from(agentEventJournal)
+      .where(
+        and(
+          eq(agentEventJournal.sessionId, fix.sessionId),
+          eq(agentEventJournal.eventType, 'delegation.failed'),
+        ),
+      )
+      .all()
+      .at(-1)
+    expect(failedEvent).toBeDefined()
+    expect(JSON.parse(failedEvent!.payload)).toMatchObject({
+      delegationId: first.delegationId,
+      reason: 'background_work_unconfirmed',
+    })
+
+    // 2nd consecutive double-Full blocked write MUST trip repeat_delegation_failure -> paused_for_user
+    // and auto-pause Lead resume (no automatic Lead resume run created)
+    const second = enqueueFullWrite('Second blocked edit')
+    await Reflect.apply(dispatchFn, execObj, [second.delegationId, { mode: 'auto' }])
+
+    await vi.waitFor(
+      () => {
+        const state = readBreakerState()
+        expect(state && typeof state === 'object' ? Reflect.get(state, 'status') : undefined).toBe(
+          'paused_for_user',
+        )
+        expect(state && typeof state === 'object' ? Reflect.get(state, 'reason') : undefined).toBe(
+          'repeat_delegation_failure',
+        )
+        const d2 = repo.getRoleDelegation(second.delegationId)
+        expect(d2?.status).toBe('failed')
+        expect(d2?.resumeFailedAt).toBeTruthy()
+        expect(d2?.resumeLeadRunId).toBeFalsy()
+      },
+      { timeout: 5_000 },
+    )
+  })
 })

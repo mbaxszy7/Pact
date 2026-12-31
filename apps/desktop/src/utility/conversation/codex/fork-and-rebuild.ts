@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 
 import type {
@@ -35,13 +34,20 @@ import { codexProcessEnvironment } from '../codex-process-environment'
 import { type NativeForkFileResult } from '../native-fork-files'
 import { safeNativePermissionText } from '../native-permission-wait'
 import { nativeSkillCatalog } from '../native-skill-catalog'
-import { resolveCodexModelDefaults } from './connection-and-settings'
+import {
+  codexEnvironmentKey,
+  disableCodexMcpServers,
+  resolveCodexModelDefaults,
+} from './connection-and-settings'
 import { formatCodexStickyLeadDeveloperInstructions } from './lead-instructions'
 import {
   CODEX_THREAD_RPC_TIMEOUT_MS,
   CODEX_TITLE_TIMEOUT_MS,
   MAX_LOADED_THREADS,
   classifyCodexRpcError,
+  codexSettingsDigest,
+  permissionReadback,
+  type CodexPermissionProbe,
   historicalOutput,
   isCodexMissingThreadRpcError,
   matchingTurn,
@@ -381,7 +387,11 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
         input.cwd,
         signal,
         effectiveForkPermission,
-        { serverName: PACT_MCP_SERVER_NAMES.lead, readOnly: input.readOnly === true },
+        {
+          serverName: PACT_MCP_SERVER_NAMES.lead,
+          readOnly: input.readOnly === true,
+          targetThreadId: input.nativeSessionId ?? input.source.nativeSessionId,
+        },
       )
       const selected =
         input.model && input.effort
@@ -1194,8 +1204,13 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
     live: CodexAppServerConnection,
     cwd: string,
     signal: AbortSignal,
-    read: (reader: CodexAppServerConnection, readSignal: AbortSignal) => Promise<T>,
+    read: (
+      reader: CodexAppServerConnection,
+      readSignal: AbortSignal,
+      disabledProbeFeatures: readonly string[],
+    ) => Promise<T>,
     options: {
+      disableProbeFeatures?: boolean
       nativeIdentity?: boolean
       beforeInitialize?: (reader: CodexAppServerConnection) => void
     } = {},
@@ -1225,6 +1240,7 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
     const deadline = setTimeout(() => controller.abort(), 10_000)
     this.runtime.nativeCheck.recordPhysicalOwner(signal, { kind: 'inspection_pending' })
     const owner: NonNullable<CodexAdapterRuntime['nativeInspection']> = {
+      signal: readSignal,
       controller,
       connection: undefined,
       task: Promise.resolve(undefined),
@@ -1236,7 +1252,10 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
     const finalizeInspectionOwner = (): void => {
       if (inspectionFinalized) return
       inspectionFinalized = true
-      if (this.runtime.nativeInspection === owner) this.runtime.nativeInspection = undefined
+      if (this.runtime.nativeInspection === owner) {
+        this.runtime.nativeInspection = undefined
+        this.runtime.connections.scheduleIdleDisconnect()
+      }
       this.runtime.nativeCheck.recordPhysicalOwner(signal, { kind: 'shared_rpc' })
       physical.resolve()
     }
@@ -1248,17 +1267,17 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
       }
       try {
         // A failed physical close keeps this same inspection owner reserved until late release confirms.
-        await conn.close(new Error('Read-only native history inspection finished.'))
+        owner.closing = this.runtime.connections.closeConnection(
+          conn,
+          new Error('Read-only native history inspection finished.'),
+        )
+        await owner.closing
         finalizeInspectionOwner()
       } catch (closeError) {
         if (conn.isPhysicallyReleased) {
           finalizeInspectionOwner()
         } else {
-          void conn.whenPhysicallyReleased().then(() => {
-            finalizeInspectionOwner()
-            return undefined
-          })
-          conn.recheckPhysicalRelease()
+          void conn.whenPhysicallyReleased().then(finalizeInspectionOwner)
         }
         throw closeError
       }
@@ -1274,13 +1293,13 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
           )
         const checkContext = this.runtime.nativeCheck.contextFor(signal)
         const owned = this.runtime.processFactory
-          ? await this.runtime.connections.injectedProcess(cwd)
+          ? { ...(await this.runtime.connections.injectedProcess(cwd)), disabledProbeFeatures: [] }
           : await this.runtime.connections.startProcess(
               cwd,
               this.runtime.processStorageRoot,
               undefined,
               readSignal,
-              { ephemeral: !checkContext },
+              { ephemeral: !checkContext, disableProbeFeatures: options.disableProbeFeatures },
             )
         if (owned.child === this.runtime.connectionProcess)
           throw new AgentExecutionError(
@@ -1356,7 +1375,7 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
             false,
           )
         await connection.notify('initialized', {}, { signal: readSignal })
-        return await read(connection, readSignal)
+        return await read(connection, readSignal, owned.disabledProbeFeatures)
       } finally {
         clearTimeout(deadline)
         controller.abort()
@@ -1367,12 +1386,14 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
     return await task
   }
 
-  /** Resolve only implicit Windows readonly defaults; never inherit an old Thread's grant. */
-  async readWindowsDefaultPermissionSettings(
+  /** Resolve Native defaults on an isolated reader. Windows accepts only its exact read-only receipt. */
+  async readNativeDefaultPermissionSettings(
     live: CodexAppServerConnection,
-    targetThreadId: string,
     signal: AbortSignal,
-  ): Promise<object> {
+    configDigest: string,
+    options?: { readOnly: boolean },
+  ): Promise<CodexPermissionProbe> {
+    const windows = process.platform === 'win32'
     const cwd = this.runtime.processCwd,
       storageRoot = this.runtime.processStorageRoot,
       environmentKey = this.runtime.processEnvironmentKey
@@ -1388,24 +1409,24 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
       this.runtime.processCwd === cwd &&
       this.runtime.processStorageRoot === storageRoot &&
       this.runtime.processEnvironmentKey === environmentKey &&
-      createHash('sha256')
-        .update(
-          JSON.stringify({
-            executable: this.runtime.executablePath,
-            cwd,
-            env: codexProcessEnvironment(storageRoot),
-          }),
-        )
-        .digest('hex') === environmentKey
+      codexEnvironmentKey(
+        this.runtime.executablePath,
+        cwd,
+        codexProcessEnvironment(storageRoot),
+      ) === environmentKey
     let unexpected = false,
       releaseEvents: (() => void) | undefined,
       releaseRequests: (() => void) | undefined
     try {
+      // A stopped probe can still own the sole reader until physical close completes.
+      const retiring = this.runtime.nativeInspection
+      if (retiring?.signal.aborted) await retiring.task.catch(() => undefined)
+      if (!current()) throw refusal
       const policy = await this.withNativeInspectionConnection(
         live,
         cwd,
         signal,
-        async (reader, readSignal) => {
+        async (reader, readSignal, disabledProbeFeatures) => {
           const readConfig = async (connection: CodexAppServerConnection): Promise<object> => {
             if (!current() || unexpected) throw refusal
             const response = await connection.request(
@@ -1425,11 +1446,24 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
             return result
           }
           const before = await readConfig(reader)
-          if (!isDeepStrictEqual(before, await readConfig(live))) throw refusal
-          const config = Reflect.get(before, 'config')
+          const liveBefore = await readConfig(live)
+          const config = Reflect.get(liveBefore, 'config')
+          if (!matchesPermissionReaderConfig(before, liveBefore, disabledProbeFeatures))
+            throw refusal
           if (!config || typeof config !== 'object' || Array.isArray(config)) throw refusal
+          if (codexSettingsDigest(config) !== configDigest) throw refusal
+          const servers = Reflect.get(config, 'mcp_servers')
+          if (servers != null && (typeof servers !== 'object' || Array.isArray(servers)))
+            throw refusal
+          // Probes must never start configured MCPs. The actual role Thread retains them.
+          const disabled = disableCodexMcpServers(Object.keys(servers ?? {}))
           for (const key of ['hooks', 'mcp_servers', 'plugins']) {
             const value = Reflect.get(config, key)
+            if (
+              !windows &&
+              (value == null || key === 'mcp_servers' || disabledProbeFeatures.includes(key))
+            )
+              continue
             if (key === 'hooks') {
               if (!Object.hasOwn(config, key)) throw refusal
               if (value === null) continue
@@ -1461,7 +1495,13 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
           if (!current() || unexpected) throw refusal
           const response = await reader.request(
             'thread/start',
-            { cwd, ephemeral: true, allowProviderModelFallback: false },
+            {
+              cwd,
+              ephemeral: true,
+              allowProviderModelFallback: false,
+              ...(options?.readOnly ? { sandbox: 'read-only' } : {}),
+              ...(Object.keys(disabled).length ? { config: disabled } : {}),
+            },
             { timeoutMs: 10_000, signal: readSignal },
           )
           const result = Reflect.get(response, 'result'),
@@ -1474,31 +1514,30 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
             typeof thread.id !== 'string' ||
             !thread.id ||
             thread.id.length > 1024 ||
-            thread.id === targetThreadId ||
             this.runtime.loadedThreadIds.has(thread.id) ||
             thread.ephemeral !== true ||
             thread.cwd !== cwd ||
-            !['untrusted', 'on-failure', 'on-request', 'never'].includes(result.approvalPolicy) ||
-            !['user', 'auto_review'].includes(result.approvalsReviewer) ||
-            sandbox?.type !== 'readOnly' ||
-            sandbox.networkAccess !== false ||
-            Object.keys(sandbox).length !== 2 ||
-            profile?.id !== ':read-only' ||
-            profile.extends !== null ||
+            (options?.readOnly && sandbox?.type !== 'readOnly') ||
+            (windows &&
+              (!['untrusted', 'on-failure', 'on-request', 'never'].includes(
+                result.approvalPolicy,
+              ) ||
+                !['user', 'auto_review'].includes(result.approvalsReviewer) ||
+                sandbox?.type !== 'readOnly' ||
+                sandbox.networkAccess !== false ||
+                Object.keys(sandbox).length !== 2 ||
+                profile?.id !== ':read-only' ||
+                profile.extends !== null)) ||
             !isDeepStrictEqual(before, await readConfig(reader)) ||
-            !isDeepStrictEqual(before, await readConfig(live)) ||
+            !isDeepStrictEqual(liveBefore, await readConfig(live)) ||
             !current() ||
             unexpected
           )
             throw refusal
-          // One <=64-KiB result is owned by this permission installation, with no cache.
-          return {
-            approvalPolicy: result.approvalPolicy,
-            approvalsReviewer: result.approvalsReviewer,
-            sandboxPolicy: { ...sandbox },
-          }
+          return { baseline: permissionReadback(response), probeThreadId: thread.id }
         },
         {
+          disableProbeFeatures: true,
           nativeIdentity: true,
           beforeInitialize: (reader) => {
             const retire = (): void => {
@@ -1506,7 +1545,8 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
               void reader.close(refusal).catch(() => undefined)
             }
             releaseEvents = reader.subscribeBackground((message) => {
-              if (/^(?:hook|turn)\//u.test(String(Reflect.get(message, 'method')))) retire()
+              if (/^(?:(?:hook|turn|item)\/|error$)/u.test(String(Reflect.get(message, 'method'))))
+                retire()
               return false
             })
             releaseRequests = reader.subscribeServerRequests(() => {
@@ -1666,4 +1706,58 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
       return 'unavailable'
     }
   }
+}
+
+// Compare only after verifying every actual reader override. Preserve both raw
+// snapshots for independent drift checks after the ephemeral thread starts.
+function matchesPermissionReaderConfig(
+  reader: object,
+  live: object,
+  disabled: readonly string[],
+): boolean {
+  if (!disabled.length) return isDeepStrictEqual(reader, live)
+  const copy = structuredClone(reader)
+  const config = Reflect.get(copy, 'config')
+  const liveConfig = Reflect.get(live, 'config')
+  const features = config?.features
+  if (!features || typeof features !== 'object' || Array.isArray(features) || !liveConfig)
+    return false
+  const origins = Reflect.get(copy, 'origins')
+  const liveOrigins = Reflect.get(live, 'origins')
+  let readerFlagsVersion: string | undefined
+  for (const name of disabled) {
+    if (name === 'code_mode_interrupt' || features[name] !== false) return false
+    if (Object.hasOwn(liveConfig.features ?? {}, name)) features[name] = liveConfig.features[name]
+    else delete features[name]
+    const key = 'features.' + name
+    if (origins && typeof origins === 'object' && !Array.isArray(origins)) {
+      if (Object.hasOwn(origins, key)) {
+        const origin = origins[key]
+        if (origin?.name?.type !== 'sessionFlags' || typeof origin.version !== 'string')
+          return false
+        readerFlagsVersion ??= origin.version
+        if (origin.version !== readerFlagsVersion) return false
+      }
+      if (Object.hasOwn(liveOrigins ?? {}, key)) origins[key] = liveOrigins[key]
+      else delete origins[key]
+    }
+  }
+  // The reader overrides change the hash of the entire sessionFlags layer.
+  const key = 'features.code_mode_interrupt'
+  const liveVersion = liveOrigins?.[key]?.version
+  if (
+    readerFlagsVersion !== undefined &&
+    typeof liveVersion === 'string' &&
+    isDeepStrictEqual(origins?.[key], {
+      name: { type: 'sessionFlags' },
+      version: readerFlagsVersion,
+    }) &&
+    isDeepStrictEqual(liveOrigins[key], { name: { type: 'sessionFlags' }, version: liveVersion })
+  )
+    origins[key].version = liveVersion
+  if (Object.keys(features).length === 0 && liveConfig.features == null) {
+    if (Object.hasOwn(liveConfig, 'features')) config.features = liveConfig.features
+    else delete config.features
+  }
+  return isDeepStrictEqual(copy, live)
 }

@@ -70,7 +70,7 @@ await test('local core execution keeps a safe immutable report, restores environ
     assert.equal(builds, 1)
     const report = await saved(root)
     assert.equal(report.gatePassed, true)
-    assert.equal(report.tiers.core.passed, 4)
+    assert.equal(report.tiers.core.passed, 5)
     assert.equal(JSON.stringify(report).includes('synthetic-nonfunctional-report-canary'), false)
     await assert.rejects(lstat(join(privateRoot, '..')), /ENOENT/)
     assert.equal(process.env.PLAYWRIGHT_JSON_OUTPUT_FILE, previous)
@@ -102,7 +102,7 @@ await test('configuration admission failure still reports every reviewed case wi
       realCases.map(({ path, title }) => ({ path, title })),
     )
     assert.equal(report.gatePassed, false)
-    assert.equal(report.tiers.core.notRun, 4)
+    assert.equal(report.tiers.core.notRun, 5)
     assert.equal(
       JSON.stringify(report).includes('synthetic-nonfunctional-private-exception'),
       false,

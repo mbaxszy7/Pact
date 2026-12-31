@@ -45,9 +45,18 @@ import { PactDatabase } from '@pact/persistence'
 
 import { NativeCapacityError } from './agent-execution-error'
 import { CLAUDE_TITLE_TIMEOUT_MS, ClaudeAgentAdapter } from './claude-agent-adapter.js'
+import { ClaudeLiveSession, wrapClaudeLiveSessionHooks } from './claude/live-session'
+import {
+  buildClaudeToolPermissionOptions,
+  denyUnmanagedWorktree,
+  permissionHandler,
+} from './claude/permissions-and-settings'
 import { phase1ReplyInput, planRunInput } from './collaboration-fixture.test-support.js'
+import { isClaudeSubagentTool } from './collaboration-prompt'
 import { FrozenSourceReader } from './frozen-source-reader'
 import { NativeForkFiles } from './native-fork-files'
+import { NativePermissionWait } from './native-permission-wait'
+import { nativeSkillCatalog } from './native-skill-catalog'
 import { nativeWorkerFixture } from './native-workers-fixture.test-support.js'
 import {
   NativeWorkingMemory,
@@ -2887,7 +2896,9 @@ describe('Claude Agent lifecycle', () => {
         expect(options.allowedTools).toBeUndefined()
         expect(options.disallowedTools).toEqual(['EnterWorktree', 'ExitWorktree'])
         expect(initializationResult).toHaveBeenCalledTimes(
-          permissionMode === 'auto' || permissionMode === 'full' ? 1 : 0,
+          permissionMode === 'native' || permissionMode === 'auto' || permissionMode === 'full'
+            ? 1
+            : 0,
         )
         expect(setPermissionMode.mock.calls).toEqual(
           permissionMode === 'auto'
@@ -7166,6 +7177,603 @@ describe('Claude structured review findings settlement', () => {
       expect(caught).toMatchObject({ kind: 'context_resume_failed' })
     } finally {
       await adapter3.dispose()
+    }
+  })
+})
+
+describe('Phase 3 Claude Task/Agent, strict-frozen consistency, Native confirmation & frozen Skill gating (R13-R18)', () => {
+  it('R13: unifies Task/Agent exact matching across subagent checks and denyUnmanagedWorktree without affecting Task* progress tools', async () => {
+    expect(isClaudeSubagentTool('Agent')).toBe(true)
+    expect(isClaudeSubagentTool('Task')).toBe(true)
+    for (const progressTool of [
+      'TaskCreate',
+      'TaskUpdate',
+      'TaskGet',
+      'TaskList',
+      'TaskStop',
+      'TaskOutput',
+    ]) {
+      expect(isClaudeSubagentTool(progressTool)).toBe(false)
+    }
+
+    expect(denyUnmanagedWorktree('Task', { isolation: 'worktree' })).toMatchObject({
+      hookSpecificOutput: { permissionDecision: 'deny' },
+    })
+    expect(denyUnmanagedWorktree('Agent', { isolation: 'WORKTREE' })).toMatchObject({
+      hookSpecificOutput: { permissionDecision: 'deny' },
+    })
+    expect(denyUnmanagedWorktree('TaskCreate', { isolation: 'worktree' })).toBeUndefined()
+
+    const strictCanUse = permissionHandler(
+      {
+        cwd: '/project',
+        readOnly: true,
+        strictFrozenReadOnly: true,
+        allowReadOnlySubagents: true,
+        allowAskUserQuestion: true,
+      },
+      new AbortController().signal,
+      new NativePermissionWait(),
+    )
+    const allowedTask = await strictCanUse(
+      'Task',
+      { description: 'Inspect routes', prompt: 'Read routes.ts', subagent_type: 'Explore' },
+      { signal: new AbortController().signal, toolUseID: 'tu-task-root', requestId: 'req-1' },
+    )
+    expect(allowedTask).toEqual({
+      behavior: 'allow',
+      toolUseID: 'tu-task-root',
+      updatedInput: {
+        description: 'Inspect routes',
+        prompt: 'Read routes.ts',
+        subagent_type: 'pact_read_only',
+        run_in_background: false,
+      },
+    })
+    const nestedTask = await strictCanUse(
+      'Task',
+      { description: 'Nested', prompt: 'No nesting' },
+      {
+        signal: new AbortController().signal,
+        toolUseID: 'tu-task-nested',
+        agentID: 'sub-1',
+        requestId: 'req-2',
+      },
+    )
+    expect(nestedTask).toMatchObject({ behavior: 'deny' })
+    const allowedTodo = await strictCanUse(
+      'TodoWrite',
+      { todos: [] },
+      { signal: new AbortController().signal, toolUseID: 'tu-todo-strict', requestId: 'req-3' },
+    )
+    expect(allowedTodo).toMatchObject({ behavior: 'allow', toolUseID: 'tu-todo-strict' })
+  })
+
+  it('R14/R15/R18: strictFrozenReadOnly drops WebSearch/WebFetch while ordinary roleReadOnly preserves M2 capabilities and subagent Web tools with zero cross-talk', async () => {
+    const strictOpts = buildClaudeToolPermissionOptions({
+      nativePlanning: false,
+      strictFrozenReadOnly: true,
+      roleReadOnly: false,
+      allowLeadInteractiveQuestions: false,
+      allowReadOnlySubagents: true,
+      hasDeferredMcpTools: false,
+      effectivePermissionMode: 'ask',
+      inputPermissionMode: 'full',
+    })
+    expect('tools' in strictOpts ? strictOpts.tools : undefined).toEqual([
+      'Read',
+      'Grep',
+      'Glob',
+      'LS',
+      'Agent',
+      'Task',
+    ])
+    expect('strictMcpConfig' in strictOpts ? strictOpts.strictMcpConfig : undefined).toBe(true)
+    const strictAgents = 'agents' in strictOpts ? strictOpts.agents : undefined
+    expect(strictAgents).toBeDefined()
+    for (const def of Object.values(strictAgents ?? {})) {
+      expect(def.tools).toEqual(['Read', 'Grep', 'Glob', 'LS'])
+      expect(def.disallowedTools).toEqual(expect.arrayContaining(['Agent', 'Task']))
+    }
+
+    const roleOpts = buildClaudeToolPermissionOptions({
+      nativePlanning: false,
+      strictFrozenReadOnly: false,
+      roleReadOnly: true,
+      allowLeadInteractiveQuestions: true,
+      allowReadOnlySubagents: true,
+      hasDeferredMcpTools: false,
+      effectivePermissionMode: 'full',
+      inputPermissionMode: 'full',
+    })
+    expect(roleOpts).not.toHaveProperty('tools')
+    expect(roleOpts).not.toHaveProperty('strictMcpConfig')
+    expect(roleOpts.permissionMode).toBe('bypassPermissions')
+    expect(roleOpts.disallowedTools).not.toContain('Bash')
+    expect(roleOpts.disallowedTools).not.toContain('Skill')
+    expect(roleOpts.disallowedTools).toEqual(expect.arrayContaining(['Write', 'Edit']))
+    const roleAgents = 'agents' in roleOpts ? roleOpts.agents : undefined
+    expect(roleAgents).toBeDefined()
+    for (const def of Object.values(roleAgents ?? {})) {
+      expect(def.tools).toEqual(['Read', 'Grep', 'Glob', 'LS', 'WebSearch', 'WebFetch'])
+      expect(def.disallowedTools).toEqual(expect.arrayContaining(['Agent', 'Task']))
+    }
+
+    // Strict frozen subagent denies WebFetch; roleReadOnly subagent does not hit the subagent-tool deny.
+    const strictCanUse = permissionHandler(
+      {
+        cwd: '/project',
+        readOnly: true,
+        strictFrozenReadOnly: true,
+        allowReadOnlySubagents: true,
+      },
+      new AbortController().signal,
+      new NativePermissionWait(),
+    )
+    expect(
+      await strictCanUse(
+        'WebFetch',
+        { url: 'https://example.com' },
+        {
+          signal: new AbortController().signal,
+          toolUseID: 'tu-wf-strict',
+          agentID: 'sub-strict',
+          requestId: 'req-4',
+        },
+      ),
+    ).toMatchObject({ behavior: 'deny' })
+
+    const requestPermission = vi.fn(
+      async (req: {
+        readonly actions?: ReadonlyArray<{ readonly id: string; readonly kind: string }> | undefined
+      }) => req.actions?.find((action) => action.kind === 'allow')?.id ?? 'allow',
+    )
+    const roleCanUse = permissionHandler(
+      {
+        cwd: '/project',
+        readOnly: true,
+        strictFrozenReadOnly: false,
+        roleReadOnly: true,
+        allowReadOnlySubagents: true,
+        requestPermission,
+      },
+      new AbortController().signal,
+      new NativePermissionWait(),
+    )
+    const roleWebFetch = await roleCanUse(
+      'WebFetch',
+      { url: 'https://example.com' },
+      {
+        signal: new AbortController().signal,
+        toolUseID: 'tu-wf-role',
+        agentID: 'sub-role',
+        requestId: 'req-5',
+      },
+    )
+    expect(roleWebFetch).toMatchObject({ behavior: 'allow' })
+    expect(requestPermission).toHaveBeenCalledTimes(1)
+  })
+
+  it('R16: adapter blocks Claude native skills on strictFrozenReadOnly and nativePlanning (root + steer) while allowing them on ordinary roleReadOnly', async () => {
+    const claudeSkillInvocation = {
+      version: 'pact-skills-v1' as const,
+      arguments: '',
+      selections: [],
+      bindings: [
+        {
+          id: 'claude-skill-1',
+          agentId: 'claude' as const,
+          name: 'deploy-check',
+          description: 'Deploy check',
+          argumentHint: '',
+          source: 'user' as const,
+        },
+      ],
+    }
+
+    // 1. strictFrozenReadOnly & nativePlanning root turns fail closed BEFORE spawning any Query.
+    const strictQuerySpy = vi.fn(fakeQuery([]))
+    const strictAdapter = new ClaudeAgentAdapter('/fake/claude', {
+      query: strictQuerySpy as never,
+      getSessionInfo: vi.fn() as never,
+    })
+    try {
+      await expect(async () => {
+        for await (const event of strictAdapter.run(
+          {
+            ...runInput(),
+            roleCapability: 'read_only',
+            turnWriteAccess: 'read_only',
+            strictFrozenReadOnly: true,
+            promptEnvelope: {
+              ...runInput().promptEnvelope,
+              skillInvocation: claudeSkillInvocation,
+            },
+          },
+          new AbortController().signal,
+        ))
+          void event
+      }).rejects.toMatchObject({ kind: 'permission_blocked' })
+
+      const planBase = planRunInput('claude')
+      await expect(async () => {
+        for await (const event of strictAdapter.run(
+          {
+            ...planBase,
+            promptEnvelope: {
+              ...planBase.promptEnvelope,
+              skillInvocation: claudeSkillInvocation,
+            },
+          },
+          new AbortController().signal,
+        ))
+          void event
+      }).rejects.toMatchObject({ kind: 'permission_blocked' })
+      expect(strictQuerySpy).not.toHaveBeenCalled()
+    } finally {
+      await strictAdapter.dispose()
+    }
+
+    // 1b. Active strictFrozenReadOnly turn rejects Claude native skill in steer().
+    const holdFinish = Promise.withResolvers<void>()
+    const steerRunId = randomUUID()
+    const steerStarted = Promise.withResolvers<void>()
+    const steerAdapter = new ClaudeAgentAdapter('/fake/claude', {
+      query: ((request: Parameters<typeof sdkQuery>[0]) => ({
+        async *[Symbol.asyncIterator]() {
+          const promptStream = request.prompt as AsyncIterable<SDKUserMessage>
+          await promptStream[Symbol.asyncIterator]().next()
+          yield {
+            type: 'system',
+            subtype: 'init',
+            session_id: 'sid-strict-steer',
+            tools: ['Read', 'Grep', 'Glob', 'LS'],
+          } as unknown as SDKMessage
+          steerStarted.resolve()
+          await holdFinish.promise
+          yield {
+            type: 'result',
+            subtype: 'success',
+            is_error: false,
+            session_id: 'sid-strict-steer',
+            user_message_uuid: steerRunId,
+            result: 'Done',
+          } as SDKMessage
+        },
+        initializationResult: async () => ({ current_permission_mode: 'default' }),
+        setPermissionMode: async () => undefined,
+        interrupt: async () => undefined,
+        return: async () => ({ done: true as const, value: undefined }),
+        close: () => undefined,
+      })) as never,
+      getSessionInfo: vi.fn() as never,
+    })
+    const steerRun = (async () => {
+      for await (const event of steerAdapter.run(
+        {
+          ...runInput(),
+          runId: steerRunId,
+          nativeSessionId: 'sid-strict-steer',
+          roleCapability: 'read_only',
+          turnWriteAccess: 'read_only',
+          strictFrozenReadOnly: true,
+        },
+        new AbortController().signal,
+      ))
+        void event
+    })()
+    try {
+      await steerStarted.promise
+      const steerRes = await steerAdapter.steer(
+        {
+          runId: steerRunId,
+          inputId: randomUUID(),
+          nativeSessionId: 'sid-strict-steer',
+          nativeTurnId: steerRunId,
+          nativeGeneration: 'gen-1',
+          bindingGeneration: 1,
+          promptEnvelope: {
+            ...runInput().promptEnvelope,
+            skillInvocation: claudeSkillInvocation,
+          },
+          recordDispatch: () => undefined,
+          recordConsumption: () => undefined,
+        },
+        new AbortController().signal,
+      )
+      expect(steerRes).toMatchObject({
+        status: 'rejected',
+        reason: expect.stringMatching(/Claude native Skills are unavailable/u),
+      })
+      holdFinish.resolve()
+      await steerRun
+    } finally {
+      holdFinish.resolve()
+      await steerAdapter.dispose()
+      await steerRun.catch(() => undefined)
+    }
+
+    // 2. Ordinary roleReadOnly (strictFrozenReadOnly: false) allows Claude native skill cleanly.
+    const roleInputs: SDKUserMessage[] = []
+    const roleRunId = randomUUID()
+    const roleCwd = tmpdir()
+    const roleBinding = nativeSkillCatalog('claude', roleCwd, process.execPath, [
+      { name: 'deploy-check', description: 'Deploy check', argumentHint: '' },
+    ])[0]!
+    const roleAdapter = new ClaudeAgentAdapter(process.execPath, {
+      query: ((request: Parameters<typeof sdkQuery>[0]) => ({
+        async *[Symbol.asyncIterator]() {
+          const promptStream = request.prompt as AsyncIterable<SDKUserMessage>
+          const first = await promptStream[Symbol.asyncIterator]().next()
+          if (!first.done) roleInputs.push(first.value)
+          yield {
+            type: 'result',
+            subtype: 'success',
+            is_error: false,
+            session_id: 'sid-role-skill',
+            user_message_uuid: roleRunId,
+            result: 'Skill ok',
+          } as SDKMessage
+        },
+        initializationResult: async () => ({ current_permission_mode: 'default' }),
+        supportedCommands: async () => [
+          { name: 'deploy-check', description: 'Deploy check', argumentHint: '' },
+        ],
+        setPermissionMode: async () => undefined,
+        interrupt: async () => undefined,
+        return: async () => ({ done: true as const, value: undefined }),
+        close: () => undefined,
+      })) as never,
+      getSessionInfo: vi.fn() as never,
+    })
+    try {
+      for await (const event of roleAdapter.run(
+        {
+          ...runInput(),
+          cwd: roleCwd,
+          runId: roleRunId,
+          nativeSessionId: 'sid-role-skill',
+          roleCapability: 'read_only',
+          turnWriteAccess: 'read_only',
+          strictFrozenReadOnly: false,
+          permissionMode: 'ask',
+          promptEnvelope: {
+            ...runInput().promptEnvelope,
+            skillInvocation: {
+              ...claudeSkillInvocation,
+              bindings: [roleBinding],
+            },
+          },
+        },
+        new AbortController().signal,
+      ))
+        void event
+      expect(roleInputs).toHaveLength(1)
+    } finally {
+      await roleAdapter.dispose()
+    }
+  })
+
+  it('R17: ordinary Native confirms initializationResult before input without overriding defaultMode=plan, while native_workflow retires plan mode', async () => {
+    // 1. Ordinary Native preserves user's defaultMode='plan' without calling setPermissionMode('default').
+    const ordinarySetMode = vi.fn(async (_mode: string) => undefined)
+    const ordinaryInitGate = Promise.withResolvers<{ current_permission_mode: string }>()
+    const ordinaryInputs: SDKUserMessage[] = []
+    const ordinaryRunId = randomUUID()
+    const ordinaryAdapter = new ClaudeAgentAdapter('/fake/claude', {
+      query: fakeQuery(
+        [
+          {
+            type: 'result',
+            subtype: 'success',
+            is_error: false,
+            session_id: 'claude-session-1',
+            user_message_uuid: ordinaryRunId,
+            result: 'Preserved native plan',
+          } as SDKMessage,
+        ],
+        {
+          initializationResult: () => ordinaryInitGate.promise,
+          setPermissionMode: ordinarySetMode,
+          onInput: (message) => ordinaryInputs.push(message),
+        },
+      ) as never,
+      getSessionInfo: vi.fn() as never,
+    })
+    const ordinaryRun = (async () => {
+      for await (const event of ordinaryAdapter.run(
+        { ...runInput(), runId: ordinaryRunId, permissionMode: 'native' },
+        new AbortController().signal,
+      ))
+        void event
+    })()
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(ordinaryInputs).toHaveLength(0)
+      ordinaryInitGate.resolve({ current_permission_mode: 'plan' })
+      await ordinaryRun
+      expect(ordinaryInputs).toHaveLength(1)
+      expect(ordinarySetMode).not.toHaveBeenCalled()
+    } finally {
+      ordinaryInitGate.resolve({ current_permission_mode: 'plan' })
+      await ordinaryAdapter.dispose()
+      await ordinaryRun.catch(() => undefined)
+    }
+
+    // 2. Ordinary Native fails closed on unrecognized current_permission_mode before exposing user input.
+    const badInputs: SDKUserMessage[] = []
+    const badAdapter = new ClaudeAgentAdapter('/fake/claude', {
+      query: fakeQuery([], {
+        initializationResult: async () => ({ current_permission_mode: 'unknown_mode' }),
+        onInput: (message) => badInputs.push(message),
+      }) as never,
+      getSessionInfo: vi.fn() as never,
+    })
+    try {
+      await expect(async () => {
+        for await (const event of badAdapter.run(
+          { ...runInput(), permissionMode: 'native' },
+          new AbortController().signal,
+        ))
+          void event
+      }).rejects.toMatchObject({ kind: 'runtime_incompatible' })
+      expect(badInputs).toHaveLength(0)
+    } finally {
+      await badAdapter.dispose()
+    }
+
+    // 3. Workflow Native (implement stage) retires stale 'plan' mode via setPermissionMode('default').
+    const wfSetMode = vi.fn(async (_mode: string) => undefined)
+    const wfInput = planRunInput('claude')
+    const implementTask = {
+      ...wfInput.promptEnvelope.collaboration!,
+      stage: 'implement' as const,
+    }
+    const wfAdapter = new ClaudeAgentAdapter('/fake/claude', {
+      query: fakeQuery(
+        [
+          {
+            type: 'result',
+            subtype: 'success',
+            is_error: false,
+            session_id: wfInput.nativeSessionId ?? 'sid-wf-native',
+            user_message_uuid: wfInput.runId,
+            result: 'Implemented',
+          } as SDKMessage,
+        ],
+        {
+          initializationResult: async () => ({ current_permission_mode: 'plan' }),
+          setPermissionMode: wfSetMode,
+        },
+      ) as never,
+      getSessionInfo: vi.fn() as never,
+    })
+    try {
+      for await (const event of wfAdapter.run(
+        {
+          ...wfInput,
+          nativeSessionId: wfInput.nativeSessionId ?? 'sid-wf-native',
+          permissionMode: 'native',
+          promptEnvelope: {
+            ...wfInput.promptEnvelope,
+            collaboration: implementTask,
+            collaborationAuthorization: {
+              ...wfInput.promptEnvelope.collaborationAuthorization!,
+              stage: 'implement',
+            },
+          },
+        },
+        new AbortController().signal,
+      ))
+        void event
+      expect(wfSetMode.mock.calls).toEqual([['default']])
+    } finally {
+      await wfAdapter.dispose()
+    }
+  })
+
+  it('B2/B3: preserves roleReadOnly handoff tools on legacy CLI (enableBlockOnFailure=false) and cleans up persistent Native sessions on PermissionModeRejectedError', async () => {
+    // B2: Legacy CLI (enableBlockOnFailure=false) on a non-startupWriteCapable roleReadOnly Lead handoff
+    // must delegate to inner PreToolUse instead of blanket-denying Read/Grep/Glob/LS.
+    const innerPreToolUse = vi.fn(async () => ({}))
+    const fakeLive = Object.assign(Object.create(ClaudeLiveSession.prototype), {
+      startupWriteCapable: false,
+      owner: {
+        input: {
+          ...runInput(),
+          roleCapability: 'read_only',
+          turnWriteAccess: 'read_only',
+          strictFrozenReadOnly: false,
+          expectedBackgroundHandoff: {
+            runId: 'bg-run',
+            sessionId: 'session-1',
+            nativeSessionId: 'claude-session-1',
+            bindingGeneration: 1,
+            executorId: 'exec-1',
+            cwd: '/project',
+            roleCapability: 'read_only',
+            turnWriteAccess: 'read_only',
+            hasSourceReader: false,
+            taskControls: false,
+            codeTrail: false,
+            skillProposals: false,
+          },
+        },
+        policy: { nativePlanning: false },
+        isControlRevoked: () => false,
+        canSubmitSuccessor: () => false,
+        submitSuccessor: async () => undefined,
+        handleHook: innerPreToolUse,
+      },
+    }) as ClaudeLiveSession
+    const wrapped = wrapClaudeLiveSessionHooks(fakeLive, false)
+    const hookFn = wrapped.PreToolUse![0]!.hooks[0]!
+    const res = await hookFn(
+      {
+        hook_event_name: 'PreToolUse',
+        session_id: 'claude-session-1',
+        transcript_path: '',
+        cwd: '/project',
+        tool_name: 'Read',
+        tool_input: { file_path: '/project/README.md' },
+        tool_use_id: 'tu-b2-read',
+      },
+      'tu-b2-read',
+      { signal: new AbortController().signal },
+    )
+    expect(innerPreToolUse).toHaveBeenCalledTimes(1)
+    expect(res).toEqual({})
+
+    // B3: Persistent ordinary Native turn rejected by initializationResult() closes session and settles
+    // native_turn_not_started without wedging pending effects.
+    const closedSpy = vi.fn()
+    const reportedEffects: Array<{ state: string; reason?: string }> = []
+    const badNativeAdapter = new ClaudeAgentAdapter('/fake/claude', {
+      query: (() => ({
+        [Symbol.asyncIterator]: () => ({
+          next: () => new Promise<IteratorResult<SDKMessage>>(() => undefined),
+          return: async () => ({ done: true as const, value: undefined }),
+        }),
+        initializationResult: async () => ({ current_permission_mode: 'bogus_mode' }),
+        setPermissionMode: async () => undefined,
+        interrupt: async () => undefined,
+        return: async () => ({ done: true as const, value: undefined }),
+        close: closedSpy,
+      })) as never,
+      getSessionInfo: vi.fn() as never,
+    })
+    try {
+      await expect(async () => {
+        for await (const event of badNativeAdapter.run(
+          {
+            ...runInput(),
+            rolePersistence: 'persistent',
+            permissionMode: 'native',
+            host: {
+              effects: {
+                reportNativeEffects: (report) => {
+                  reportedEffects.push({
+                    state: report.state,
+                    ...(report.reason ? { reason: report.reason } : {}),
+                  })
+                },
+              },
+            },
+          },
+          new AbortController().signal,
+        ))
+          void event
+      }).rejects.toMatchObject({ kind: 'runtime_incompatible' })
+      expect(closedSpy).toHaveBeenCalled()
+      await vi.waitFor(() =>
+        expect(reportedEffects).toContainEqual({
+          state: 'settled',
+          reason: 'native_turn_not_started',
+        }),
+      )
+      expect(reportedEffects.some((entry) => entry.state === 'unknown')).toBe(false)
+    } finally {
+      await badNativeAdapter.dispose()
     }
   })
 })

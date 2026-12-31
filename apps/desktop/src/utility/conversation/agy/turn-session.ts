@@ -1,3 +1,4 @@
+import { setImmediate as yieldToIngress } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
 
 import type { AgentRunInput } from '@pact/agent-runtime'
@@ -28,6 +29,7 @@ import {
   AgentExecutionError,
   NativeCapacityError,
   NativeInputWithheldError,
+  PermissionModeRejectedError,
 } from '../agent-execution-error'
 import {
   AGY_MAX_CONTEXTS,
@@ -55,6 +57,7 @@ import {
   parseAcpSessionDescriptor,
   prepareAgyTurnPromptBlocks,
 } from './permission-and-elicitation'
+import { extractAllowedAgyBuiltinSkillFiles } from './role-readonly-guard'
 import {
   AgyTurnBackgroundObserver,
   AgyTurnCancelController,
@@ -180,7 +183,7 @@ export class AgyTurnSession {
     let activeExecutorId = this.runtime.pool.executorId
     let rootFirstByteWritten = false
     let rootWithheldByGuard = false
-    let inputWithheldError: NativeInputWithheldError | undefined
+    let inputWithheldError: NativeInputWithheldError | PermissionModeRejectedError | undefined
     let promptEnteredTransport = false
     let rootConfirmedNotSent = false
     const isConfirmedZeroBytesSent = (): boolean =>
@@ -366,6 +369,7 @@ export class AgyTurnSession {
       | ((state: AgyToolState, nextBytes: number) => void)
       | undefined
     const prePromptReplay = new AgyPrePromptReplayTracker()
+    let allowedExactReadFiles: readonly string[] = []
     const interactionRouter = new AgyTurnInteractionRouter({
       runtime: this.runtime,
       kernel: this.kernel,
@@ -776,15 +780,14 @@ export class AgyTurnSession {
     this.runtime.ownedRunHandles.add(runHandle)
 
     try {
-      // Re-verify explicit /skill selections before acquiring or dispatching to native process.
-      if (input.promptEnvelope.skillInvocation) {
-        const hasAgySkill = input.promptEnvelope.skillInvocation.bindings.some(
-          (b) => b.agentId === 'agy',
+      const bindings = input.promptEnvelope.skillInvocation?.bindings
+      if (bindings?.some((skill) => skill.agentId === 'agy')) {
+        const catalog = await this.runtime.discoverSkills(input.cwd, runSignal)
+        allowedExactReadFiles = extractAllowedAgyBuiltinSkillFiles(
+          bindAgySkillSelections(bindings, catalog),
+          input.cwd,
+          this.runtime.appDataDirs,
         )
-        if (hasAgySkill) {
-          const catalog = await this.runtime.discoverSkills(input.cwd, runSignal)
-          bindAgySkillSelections(input.promptEnvelope.skillInvocation.bindings, catalog)
-        }
       }
 
       const mcpDescriptor = mcpServer.hasTools ? await mcpServer.start() : undefined
@@ -1084,6 +1087,7 @@ export class AgyTurnSession {
         signal: runSignal,
       })
 
+      prePromptReplay.expectMode(sessionState.currentModeId)
       // Confirm applied model & thought_level via `session/set_config_option` (keeping speed: 'native').
       const appliedModelAndEffort =
         await this.runtime.bootstrap.configureModelAndEffortBeforePrompt({
@@ -1129,12 +1133,20 @@ export class AgyTurnSession {
         earlyEvent = shiftPendingEvent()
       }
 
+      // Let ACP resume stdout after the RPC reply and drain any immediately following mode update.
+      await yieldToIngress()
+      prePromptReplay.assertMode()
       const appliedSettings = this.runtime.bootstrap.buildEffectiveExecutionSettings(
         appliedModelAndEffort.model,
         appliedModelAndEffort.effort,
         appliedModelAndEffort.effortKnown,
         effectivePermissionMode,
         effectiveReadOnly,
+        permissionScope,
+        sessionState.currentModeId,
+        strictFrozenReadOnly ? 'strict_frozen' : roleReadOnly ? 'role_read_only' : 'none',
+        input.permissionMode ?? 'native',
+        interactionRouter.allowStrictReadOnlyLocalReads,
       )
 
       if (input.host?.recovery) {
@@ -1282,6 +1294,7 @@ export class AgyTurnSession {
         cancellationPending: false,
         steeringInFlight: false,
         steeredInputs: new Map(),
+        allowedExactReadFiles,
         pendingSteerOperations: new Set(),
         rootExecutionWaiters: new Set(),
         activeBackgroundTasks: new Set(),
@@ -1441,6 +1454,7 @@ export class AgyTurnSession {
       releaseReplayMarker?.()
       await throwIfPrePromptStreamClosed()
 
+      prePromptReplay.assertMode()
       promptEnteredTransport = true
       const promptOp = connection.requestOwned('session/prompt', promptParams, {
         timeoutMs: undefined,
@@ -1448,6 +1462,11 @@ export class AgyTurnSession {
         replyTo: sessionStream,
         canDispatch: () => {
           if (this.runtime.disposed || signal.aborted || userCancelRequested) return false
+          if (prePromptReplay.modeError) {
+            inputWithheldError = prePromptReplay.modeError
+            rootWithheldByGuard = true
+            return false
+          }
           if (input.host?.recovery?.canDispatch && !input.host?.recovery.canDispatch()) {
             rootWithheldByGuard = true
             return false
@@ -1892,7 +1911,9 @@ export class AgyTurnSession {
             const sessionUpdate = isPlainObject(update) ? asString(update.sessionUpdate) : undefined
             if (
               method === 'session/update' &&
-              (!sessionUpdate || !AGY_SESSION_METADATA_UPDATES.has(sessionUpdate))
+              (!sessionUpdate ||
+                sessionUpdate === 'current_mode_update' ||
+                !AGY_SESSION_METADATA_UPDATES.has(sessionUpdate))
             ) {
               if (resolvedSessionId !== undefined) {
                 observePrePromptNotification(item.message, resolvedSessionId)
@@ -2434,6 +2455,10 @@ export class AgyTurnSession {
         }
       }
     } catch (error) {
+      if (error instanceof PermissionModeRejectedError && !promptEnteredTransport) {
+        recordHostBeforeRootStart()
+        this.kernel.recordDispatch('rejected', resolvedSessionId, activeExecutorId)
+      }
       if (error instanceof NativeInputWithheldError) inputWithheldError = error
       rootTerminal = true
       if (activeRun) {

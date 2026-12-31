@@ -1107,6 +1107,7 @@ export function beginRun(
           resolvedRunSettings.permissionMode = clampCrossSessionPermissionMode(
             resolvedRunSettings.permissionMode ?? 'ask',
             effectiveOriginCrossSession.sourcePermissionMode ?? 'ask',
+            { sameDomain: effectiveOriginCrossSession.kind === 'side_chat' },
           )
         }
       }

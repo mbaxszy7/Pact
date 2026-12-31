@@ -56,6 +56,7 @@ import { RunOperationConflictError } from '@pact/persistence'
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 
 import { WorkspaceChangeError } from '../../workspace-changes/workspace-changes'
+import { CLAUDE_FROZEN_SKILL_MESSAGE } from '../collaboration-prompt'
 import { adapterKeyForSlot } from '../conversation-types'
 import {
   MAX_AGENT_OPERATIONS,
@@ -88,6 +89,21 @@ import {
   requireProposal,
   reconcileProposal,
 } from '../pact-skills/skill-proposals'
+
+export function nativeSkillNames(
+  { native, bare }: ReturnType<typeof partitionSkillTokens>,
+  frozen: FrozenUniversalSkillInvocation | null | undefined,
+  agentId?: RuntimeAgentId,
+) {
+  return [
+    ...new Set(
+      [
+        ...bare.filter((token) => !frozen?.entries.some((entry) => entry.name === token.name)),
+        ...native.filter((selection) => !agentId || selection.agentId === agentId),
+      ].map((token) => token.name),
+    ),
+  ]
+}
 
 export interface SkillAccess {
   callerKey?: string | undefined
@@ -1302,10 +1318,11 @@ export class SkillsCoordinator {
     signal: AbortSignal,
     options: {
       frozenUniversal?: FrozenUniversalSkillInvocation | null | undefined
+      rejectNativeSkillAgents?: ReadonlySet<RuntimeAgentId> | undefined
     } = {},
   ): Promise<PersistedSkillInvocation | undefined> {
     const partition = partitionSkillTokens(input)
-    const { native, universal, bare } = partition
+    const { native, universal } = partition
     for (const selection of native) {
       if (!targets.includes(selection.agentId))
         throw new RunOperationConflictError(
@@ -1329,19 +1346,19 @@ export class SkillsCoordinator {
       )
         throw new RunOperationConflictError('The frozen Skill selection is unavailable.')
     }
-    const names = [
-      ...new Set(
-        [
-          ...bare.filter((token) => !frozen?.entries.some((entry) => entry.name === token.name)),
-          ...native,
-        ].map((token) => token.name),
-      ),
-    ]
+    const names = nativeSkillNames(partition, frozen)
     if (!names.length && !frozen) return undefined
     const selections = input.skills ?? []
     const args = skillArguments(input.content, selections)
     if (!names.length && frozen)
       return persistedSkillInvocationSchema.parse({ ...frozen, arguments: args, selections })
+    const blocked = targets.find((target) => options.rejectNativeSkillAgents?.has(target))
+    if (blocked)
+      throw new RunOperationConflictError(
+        blocked === 'claude'
+          ? CLAUDE_FROZEN_SKILL_MESSAGE
+          : `Native Skills are unavailable for ${agentDisplayName(blocked)} in this stage.`,
+      )
     const bindings: SkillBinding[] = []
     for (const target of targets) {
       // Serial cold reads respect the shared finite Native-operation capacity.

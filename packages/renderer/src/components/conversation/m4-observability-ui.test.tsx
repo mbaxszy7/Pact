@@ -430,7 +430,7 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
     expect(container.firstChild).toBeNull()
   })
 
-  it('4D: keeps PermissionMenu interactive when Lead is read-only but a writable specialist exists, and locks only when all roles are read-only', () => {
+  it('4D: keeps PermissionMenu interactive on both all-read-only main sessions and sessions with writable specialists', () => {
     const onSave = vi.fn<() => Promise<boolean>>(async () => true)
     const onNotice = vi.fn<() => void>()
 
@@ -447,7 +447,14 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
     const { rerender } = render(
       <PermissionMenu session={allReadOnly} onSave={onSave} onNotice={onNotice} />,
     )
-    expect(screen.getByRole('button', { name: /Read-only/iu })).toBeTruthy()
+    expect(
+      screen.getByRole('button', { name: 'Session permissions for the next task: Full access' }),
+    ).toBeTruthy()
+    expect(
+      screen.getByText(
+        'All roles are read-only. Changing permissions does not enable direct file-editing tools.',
+      ),
+    ).toBeTruthy()
 
     const readOnlyLeadWithWriter = makeSession({
       lead: {
@@ -480,11 +487,15 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
     rerender(
       <PermissionMenu session={readOnlyLeadWithWriter} onSave={onSave} onNotice={onNotice} />,
     )
-    expect(screen.queryByRole('button', { name: /Lead is Read-only/iu })).toBeNull()
+    expect(
+      screen.queryByText(
+        'All roles are read-only. Changing permissions does not enable direct file-editing tools.',
+      ),
+    ).toBeNull()
     expect(screen.getByRole('button', { name: /Full access/iu })).toBeTruthy()
   })
 
-  it('4D: DefaultSessionSettingsView gates Full access behind explicit confirmation and dims when all roles are read-only', () => {
+  it('4D: DefaultSessionSettingsView gates Full access behind explicit confirmation and keeps permission selectable when all roles are read-only', () => {
     const now = '2026-12-08T00:00:00.000Z'
     const baseSettings: DefaultSessionSettings = {
       lead: {
@@ -548,10 +559,16 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
       confirmedFullAccess: true,
     })
 
-    // Switching Lead to Read-only when only @advisor (read-only) exists disables the permission select
+    // Switching Lead to Read-only when only @advisor (read-only) exists keeps the permission select enabled with an honest notice
     fireEvent.click(screen.getByRole('button', { name: 'Read-only' }))
-    expect(select.disabled).toBe(true)
-    expect(screen.getByText('All roles are read-only')).toBeTruthy()
+    expect(select.disabled).toBe(false)
+    expect(screen.getByText('All roles are read-only.')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Default permission details' })).toBeTruthy()
+    expect(
+      document.querySelector('[data-pact-default-permission-info-tooltip]')?.textContent,
+    ).toContain(
+      'All configured roles are read-only. Changing permissions does not enable direct file-editing tools;',
+    )
   })
 
   it('4E: ComposerRoleStrip renders compact Lead trigger, skips retired roles, inserts @role on click, and opens Session settings', () => {
@@ -697,12 +714,10 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
       />,
     )
     fireEvent.click(screen.getByRole('button', { name: /Full access/, hidden: true }))
-    expect(
-      screen.getByText(/Applies to Writable roles in this session and its side chats\./),
-    ).toBeTruthy()
+    expect(screen.getByText(/Applies to this session and its side chats\./)).toBeTruthy()
   })
 
-  it('4D: DefaultSessionSettingsView omits permissionMode instead of forging confirmedFullAccess when switched all-readonly', () => {
+  it('4D: DefaultSessionSettingsView keeps Full access confirmation gated even when switched all-readonly', () => {
     const now = '2026-12-08T00:00:00.000Z'
     const onSave =
       vi.fn<
@@ -743,11 +758,16 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
         onSave={onSave}
       />,
     )
-    // Uncheck full access confirmation, then change Lead to read-only so Save becomes enabled.
+    // Unchecking Full access confirmation keeps Save disabled even after switching Lead to read-only.
     const checkbox = screen.getByRole('checkbox')
+    const saveBtn = screen.getByRole<HTMLButtonElement>('button', { name: 'Save defaults' })
     fireEvent.click(checkbox)
     fireEvent.click(screen.getByRole('button', { name: 'Read-only' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Save defaults' }))
+    expect(saveBtn.disabled).toBe(true)
+    // Re-confirming allows saving read-only Lead while preserving existing Full access permission without forging confirmation.
+    fireEvent.click(checkbox)
+    expect(saveBtn.disabled).toBe(false)
+    fireEvent.click(saveBtn)
     expect(onSave).toHaveBeenCalledTimes(1)
     expect(onSave.mock.calls[0]?.[0].permissionMode).toBeUndefined()
     expect(onSave.mock.calls[0]?.[1]).toBeUndefined()

@@ -398,4 +398,199 @@ describe('Skill admission through Conversation', () => {
     expect((await f.catalog()).skills.map((entry) => entry.name)).toEqual(['x'])
     expect(native.inputs).toHaveLength(0)
   })
+
+  it('R16: blocks Claude native /skill pre-send on askOnly and /plan while keeping ordinary roleReadOnly @advisor and Pact Universal Skills working', async () => {
+    const f = await fixture(false)
+    const claudeLeadSessionId = randomUUID()
+    const projectId = f.db.sessionRepository.find(f.sessionId)!.projectId
+    f.db.sessionRepository.create(
+      {
+        id: claudeLeadSessionId,
+        projectId,
+        title: 'Claude Lead',
+        createdAt: '2026-10-07T00:00:00.000Z',
+      },
+      {
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('codex')],
+      },
+    )
+    const claudeCatalog = await f.catalog('claude')
+    const claudeSkill = claudeCatalog.skills[0]!
+
+    // 1. Ordinary roleReadOnly (@advisor on Claude) STILL allows Claude native /skill!
+    const roleRoReply = await f.conversation.send({
+      ...f.input('@advisor /x inspect status'),
+      skills: [
+        {
+          agentId: 'claude',
+          id: claudeSkill.id,
+          name: claudeSkill.name,
+          start: '@advisor '.length,
+          end: '@advisor /x'.length,
+        },
+      ],
+    })
+    expect(roleRoReply.ok).toBe(true)
+    await vi.waitFor(() => expect(native.inputs).toHaveLength(1))
+    await vi.waitFor(() => expect(f.conversation.diagnostics().activeExecutions).toBe(0))
+    expect(native.inputs[0]?.promptEnvelope.skillInvocation?.bindings[0]?.agentId).toBe('claude')
+    expect(native.inputs[0]?.promptEnvelope.skillInvocation?.bindings[0]?.name).toBe('x')
+
+    // 2. Mixed /review + Claude native /x targeting @advisor (Claude) rejects pre-send and preserves draft.
+    const reviewReply = await f.conversation.send({
+      ...f.input('/review /x explain this'),
+      skills: [
+        {
+          agentId: 'claude',
+          id: claudeSkill.id,
+          name: claudeSkill.name,
+          start: '/review '.length,
+          end: '/review /x'.length,
+        },
+      ],
+    })
+    expect(reviewReply).toMatchObject({
+      ok: false,
+      error: { message: expect.stringMatching(/Claude native Skills are unavailable/u) },
+    })
+    expect(native.inputs).toHaveLength(1)
+
+    // 3. Mixed /plan + Claude native /x on Claude Lead rejects pre-send and preserves draft (0 runs dispatched).
+    const planReply = await f.conversation.send({
+      ...f.input('/plan /x audit'),
+      sessionId: claudeLeadSessionId,
+      skills: [
+        {
+          agentId: 'claude',
+          id: claudeSkill.id,
+          name: claudeSkill.name,
+          start: '/plan '.length,
+          end: '/plan /x'.length,
+        },
+      ],
+    })
+    expect(planReply).toMatchObject({
+      ok: false,
+      error: { message: expect.stringMatching(/Claude native Skills are unavailable/u) },
+    })
+    expect(native.inputs).toHaveLength(1)
+
+    // 4. Direct prepareSkillInvocation with rejectNativeSkillAgents blocks Claude native skill
+    //    but allows a frozen Pact Universal Skill without native bindings.
+    const core: import('./conversation-runtime-core').ConversationRuntimeCore = Reflect.get(
+      f.conversation,
+      'core',
+    )
+    await expect(
+      core.skills.prepareSkillInvocation(
+        {
+          sessionId: f.sessionId,
+          content: '/x test',
+          skills: [{ agentId: 'claude', id: claudeSkill.id, name: 'x', start: 0, end: 2 }],
+        },
+        ['claude'],
+        new AbortController().signal,
+        { rejectNativeSkillAgents: new Set(['claude']) },
+      ),
+    ).rejects.toThrow(/Claude native Skills are unavailable/u)
+
+    const frozenUniversal = {
+      version: 'pact-universal-v1' as const,
+      entries: [
+        {
+          scope: 'global' as const,
+          id: 'a'.repeat(64),
+          name: 'u-skill',
+          contentHash: 'a'.repeat(64),
+          body: '# Universal',
+        },
+      ],
+    }
+    const universalPrepared = await core.skills.prepareSkillInvocation(
+      {
+        sessionId: f.sessionId,
+        content: '/u-skill run',
+        skills: [
+          {
+            origin: 'universal',
+            scope: 'global',
+            id: 'a'.repeat(64),
+            name: 'u-skill',
+            start: 0,
+            end: 8,
+          },
+        ],
+      },
+      ['claude'],
+      new AbortController().signal,
+      { frozenUniversal, rejectNativeSkillAgents: new Set(['claude']) },
+    )
+    expect(universalPrepared?.version).toBe('pact-universal-v1')
+
+    // 5. Real askOnly on an active collaboration task rejects Claude native /x pre-send (via prepareSkillInvocation,
+    //    not prefix.error!) for BOTH explicit selection and bare /x token, while Side Chat on Claude STILL allows /x.
+    const activePlan = await f.conversation.send({
+      ...f.input('/plan outline architecture'),
+      sessionId: claudeLeadSessionId,
+    })
+    expect(activePlan.ok).toBe(true)
+    await vi.waitFor(() => expect(native.inputs).toHaveLength(2))
+    await vi.waitFor(() => expect(f.conversation.diagnostics().activeExecutions).toBe(0))
+    const taskState = f.db.conversationRepository.collaboration(claudeLeadSessionId)!
+    expect(taskState.stage).toBe('plan')
+
+    const askOnlyExplicit = await f.conversation.send({
+      ...f.input('/x clarify'),
+      sessionId: claudeLeadSessionId,
+      askOnly: { taskId: taskState.id, expectedRevision: taskState.revision },
+      skills: [
+        {
+          agentId: 'claude',
+          id: claudeSkill.id,
+          name: claudeSkill.name,
+          start: 0,
+          end: 2,
+        },
+      ],
+    })
+    expect(askOnlyExplicit).toMatchObject({
+      ok: false,
+      error: { message: expect.stringMatching(/Claude native Skills are unavailable/u) },
+    })
+    const askOnlyBare = await f.conversation.send({
+      ...f.input('/x clarify bare'),
+      sessionId: claudeLeadSessionId,
+      askOnly: { taskId: taskState.id, expectedRevision: taskState.revision },
+    })
+    expect(askOnlyBare).toMatchObject({
+      ok: false,
+      error: { message: expect.stringMatching(/Claude native Skills are unavailable/u) },
+    })
+    expect(native.inputs).toHaveLength(2)
+
+    // 6. Ordinary Side Chat on Claude STILL allows Claude native /x!
+    const sideChatId = f.db.conversationRepository.createSideChat({
+      operationId: randomUUID(),
+      parentSessionId: claudeLeadSessionId,
+      origin: 'btw',
+    }).sideChat.id
+    const sideChatSend = await f.conversation.send({
+      ...f.input('/x quick side check'),
+      sessionId: sideChatId,
+      skills: [
+        {
+          agentId: 'claude',
+          id: claudeSkill.id,
+          name: claudeSkill.name,
+          start: 0,
+          end: 2,
+        },
+      ],
+    })
+    expect(sideChatSend.ok).toBe(true)
+    await vi.waitFor(() => expect(native.inputs).toHaveLength(3))
+    await vi.waitFor(() => expect(f.conversation.diagnostics().activeExecutions).toBe(0))
+    expect(native.inputs[2]?.promptEnvelope.skillInvocation?.bindings[0]?.name).toBe('x')
+  })
 })

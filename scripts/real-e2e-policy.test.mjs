@@ -80,8 +80,8 @@ await test('actual Playwright discovery is completely classified and core select
       .map(key)
       .toSorted(compare),
   )
-  assert.equal(core.size, 4)
-  assert.equal(listed.size - core.size, 14)
+  assert.equal(core.size, 5)
+  assert.equal(listed.size - core.size, 19)
   assert.deepEqual(
     realCases.filter((item) => item.tier === 'core').map((item) => item.title),
     [
@@ -89,6 +89,7 @@ await test('actual Playwright discovery is completely classified and core select
       'real Codex app-server edits via apply_patch, records Git checkpoints with Undo, and resumes cold via thread/resume',
       'real ask permission executes its approved command once and does not grant a new Session',
       'real UI Stop physically terminates a delayed foreground shell command before its file write lands on disk',
+      'real Claude side chat inherits Ask mode with zero permission popups on cwd read + read_parent_session + send_parent_message and delivers @Main takeaway',
     ],
   )
 })
@@ -98,14 +99,14 @@ await test('core success reports every deferred case without claiming a complete
   assert.equal(report.gatePassed, true)
   assert.equal(report.fullSuitePassed, false)
   assert.deepEqual(report.tiers.core, {
-    total: 4,
-    passed: 4,
+    total: 5,
+    passed: 5,
     failed: 0,
     skipped: 0,
     notRun: 0,
     notApplicable: 0,
   })
-  assert.equal(report.tiers.extended.notRun + report.tiers.extended.notApplicable, 14)
+  assert.equal(report.tiers.extended.notRun + report.tiers.extended.notApplicable, 19)
   assert(
     report.cases
       .filter((item) => item.tier === 'extended')
@@ -206,17 +207,17 @@ await test('all default real core and extended cases are required on both macOS 
     const coreRequired = realCases.filter((item) =>
       realCaseRequired({ ...item, project: 'real' }, 'core', platform, {}),
     )
-    assert.equal(coreRequired.length, 4)
+    assert.equal(coreRequired.length, 5)
     const fullRequiredDefault = realCases.filter((item) =>
       realCaseRequired({ ...item, project: 'real' }, 'full', platform, {}),
     )
-    assert.equal(fullRequiredDefault.length, 13)
+    assert.equal(fullRequiredDefault.length, 18)
     const fullRequiredWithAgy = realCases.filter((item) =>
       realCaseRequired({ ...item, project: 'real' }, 'full', platform, {
         [AGY_COLLAB_OPT_IN]: '1',
       }),
     )
-    assert.equal(fullRequiredWithAgy.length, 18)
+    assert.equal(fullRequiredWithAgy.length, 24)
   }
 })
 
@@ -295,7 +296,7 @@ await test('the reporting entry still lists all cases and fails when CI identity
       (error) => error.status === 1,
     )
     const report = JSON.parse(await readFile(join(directory, 'real-summary.json'), 'utf8'))
-    assert.equal(report.cases.length, 18)
+    assert.equal(report.cases.length, 24)
     assert.equal(report.gatePassed, false)
     assert(report.issues.includes('missing-or-invalid-ci-code-identity'))
   } finally {
@@ -327,7 +328,7 @@ await test('the actual CI reporting entry preserves exact source and run metadat
       },
     )
     const report = JSON.parse(await readFile(join(directory, 'real-summary.json'), 'utf8'))
-    assert.equal(report.cases.length, 18)
+    assert.equal(report.cases.length, 24)
     assert.equal(report.gatePassed, true)
     assert.deepEqual(report.identity, reportIdentity)
     assert.equal(JSON.stringify(report).includes(privateCanary), false)
@@ -374,14 +375,14 @@ await test('CI report entry rejects local or null metadata while preserving ever
     const report = JSON.parse(await readFile(join(directory, 'real-summary.json')))
     assert.equal(report.gatePassed, false)
     assert.equal(report.identity, null)
-    assert.equal(report.cases.length, 18)
+    assert.equal(report.cases.length, 24)
     assert(report.issues.includes('missing-or-invalid-ci-code-identity'))
   }
 })
 
 await test('opt-in extended Antigravity case is deferred when not opted in and strictly evaluated when opted in or executed', () => {
   const agyCases = realCases.filter((item) => item.optIn === AGY_COLLAB_OPT_IN)
-  assert.equal(agyCases.length, 5)
+  assert.equal(agyCases.length, 6)
   for (const agy of agyCases) {
     assert.equal(realCaseRequired({ ...agy, project: 'real' }, 'full', 'darwin', {}), false)
     assert.equal(
@@ -466,10 +467,15 @@ await test('agy collaboration gate requires opt-in, exact registered cases witho
     },
   ]
   const registeredCollabCases = agyCollaborationRealCases()
-  assert.equal(registeredCollabCases.length, 5)
+  assert.equal(registeredCollabCases.length, 6)
   const defaultGrep = new RegExp(agyCollaborationGrep(), 'u')
   for (const item of registeredCollabCases) {
-    assert.equal(item.path, 'tests/e2e/real/agy-collaboration.spec.ts')
+    assert.ok(
+      [
+        'tests/e2e/real/agy-collaboration.spec.ts',
+        'tests/e2e/real/11-permission-modes-matrix.spec.ts',
+      ].includes(item.path),
+    )
     const playwrightLabel = ` real ${item.path.replace(/^tests\/e2e\//u, '')} ${item.title} @real @real-extended`
     assert.match(playwrightLabel, defaultGrep)
   }

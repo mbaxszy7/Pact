@@ -51,15 +51,20 @@ export const MAX_PAGE_FANOUT_BATCHES = 4
 export const MAX_DELEGATION_MICRO_LEDGER_BYTES = 2 * 1024
 export const USER_SKIPPED_QUEUED_REASON = 'user_skipped_queued' as const
 
+export function intersectPermissionModes(
+  left: SessionPermissionMode,
+  right: SessionPermissionMode,
+): SessionPermissionMode {
+  if (left === right) return left
+  if (left === 'ask' || right === 'ask' || left === 'native' || right === 'native') return 'ask'
+  return 'auto'
+}
+
 export function delegationPermissionMode(
   current: SessionPermissionMode,
   parent: SessionPermissionMode | null | undefined,
 ): SessionPermissionMode {
-  if (!parent || parent === 'ask' || current === 'ask') return 'ask'
-  // A native default may be broader than either Pact policy. Only defer
-  // to the CLI when both the authorizing turn and current settings request it.
-  if (current === 'native' || parent === 'native') return current === parent ? 'native' : 'ask'
-  return current === 'full' && parent === 'full' ? 'full' : 'auto'
+  return parent ? intersectPermissionModes(current, parent) : 'ask'
 }
 
 export function isEffectiveFullDelegationPermission(input: {

@@ -607,7 +607,7 @@ export class SessionControlToolBroker {
           const sourceMode =
             context.sourcePermissionMode ?? sourceSession.settings.lead.permissionMode ?? 'ask'
           const sourcePermission = toParent
-            ? clampCrossSessionPermissionMode(targetPermission, sourceMode)
+            ? clampCrossSessionPermissionMode(targetPermission, sourceMode, { sameDomain: true })
             : sourceMode
           const sourceReadOnly = toParent
             ? context.sourceReadOnly === true ||
@@ -640,6 +640,7 @@ export class SessionControlToolBroker {
             : undefined
           const activeRunExceedsSourcePrivilege = activeTargetRun
             ? crossSessionTargetExceedsSourcePrivilege({
+                sameDomain: toParent,
                 sourceMode: sourcePermission,
                 sourceReadOnly,
                 targetMode: activeTargetRun.permissionMode ?? targetPermission,

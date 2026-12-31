@@ -5,8 +5,8 @@ import type { NativeMemoryReservation } from '../native-working-memory'
 import type { AgyAdapterRuntime } from './adapter-runtime'
 import type { AgyRunMcpServer } from './peer-mcp-server'
 
-import { AgentExecutionError } from '../agent-execution-error'
-import { recheckValidatedFrameAgainstRootBoundary } from './frame-validator'
+import { AgentExecutionError, PermissionModeRejectedError } from '../agent-execution-error'
+import { recheckValidatedFrameAgainstRootBoundary, validateAgyFrame } from './frame-validator'
 import {
   AGY_MAX_FOREIGN_EXECUTION_IDS,
   AGY_MAX_FOREIGN_EXECUTION_ID_BYTES,
@@ -183,6 +183,16 @@ export class AgyPendingEventQueue {
 export class AgyPrePromptReplayTracker {
   private readonly replayedToolCallIds = new Set<string>()
   private coverageIncomplete = false
+  private expectedMode?: string
+  modeError: PermissionModeRejectedError | undefined
+
+  expectMode(mode: string): void {
+    this.expectedMode = mode
+  }
+
+  assertMode(): void {
+    if (this.modeError) throw this.modeError
+  }
 
   get isIncomplete(): boolean {
     return this.coverageIncomplete
@@ -208,6 +218,23 @@ export class AgyPrePromptReplayTracker {
     const update = params.update
     if (!isPlainObject(update)) return
     const sessionUpdate = asString(update.sessionUpdate)
+    if (sessionUpdate === 'current_mode_update' && this.expectedMode !== undefined) {
+      const frame = validateAgyFrame(
+        { kind: 'notification', seq: 0, message: note },
+        targetSessionId,
+        undefined,
+        undefined,
+      )
+      const mode = update.currentModeId ?? update.modeId
+      if (frame.sessionAttribution === 'matching' && mode !== undefined)
+        this.modeError =
+          mode === this.expectedMode
+            ? undefined
+            : new PermissionModeRejectedError(
+                'Antigravity changed permission mode before prompt submission. Nothing was sent.',
+              )
+      return
+    }
     if (sessionUpdate !== 'tool_call' && sessionUpdate !== 'tool_call_update') return
     const toolCallId = asString(update.toolCallId ?? update.id)
     if (!toolCallId || toolCallId.length > 1024) return

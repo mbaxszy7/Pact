@@ -24,6 +24,7 @@ import type { ClaudePlanCaptureCoordinator } from './plan-capture-coordinator'
 import type { createClaudeTurnMcpServer } from './turn-mcp-server'
 
 import { AgentExecutionError, NativeInputWithheldError } from '../agent-execution-error'
+import { CLAUDE_FROZEN_SKILL_MESSAGE, hasClaudeNativeSkill } from '../collaboration-prompt'
 import { nativeSkillCatalog } from '../native-skill-catalog'
 import {
   type ClaudeLiveSession,
@@ -139,7 +140,7 @@ export class ClaudeTurnRequest {
       policy.nativePlanning ||
       usesNativeBypassPermissions(policy) ||
       policy.effectivePermissionMode === 'auto' ||
-      (policy.workflow && policy.effectivePermissionMode === 'native')
+      (!policy.strictFrozenReadOnly && policy.effectivePermissionMode === 'native')
         ? new Promise<boolean>((resolve) => {
             this.confirmPermissionInput = resolve
           })
@@ -206,12 +207,20 @@ export class ClaudeTurnRequest {
     })
   }
 
+  private blocksNativeSkill(envelope: AgentRunInput['promptEnvelope']): boolean {
+    const { strictFrozenReadOnly, nativePlanning } = this.owner.policy
+    return (
+      (strictFrozenReadOnly || nativePlanning) && hasClaudeNativeSkill(envelope.skillInvocation)
+    )
+  }
+
   private steerCurrent(request: AgentSteerInput, requestSignal: AbortSignal): boolean {
     return (
       this.inputOpen &&
       !this.owner.runtime.disposed &&
       !this.owner.signal.aborted &&
       !requestSignal.aborted &&
+      !this.blocksNativeSkill(request.promptEnvelope) &&
       !this.owner.isForegroundReleased() &&
       !this.owner.isTerminal() &&
       !this.owner.isTransportReleased() &&
@@ -226,6 +235,8 @@ export class ClaudeTurnRequest {
   }
 
   async steer(request: AgentSteerInput, requestSignal: AbortSignal): Promise<AgentSteerResult> {
+    if (this.blocksNativeSkill(request.promptEnvelope))
+      return { status: 'rejected', reason: CLAUDE_FROZEN_SKILL_MESSAGE }
     const session = this.steerCurrent(request, requestSignal) && this.owner.currentQuery()
     if (!session)
       return {
@@ -308,6 +319,8 @@ export class ClaudeTurnRequest {
     const version = live.skillCatalogVersion
     const signal = controller.signal
     try {
+      if (turn.requireBlockingReadOnlyHook && hasClaudeNativeSkill(promptEnvelope.skillInvocation))
+        throw new AgentExecutionError('permission_blocked', CLAUDE_FROZEN_SKILL_MESSAGE, false)
       if (promptEnvelope.skillInvocation)
         await verifyClaudeSteeringSkills({
           skillCatalogChangedDuringRun: false,
@@ -615,6 +628,7 @@ export class ClaudeTurnRequest {
     const onElicitation = this.buildOnElicitation()
     return {
       input: this.owner.input,
+      policy: this.owner.policy,
       isControlRevoked: () => this.owner.isControlRevoked(),
       canSubmitSuccessor: () => this.owner.canSubmitSuccessor(),
       submitSuccessor: (request) => this.owner.submitSuccessor(request),
@@ -751,6 +765,8 @@ export class ClaudeTurnRequest {
     catalogVersion?: number,
   ): Promise<void> {
     if (!this.owner.input.promptEnvelope.skillInvocation) return
+    if (this.blocksNativeSkill(this.owner.input.promptEnvelope))
+      throw new AgentExecutionError('permission_blocked', CLAUDE_FROZEN_SKILL_MESSAGE, false)
     const selected = this.owner.input.promptEnvelope.skillInvocation.bindings.filter(
       (entry) => entry.agentId === 'claude',
     )
@@ -863,7 +879,7 @@ export class ClaudeTurnRequest {
             activeSession,
             this.owner.signal,
             modeTimeoutMs,
-            'native',
+            this.owner.policy.workflow ? 'native_workflow' : 'native',
             this.owner.input.nativeSessionId,
           )
         }

@@ -388,6 +388,7 @@ export interface AgyToolState {
 }
 
 export interface AgySteerEntry {
+  selectedSkillFiles?: readonly string[]
   request: AgentSteerInput
   requestId?: number | undefined
   replySeq?: number | undefined
@@ -437,6 +438,7 @@ export interface ActiveAgyRun {
   cancellationPending: boolean
   lastProgressStepsDigest?: string | undefined
   steeringInFlight: boolean
+  allowedExactReadFiles?: readonly string[]
   readonly steeredInputs: Map<string, AgySteerEntry>
   readonly pendingSteerOperations: Set<Promise<void>>
   readonly rootExecutionWaiters: Set<() => void>

@@ -4,7 +4,8 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { eq } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { realpathSync } from 'node:fs'
+import { link, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
@@ -32,6 +33,14 @@ import {
   NativeWorkingMemory,
   nativeWorkingMemoryDiagnostics,
 } from '../native-working-memory.js'
+import { buildAgyPermissionCard } from './permission-and-elicitation.js'
+import {
+  extractAllowedAgyBuiltinSkillFiles,
+  isAgyCwdInteriorAllowedLocalRead,
+  isAgyStrictReadOnlyAllowedLocalRead,
+  isAgyToolStateDisallowedStrictLocalRead,
+} from './role-readonly-guard.js'
+import { AgySessionBootstrapper } from './session-bootstrap.js'
 import { AGY_MAX_PENDING_EVENTS, AGY_MAX_PRE_PROMPT_REPLAY_TOOL_IDS } from './types.js'
 
 const migrationsFolder = resolve(
@@ -2035,7 +2044,11 @@ describe('Final Astra Audit Antigravity regressions (B-F1..B-F12)', () => {
           harness.sendToClient({
             jsonrpc: '2.0',
             id: frame.id,
-            result: { sessionId: sid, configOptions: defaultConfigOptions() },
+            result: {
+              sessionId: sid,
+              modes: { currentModeId: 'default', availableModes: ['default', 'auto', 'plan'] },
+              configOptions: defaultConfigOptions(),
+            },
           })
         } else if (
           frame.method === 'session/set_mode' ||
@@ -2127,7 +2140,11 @@ describe('Final Astra Audit Antigravity regressions (B-F1..B-F12)', () => {
           harness.sendToClient({
             jsonrpc: '2.0',
             id: frame.id,
-            result: { sessionId: sid, configOptions: defaultConfigOptions() },
+            result: {
+              sessionId: sid,
+              modes: { currentModeId: 'default', availableModes: ['default', 'auto', 'plan'] },
+              configOptions: defaultConfigOptions(),
+            },
           })
         } else if (
           frame.method === 'session/set_mode' ||
@@ -2289,7 +2306,11 @@ describe('Final Astra Audit Antigravity regressions (B-F1..B-F12)', () => {
           harness.sendToClient({
             jsonrpc: '2.0',
             id: frame.id,
-            result: { sessionId: sid, configOptions: defaultConfigOptions() },
+            result: {
+              sessionId: sid,
+              modes: { currentModeId: 'default', availableModes: ['default', 'auto', 'plan'] },
+              configOptions: defaultConfigOptions(),
+            },
           })
         } else if (
           frame.method === 'session/set_mode' ||
@@ -3157,7 +3178,11 @@ describe('Final Astra Audit Antigravity regressions (B-F1..B-F12)', () => {
           harness.sendToClient({
             jsonrpc: '2.0',
             id: frame.id,
-            result: { sessionId: sid, configOptions: defaultConfigOptions() },
+            result: {
+              sessionId: sid,
+              modes: { currentModeId: 'default', availableModes: ['default', 'auto', 'plan'] },
+              configOptions: defaultConfigOptions(),
+            },
           })
         } else if (
           frame.method === 'session/set_mode' ||
@@ -3385,7 +3410,11 @@ describe('Final Astra Audit Antigravity regressions (B-F1..B-F12)', () => {
           harness.sendToClient({
             jsonrpc: '2.0',
             id: frame.id,
-            result: { sessionId: sid, configOptions: defaultConfigOptions() },
+            result: {
+              sessionId: sid,
+              modes: { currentModeId: 'default', availableModes: ['default', 'auto', 'plan'] },
+              configOptions: defaultConfigOptions(),
+            },
           })
         } else if (
           frame.method === 'session/set_mode' ||
@@ -3459,7 +3488,11 @@ describe('Final Astra Audit Antigravity regressions (B-F1..B-F12)', () => {
           harness.sendToClient({
             jsonrpc: '2.0',
             id: frame.id,
-            result: { sessionId: sid, configOptions: defaultConfigOptions() },
+            result: {
+              sessionId: sid,
+              modes: { currentModeId: 'default', availableModes: ['default', 'auto', 'plan'] },
+              configOptions: defaultConfigOptions(),
+            },
           })
         } else if (
           frame.method === 'session/set_mode' ||
@@ -3775,7 +3808,11 @@ describe('Final Astra Audit Antigravity regressions (B-F1..B-F12)', () => {
           harness.sendToClient({
             jsonrpc: '2.0',
             id: frame.id,
-            result: { sessionId: sid, configOptions: defaultConfigOptions() },
+            result: {
+              sessionId: sid,
+              modes: { currentModeId: 'default', availableModes: ['default', 'auto', 'plan'] },
+              configOptions: defaultConfigOptions(),
+            },
           })
         } else if (
           frame.method === 'session/set_mode' ||
@@ -3841,7 +3878,11 @@ describe('Final Astra Audit Antigravity regressions (B-F1..B-F12)', () => {
           harness.sendToClient({
             jsonrpc: '2.0',
             id: frame.id,
-            result: { sessionId: sid, configOptions: defaultConfigOptions() },
+            result: {
+              sessionId: sid,
+              modes: { currentModeId: 'default', availableModes: ['default', 'auto', 'plan'] },
+              configOptions: defaultConfigOptions(),
+            },
           })
         } else if (
           frame.method === 'session/set_mode' ||
@@ -3915,7 +3956,11 @@ describe('Final Astra Audit Antigravity regressions (B-F1..B-F12)', () => {
           harness.sendToClient({
             jsonrpc: '2.0',
             id: frame.id,
-            result: { sessionId: sid, configOptions: defaultConfigOptions() },
+            result: {
+              sessionId: sid,
+              modes: { currentModeId: 'default', availableModes: ['default', 'auto', 'plan'] },
+              configOptions: defaultConfigOptions(),
+            },
           })
         } else if (
           frame.method === 'session/set_mode' ||
@@ -4012,7 +4057,11 @@ describe('Final Astra Audit Antigravity regressions (B-F1..B-F12)', () => {
           harness.sendToClient({
             jsonrpc: '2.0',
             id: frame.id,
-            result: { sessionId: sid, configOptions: defaultConfigOptions() },
+            result: {
+              sessionId: sid,
+              modes: { currentModeId: 'default', availableModes: ['default', 'auto', 'plan'] },
+              configOptions: defaultConfigOptions(),
+            },
           })
         } else if (
           frame.method === 'session/set_mode' ||
@@ -4101,7 +4150,11 @@ describe('Final Astra Audit Antigravity regressions (B-F1..B-F12)', () => {
           harness.sendToClient({
             jsonrpc: '2.0',
             id: frame.id,
-            result: { sessionId: sid, configOptions: defaultConfigOptions() },
+            result: {
+              sessionId: sid,
+              modes: { currentModeId: 'default', availableModes: ['default', 'auto', 'plan'] },
+              configOptions: defaultConfigOptions(),
+            },
           })
         } else if (
           frame.method === 'session/set_mode' ||
@@ -4212,7 +4265,11 @@ describe('Final Astra Audit Antigravity regressions (B-F1..B-F12)', () => {
           harness.sendToClient({
             jsonrpc: '2.0',
             id: frame.id,
-            result: { sessionId: sid, configOptions: defaultConfigOptions() },
+            result: {
+              sessionId: sid,
+              modes: { currentModeId: 'default', availableModes: ['default', 'auto', 'plan'] },
+              configOptions: defaultConfigOptions(),
+            },
           })
         } else if (
           frame.method === 'session/set_mode' ||
@@ -4272,7 +4329,11 @@ describe('Final Astra Audit Antigravity regressions (B-F1..B-F12)', () => {
           harness.sendToClient({
             jsonrpc: '2.0',
             id: frame.id,
-            result: { sessionId: sid, configOptions: defaultConfigOptions() },
+            result: {
+              sessionId: sid,
+              modes: { currentModeId: 'default', availableModes: ['default', 'auto', 'plan'] },
+              configOptions: defaultConfigOptions(),
+            },
           })
         } else if (
           frame.method === 'session/set_mode' ||
@@ -4336,7 +4397,11 @@ describe('Final Astra Audit Antigravity regressions (B-F1..B-F12)', () => {
           harness.sendToClient({
             jsonrpc: '2.0',
             id: frame.id,
-            result: { sessionId: sid, configOptions: defaultConfigOptions() },
+            result: {
+              sessionId: sid,
+              modes: { currentModeId: 'default', availableModes: ['default', 'auto', 'plan'] },
+              configOptions: defaultConfigOptions(),
+            },
           })
         } else if (
           frame.method === 'session/set_mode' ||
@@ -4436,7 +4501,11 @@ describe('Final Astra Audit Antigravity regressions (B-F1..B-F12)', () => {
           harness.sendToClient({
             jsonrpc: '2.0',
             id: frame.id,
-            result: { sessionId: sid, configOptions: defaultConfigOptions() },
+            result: {
+              sessionId: sid,
+              modes: { currentModeId: 'default', availableModes: ['default', 'auto', 'plan'] },
+              configOptions: defaultConfigOptions(),
+            },
           })
         } else if (
           frame.method === 'session/set_mode' ||
@@ -4496,7 +4565,11 @@ describe('Final Astra Audit Antigravity regressions (B-F1..B-F12)', () => {
           harness.sendToClient({
             jsonrpc: '2.0',
             id: frame.id,
-            result: { sessionId: sid, configOptions: defaultConfigOptions() },
+            result: {
+              sessionId: sid,
+              modes: { currentModeId: 'default', availableModes: ['default', 'auto', 'plan'] },
+              configOptions: defaultConfigOptions(),
+            },
           })
         } else if (
           frame.method === 'session/set_mode' ||
@@ -4585,7 +4658,11 @@ describe('Final Astra Audit Antigravity regressions (B-F1..B-F12)', () => {
           harness.sendToClient({
             jsonrpc: '2.0',
             id: frame.id,
-            result: { sessionId: sid, configOptions: defaultConfigOptions() },
+            result: {
+              sessionId: sid,
+              modes: { currentModeId: 'default', availableModes: ['default', 'auto', 'plan'] },
+              configOptions: defaultConfigOptions(),
+            },
           })
         } else if (
           frame.method === 'session/set_mode' ||
@@ -5404,7 +5481,11 @@ describe('Final Astra Audit Antigravity regressions (B-F1..B-F12)', () => {
           harness.sendToClient({
             jsonrpc: '2.0',
             id: frame.id,
-            result: { sessionId: sid, configOptions: defaultConfigOptions() },
+            result: {
+              sessionId: sid,
+              modes: { currentModeId: 'default', availableModes: ['default', 'auto', 'plan'] },
+              configOptions: defaultConfigOptions(),
+            },
           })
         } else if (
           frame.method === 'session/set_mode' ||
@@ -5504,6 +5585,1309 @@ describe('Final Astra Audit Antigravity regressions (B-F1..B-F12)', () => {
       } finally {
         await adapter.dispose()
       }
+    }
+  })
+
+  it('Phase 4 (R19-R22): isolates AGY roleReadOnly to standard+plan across all 4 modes with 0 prompts under Full, retires plan on writable turn, and differentiates recovery fingerprints across scope/mode/readOnlyTier', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'pact-agy-p4-cwd-'))
+    const appDataDir = await mkdtemp(join(tmpdir(), 'pact-agy-p4-app-'))
+    tempDirs.push(cwd, appDataDir)
+    const setModes: Array<{ sessionId: string; modeId: string }> = []
+    const promptTexts: string[] = []
+    const recordedSettings: Array<{ label: string; sha: string }> = []
+    let sessionSeq = 0
+    const permSpy = vi.fn<() => Promise<string>>().mockResolvedValue('agy-allow-once')
+    const harness = createAcpHarness()
+    let activePromptId: unknown
+    let currentTurnMode = ''
+    let fullRoReplies = new Set<string>()
+    harness.onClientFrame((frame) => {
+      if (frame.method === 'initialize') {
+        harness.sendToClient({
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+        })
+      } else if (frame.method === 'session/new') {
+        sessionSeq += 1
+        harness.sendToClient({
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: {
+            sessionId: `agy-p4-sid-${sessionSeq}`,
+            modes: { currentModeId: 'default', availableModes: ['default', 'auto', 'plan'] },
+            configOptions: defaultConfigOptions(),
+          },
+        })
+      } else if (frame.method === 'session/load') {
+        const params = frame.params as Record<string, unknown>
+        harness.sendToClient({
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: {
+            sessionId: String(params['sessionId']),
+            modes: { currentModeId: 'plan', availableModes: ['default', 'auto', 'plan'] },
+            configOptions: defaultConfigOptions(),
+          },
+        })
+      } else if (frame.method === 'session/set_mode') {
+        const params = frame.params as Record<string, unknown>
+        const sid = String(params['sessionId'])
+        const modeId = String(params['modeId'])
+        setModes.push({ sessionId: sid, modeId })
+        harness.sendToClient({
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: { currentModeId: modeId },
+        })
+        harness.sendToClient({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: sid,
+            update: { sessionUpdate: 'current_mode_update', currentModeId: modeId },
+          },
+        })
+      } else if (frame.method === 'session/set_config_option') {
+        harness.sendToClient({
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: { configOptions: defaultConfigOptions() },
+        })
+      } else if (frame.method === 'session/prompt') {
+        activePromptId = frame.id
+        const params = frame.params as {
+          sessionId: string
+          prompt: Array<{ type: string; text?: string }>
+          _meta?: unknown
+        }
+        promptTexts.push(JSON.stringify(params))
+        if (currentTurnMode === 'full_ro') {
+          fullRoReplies = new Set<string>()
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: 'p4-cmd-diag',
+            method: 'session/request_permission',
+            params: {
+              sessionId: params.sessionId,
+              toolCall: {
+                toolCallId: 'tc-p4-diag',
+                name: 'run_command',
+                kind: 'execute',
+                title: 'echo diag',
+                rawInput: { CommandLine: 'echo diag', Cwd: cwd },
+              },
+              options: [
+                { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+                { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+              ],
+            },
+          })
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: 'p4-write-deny',
+            method: 'session/request_permission',
+            params: {
+              sessionId: params.sessionId,
+              toolCall: {
+                toolCallId: 'tc-p4-write',
+                name: 'write_to_file',
+                kind: 'edit',
+                title: 'Write foo.ts',
+                rawInput: { TargetFile: join(cwd, 'foo.ts') },
+              },
+              options: [
+                { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+                { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+              ],
+            },
+          })
+          return
+        }
+        harness.sendToClient({
+          jsonrpc: '2.0',
+          id: activePromptId,
+          result: { stopReason: 'end_turn' },
+        })
+      } else if (frame.id === 'p4-cmd-diag' || frame.id === 'p4-write-deny') {
+        fullRoReplies.add(frame.id)
+        if (fullRoReplies.size === 2) {
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: activePromptId,
+            result: { stopReason: 'end_turn' },
+          })
+        }
+      }
+    })
+
+    const adapter = new AgyAgentAdapter({ appDataDir, processFactory: () => harness.child })
+    try {
+      for (const mode of ['native', 'ask', 'auto', 'full'] as const) {
+        currentTurnMode = mode === 'full' ? 'full_ro' : mode
+        await collectEvents(
+          adapter.run(
+            makeRunInput(cwd, {
+              permissionMode: mode,
+              roleCapability: 'read_only',
+              turnWriteAccess: 'read_only',
+              strictFrozenReadOnly: false,
+              host: {
+                interactions: { requestPermission: permSpy },
+                recovery: {
+                  inputSha256: '0'.repeat(64),
+                  recordConfirmedUnsent: () => undefined,
+                  recordEffectiveSettings: (settings) => {
+                    recordedSettings.push({
+                      label: `ro:${mode}`,
+                      sha: settings.configurationSha256,
+                    })
+                  },
+                },
+              },
+            }),
+            new AbortController().signal,
+          ),
+        )
+      }
+      // Every roleReadOnly mode enters 'plan' (never 'auto'), injects consultation prompt,
+      // and Full auto-allows diagnostic command with 0 user prompts while denying workspace write.
+      expect(setModes.map((m) => m.modeId)).toEqual(['plan', 'plan', 'plan', 'plan'])
+      expect(promptTexts[0]).toContain('ordinary read-only consultation')
+      expect(harness.responses.find((r) => r.id === 'p4-cmd-diag')?.result).toEqual({
+        outcome: { outcome: 'selected', optionId: 'allow' },
+      })
+      expect(harness.responses.find((r) => r.id === 'p4-write-deny')?.result).toEqual({
+        outcome: { outcome: 'selected', optionId: 'deny' },
+      })
+      expect(permSpy).not.toHaveBeenCalled()
+
+      // Switching back to writable Auto retires 'plan' -> 'auto'.
+      currentTurnMode = 'writable_auto'
+      await collectEvents(
+        adapter.run(
+          makeRunInput(cwd, {
+            nativeSessionId: 'agy-p4-sid-1',
+            permissionMode: 'auto',
+            roleCapability: 'write',
+            turnWriteAccess: 'write',
+            strictFrozenReadOnly: false,
+            host: {
+              recovery: {
+                inputSha256: '0'.repeat(64),
+                recordConfirmedUnsent: () => undefined,
+                recordEffectiveSettings: (settings) => {
+                  recordedSettings.push({
+                    label: 'write:auto',
+                    sha: settings.configurationSha256,
+                  })
+                },
+              },
+            },
+          }),
+          new AbortController().signal,
+        ),
+      )
+      expect(setModes.at(-1)).toEqual({ sessionId: 'agy-p4-sid-1', modeId: 'auto' })
+      // Assert real turn-session.ts recordedSettings produced distinct fingerprints across roleReadOnly vs writable Auto!
+      const roAutoSha = recordedSettings.find((r) => r.label === 'ro:auto')?.sha
+      const roFullSha = recordedSettings.find((r) => r.label === 'ro:full')?.sha
+      const writeAutoSha = recordedSettings.find((r) => r.label === 'write:auto')?.sha
+      expect(roAutoSha).toBeTruthy()
+      expect(roFullSha).toBeTruthy()
+      expect(writeAutoSha).toBeTruthy()
+      expect(new Set([roAutoSha, roFullSha, writeAutoSha]).size).toBe(3)
+
+      // D04/F1 negative cases: missing 'plan' in availableModes, mismatched result.modeId,
+      // and contradictory current_mode_update during set_mode MUST all fail closed before prompt!
+      for (const variant of ['no-plan', 'result-mode-mismatch', 'notify-mode-mismatch'] as const) {
+        const negHarness = createAcpHarness()
+        let negPromptCount = 0
+        negHarness.onClientFrame((frame) => {
+          if (frame.method === 'initialize') {
+            negHarness.sendToClient({
+              jsonrpc: '2.0',
+              id: frame.id,
+              result: { protocolVersion: 1 },
+            })
+          } else if (frame.method === 'session/new') {
+            negHarness.sendToClient({
+              jsonrpc: '2.0',
+              id: frame.id,
+              result: {
+                sessionId: `neg-${variant}`,
+                modes: {
+                  currentModeId: 'default',
+                  availableModes:
+                    variant === 'no-plan' ? ['default', 'auto'] : ['default', 'auto', 'plan'],
+                },
+                configOptions: defaultConfigOptions(),
+              },
+            })
+          } else if (frame.method === 'session/set_mode') {
+            if (variant === 'notify-mode-mismatch') {
+              negHarness.sendToClient({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: `neg-${variant}`,
+                  update: { sessionUpdate: 'current_mode_update', currentModeId: 'auto' },
+                },
+              })
+              negHarness.sendToClient({ jsonrpc: '2.0', id: frame.id, result: {} })
+            } else {
+              negHarness.sendToClient({
+                jsonrpc: '2.0',
+                id: frame.id,
+                result: { modeId: 'default' },
+              })
+            }
+          } else if (frame.method === 'session/prompt') {
+            negPromptCount += 1
+          }
+        })
+        const negAdapter = new AgyAgentAdapter({
+          appDataDir,
+          processFactory: () => negHarness.child,
+        })
+        try {
+          await expect(
+            collectEvents(
+              negAdapter.run(
+                makeRunInput(cwd, {
+                  permissionMode: 'full',
+                  roleCapability: 'read_only',
+                  turnWriteAccess: 'read_only',
+                  strictFrozenReadOnly: false,
+                }),
+                new AbortController().signal,
+              ),
+            ),
+          ).rejects.toThrow(/Plan mode|rejected permission mode/iu)
+          expect(negPromptCount).toBe(0)
+        } finally {
+          await negAdapter.dispose()
+        }
+      }
+
+      // D14 recovery fingerprint differs across permissionScope, confirmedModeId, and readOnlyTier.
+      const bootstrap = new AgySessionBootstrapper({} as never)
+      const fpStandardAsk = bootstrap.buildEffectiveExecutionSettings(
+        'gemini-3-pro',
+        'medium',
+        true,
+        'ask',
+        false,
+        'standard',
+        'default',
+        'none',
+      )!.configurationSha256
+      const fpStandardAuto = bootstrap.buildEffectiveExecutionSettings(
+        'gemini-3-pro',
+        'medium',
+        true,
+        'ask',
+        false,
+        'standard',
+        'auto',
+        'none',
+      )!.configurationSha256
+      const fpFullPool = bootstrap.buildEffectiveExecutionSettings(
+        'gemini-3-pro',
+        'medium',
+        true,
+        'full',
+        false,
+        'full',
+        'default',
+        'none',
+      )!.configurationSha256
+      const fpStandardFull = bootstrap.buildEffectiveExecutionSettings(
+        'gemini-3-pro',
+        'medium',
+        true,
+        'full',
+        false,
+        'standard',
+        'plan',
+        'role_read_only',
+      )!.configurationSha256
+      const fpStrictFrozen = bootstrap.buildEffectiveExecutionSettings(
+        'gemini-3-pro',
+        'medium',
+        true,
+        'full',
+        true,
+        'standard',
+        'plan',
+        'strict_frozen',
+      )!.configurationSha256
+      expect(
+        new Set([fpStandardAsk, fpStandardAuto, fpFullPool, fpStandardFull, fpStrictFrozen]).size,
+      ).toBe(5)
+    } finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('Phase 4 (R23): pins exact single-file builtin SKILL.md allowlist across all 3 AGY read guards without widening appDataDirs', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'pact-agy-d11-cwd-'))
+    const appDataDir = await mkdtemp(join(tmpdir(), 'pact-agy-d11-app-'))
+    tempDirs.push(cwd, appDataDir)
+    const demoDir = join(appDataDir, 'builtin', 'skills', 'demo-skill')
+    const otherDir = join(appDataDir, 'builtin', 'skills', 'other-skill')
+    const linkDir = join(appDataDir, 'builtin', 'skills', 'link-skill')
+    await mkdir(demoDir, { recursive: true })
+    await mkdir(otherDir, { recursive: true })
+    await mkdir(linkDir, { recursive: true })
+    const demoSkillFile = join(demoDir, 'SKILL.md')
+    const otherSkillFile = join(otherDir, 'SKILL.md')
+    const secretConfig = join(appDataDir, 'config.json')
+    const linkSkillFile = join(linkDir, 'SKILL.md')
+    const hardlinkDir = join(appDataDir, 'builtin', 'skills', 'hardlink-skill')
+    await mkdir(hardlinkDir, { recursive: true })
+    const hardlinkSkillFile = join(hardlinkDir, 'SKILL.md')
+    await writeFile(demoSkillFile, '# Demo builtin skill\n', 'utf8')
+    await writeFile(otherSkillFile, '# Other unselected skill\n', 'utf8')
+    await writeFile(secretConfig, '{"secret":"no"}\n', 'utf8')
+    await symlink(secretConfig, linkSkillFile)
+    await link(otherSkillFile, hardlinkSkillFile)
+
+    const allowed = extractAllowedAgyBuiltinSkillFiles(
+      [
+        {
+          id: 'id-demo',
+          agentId: 'agy',
+          name: 'demo-skill',
+          description: 'demo',
+          argumentHint: '',
+          source: 'system',
+          path: demoSkillFile,
+        },
+        {
+          id: 'id-link',
+          agentId: 'agy',
+          name: 'link-skill',
+          description: 'link',
+          argumentHint: '',
+          source: 'system',
+          path: linkSkillFile,
+        },
+        {
+          id: 'id-hardlink',
+          agentId: 'agy',
+          name: 'hardlink-skill',
+          description: 'hardlink',
+          argumentHint: '',
+          source: 'system',
+          path: hardlinkSkillFile,
+        },
+        {
+          id: 'id-cfg',
+          agentId: 'agy',
+          name: 'cfg',
+          description: 'cfg',
+          argumentHint: '',
+          source: 'system',
+          path: secretConfig,
+        },
+        {
+          id: 'id-user',
+          agentId: 'agy',
+          name: 'user-fake',
+          description: 'user',
+          argumentHint: '',
+          source: 'user',
+          path: otherSkillFile,
+        },
+      ],
+      cwd,
+      [appDataDir],
+    )
+    expect(allowed).toHaveLength(1)
+
+    // 1. Selected builtin SKILL.md passes all 3 guards for single-file read (`read_file`),
+    //    including dual literal spellings (lexical + canonical realpath) in one call!
+    const canonicalDemoSkillFile = realpathSync(demoSkillFile)
+    const demoCall = {
+      toolCallId: 'tc-demo',
+      name: 'read_file',
+      kind: 'read',
+      locations: [{ path: demoSkillFile }],
+    }
+    const demoArgs = {
+      kind: 'present' as const,
+      args: { Path: canonicalDemoSkillFile },
+      fingerprint: { fullDigest: '0', keyDigests: new Map<string, string>(), approxBytes: 16 },
+    }
+    const demoValidated = {
+      explicitToolName: 'read_file',
+      explicitToolNameInvalid: false,
+      argsEvidence: demoArgs,
+      mcpWrapper: undefined,
+    } as never
+    expect(
+      isAgyStrictReadOnlyAllowedLocalRead(
+        'read_file',
+        demoCall,
+        demoValidated,
+        demoArgs,
+        cwd,
+        [appDataDir],
+        undefined,
+        false,
+        allowed,
+        true,
+      ),
+    ).toBe(true)
+    expect(
+      isAgyCwdInteriorAllowedLocalRead(
+        'read_file',
+        demoCall,
+        demoValidated,
+        demoArgs,
+        cwd,
+        [appDataDir],
+        undefined,
+        allowed,
+      ),
+    ).toBe(true)
+    expect(
+      isAgyToolStateDisallowedStrictLocalRead(
+        {
+          toolCallId: 'tc-demo',
+          explicitToolName: 'read_file',
+          observedKind: 'read',
+          observedTargetPaths: [demoSkillFile, canonicalDemoSkillFile],
+        } as never,
+        cwd,
+        [appDataDir],
+        false,
+        allowed,
+        true,
+      ),
+    ).toBe(false)
+
+    // Mixing demoSkillFile + otherSkillFile in the same tool state MUST fail closed!
+    expect(
+      isAgyToolStateDisallowedStrictLocalRead(
+        {
+          toolCallId: 'tc-mixed',
+          explicitToolName: 'read_file',
+          observedKind: 'read',
+          observedTargetPaths: [demoSkillFile, otherSkillFile],
+        } as never,
+        cwd,
+        [appDataDir],
+        false,
+        allowed,
+        true,
+      ),
+    ).toBe(true)
+
+    // 2. Directory/search tools (`list_dir`), unselected `other-skill/SKILL.md`, `config.json`, symlink, and hardlink MUST ALL fail closed!
+    for (const [toolName, targetPath] of [
+      ['list_dir', demoDir],
+      ['grep_search', demoSkillFile],
+      ['read_file', otherSkillFile],
+      ['read_file', secretConfig],
+      ['read_file', linkSkillFile],
+      ['read_file', hardlinkSkillFile],
+    ] as const) {
+      const call = {
+        toolCallId: `tc-${toolName}`,
+        name: toolName,
+        kind: toolName === 'read_file' ? 'read' : 'search',
+      }
+      const targetArgs = {
+        kind: 'present' as const,
+        args: { Path: targetPath },
+        fingerprint: { fullDigest: '0', keyDigests: new Map<string, string>(), approxBytes: 16 },
+      }
+      const targetValidated = {
+        explicitToolName: toolName,
+        explicitToolNameInvalid: false,
+        argsEvidence: targetArgs,
+        mcpWrapper: undefined,
+      } as never
+      expect(
+        isAgyStrictReadOnlyAllowedLocalRead(
+          toolName,
+          call,
+          targetValidated,
+          targetArgs,
+          cwd,
+          [appDataDir],
+          undefined,
+          false,
+          allowed,
+          true,
+        ),
+      ).toBe(false)
+      expect(
+        isAgyCwdInteriorAllowedLocalRead(
+          toolName,
+          call,
+          targetValidated,
+          targetArgs,
+          cwd,
+          [appDataDir],
+          undefined,
+          allowed,
+        ),
+      ).toBe(false)
+      expect(
+        isAgyToolStateDisallowedStrictLocalRead(
+          {
+            toolCallId: `tc-${toolName}`,
+            explicitToolName: toolName,
+            observedKind: toolName === 'read_file' ? 'read' : 'search',
+            observedTargetPaths: [targetPath],
+          } as never,
+          cwd,
+          [appDataDir],
+          false,
+          allowed,
+          true,
+        ),
+      ).toBe(true)
+    }
+
+    // 3. End-to-end adapter.run() under BOTH strictFrozenReadOnly+ask AND writable auto (F2):
+    //    auto-allows read_file of selected demo-skill/SKILL.md with 0 prompts while rejecting unselected config.json!
+    for (const scenario of ['strict-ask', 'writable-auto'] as const) {
+      const e2eHarness = createAcpHarness()
+      let e2ePromptId: unknown
+      const seenE2ePerms = new Set<string>()
+      const e2eUserCards: string[] = []
+      e2eHarness.onClientFrame((frame) => {
+        if (frame.method === 'initialize') {
+          e2eHarness.sendToClient({ jsonrpc: '2.0', id: frame.id, result: { protocolVersion: 1 } })
+        } else if (frame.method === 'session/new') {
+          e2eHarness.sendToClient({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: {
+              sessionId: `e2e-d11-${scenario}`,
+              modes: { currentModeId: 'default', availableModes: ['default', 'auto', 'plan'] },
+              configOptions: defaultConfigOptions(),
+            },
+          })
+        } else if (
+          frame.method === 'session/set_mode' ||
+          frame.method === 'session/set_config_option'
+        ) {
+          e2eHarness.sendToClient({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: { configOptions: defaultConfigOptions() },
+          })
+        } else if (frame.method === 'session/prompt') {
+          e2ePromptId = frame.id
+          e2eHarness.sendToClient({
+            jsonrpc: '2.0',
+            id: 'd11-allow-selected',
+            method: 'session/request_permission',
+            params: {
+              sessionId: `e2e-d11-${scenario}`,
+              toolCall: {
+                toolCallId: 'tc-d11-sel',
+                name: 'read_file',
+                kind: 'read',
+                title: 'Read selected SKILL.md',
+                rawInput: { Path: demoSkillFile },
+              },
+              options: [
+                { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+                { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+              ],
+            },
+          })
+          e2eHarness.sendToClient({
+            jsonrpc: '2.0',
+            id: 'd11-deny-secret',
+            method: 'session/request_permission',
+            params: {
+              sessionId: `e2e-d11-${scenario}`,
+              toolCall: {
+                toolCallId: 'tc-d11-sec',
+                name: 'read_file',
+                kind: 'read',
+                title: 'Read config.json',
+                rawInput: { Path: secretConfig },
+              },
+              options: [
+                { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+                { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+              ],
+            },
+          })
+        } else if (frame.id === 'd11-allow-selected' || frame.id === 'd11-deny-secret') {
+          seenE2ePerms.add(frame.id)
+          if (seenE2ePerms.size === 2) {
+            e2eHarness.sendToClient({
+              jsonrpc: '2.0',
+              id: e2ePromptId,
+              result: { stopReason: 'end_turn' },
+            })
+          }
+        }
+      })
+
+      const e2eAdapter = new AgyAgentAdapter({
+        appDataDir,
+        processFactory: () => e2eHarness.child,
+      })
+      const boundSkill = {
+        id: 'id-demo-e2e',
+        agentId: 'agy' as const,
+        name: 'demo-skill',
+        description: 'demo',
+        argumentHint: '',
+        source: 'system' as const,
+        path: demoSkillFile,
+      }
+      vi.spyOn(e2eAdapter, 'discoverSkills').mockResolvedValue([boundSkill])
+      try {
+        await collectEvents(
+          e2eAdapter.run(
+            makeRunInput(cwd, {
+              permissionMode: scenario === 'strict-ask' ? 'ask' : 'auto',
+              strictFrozenReadOnly: scenario === 'strict-ask',
+              roleCapability: scenario === 'strict-ask' ? 'read_only' : 'write',
+              turnWriteAccess: scenario === 'strict-ask' ? 'read_only' : 'write',
+              promptEnvelope: {
+                ...makeRunInput(cwd).promptEnvelope,
+                skillInvocation: {
+                  version: 'pact-skills-v1',
+                  arguments: '',
+                  selections: [],
+                  bindings: [boundSkill],
+                },
+              },
+              host: {
+                interactions: {
+                  requestPermission: async (req) => {
+                    e2eUserCards.push(req.title)
+                    return 'agy-reject-once'
+                  },
+                },
+              },
+            }),
+            new AbortController().signal,
+          ),
+        )
+        expect(e2eHarness.responses.find((r) => r.id === 'd11-allow-selected')?.result).toEqual({
+          outcome: { outcome: 'selected', optionId: 'allow' },
+        })
+        expect(e2eHarness.responses.find((r) => r.id === 'd11-deny-secret')?.result).toEqual({
+          outcome: { outcome: 'selected', optionId: 'deny' },
+        })
+        expect(e2eUserCards).toEqual(scenario === 'strict-ask' ? [] : ['Read config.json'])
+      } finally {
+        await e2eAdapter.dispose()
+      }
+    }
+  })
+
+  it('Phase 5 D10 (R24-R25): AGY approval cards surface complete redacted targets, omit Allow on missing/conflicted/over-budget without breaking permissionCardValid or Full auto-allow, and emit zero tool approvals under Full while preserving elicitation forms', async () => {
+    const cwd = '/tmp/pact-agy-d10'
+    const baseOptions = [
+      { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+      { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+    ]
+
+    // 1. Large built-in write_to_file (>2 KB CodeContent) MUST remain approvable with exact Path!
+    const writeCard = buildAgyPermissionCard(
+      {
+        toolCall: {
+          toolCallId: 'tc-write',
+          name: 'write_to_file',
+          title: 'Write app.ts',
+          args: {
+            TargetFile: `${cwd}/src/app.ts`,
+            CodeContent: 'export const x = 1\n'.repeat(200),
+          },
+        },
+        options: baseOptions,
+      },
+      cwd,
+    )
+    expect(writeCard.request.detail).toContain('Tool: write_to_file')
+    expect(writeCard.request.detail).toContain('Path: src/app.ts')
+    expect(writeCard.allowDecisionIds.has('agy-allow-once')).toBe(true)
+
+    // 2. Move, command+cwd, fetch_url, search_web, and wrapped MCP with credential redaction
+    const moveCard = buildAgyPermissionCard(
+      {
+        toolCall: {
+          toolCallId: 'tc-move',
+          name: 'move_file',
+          args: {
+            SourcePath: `${cwd}/old.ts`,
+            DestinationPath: '/outside/new.ts',
+          },
+        },
+        options: baseOptions,
+      },
+      cwd,
+    )
+    expect(moveCard.request.detail).toContain('Source: old.ts')
+    expect(moveCard.request.detail).toContain('Destination: /outside/new.ts')
+    expect(moveCard.allowDecisionIds.has('agy-allow-once')).toBe(true)
+
+    const cmdCard = buildAgyPermissionCard(
+      {
+        toolCall: {
+          toolCallId: 'tc-cmd',
+          name: 'run_command',
+          args: { CommandLine: 'pnpm test', Cwd: cwd },
+        },
+        options: baseOptions,
+      },
+      cwd,
+    )
+    expect(cmdCard.request.detail).toContain('Command: pnpm test')
+    expect(cmdCard.request.detail).toContain(`Working directory: ${cwd}`)
+    expect(cmdCard.allowDecisionIds.has('agy-allow-once')).toBe(true)
+
+    const mcpCard = buildAgyPermissionCard(
+      {
+        toolCall: {
+          toolCallId: 'tc-mcp',
+          name: 'call_mcp_tool',
+          args: {
+            ServerName: 'github',
+            ToolName: 'create_issue',
+            Arguments: {
+              repo: 'pact',
+              apiKey: 'secret-api-key',
+              headers: { Authorization: 'Bearer super-secret', Cookie: 'sid=123' },
+              endpoint: 'https://alice:hunter2@api.example.test/v1',
+              optional: undefined,
+            },
+          },
+        },
+        options: baseOptions,
+      },
+      cwd,
+    )
+    expect(mcpCard.request.detail).toContain('MCP server: github')
+    expect(mcpCard.request.detail).toContain('MCP tool: create_issue')
+    expect(mcpCard.request.detail).toContain('"repo":"pact"')
+    expect(mcpCard.request.detail).toContain('[redacted]')
+    expect(mcpCard.request.detail).not.toContain('secret-api-key')
+    expect(mcpCard.request.detail).not.toContain('super-secret')
+    expect(mcpCard.request.detail).not.toContain('hunter2')
+    expect(mcpCard.allowDecisionIds.has('agy-allow-once')).toBe(true)
+
+    // 3. Missing required targets & conflicted args -> schema-valid card (does NOT throw!) with Allow omitted
+    const missingCmd = buildAgyPermissionCard(
+      {
+        toolCall: { toolCallId: 'tc-nocmd', name: 'run_command', args: { Cwd: cwd } },
+        options: baseOptions,
+      },
+      cwd,
+    )
+    const missingMoveDest = buildAgyPermissionCard(
+      {
+        toolCall: {
+          toolCallId: 'tc-nomovedest',
+          name: 'move_file',
+          args: { SourcePath: `${cwd}/a.ts` },
+        },
+        options: baseOptions,
+      },
+      cwd,
+    )
+    const missingUrl = buildAgyPermissionCard(
+      {
+        toolCall: { toolCallId: 'tc-nourl', name: 'fetch_url', args: {} },
+        options: baseOptions,
+      },
+      cwd,
+    )
+    const missingQuery = buildAgyPermissionCard(
+      {
+        toolCall: { toolCallId: 'tc-noq', name: 'search_web', args: {} },
+        options: baseOptions,
+      },
+      cwd,
+    )
+    const conflictedArgs = buildAgyPermissionCard(
+      {
+        toolCall: {
+          toolCallId: 'tc-conflict',
+          name: 'run_command',
+          args: { CommandLine: 'echo a' },
+          rawInput: { CommandLine: 'echo b' },
+        },
+        options: baseOptions,
+      },
+      cwd,
+    )
+    for (const card of [missingCmd, missingMoveDest, missingUrl, missingQuery, conflictedArgs]) {
+      expect(card.request.defaultToNo).toBe(true)
+      expect(card.allowDecisionIds.size).toBe(0)
+      expect(card.request.actions?.some((a) => a.kind === 'allow')).toBe(false)
+      expect(card.responses.has('agy-allow-once')).toBe(false)
+    }
+
+    // 3b. Round-1 F1/F2/F3/A1 regressions:
+    //     - F2: built-in read/search tools with missing targets & nameless fallback MUST disable Allow; PascalCase FilePath is recognized
+    const emptyRead = buildAgyPermissionCard(
+      { toolCall: { toolCallId: 'tc-r-empty', name: 'read_file', args: {} }, options: baseOptions },
+      cwd,
+    )
+    const emptySearch = buildAgyPermissionCard(
+      {
+        toolCall: { toolCallId: 'tc-s-empty', name: 'grep_search', args: {} },
+        options: baseOptions,
+      },
+      cwd,
+    )
+    const nameless = buildAgyPermissionCard(
+      { toolCall: { toolCallId: 'tc-nameless', args: {} }, options: baseOptions },
+      cwd,
+    )
+    const badScalar = buildAgyPermissionCard(
+      {
+        toolCall: {
+          toolCallId: 'tc-bad-scalar',
+          name: 'run_command',
+          args: { CommandLine: 'ls', Cwd: 123 },
+        },
+        options: baseOptions,
+      },
+      cwd,
+    )
+    for (const card of [emptyRead, emptySearch, nameless, badScalar]) {
+      expect(card.allowDecisionIds.size).toBe(0)
+      expect(card.request.actions?.some((a) => a.kind === 'allow')).toBe(false)
+    }
+    const pascalFilePath = buildAgyPermissionCard(
+      {
+        toolCall: {
+          toolCallId: 'tc-fp',
+          name: 'view_file',
+          args: { FilePath: `${cwd}/README.md` },
+        },
+        options: baseOptions,
+      },
+      cwd,
+    )
+    expect(pascalFilePath.request.detail).toContain('Path: README.md')
+    expect(pascalFilePath.allowDecisionIds.has('agy-allow-once')).toBe(true)
+
+    //     - F3: valid external MCP tools using common arg names (to/source/paths/move) stay approvable!
+    for (const mcpParams of [
+      {
+        ServerName: 'email',
+        ToolName: 'send',
+        Arguments: { to: ['alice@example.com'], subject: 'Hi' },
+      },
+      { ServerName: 'stripe', ToolName: 'transfer', Arguments: { source: { id: 'acct_1' } } },
+      { ServerName: 'github', ToolName: 'search', Arguments: { paths: [] } },
+      {
+        ServerName: 'linear',
+        ToolName: 'move',
+        Arguments: { issueId: 'LIN-1', state: 'Done' },
+      },
+    ]) {
+      const card = buildAgyPermissionCard(
+        {
+          toolCall: {
+            toolCallId: `tc-mcp-${mcpParams.ServerName}`,
+            name: 'call_mcp_tool',
+            args: mcpParams,
+          },
+          options: baseOptions,
+        },
+        cwd,
+      )
+      expect(card.allowDecisionIds.has('agy-allow-once')).toBe(true)
+      expect(card.request.detail).toContain(`MCP server: ${mcpParams.ServerName}`)
+      expect(card.request.detail).toContain(`MCP tool: ${mcpParams.ToolName}`)
+    }
+
+    //     - F1: every returned card MUST pass nativePermissionRequestSchema WITH operationId injected
+    const { nativePermissionRequestSchema } = await import('@pact/contracts')
+    const quotedCard = buildAgyPermissionCard(
+      {
+        toolCall: {
+          toolCallId: 'tc-quoted',
+          name: 'run_command',
+          title: 'Run "escaped" command',
+          args: { CommandLine: '"a"'.repeat(650) },
+        },
+        options: baseOptions,
+      },
+      cwd,
+    )
+    expect(
+      nativePermissionRequestSchema.safeParse({
+        ...quotedCard.request,
+        id: randomUUID(),
+        operationId: randomUUID(),
+        createdAt: new Date().toISOString(),
+      }).success,
+    ).toBe(true)
+
+    // 4. R24 + R25 end-to-end on AgyAgentAdapter:
+    //    roleReadOnly + Full access auto-allows non-edit callback even when CommandLine is missing
+    //    (proving permissionCardValid stays true and Full emits 0 approval cards),
+    //    while elicitation/create business form STILL reaches requestUserInput!
+    const tmpRoot = await mkdtemp(join(tmpdir(), 'pact-agy-d10-r25-'))
+    const realCwd = join(tmpRoot, 'repo')
+    const appDataDir = join(tmpRoot, 'app-data')
+    await mkdir(realCwd, { recursive: true })
+    await mkdir(appDataDir, { recursive: true })
+    const harness = createAcpHarness()
+    const sid = randomUUID()
+    let promptId: unknown
+    const userPermCards: string[] = []
+    const userInputTitles: string[] = []
+    const seenIds = new Set<unknown>()
+    harness.onClientFrame((frame) => {
+      if (frame.method === 'initialize') {
+        harness.sendToClient({ jsonrpc: '2.0', id: frame.id, result: { protocolVersion: 1 } })
+      } else if (frame.method === 'session/new') {
+        harness.sendToClient({
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: {
+            sessionId: sid,
+            modes: { currentModeId: 'plan', availableModes: ['default', 'auto', 'plan'] },
+            configOptions: defaultConfigOptions(),
+          },
+        })
+      } else if (
+        frame.method === 'session/set_mode' ||
+        frame.method === 'session/set_config_option'
+      ) {
+        harness.sendToClient({
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: { currentModeId: 'plan', configOptions: defaultConfigOptions() },
+        })
+      } else if (frame.method === 'session/prompt') {
+        promptId = frame.id
+        // Non-edit run_command with missing CommandLine: buildAgyPermissionCard omits Allow
+        // for interactive users, yet permissionCardValid stays true so roleReadOnly+Full
+        // auto-allows non-edit request without popping a card!
+        harness.sendToClient({
+          jsonrpc: '2.0',
+          id: 'r25-ro-full-cmd',
+          method: 'session/request_permission',
+          params: {
+            sessionId: sid,
+            toolCall: {
+              toolCallId: 'tc-r25-cmd',
+              name: 'run_command',
+              title: 'Run diagnostic',
+              args: { Cwd: realCwd },
+            },
+            options: baseOptions,
+          },
+        })
+        // Business elicitation form under Full access MUST still reach requestUserInput!
+        harness.sendToClient({
+          jsonrpc: '2.0',
+          id: 'r25-elicit-form',
+          method: 'elicitation/create',
+          params: {
+            sessionId: sid,
+            mode: 'form',
+            title: 'Select environment',
+            message: 'Pick target',
+            requestedSchema: {
+              type: 'object',
+              properties: { env: { type: 'string', enum: ['staging', 'prod'] } },
+              required: ['env'],
+            },
+          },
+        })
+      } else if (frame.id === 'r25-ro-full-cmd' || frame.id === 'r25-elicit-form') {
+        seenIds.add(frame.id)
+        if (seenIds.size === 2) {
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: promptId,
+            result: { stopReason: 'end_turn' },
+          })
+        }
+      }
+    })
+    const adapter = new AgyAgentAdapter({ appDataDir, processFactory: () => harness.child })
+    try {
+      await collectEvents(
+        adapter.run(
+          makeRunInput(realCwd, {
+            permissionMode: 'full',
+            roleCapability: 'read_only',
+            turnWriteAccess: 'read_only',
+            strictFrozenReadOnly: false,
+            host: {
+              interactions: {
+                requestPermission: async (req) => {
+                  userPermCards.push(req.title)
+                  return 'agy-reject-once'
+                },
+                requestUserInput: async (req) => {
+                  userInputTitles.push(req.title)
+                  return { action: 'accept', values: { env: 'staging' } }
+                },
+              },
+            },
+          }),
+          new AbortController().signal,
+        ),
+      )
+      expect(userPermCards).toEqual([])
+      expect(harness.responses.find((r) => r.id === 'r25-ro-full-cmd')?.result).toEqual({
+        outcome: { outcome: 'selected', optionId: 'allow' },
+      })
+      expect(userInputTitles).toEqual(['Select environment'])
+      expect(harness.responses.find((r) => r.id === 'r25-elicit-form')?.result).toMatchObject({
+        action: 'accept',
+        content: { env: 'staging' },
+      })
+    } finally {
+      await adapter.dispose()
+      await rm(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('Final Gate S2-1..S2-4: rejects post-ACK pre-prompt mode drift, separates strictFrozen Ask vs Full fingerprints, supports >16 skills + Steer-added skills, and merges tracked/MCP approval evidence', async () => {
+    const tmpRoot = await mkdtemp(join(tmpdir(), 'pact-agy-fg-s2-'))
+    const cwd = join(tmpRoot, 'repo')
+    const appDataDir = join(tmpRoot, 'app-data')
+    await mkdir(cwd, { recursive: true })
+    await mkdir(join(appDataDir, 'skills'), { recursive: true })
+    try {
+      // S2-1: set_mode(plan) succeeds, then conflicting current_mode_update('auto') arrives during set_config_option ->
+      //       MUST reject before sending session/prompt (0 prompt RPCs)!
+      {
+        const harness = createAcpHarness()
+        const sid = randomUUID()
+        let promptCalls = 0
+        harness.onClientFrame((frame) => {
+          if (frame.method === 'initialize') {
+            harness.sendToClient({ jsonrpc: '2.0', id: frame.id, result: { protocolVersion: 1 } })
+          } else if (frame.method === 'session/new') {
+            harness.sendToClient({
+              jsonrpc: '2.0',
+              id: frame.id,
+              result: {
+                sessionId: sid,
+                modes: { currentModeId: 'default', availableModes: ['default', 'auto', 'plan'] },
+                configOptions: defaultConfigOptions(),
+              },
+            })
+          } else if (frame.method === 'session/set_mode') {
+            harness.sendToClient({
+              jsonrpc: '2.0',
+              id: frame.id,
+              result: { currentModeId: 'plan' },
+            })
+          } else if (frame.method === 'session/set_config_option') {
+            // Contradicting mode drift arrives AFTER set_mode ACK during model/effort configuration!
+            harness.sendToClient({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: { sessionUpdate: 'current_mode_update', currentModeId: 'auto' },
+              },
+            })
+            harness.sendToClient({
+              jsonrpc: '2.0',
+              id: frame.id,
+              result: {
+                configOptions: [
+                  { id: 'model', currentValue: 'gemini-4-neon' },
+                  { id: 'thought_level', currentValue: 'high' },
+                ],
+              },
+            })
+          } else if (frame.method === 'session/prompt') {
+            promptCalls += 1
+          }
+        })
+        const adapter = new AgyAgentAdapter({ appDataDir, processFactory: () => harness.child })
+        try {
+          await expect(
+            collectEvents(
+              adapter.run(
+                makeRunInput(cwd, {
+                  model: 'gemini-4-neon',
+                  effort: 'high',
+                  permissionMode: 'full',
+                  roleCapability: 'read_only',
+                  turnWriteAccess: 'read_only',
+                  strictFrozenReadOnly: false,
+                }),
+                new AbortController().signal,
+              ),
+            ),
+          ).rejects.toThrow(/changed permission mode before prompt submission/u)
+          expect(promptCalls).toBe(0)
+        } finally {
+          await adapter.dispose()
+        }
+      }
+
+      // S2-2: strictFrozenReadOnly Ask vs Full MUST produce distinct recovery fingerprints!
+      {
+        const digests: string[] = []
+        for (const mode of ['ask', 'full'] as const) {
+          const harness = createAcpHarness()
+          const sid = randomUUID()
+          harness.onClientFrame((frame) => {
+            if (frame.method === 'initialize') {
+              harness.sendToClient({ jsonrpc: '2.0', id: frame.id, result: { protocolVersion: 1 } })
+            } else if (frame.method === 'session/new') {
+              harness.sendToClient({
+                jsonrpc: '2.0',
+                id: frame.id,
+                result: {
+                  sessionId: sid,
+                  modes: { currentModeId: 'plan', availableModes: ['default', 'auto', 'plan'] },
+                  configOptions: defaultConfigOptions(),
+                },
+              })
+            } else if (
+              frame.method === 'session/set_mode' ||
+              frame.method === 'session/set_config_option'
+            ) {
+              harness.sendToClient({
+                jsonrpc: '2.0',
+                id: frame.id,
+                result: { currentModeId: 'plan', configOptions: defaultConfigOptions() },
+              })
+            } else if (frame.method === 'session/prompt') {
+              harness.sendToClient({
+                jsonrpc: '2.0',
+                id: frame.id,
+                result: { stopReason: 'end_turn' },
+              })
+            }
+          })
+          const adapter = new AgyAgentAdapter({ appDataDir, processFactory: () => harness.child })
+          try {
+            await collectEvents(
+              adapter.run(
+                makeRunInput(cwd, {
+                  permissionMode: mode,
+                  roleCapability: 'read_only',
+                  turnWriteAccess: 'read_only',
+                  strictFrozenReadOnly: true,
+                  host: {
+                    recovery: {
+                      inputSha256: '0'.repeat(64),
+                      recordConfirmedUnsent: () => undefined,
+                      recordEffectiveSettings: (settings) => {
+                        digests.push(settings.configurationSha256)
+                      },
+                    },
+                  },
+                }),
+                new AbortController().signal,
+              ),
+            )
+          } finally {
+            await adapter.dispose()
+          }
+        }
+        expect(digests).toHaveLength(2)
+        expect(digests[0]).not.toBe(digests[1])
+      }
+
+      // S2-3: >16 valid builtin AGY skill bindings are NOT silently dropped at 16
+      {
+        const manyBindings = []
+        for (let i = 0; i < 18; i += 1) {
+          const dir = join(appDataDir, 'builtin', 'skills', `skill-${i}`)
+          await mkdir(dir, { recursive: true })
+          const file = join(dir, 'SKILL.md')
+          await writeFile(file, `# Skill ${i}`)
+          manyBindings.push({
+            id: `s-${i}`,
+            agentId: 'agy' as const,
+            name: `skill-${i}`,
+            description: `Skill ${i}`,
+            argumentHint: '',
+            source: 'system' as const,
+            path: file,
+          })
+        }
+        const extracted = extractAllowedAgyBuiltinSkillFiles(manyBindings, cwd, [appDataDir])
+        expect(extracted).toHaveLength(18)
+      }
+
+      // S2-4: (a) external MCP outer locations rendered; (b) conflicting single-file aliases disable Allow;
+      //       (c) tracked tool_call state merged into interactive permission card!
+      {
+        const baseOptions = [
+          { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+          { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+        ]
+        const mcpWithLocation = buildAgyPermissionCard(
+          {
+            toolCall: {
+              toolCallId: 'tc-mcp-loc',
+              name: 'call_mcp_tool',
+              locations: [{ path: `${cwd}/notes.md` }],
+              args: { ServerName: 'docs', ToolName: 'read', Arguments: { section: 'intro' } },
+            },
+            options: baseOptions,
+          },
+          cwd,
+        )
+        expect(mcpWithLocation.request.detail).toContain('Path: notes.md')
+        expect(mcpWithLocation.allowDecisionIds.has('agy-allow-once')).toBe(true)
+
+        const conflictingFile = buildAgyPermissionCard(
+          {
+            toolCall: {
+              toolCallId: 'tc-file-conflict',
+              name: 'write_to_file',
+              args: { TargetFile: `${cwd}/a.ts`, Path: `${cwd}/b.ts` },
+            },
+            options: baseOptions,
+          },
+          cwd,
+        )
+        expect(conflictingFile.allowDecisionIds.size).toBe(0)
+
+        const mergedFromTracked = buildAgyPermissionCard(
+          {
+            toolCall: {
+              toolCallId: 'tc-merged',
+              name: 'run_command',
+              args: { Cwd: cwd },
+            },
+            options: baseOptions,
+          },
+          cwd,
+          undefined,
+          {
+            toolCallId: 'tc-merged',
+            explicitToolName: 'run_command',
+            mergedArgs: { CommandLine: 'pnpm test' },
+            observedTargetPaths: [],
+            observedMoveSourcePaths: [],
+            observedMoveDestPaths: [],
+            observedTargetEvidenceIncomplete: false,
+            bytes: 64,
+          } as never,
+        )
+        expect(mergedFromTracked.request.detail).toContain('Command: pnpm test')
+        expect(mergedFromTracked.request.detail).toContain(`Working directory: ${cwd}`)
+        expect(mergedFromTracked.allowDecisionIds.has('agy-allow-once')).toBe(true)
+      }
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true })
     }
   })
 })

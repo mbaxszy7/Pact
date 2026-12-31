@@ -90,7 +90,6 @@ import {
   describeTool,
   isWindowsCodexSandboxPolicyError,
   observeThreadTitle,
-  permissionReadback,
   reasoningSummary,
   relayPermissionInputFromRun,
   resolveCodexThreadConfiguration,
@@ -696,6 +695,7 @@ export class CodexTurnSession {
             input.permissionMode,
             {
               serverName: mcpServerName,
+              targetThreadId: input.nativeSessionId,
               readOnly: effectiveReadOnly,
               strictFrozenReadOnly,
               roleReadOnly,
@@ -740,6 +740,8 @@ export class CodexTurnSession {
         input.permissionMode,
         {
           serverName: mcpServerName,
+          freshThread: !input.nativeSessionId,
+          targetThreadId: input.nativeSessionId,
           readOnly: effectiveReadOnly,
           strictFrozenReadOnly,
           roleReadOnly,
@@ -805,13 +807,8 @@ export class CodexTurnSession {
       foregroundScope.add('peer_tool_turn', () =>
         this.runtime.peerToolServer.endTurn(activePeerReceipt),
       )
-      const phasePolicy = strictFrozenReadOnly
-        ? {
-            approvalPolicy: 'never',
-            approvalsReviewer: 'user',
-            sandboxPolicy: { type: 'readOnly', networkAccess: false },
-          }
-        : toolConfig.settingsPolicy
+      let phasePolicy = toolConfig.settingsPolicy
+      let confirmedForkPolicy: object | undefined
       const forceStartupPolicy = strictFrozenReadOnly || roleReadOnly
       const nativeConnection = connection
       observer.attachSubscriptions(nativeConnection, releaseScope)
@@ -944,18 +941,16 @@ export class CodexTurnSession {
                         : new Error('Auto-fork cancelled.')
                     }
 
-                    const cleanupUncommittedFork = (uncommittedId: string): void => {
-                      void unsubscribeAndConfirmCodexThreadUnload(
+                    const cleanupUncommittedFork = async (uncommittedId: string) => {
+                      const unloaded = await unsubscribeAndConfirmCodexThreadUnload(
                         activeConnection,
                         uncommittedId,
                         1_000,
-                      ).then((unloaded) => {
-                        if (!unloaded) {
-                          this.runtime.connections.rememberThread(uncommittedId)
-                          this.runtime.loadedThreadOwnersEvicted = true
-                        }
-                        return undefined
-                      })
+                      )
+                      if (!unloaded && this.runtime.connection === activeConnection) {
+                        this.runtime.connections.rememberThread(uncommittedId)
+                        this.runtime.loadedThreadOwnersEvicted = true
+                      }
                     }
 
                     const forkConfig = Object.fromEntries(
@@ -996,7 +991,7 @@ export class CodexTurnSession {
                               ? Reflect.get(lateThread, 'id')
                               : undefined
                           if (typeof lateId === 'string' && lateId && lateId !== occupiedThreadId) {
-                            cleanupUncommittedFork(lateId)
+                            void cleanupUncommittedFork(lateId)
                           }
                         },
                       })
@@ -1023,7 +1018,7 @@ export class CodexTurnSession {
                       return { status: 'unavailable' }
                     }
                     if (forkSignal.aborted) {
-                      cleanupUncommittedFork(forkedThreadId)
+                      await cleanupUncommittedFork(forkedThreadId)
                       throw forkSignal.reason instanceof Error
                         ? forkSignal.reason
                         : new Error('Auto-fork cancelled before commit.')
@@ -1033,17 +1028,27 @@ export class CodexTurnSession {
                       | { readonly ok: false }
                       | undefined
                     try {
+                      confirmedForkPolicy = await this.runtime.connections.applyPermissionSettings(
+                        activeConnection,
+                        forkedThreadId,
+                        phasePolicy,
+                        forkSignal,
+                        forkResp,
+                        background,
+                        () => observer.maybeSettle(),
+                      )
+                      forkSignal.throwIfAborted()
                       committed = input.host?.lifecycle?.commitOccupiedForkRebind?.({
                         oldNativeSessionId: occupiedThreadId,
                         newNativeSessionId: forkedThreadId,
                         executorId: activeConnection.executorId,
                       })
                     } catch (commitError) {
-                      cleanupUncommittedFork(forkedThreadId)
+                      await cleanupUncommittedFork(forkedThreadId)
                       throw commitError
                     }
                     if (!committed?.ok) {
-                      cleanupUncommittedFork(forkedThreadId)
+                      await cleanupUncommittedFork(forkedThreadId)
                       return { status: 'unavailable' }
                     }
                     recordDiagnostic({
@@ -1276,7 +1281,10 @@ export class CodexTurnSession {
         observer.replayEarly()
         let appliedPolicy: object
         try {
-          if (input.nativeSessionId || forceStartupPolicy)
+          if (!phasePolicy && toolConfig.resolveStartupPolicy)
+            phasePolicy = toolConfig.resolveStartupPolicy(message)
+          if (autoForkedThreadId && confirmedForkPolicy) appliedPolicy = confirmedForkPolicy
+          else if (input.nativeSessionId || forceStartupPolicy)
             appliedPolicy = await this.runtime.connections.applyPermissionSettings(
               connection,
               resolvedThreadId,
@@ -1285,10 +1293,12 @@ export class CodexTurnSession {
               message,
               background,
               () => observer.maybeSettle(),
+              !!toolConfig.resolveStartupPolicy,
             )
           else {
-            confirmPermissionMode(message, input.permissionMode)
-            appliedPolicy = permissionReadback(message)
+            const readback = confirmPermissionMode(message, input.permissionMode)
+            toolConfig.rememberNative?.(readback)
+            appliedPolicy = readback
           }
         } catch (error) {
           background.rootNotStarted = true

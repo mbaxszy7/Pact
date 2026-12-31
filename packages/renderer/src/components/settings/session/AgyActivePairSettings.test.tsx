@@ -488,7 +488,7 @@ describe('Module 1 settings: Lead + Chief Advisor, 3-CLI catalog loading, and An
 
     expect(
       screen.getByRole('button', {
-        name: 'Lead permissions for the next task: Ask for approval',
+        name: 'Session permissions for the next task: Ask for approval',
       }),
     ).toBeTruthy()
     expect(screen.getByRole('button', { name: 'Lead speed: Native' })).toBeTruthy()

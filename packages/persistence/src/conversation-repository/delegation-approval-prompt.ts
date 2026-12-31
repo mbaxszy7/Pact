@@ -73,7 +73,7 @@ export function clarificationApprovalJson(): string {
   } satisfies RoleDelegationApprovalPrompt)
 }
 
-function matchesRisk(prompt: StoredDelegationApprovalPrompt, gate: BindingWriteGate) {
+export function matchesRisk(prompt: StoredDelegationApprovalPrompt, gate: BindingWriteGate) {
   return (
     gate.kind === 'unconfirmed' &&
     prompt.risk?.bindingGeneration === gate.bindingGeneration &&

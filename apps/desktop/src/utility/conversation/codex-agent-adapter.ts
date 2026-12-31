@@ -106,6 +106,7 @@ export {
 export class CodexAgentAdapter implements AgentAdapter {
   readonly id = 'codex' as const
   private readonly runtime: CodexAdapterRuntime
+  private occupiedForks = 0
   private readonly connections: CodexConnectionManager
   private readonly lifecycle: CodexLifecycleCoordinator
 
@@ -146,7 +147,8 @@ export class CodexAgentAdapter implements AgentAdapter {
       processFactory,
       nativeReadOptions,
       ipcTraffic,
-      shouldDeferIdleDisconnect,
+      shouldDeferIdleDisconnect: () =>
+        this.occupiedForks > 0 || Boolean(shouldDeferIdleDisconnect?.()),
       writerReleaseTracker,
       latestExecutorId: randomUUID(),
       evidenceCacheWork,
@@ -263,6 +265,19 @@ export class CodexAgentAdapter implements AgentAdapter {
         false,
       )
     }
+    this.occupiedForks++
+    try {
+      return await this.createOccupiedFork(input, signal)
+    } finally {
+      this.occupiedForks--
+      this.connections.scheduleIdleDisconnect()
+    }
+  }
+
+  private async createOccupiedFork(
+    input: Parameters<CodexAgentAdapter['forkOccupiedThread']>[0],
+    signal: AbortSignal,
+  ) {
     const connection = await this.connections.ensureConnection(input.cwd, signal)
     await this.connections.initializeConnection(connection, signal)
     const isSideChat = input.sideChat === true
@@ -281,6 +296,7 @@ export class CodexAgentAdapter implements AgentAdapter {
       input.permissionMode,
       {
         serverName: mcpServerName,
+        targetThreadId: input.nativeSessionId,
         readOnly: input.readOnly,
       },
     )
@@ -337,7 +353,7 @@ export class CodexAgentAdapter implements AgentAdapter {
         ) {
           void unsubscribeAndConfirmCodexThreadUnload(connection, lateThreadId, 1_000).then(
             (unloaded) => {
-              if (!unloaded) {
+              if (!unloaded && this.runtime.connection === connection) {
                 this.connections.rememberThread(lateThreadId)
                 this.runtime.loadedThreadOwnersEvicted = true
               }
@@ -366,20 +382,30 @@ export class CodexAgentAdapter implements AgentAdapter {
         false,
       )
     }
-    // Always attempt confirmed unload so the next turn resumes with fresh per-turn MCP config
-    // and Pact does not hold an idle writer lock while the user edits their draft.
-    const unloaded = await unsubscribeAndConfirmCodexThreadUnload(connection, forkedThreadId, 1_000)
-    if (!unloaded) {
-      // Force cold reconnect on the next turn so turn-session never reuses stale fork MCP config.
-      this.connections.rememberThread(forkedThreadId)
-      this.runtime.loadedThreadOwnersEvicted = true
+    try {
+      await this.connections.applyPermissionSettings(
+        connection,
+        forkedThreadId,
+        toolConfig.settingsPolicy,
+        signal,
+        response,
+      )
+    } finally {
+      const unloaded = await unsubscribeAndConfirmCodexThreadUnload(
+        connection,
+        forkedThreadId,
+        1_000,
+      )
+      if (!unloaded && this.runtime.connection === connection) {
+        this.connections.rememberThread(forkedThreadId)
+        this.runtime.loadedThreadOwnersEvicted = true
+      }
     }
     if (signal.aborted) {
       throw signal.reason instanceof Error
         ? signal.reason
         : new Error('Codex occupied thread fork cancelled.')
     }
-    this.connections.scheduleIdleDisconnect()
     return { forkedThreadId, executorId: connection.executorId }
   }
 

@@ -56,7 +56,11 @@ import { assertSessionAvailable } from '../workspace-archive-repository.js'
 import { collaboration } from './collaboration-document-queries.js'
 import { saveCollaboration } from './collaboration-stage-queries.js'
 import { freezeDelegatedWorkflowSources } from './delegated-workflow-sources.js'
-import { reconcileApprovalTx, storedApprovalPrompt } from './delegation-approval-prompt.js'
+import {
+  matchesRisk,
+  reconcileApprovalTx,
+  storedApprovalPrompt,
+} from './delegation-approval-prompt.js'
 import { admitsDelegationBackground, ordinaryLiveParent } from './delegation-background.js'
 import { cancelSupersededWriteTx } from './delegation-user-input.js'
 import { cancelSupersededClarificationTx } from './fanout-delegation-queries.js'
@@ -72,7 +76,7 @@ import {
   cancelStaleRoleDelegationTx,
   resolveDelegationResumeTargetTx,
   clearAwaitingDelegationOnPlanTx,
-  evaluateApprovalBaseKindTx,
+  evaluateWriteApprovalTx,
   findRestartPausedWorkflowTaskForDelegation,
   isLeadRunSupersededTx,
   MAX_RESULT_SUMMARY_CHARS,
@@ -102,15 +106,70 @@ function checkApprovalTx(
     row.turnWriteAccess === 'write' && row.rolePersistence === 'persistent'
       ? bindingWriteGate(host, row.sessionId, row.targetRoleId)
       : { kind: 'clear' as const }
-  const baseKind =
+  if (gate.kind === 'active')
+    return reconcileApprovalTx(transaction, row, undefined, isGitRepo, gate, now)
+  const approval =
     row.capability === 'read_only'
       ? 'read_only_ask'
-      : (evaluateApprovalBaseKindTx(transaction, row, isGitRepo) ??
-        (transaction.get(
-          sql`SELECT 1 FROM workspace_review_evidence WHERE run_id=${row.parentRunId} AND delivery IS NOT NULL AND verified=0`,
+      : evaluateWriteApprovalTx(transaction, row, isGitRepo)
+  const hasUnverifiedReview = () =>
+    transaction.get(
+      sql`SELECT 1 FROM workspace_review_evidence WHERE run_id=${row.parentRunId} AND delivery IS NOT NULL AND verified=0`,
+    )
+  if (approval === 'full') {
+    // A mode switch preserves an existing decision or prompt only for the risk it covers.
+    const stored =
+      row.status === 'queued_on_turn' ? undefined : storedApprovalPrompt(row.approvalPromptJson)
+    const uncoveredRisk =
+      gate.kind === 'unconfirmed' &&
+      (!stored || !matchesRisk(stored, gate) || (!isGitRepo && !stored.noGitUndo))
+    const unverifiedReview = !uncoveredRisk && !stored?.baseKind && hasUnverifiedReview()
+    if ((row.status !== 'queued_on_turn' && !stored) || uncoveredRisk || unverifiedReview) {
+      // Compare the entire original prompt (including its ID and risk fingerprint).
+      const failed = transaction
+        .update(roleDelegations)
+        .set({
+          status: 'failed',
+          approvalPromptJson: null,
+          waitingForWriteLease: false,
+          declineCode: uncoveredRisk ? 'background_work_unconfirmed' : 'dispatch_failed',
+          declineReason: uncoveredRisk
+            ? 'The previous write by this role is unconfirmed. Resolve its recovery before delegating another edit.'
+            : unverifiedReview
+              ? 'Workspace review evidence is unverified. Recheck the workspace before delegating edits.'
+              : 'This delegation approval is no longer valid.',
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(roleDelegations.id, row.id),
+            eq(roleDelegations.status, row.status),
+            isNull(roleDelegations.specialistRunId),
+            row.approvalPromptJson === null
+              ? isNull(roleDelegations.approvalPromptJson)
+              : eq(roleDelegations.approvalPromptJson, row.approvalPromptJson),
+          ),
         )
-          ? 'write_git'
-          : undefined))
+        .returning()
+        .get()
+      if (!failed) throw new RunOperationConflictError('The delegation changed before settlement.')
+      appendAgentEvent(transaction, {
+        sessionId: row.sessionId,
+        runId: row.parentRunId,
+        eventType: 'delegation.failed',
+        payload: JSON.stringify({
+          ...delegationSettlementMetadata('failed', null, null, false),
+          delegationId: row.id,
+          targetRoleSlug: row.targetRoleSlug,
+          reason: failed.declineCode,
+        }),
+        createdAt: now,
+      })
+      return failed
+    }
+    return undefined
+  }
+  const baseKind = approval ?? (hasUnverifiedReview() ? 'write_git' : undefined)
   return reconcileApprovalTx(transaction, row, baseKind, isGitRepo, gate, now)
 }
 
@@ -132,6 +191,7 @@ export function prepareDelegationApproval(
   })
   if (!waiting) return undefined
   return {
+    blocked: waiting.status === 'failed',
     delegation: toDelegationRecord(waiting),
     patch: host.metadataPatch(waiting.sessionId),
   }
@@ -194,7 +254,13 @@ function checkDelegationParent(
 }
 
 export type DelegationDecisionOutcome = {
-  readonly action: 'approved' | 'declined' | 'already_started' | 'stale_cancelled' | 'reclassified'
+  readonly action:
+    | 'approved'
+    | 'declined'
+    | 'already_started'
+    | 'stale_cancelled'
+    | 'reclassified'
+    | 'blocked'
   readonly delegation: StoredRoleDelegationRecord
   readonly patch: ConversationPatch
 }
@@ -229,6 +295,24 @@ export function recordDelegationDecision(
       throw new RunOperationConflictError('This delegation request is no longer available.')
     }
     const prompt = storedApprovalPrompt(row.approvalPromptJson)
+    // Invalid risk metadata can invalidate a prompt without invalidating its identity.
+    if (
+      !prompt &&
+      row.status === 'awaiting_approval' &&
+      row.specialistRunId === null &&
+      row.approvalPromptJson &&
+      transaction.get(sql`SELECT 1 WHERE CASE WHEN json_valid(${row.approvalPromptJson})
+        THEN json_extract(${row.approvalPromptJson}, '$.promptId') END = ${input.expectedPromptId}`)
+    ) {
+      const checked = checkApprovalTx(
+        host,
+        transaction,
+        row,
+        input.isGitRepo,
+        new Date().toISOString(),
+      )
+      if (checked?.status === 'failed') return { action: 'blocked' as const, row: checked }
+    }
     if (
       !row.approvalPromptJson ||
       !prompt ||
@@ -328,6 +412,8 @@ export function recordDelegationDecision(
     // Re-evaluate live Git and quota conditions so stale approval prompts cannot grant invalid
     // session policies or launch non-Git writes under an outdated Git-with-Undo prompt (I12).
     const updatedPrompt = checkApprovalTx(host, transaction, row, input.isGitRepo, now)
+    if (updatedPrompt?.status === 'failed')
+      return { action: 'blocked' as const, row: updatedPrompt }
     if (updatedPrompt) return { action: 'reclassified' as const, row: updatedPrompt }
 
     if (input.decision === 'allow_session') {
@@ -634,6 +720,7 @@ export type BeginDelegatedSpecialistRunResult =
       readonly reason:
         | 'role_changed'
         | 'reapproval_required'
+        | 'dispatch_failed'
         | 'write_forbidden'
         | 'plan_superseded'
       readonly delegation: StoredRoleDelegationRecord
@@ -915,7 +1002,10 @@ export function beginDelegatedSpecialistRun(
       if (waiting)
         return {
           kind: 'blocked' as const,
-          reason: 'reapproval_required' as const,
+          reason:
+            waiting.status === 'failed'
+              ? ('dispatch_failed' as const)
+              : ('reapproval_required' as const),
           delegation: waiting,
         }
     }

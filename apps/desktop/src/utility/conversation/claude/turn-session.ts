@@ -27,6 +27,7 @@ import {
   PermissionModeRejectedError,
 } from '../agent-execution-error'
 import { ClaudeAnswerAssembler } from '../claude-answer-assembler'
+import { CLAUDE_FROZEN_SKILL_MESSAGE, hasClaudeNativeSkill } from '../collaboration-prompt'
 import { nativeEffectsUncertain, nativeFileChangesSettled } from '../native-file-changes'
 import { NativePermissionWait } from '../native-permission-wait'
 import { NativeWorkingMemory } from '../native-working-memory'
@@ -2091,6 +2092,14 @@ export class ClaudeTurnSession {
         yield* this.runReusedLiveSession(live, live.signature, undefined)
         return
       }
+      if (
+        (this.policy.strictFrozenReadOnly || this.policy.nativePlanning) &&
+        hasClaudeNativeSkill(this.input.promptEnvelope.skillInvocation)
+      ) {
+        this.request.nativeNotStarted = true
+        this.kernel.recordDispatch('rejected', this.resolvedSessionId, this.nativeExecutorId)
+        throw new AgentExecutionError('permission_blocked', CLAUDE_FROZEN_SKILL_MESSAGE, false)
+      }
       const selection = await acquireClaudeLiveSession({
         liveSessions: this.runtime.liveSessions,
         input: this.input,
@@ -2165,7 +2174,10 @@ export class ClaudeTurnSession {
       if (error instanceof PermissionModeRejectedError && !this.request.deliveryAttempted) {
         this.permissionRefused = true
         this.kernel.recordDispatch('rejected', this.resolvedSessionId, this.nativeExecutorId)
-        if (this.policy.effectivePermissionMode === 'full') {
+        if (
+          this.policy.effectivePermissionMode === 'full' ||
+          this.policy.effectivePermissionMode === 'native'
+        ) {
           this.request.nativeNotStarted = true
           this.request.cancelStartup(true)
           if (this.liveSession) void this.liveSession.close()

@@ -51,6 +51,14 @@ import {
   codexApprovalActions,
   nativeProfileLines,
   normalizeSandboxPolicy,
+  codexSettingsDigest,
+  nativeBaselineAllowsNetwork,
+  permissionParams,
+  profileMatchesSandbox,
+  validatedNativeBaseline,
+  type CodexNativePermissionBaseline,
+  type CodexPermissionProbe,
+  type CodexFeatureInventory,
   permissionReadback,
   samePermissionPolicy,
   type ApprovalItem,
@@ -146,10 +154,117 @@ export async function resolveCodexModelDefaults(
   }
 }
 
+export function codexEnvironmentKey(
+  executable: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): string {
+  return (
+    codexFeatureProbeCacheKey(executable, cwd, env) ??
+    createHash('sha256').update(JSON.stringify({ executable, cwd, env })).digest('hex')
+  )
+}
+
+function configuredReadOnlyNativeNetwork(config: object): boolean | undefined {
+  if (Reflect.get(config, 'default_permissions') != null) return undefined
+  const mode = Reflect.get(config, 'sandbox_mode')
+  if (mode == null || mode === 'read-only') return false
+  if (mode === 'danger-full-access') return true
+  if (mode !== 'workspace-write') return undefined
+  const table = Reflect.get(config, 'sandbox_workspace_write')
+  if (table == null) return false
+  if (typeof table !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(table)))
+    return undefined
+  return Reflect.get(table, 'network_access') === true
+}
+
+function configuredBaseline(config: object, cwd: string) {
+  if (typeof Reflect.get(config, 'approval_policy') !== 'string') return undefined
+  const profile: unknown = Reflect.get(config, 'default_permissions') ?? null
+  let mode: unknown = Reflect.get(config, 'sandbox_mode')
+  if (profile !== null) {
+    const builtin =
+      profile === ':workspace'
+        ? 'workspace-write'
+        : profile === ':read-only'
+          ? 'read-only'
+          : profile === ':danger-full-access'
+            ? 'danger-full-access'
+            : undefined
+    if (!builtin || (mode != null && mode !== builtin)) return undefined
+    mode = builtin
+  }
+  let sandbox: object
+  if (mode === 'danger-full-access') sandbox = { type: 'dangerFullAccess' }
+  else if (mode === 'read-only') sandbox = { type: 'readOnly', networkAccess: false }
+  else if (mode === 'workspace-write') {
+    const table = Reflect.get(config, 'sandbox_workspace_write') ?? {}
+    if (typeof table !== 'object' || Array.isArray(table)) return undefined
+    const roots = Reflect.get(table, 'writable_roots') ?? []
+    if (
+      !Array.isArray(roots) ||
+      !roots.every((root) => typeof root === 'string' && root.length > 0)
+    )
+      return undefined
+    sandbox = {
+      type: 'workspaceWrite',
+      writableRoots: [...new Set(roots.map((root) => resolvePath(cwd, root)))]
+        .filter((root) => root !== resolvePath(cwd))
+        .toSorted(),
+      networkAccess: Reflect.get(table, 'network_access') ?? false,
+      excludeTmpdirEnvVar: Reflect.get(table, 'exclude_tmpdir_env_var') ?? false,
+      excludeSlashTmp: Reflect.get(table, 'exclude_slash_tmp') ?? false,
+    }
+  } else return undefined
+  return validatedNativeBaseline(
+    Reflect.get(config, 'approval_policy'),
+    Reflect.get(config, 'approvals_reviewer'),
+    sandbox,
+    profile,
+  )
+}
+
+export function disableCodexMcpServers(names: readonly string[]): Record<string, boolean> {
+  const overrides: Record<string, boolean> = {}
+  for (const name of names) {
+    const key = /^[A-Za-z0-9_-]+$/u.test(name) ? name : JSON.stringify(name)
+    overrides[`mcp_servers.${key}.enabled`] = false
+  }
+  return overrides
+}
+
+function checkPermissionDiscovery(signal: AbortSignal): void {
+  if (signal.aborted)
+    throw new AgentExecutionError(
+      'user_stopped',
+      'Codex Native permission discovery was cancelled.',
+      false,
+    )
+}
+
+interface NativeDefaultsEntry {
+  key: string
+  expires: number
+  baseline?: CodexNativePermissionBaseline
+  readOnlyPolicy?: Pick<CodexNativePermissionBaseline, 'approvalPolicy' | 'approvalsReviewer'> & {
+    sandboxPolicy: { type: 'readOnly'; networkAccess: boolean }
+  }
+  readOnlyProbeThreadId?: string
+  probeThreadId?: string
+  pending?: {
+    readOnly: boolean
+    controller: AbortController
+    waiters: number
+    task: Promise<CodexPermissionProbe>
+  }
+}
+
 /**
  * Deep connection, process-group, permission-relay, and settings manager for Codex app-server.
  */
 export class CodexConnectionManager implements CodexConnectionManagerPort {
+  // One active executor/CWD per manager. Never retain the raw configuration.
+  private nativeDefaults: NativeDefaultsEntry | undefined
   private readonly closingConnections = new Map<CodexAppServerConnection, Promise<void>>()
   private readonly unconfirmedClosingConnections = new Map<CodexAppServerConnection, Error>()
   private readonly closingOrphanedClosings = new Set<Promise<void>>()
@@ -199,8 +314,12 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
   }
 
   private updateBoundedUnconfirmedProbe(): void {
+    // A failed inspection still owns its reader slot even without a disposal waiter.
+    const reader = this.runtime.nativeInspection?.connection
     const shouldProbe =
-      this.physicalReleaseWaiters.size > 0 && this.hasProbeableUnconfirmedClosings()
+      (this.physicalReleaseWaiters.size > 0 ||
+        (reader && this.unconfirmedClosingConnections.has(reader))) &&
+      this.hasProbeableUnconfirmedClosings()
     if (!shouldProbe) {
       this.stopBoundedUnconfirmedProbe()
       return
@@ -372,7 +491,7 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
         ) {
           await reader.connection.whenPhysicallyReleased()
         }
-        await reader.connection?.close(new Error('Native history reader is shutting down.'))
+        if (!reader.connection?.isPhysicallyReleased) await reader.closing
       })
     }
     this.runtime.terminalEvidence.clear()
@@ -542,6 +661,26 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
       return
     }
     if (roleReadOnly) {
+      const context = Reflect.get(params, 'networkApprovalContext')
+      if (
+        !permissions &&
+        (method !== 'item/commandExecution/requestApproval' ||
+          !context ||
+          typeof context !== 'object' ||
+          Array.isArray(context) ||
+          typeof context.host !== 'string' ||
+          !context.host.trim() ||
+          Reflect.get(params, 'kind') === 'writeStdin' ||
+          ['additionalPermissions', 'permissions', 'fileSystem', 'grantRoot', 'fileChanges'].some(
+            (field) => Reflect.get(params, field) != null,
+          ))
+      ) {
+        await connection.respondError(
+          id,
+          'Command escalations outside the read-only sandbox are disabled for this read-only role.',
+        )
+        return
+      }
       const requestedProfile = Reflect.get(
         params,
         permissions ? 'permissions' : 'additionalPermissions',
@@ -656,9 +795,7 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
       network != null &&
       (typeof network !== 'object' ||
         typeof Reflect.get(network, 'host') !== 'string' ||
-        !['http', 'https', 'socks5Tcp', 'socks5Udp'].includes(
-          String(Reflect.get(network, 'protocol')),
-        ) ||
+        !['http', 'https', 'socks5Tcp', 'socks5Udp'].includes(Reflect.get(network, 'protocol')) ||
         Object.keys(network).some((field) => !['host', 'protocol'].includes(field)))
     ) {
       await connection.respondError(
@@ -793,11 +930,7 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     )
     const env = codexProcessEnvironment(storageRoot)
     // A bounded digest is retained, never the environment or its credential values.
-    const key =
-      codexFeatureProbeCacheKey(this.runtime.executablePath, cwd, env) ??
-      createHash('sha256')
-        .update(JSON.stringify({ executable: this.runtime.executablePath, cwd, env }))
-        .digest('hex')
+    const key = codexEnvironmentKey(this.runtime.executablePath, cwd, env)
     if (
       this.runtime.connection?.isOpen &&
       this.runtime.processCwd === cwd &&
@@ -925,7 +1058,11 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
       }
     }
     if (this.closingConnections.size > 0) {
-      await Promise.allSettled(this.closingConnections.values())
+      // A draining reader owns its own slot and must not stall a replacement executor.
+      const readerClose = this.runtime.nativeInspection?.closing
+      await Promise.allSettled(
+        [...this.closingConnections.values()].filter((task) => task !== readerClose),
+      )
     }
     await this.reconcileUnconfirmedClosingConnections()
     if (this.unconfirmedClosingConnections.size >= MAX_UNCONFIRMED_CLOSING_CONNECTIONS) {
@@ -1027,6 +1164,7 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     this.runtime.peerToolServer.setCodexNativeTurnRootSupported(false)
     this.runtime.retiredNativeTurns.clear()
     this.runtime.retiredNativeChildren.clear()
+    this.nativeDefaults = undefined
     this.runtime.loadedThreadIds.clear()
     this.runtime.loadedThreadConfigurations.clear()
     this.runtime.loadedThreadOwners.clear()
@@ -1285,6 +1423,7 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     this.runtime.initialized = false
     this.runtime.capabilities = undefined
     this.runtime.peerToolServer.setCodexNativeTurnRootSupported(false)
+    this.nativeDefaults = undefined
     this.runtime.loadedThreadIds.clear()
     this.runtime.loadedThreadConfigurations.clear()
     this.runtime.loadedThreadOwners.clear()
@@ -1398,13 +1537,17 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
   }
 
   scheduleIdleDisconnect(): void {
-    if (!this.runtime.connection || this.runtime.disposed || this.runtime.hasActiveBackgroundWork())
-      return
+    const connection = this.runtime.connection
+    const busy = () =>
+      this.runtime.running ||
+      this.runtime.hasActiveBackgroundWork() ||
+      this.runtime.pendingSettingsBarriers.size > 0 ||
+      Boolean(this.nativeDefaults?.pending?.waiters)
+    if (!connection || this.runtime.disposed || busy()) return
     clearTimeout(this.runtime.idleTimer)
     this.runtime.idleTimer = setTimeout(() => {
       this.runtime.idleTimer = undefined
-      const connection = this.runtime.connection
-      if (!connection || this.runtime.disposed || this.runtime.hasActiveBackgroundWork()) return
+      if (this.runtime.connection !== connection || this.runtime.disposed || busy()) return
       if (this.runtime.shouldDeferIdleDisconnect?.()) {
         this.scheduleIdleDisconnect()
         return
@@ -1625,10 +1768,14 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     storageRoot?: string,
     env = codexProcessEnvironment(storageRoot),
     signal?: AbortSignal,
-    startOptions?: { readonly ephemeral?: boolean | undefined },
+    startOptions?: {
+      readonly ephemeral?: boolean | undefined
+      readonly disableProbeFeatures?: boolean | undefined
+    },
   ): Promise<{
     child: ChildProcessWithoutNullStreams
     close: (deadlineAt?: number) => Promise<void>
+    disabledProbeFeatures: readonly string[]
     physicalWitness: (ownerId: string) => Promise<import('@pact/contracts').DecisionPhysicalWitness>
     isReleased?: (() => boolean) | undefined
     whenReleased?: (() => Promise<void>) | undefined
@@ -1662,7 +1809,14 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
         options,
       )
     const cacheKey = codexFeatureProbeCacheKey(this.runtime.executablePath, cwd, env)
-    const runtimeArgs = await this.discoverInterruptArgs(launch, cacheKey, signal)
+    const inventory = await this.discoverFeatures(launch, cacheKey, signal)
+    const disabledProbeFeatures = startOptions?.disableProbeFeatures
+      ? inventory.probeDisableFeatures
+      : []
+    const runtimeArgs = [
+      ...disabledProbeFeatures.flatMap((name) => ['--disable', name]),
+      ...inventory.args,
+    ]
     if (this.runtime.disposed)
       throw new AgentExecutionError('agent_process_crash', 'Codex is shutting down.', false)
     if (signal?.aborted)
@@ -1685,6 +1839,7 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     return {
       child,
       close: (deadlineAt) => processGroup.close(deadlineAt),
+      disabledProbeFeatures,
       physicalWitness: (ownerId) => processGroup.physicalWitness(ownerId),
       ...(supportsReleaseHooks
         ? {
@@ -1699,11 +1854,11 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     }
   }
 
-  private async discoverInterruptArgs(
+  private async discoverFeatures(
     launch: (args: string[]) => ChildProcessWithoutNullStreams,
     cacheKey?: string,
     signal?: AbortSignal,
-  ): Promise<string[]> {
+  ): Promise<CodexFeatureInventory> {
     if (this.runtime.featureProbe) {
       throw new AgentExecutionError(
         'runtime_incompatible',
@@ -1790,6 +1945,57 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     return await sub.task
   }
 
+  private async probeNativeDefaults(
+    entry: NativeDefaultsEntry,
+    connection: CodexAppServerConnection,
+    digest: string,
+    signal: AbortSignal,
+    readOnly = false,
+  ): Promise<CodexPermissionProbe> {
+    // The sole inspection process may serve only callers requesting the same sandbox.
+    if (entry.pending && entry.pending.readOnly !== readOnly) {
+      await awaitAbortable(
+        entry.pending.task.catch(() => undefined),
+        signal,
+      )
+      checkPermissionDiscovery(signal)
+      if (
+        entry !== this.nativeDefaults ||
+        !connection.isOpen ||
+        (entry.pending && entry.pending.readOnly !== readOnly)
+      )
+        throw new PermissionModeRejectedError('Codex Native permission discovery was superseded.')
+    }
+    if (!entry.pending) {
+      const controller = new AbortController()
+      const task = this.runtime.lifecycle
+        .readNativeDefaultPermissionSettings(connection, controller.signal, digest, { readOnly })
+        .finally(() => {
+          if (entry.pending?.controller === controller) delete entry.pending
+        })
+      entry.pending = { readOnly, controller, task, waiters: 0 }
+    }
+    const pending = entry.pending
+    pending.waiters++
+    const withdraw = () => {
+      if (--pending.waiters === 0 && entry.pending === pending) {
+        delete entry.pending
+        pending.controller.abort()
+      }
+    }
+    signal.addEventListener('abort', withdraw, { once: true })
+    try {
+      return await awaitAbortable(pending.task, signal)
+    } catch (error) {
+      checkPermissionDiscovery(signal)
+      throw error
+    } finally {
+      signal.removeEventListener('abort', withdraw)
+      if (!signal.aborted) pending.waiters--
+      if (!pending.waiters && connection === this.runtime.connection) this.scheduleIdleDisconnect()
+    }
+  }
+
   async pactToolConfig(
     connection: CodexAppServerConnection,
     url: string,
@@ -1797,6 +2003,8 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     signal: AbortSignal,
     mode: SessionPermissionMode = 'native',
     options: {
+      readonly freshThread?: boolean | undefined
+      readonly targetThreadId?: string | undefined
       readonly serverName?: PactMcpServerName | undefined
       readonly readOnly?: boolean | undefined
       readonly strictFrozenReadOnly?: boolean | undefined
@@ -1812,7 +2020,12 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     )
     const result = Reflect.get(response, 'result')
     const config = result && typeof result === 'object' ? Reflect.get(result, 'config') : undefined
-    if (!config || typeof config !== 'object' || Reflect.get(response, 'error'))
+    if (
+      !config ||
+      typeof config !== 'object' ||
+      Array.isArray(config) ||
+      Reflect.get(response, 'error')
+    )
       throw new AgentExecutionError(
         'runtime_incompatible',
         'Codex could not read its effective native configuration.',
@@ -1823,110 +2036,154 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
       servers && typeof servers === 'object' && !Array.isArray(servers)
         ? Object.keys(servers).filter((existingName) => existingName !== serverName)
         : []
-    const disabledExternalMcpOverrides: Record<string, boolean> = {}
+    const workspace = Reflect.get(config, 'sandbox_workspace_write')
+    const digest = codexSettingsDigest(config)
+    const canonicalCwd = resolvePath(cwd)
+    checkPermissionDiscovery(signal)
+    if (
+      this.runtime.connection !== connection ||
+      !connection.isOpen ||
+      this.runtime.processCwd !== cwd
+    )
+      throw new PermissionModeRejectedError(
+        'Codex changed connections during permission discovery.',
+      )
+    const key = codexSettingsDigest([connection.executorId, canonicalCwd, digest])
+    if (this.nativeDefaults?.key !== key || this.nativeDefaults.expires <= Date.now())
+      this.nativeDefaults = { key, expires: Date.now() + IDLE_CONNECTION_TIMEOUT_MS }
+    const entry = this.nativeDefaults
+    let settingsPolicy: object | undefined
+    let nativePolicy: object = {}
+    let rememberNative: CodexToolConfig['rememberNative']
+    let resolveStartupPolicy: CodexToolConfig['resolveStartupPolicy']
+    const networkAccess =
+      mode === 'native' && roleReadOnly ? configuredReadOnlyNativeNetwork(config) : undefined
     if (strictFrozenReadOnly) {
-      for (const existingName of externalMcpNames) {
-        const formattedKey = /^[A-Za-z0-9_-]+$/u.test(existingName)
-          ? `mcp_servers.${existingName}.enabled`
-          : `mcp_servers."${existingName.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}".enabled`
-        disabledExternalMcpOverrides[formattedKey] = false
+      const fixed = { approvalPolicy: 'never', approvalsReviewer: 'user' }
+      nativePolicy = { ...fixed, sandbox: 'read-only' }
+      settingsPolicy = { ...fixed, sandboxPolicy: { type: 'readOnly', networkAccess: false } }
+    } else if (networkAccess !== undefined) {
+      const resolveReadOnly = (readback: CodexNativePermissionBaseline, probeThreadId?: string) => {
+        if (entry !== this.nativeDefaults || !connection.isOpen || signal.aborted)
+          throw new PermissionModeRejectedError('Codex Native permission discovery was superseded.')
+        const resolved = {
+          approvalPolicy: readback.approvalPolicy,
+          approvalsReviewer: readback.approvalsReviewer,
+          sandboxPolicy: { type: 'readOnly' as const, networkAccess },
+        }
+        if (probeThreadId) entry.readOnlyProbeThreadId = probeThreadId
+        else delete entry.readOnlyProbeThreadId
+        entry.readOnlyPolicy = resolved
+        entry.expires = Date.now() + IDLE_CONNECTION_TIMEOUT_MS
+        return resolved
+      }
+      if (options.freshThread) {
+        nativePolicy = { sandbox: 'read-only' }
+        resolveStartupPolicy = (message) => {
+          const readback = permissionReadback(message)
+          if (Reflect.get(readback.sandboxPolicy, 'type') !== 'readOnly')
+            throw new AgentExecutionError(
+              'runtime_incompatible',
+              'Codex did not start a read-only thread. No task was submitted.',
+              false,
+            )
+          return resolveReadOnly(readback)
+        }
+      } else {
+        const cached = entry.readOnlyPolicy
+        const configured = cached ? undefined : configuredBaseline(config, cwd)
+        const probe =
+          cached || configured
+            ? undefined
+            : await this.probeNativeDefaults(entry, connection, digest, signal, true)
+        checkPermissionDiscovery(signal)
+        const probeThreadId = probe?.probeThreadId ?? entry.readOnlyProbeThreadId
+        if (probeThreadId && probeThreadId === options.targetThreadId)
+          throw new PermissionModeRejectedError(
+            'Codex reused the target thread for Native permission discovery.',
+          )
+        const policy = cached ?? resolveReadOnly(configured ?? probe!.baseline, probeThreadId)
+        nativePolicy = {
+          sandbox: 'read-only',
+          approvalPolicy: policy.approvalPolicy,
+          approvalsReviewer: policy.approvalsReviewer,
+        }
+        settingsPolicy = policy
+      }
+    } else if (mode === 'native' && options.freshThread && !roleReadOnly) {
+      // Only a real, unmodified thread/start can establish defaults without a separate probe.
+      rememberNative = (baseline) => {
+        if (entry !== this.nativeDefaults || !connection.isOpen || signal.aborted)
+          throw new PermissionModeRejectedError('Codex Native permission discovery was superseded.')
+        delete entry.probeThreadId
+        entry.baseline = baseline
+        entry.expires = Date.now() + IDLE_CONNECTION_TIMEOUT_MS
+      }
+    } else {
+      let baseline: CodexNativePermissionBaseline | undefined
+      if (mode === 'native') {
+        baseline = entry.baseline ?? configuredBaseline(config, cwd)
+        let probeThreadId = entry.probeThreadId
+        if (!baseline) {
+          const probe = await this.probeNativeDefaults(entry, connection, digest, signal)
+          checkPermissionDiscovery(signal)
+          if (entry !== this.nativeDefaults || !connection.isOpen)
+            throw new PermissionModeRejectedError(
+              'Codex Native permission discovery was superseded.',
+            )
+          probeThreadId = probe.probeThreadId
+          baseline = probe.baseline
+        }
+        if (probeThreadId && probeThreadId === options.targetThreadId)
+          throw new PermissionModeRejectedError(
+            'Codex reused the target thread for Native permission discovery.',
+          )
+        if (probeThreadId && !entry.baseline) {
+          entry.probeThreadId = probeThreadId
+          entry.baseline = baseline
+          entry.expires = Date.now() + IDLE_CONNECTION_TIMEOUT_MS
+        }
+      }
+      const approvals = baseline
+        ? { approvalPolicy: baseline.approvalPolicy, approvalsReviewer: baseline.approvalsReviewer }
+        : {
+            approvalPolicy: mode === 'full' ? 'never' : 'on-request',
+            approvalsReviewer: mode === 'auto' ? 'auto_review' : 'user',
+          }
+      if (roleReadOnly) {
+        nativePolicy = { ...approvals, sandbox: 'read-only' }
+        settingsPolicy = {
+          ...approvals,
+          sandboxPolicy: {
+            type: 'readOnly',
+            networkAccess: baseline ? nativeBaselineAllowsNetwork(baseline.sandboxPolicy) : true,
+          },
+        }
+      } else if (baseline) {
+        if (baseline.permissionProfile) {
+          nativePolicy = { ...approvals, permissions: baseline.permissionProfile }
+          settingsPolicy = { ...nativePolicy, expectedSandboxPolicy: baseline.sandboxPolicy }
+        } else {
+          const type = Reflect.get(baseline.sandboxPolicy, 'type')
+          const sandbox =
+            type === 'workspaceWrite'
+              ? 'workspace-write'
+              : type === 'readOnly'
+                ? 'read-only'
+                : type === 'dangerFullAccess'
+                  ? 'danger-full-access'
+                  : undefined
+          nativePolicy = { ...approvals, ...(sandbox ? { sandbox } : {}) }
+          // A measured null profile must not silently retain a sticky named profile.
+          settingsPolicy = { ...approvals, expectedSandboxPolicy: baseline.sandboxPolicy }
+        }
+      } else if (mode === 'full') {
+        nativePolicy = { ...approvals, sandbox: 'danger-full-access' }
+        settingsPolicy = { ...approvals, sandboxPolicy: { type: 'dangerFullAccess' } }
+      } else {
+        nativePolicy = settingsPolicy = { ...approvals, permissions: ':workspace' }
       }
     }
-    const approvalPolicy = Reflect.get(config, 'approval_policy')
-    const sandbox = Reflect.get(config, 'sandbox_mode')
-    const reviewer = Reflect.get(config, 'approvals_reviewer') ?? 'user'
-    const profile = Reflect.get(config, 'default_permissions')
-    const workspace = Reflect.get(config, 'sandbox_workspace_write')
-    // An omitted legacy table selects the CLI's default workspace policy.
-    // Keep the raw value for forwarding; only the comparison uses defaults.
-    const workspacePolicy = workspace ?? {}
-    const roots =
-      workspacePolicy && typeof workspacePolicy === 'object'
-        ? (Reflect.get(workspacePolicy, 'writable_roots') ?? [])
-        : []
-    const normalizedRoots =
-      Array.isArray(roots) && roots.every((root) => typeof root === 'string')
-        ? [...new Set(roots.map((root) => resolvePath(root)))]
-            .filter((root) => root !== resolvePath(cwd))
-            .toSorted()
-        : undefined
-    // Codex v2 `ReadOnlySandboxPolicy` supports `{ type: 'readOnly', networkAccess: boolean }`:
-    // enforce physical repository read-only at the kernel sandbox layer for EVERY non-frozen
-    // `roleReadOnly` turn (covering `full`, `ask`, `auto`, and `native`) while preserving network
-    // diagnostics (`networkAccess: true` unless native sandbox explicitly restricted it) and
-    // configured external MCP servers, and readback-verify before `turn/start`.
-    const nativeNetworkAllowed =
-      sandbox === 'danger-full-access' ||
-      (sandbox === 'workspace-write' &&
-        Boolean(
-          workspacePolicy &&
-          typeof workspacePolicy === 'object' &&
-          Reflect.get(workspacePolicy, 'network_access') === true,
-        ))
-    const roleReadOnlySandboxPolicy = {
-      type: 'readOnly',
-      networkAccess: mode === 'native' ? nativeNetworkAllowed : true,
-    }
-    const roleReadOnlyApprovalPolicy =
-      mode === 'full'
-        ? 'never'
-        : mode === 'native'
-          ? (approvalPolicy ?? 'on-request')
-          : 'on-request'
-    const roleReadOnlyReviewer =
-      mode === 'auto' ? 'auto_review' : mode === 'native' ? reviewer : 'user'
-    const policy = strictFrozenReadOnly
-      ? { type: 'readOnly', networkAccess: false }
-      : roleReadOnly
-        ? roleReadOnlySandboxPolicy
-        : mode === 'native'
-          ? sandbox === 'danger-full-access'
-            ? { type: 'dangerFullAccess' }
-            : sandbox === 'read-only'
-              ? { type: 'readOnly', networkAccess: false }
-              : sandbox === 'workspace-write' &&
-                  workspacePolicy &&
-                  typeof workspacePolicy === 'object' &&
-                  normalizedRoots
-                ? {
-                    type: 'workspaceWrite',
-                    writableRoots: normalizedRoots,
-                    networkAccess: Reflect.get(workspacePolicy, 'network_access') ?? false,
-                    excludeTmpdirEnvVar:
-                      Reflect.get(workspacePolicy, 'exclude_tmpdir_env_var') ?? false,
-                    excludeSlashTmp: Reflect.get(workspacePolicy, 'exclude_slash_tmp') ?? false,
-                  }
-                : undefined
-          : mode === 'full'
-            ? { type: 'dangerFullAccess' }
-            : undefined
-    const settingsPolicy = strictFrozenReadOnly
-      ? {
-          approvalPolicy: 'never',
-          approvalsReviewer: 'user',
-          sandboxPolicy: { type: 'readOnly', networkAccess: false },
-        }
-      : roleReadOnly
-        ? {
-            approvalPolicy: roleReadOnlyApprovalPolicy,
-            approvalsReviewer: roleReadOnlyReviewer,
-            sandboxPolicy: roleReadOnlySandboxPolicy,
-          }
-        : mode === 'native'
-          ? approvalPolicy != null && (typeof profile === 'string' || policy)
-            ? {
-                approvalPolicy,
-                approvalsReviewer: reviewer,
-                ...(typeof profile === 'string'
-                  ? { permissions: profile }
-                  : { sandboxPolicy: policy }),
-              }
-            : undefined
-          : {
-              approvalPolicy: mode === 'full' ? 'never' : 'on-request',
-              approvalsReviewer: mode === 'auto' ? 'auto_review' : 'user',
-              ...(mode === 'full' ? { sandboxPolicy: policy } : { permissions: ':workspace' }),
-            }
     // Reuse this connection's CWD-scoped config/read. Never forward the native settings block.
     const model = Reflect.get(config, 'model')
     const effort = Reflect.get(config, 'model_reasoning_effort')
@@ -1940,49 +2197,23 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
             },
       // Capability-scoped Pact endpoint; strict frozen read-only turns also disable user MCP servers.
       config: {
-        ...(!strictFrozenReadOnly &&
+        ...(mode !== 'native' &&
+        !strictFrozenReadOnly &&
         !roleReadOnly &&
         Object.hasOwn(config, 'sandbox_workspace_write') &&
         workspace != null
           ? { sandbox_workspace_write: workspace }
           : {}),
-        ...disabledExternalMcpOverrides,
+        ...(strictFrozenReadOnly ? disableCodexMcpServers(externalMcpNames) : {}),
         [`mcp_servers.${serverName}`]: {
           url,
           startup_timeout_sec: 10,
           tool_timeout_sec: 10,
         },
       },
-      // Both strict frozen and roleReadOnly enforce native `sandbox: 'read-only'` on project root.
-      nativePolicy: strictFrozenReadOnly
-        ? {
-            approvalPolicy: 'never',
-            approvalsReviewer: 'user',
-            sandbox: 'read-only',
-          }
-        : roleReadOnly
-          ? {
-              approvalPolicy: roleReadOnlyApprovalPolicy,
-              approvalsReviewer: roleReadOnlyReviewer,
-              sandbox: 'read-only',
-            }
-          : mode === 'native'
-            ? {
-                ...(approvalPolicy == null ? {} : { approvalPolicy }),
-                approvalsReviewer: reviewer,
-                ...(typeof profile === 'string'
-                  ? { permissions: profile }
-                  : sandbox == null
-                    ? {}
-                    : { sandbox }),
-              }
-            : {
-                approvalPolicy: mode === 'full' ? 'never' : 'on-request',
-                approvalsReviewer: mode === 'auto' ? 'auto_review' : 'user',
-                ...(mode === 'full'
-                  ? { sandbox: 'danger-full-access' }
-                  : { permissions: ':workspace' }),
-              },
+      nativePolicy,
+      rememberNative,
+      resolveStartupPolicy,
       settingsPolicy,
       hasExternalMcpServers: externalMcpNames.length > 0,
     }
@@ -2057,6 +2288,7 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     resumed?: object,
     background?: NativeBackground,
     onBarrierSettled?: () => void,
+    freshReadOnlyNative = false,
   ): Promise<object> {
     if (signal.aborted)
       throw new AgentExecutionError(
@@ -2065,12 +2297,6 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
         false,
       )
     const waitedPriorBarrier = await this.awaitSettingsBarrier(connection, threadId, signal)
-    if (!policy && process.platform === 'win32')
-      policy = await this.runtime.lifecycle.readWindowsDefaultPermissionSettings(
-        connection,
-        threadId,
-        signal,
-      )
     if (!policy)
       throw new PermissionModeRejectedError(
         'Native permission configuration is incomplete. Choose Ask for approval or configure a native permissions profile; no task was submitted.',
@@ -2078,6 +2304,10 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     const current = !waitedPriorBarrier && resumed ? Reflect.get(resumed, 'result') : undefined
     const currentThread =
       current && typeof current === 'object' ? Reflect.get(current, 'thread') : undefined
+    if (current && !profileMatchesSandbox(current.activePermissionProfile?.id, current.sandbox))
+      throw new PermissionModeRejectedError(
+        'Codex returned a permission profile that contradicts its sandbox. No task was submitted.',
+      )
     if (
       current &&
       typeof current === 'object' &&
@@ -2091,7 +2321,13 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
           approvalPolicy: Reflect.get(current, 'approvalPolicy'),
           approvalsReviewer: Reflect.get(current, 'approvalsReviewer'),
           sandboxPolicy: Reflect.get(current, 'sandbox'),
-          activePermissionProfile: Reflect.get(current, 'activePermissionProfile'),
+          activePermissionProfile:
+            freshReadOnlyNative &&
+            current.activePermissionProfile?.id === ':read-only' &&
+            current.sandbox?.type === 'readOnly' &&
+            current.sandbox.networkAccess === false
+              ? null
+              : current.activePermissionProfile,
         },
         policy,
       )
@@ -2125,7 +2361,7 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
       })
       const operation = connection.requestOwned(
         'thread/settings/update',
-        { threadId, ...policy },
+        { threadId, ...permissionParams(policy) },
         { timeoutMs: CODEX_THREAD_RPC_TIMEOUT_MS, signal: observedSignal },
       )
       const barrierKey = `${connection.executorId}:${threadId}`

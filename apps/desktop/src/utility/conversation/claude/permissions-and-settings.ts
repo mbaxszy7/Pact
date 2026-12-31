@@ -53,9 +53,10 @@ import { trailPortFor } from '../code-trail-mcp'
 import {
   CLAUDE_UNMANAGED_WORKTREE_DISALLOWED_TOOLS,
   CLAUDE_READ_ONLY_DISALLOWED_TOOLS,
-  CLAUDE_READ_ONLY_TOOLS,
+  CLAUDE_STRICT_FROZEN_READ_ONLY_TOOLS,
   CLAUDE_ROLE_READ_ONLY_DISALLOWED_TOOLS,
-  CLAUDE_WORKFLOW_READ_ONLY_TOOLS,
+  CLAUDE_SUBAGENT_TOOLS,
+  CLAUDE_STRICT_FROZEN_WORKFLOW_TOOLS,
   buildClaudeReadOnlySubagentDefinitions,
   collaborationInputResultAllowed,
   collaborationInstructions,
@@ -65,6 +66,8 @@ import {
   collaborationReviewMode,
   frozenSourceInstructions,
   isClaudeReadOnlyTool,
+  isClaudeStrictFrozenReadOnlyTool,
+  isClaudeSubagentTool,
   isClaudeRoleReadOnlyDisallowedTool,
   validateReadOnlyClaudeAgentInput,
 } from '../collaboration-prompt'
@@ -74,6 +77,7 @@ import { claudePromptContent, nativeImagePreparationBytes } from '../native-imag
 import { encodeNativeJsonFrame, freezeNativeJsonFrame } from '../native-json-encoder'
 import {
   exactNativeSessionScope,
+  formatRedactedApprovalArguments,
   nativeApprovalDisplayFits,
   NativePermissionWait,
   safeNativePermissionText,
@@ -160,7 +164,7 @@ export async function confirmNativeExecutionMode(
   session: ReturnType<typeof query>,
   signal: AbortSignal,
   timeoutMs: number,
-  expected: 'plan' | 'bypassPermissions' | 'native' = 'native',
+  expected: 'plan' | 'bypassPermissions' | 'native' | 'native_workflow' = 'native',
   nativeSessionId?: string,
 ): Promise<void> {
   let active = true
@@ -175,15 +179,14 @@ export async function confirmNativeExecutionMode(
         }
         const mode = Reflect.get(initialization, 'current_permission_mode')
         if (
-          !['default', 'acceptEdits', 'bypassPermissions', 'plan', 'dontAsk', 'auto'].includes(
-            String(mode),
-          )
+          typeof mode !== 'string' ||
+          !['default', 'acceptEdits', 'bypassPermissions', 'plan', 'dontAsk', 'auto'].includes(mode)
         )
           throw new PermissionModeRejectedError(
             'Claude did not acknowledge its native permission mode. Nothing was submitted.',
           )
         if (expected === 'plan' && mode !== 'plan') await session.setPermissionMode('plan')
-        else if (expected === 'native' && mode === 'plan')
+        else if (expected === 'native_workflow' && mode === 'plan')
           await session.setPermissionMode('default')
       })(),
       timeoutMs,
@@ -539,8 +542,6 @@ const CLAUDE_SESSION_PROGRESS_TOOLS = new Set([
   'TaskList',
 ])
 
-const CLAUDE_LOCAL_READ_TOOLS = new Set(['Read', 'Grep', 'Glob', 'LS'])
-
 function isCanonicalReadInside(candidate: unknown, cwd: string, root: string): boolean {
   // Preserve raw path semantics (no `.trim()`) so validation matches exact SDK execution input.
   if (
@@ -589,6 +590,86 @@ function hasUnsafeWindowsUncOrDevicePrefix(value: unknown): boolean {
   return /^[\\/]{2}/u.test(trimmed) || /^[A-Za-z]:(?![\\/])/u.test(trimmed)
 }
 
+function hasApprovalTarget(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+function claudeApprovalDetails(
+  name: string,
+  args: Record<string, unknown>,
+  options: Parameters<CanUseTool>[2],
+  cwd: string,
+) {
+  const lines = new Set<string>()
+  let valid = true
+  const show = (label: string, value: unknown) => {
+    if (value === undefined) return
+    const formatted =
+      typeof value === 'string'
+        ? { text: value, complete: true }
+        : formatRedactedApprovalArguments(value)
+    valid &&= formatted.complete
+    lines.add(`${label}: ${formatted.text}`)
+  }
+  const required = (label: string, value: unknown) => {
+    valid &&= hasApprovalTarget(value)
+    show(label, value)
+  }
+  if (options.mcpServer || name.startsWith('mcp__')) {
+    const parts = name.startsWith('mcp__') ? name.slice(5).split('__') : undefined
+    const server = parts ? parts[0] : options.mcpServer?.name
+    required('MCP server', server)
+    required('MCP tool', parts ? parts.slice(1).join('__') : name)
+    if (options.mcpServer && options.mcpServer.name !== server) valid = false
+    show('Arguments', args)
+  } else if (name === 'Bash' || name === 'PowerShell') {
+    required('Command', args.command)
+    show('Description', args.description)
+  } else if (['Write', 'Edit', 'MultiEdit', 'Read'].includes(name)) {
+    required('File', args.file_path)
+    if (name === 'Read') {
+      show('Offset', args.offset)
+      show('Limit', args.limit)
+      show('Pages', args.pages)
+    }
+  } else if (name === 'NotebookEdit') {
+    required('Notebook', args.notebook_path)
+    show('Edit mode', args.edit_mode)
+    show('Cell', args.cell_id)
+    show('Cell type', args.cell_type)
+  } else if (name === 'Glob' || name === 'Grep') {
+    required('Pattern', args.pattern)
+    if (args.path !== undefined) required('Path', args.path)
+    if (name === 'Grep') show('Glob', args.glob)
+  } else if (name === 'LS') {
+    if (args.path !== undefined) required('Path', args.path)
+  } else if (name === 'Skill') {
+    required('Skill', args.skill)
+    show('Arguments', args.args)
+  } else if (name === 'WebFetch') {
+    required('URL', args.url)
+    show('Prompt', args.prompt)
+  } else if (name === 'WebSearch') {
+    required('Query', args.query)
+    show('Allowed domains', args.allowed_domains)
+    show('Blocked domains', args.blocked_domains)
+  } else if (isClaudeSubagentTool(name)) {
+    const identified = hasApprovalTarget(args.subagent_type) || hasApprovalTarget(args.description)
+    valid = identified || hasApprovalTarget(args.prompt)
+    show('Subagent', args.subagent_type)
+    show('Description', args.description)
+    show('Isolation', args.isolation)
+    show('Model', args.model)
+    if (!identified) show('Prompt', args.prompt)
+  } else if (Reflect.ownKeys(args).length) show('Arguments', args)
+  show('Session directory', cwd)
+  show('Blocked path', options.blockedPath)
+  if (options.description && !lines.has(`Description: ${options.description}`))
+    lines.add(options.description)
+  if (options.decisionReason) lines.add(options.decisionReason)
+  return { detailSource: [...lines].join('\n'), targetsComplete: valid }
+}
+
 export function permissionHandler(
   input: ClaudePermissionHandlerInput,
   providerSignal: AbortSignal,
@@ -614,6 +695,47 @@ export function permissionHandler(
       behavior: 'deny' as const,
       message: 'The native permission request was not approved.',
       toolUseID: options.toolUseID,
+    }
+    if (strictFrozenReadOnly || roleReadOnly) {
+      const allowsChildTool = strictFrozenReadOnly
+        ? isClaudeStrictFrozenReadOnlyTool
+        : isClaudeReadOnlyTool
+      if (
+        options.agentID &&
+        (!input.allowReadOnlySubagents || !allowsChildTool(toolName) || options.mcpServer)
+      ) {
+        return Promise.resolve({
+          ...denied,
+          message: 'Read-only subagents may only use the inspection tools enabled for this turn.',
+        })
+      }
+      if (isClaudeSubagentTool(toolName)) {
+        if (input.allowReadOnlySubagents !== true || options.agentID || options.mcpServer) {
+          return Promise.resolve({
+            ...denied,
+            message: 'Subagent spawning is not enabled for this read-only turn.',
+          })
+        }
+        if (signal.aborted || input.isTurnEnded?.()) {
+          return Promise.resolve({
+            ...denied,
+            message:
+              'Cannot spawn read-only subagents after the active root turn has stopped or ended.',
+          })
+        }
+        const validation = validateReadOnlyClaudeAgentInput(toolInput)
+        if (validation.ok) {
+          return Promise.resolve({
+            behavior: 'allow' as const,
+            toolUseID: options.toolUseID,
+            updatedInput: validation.normalizedInput,
+          })
+        }
+        return Promise.resolve({
+          ...denied,
+          message: validation.reason,
+        })
+      }
     }
     if (toolName === 'ExitPlanMode' && recordPlan) {
       if (
@@ -700,30 +822,24 @@ export function permissionHandler(
       })
     }
     if (strictFrozenReadOnly) {
-      if (toolName === 'Agent' && input.allowReadOnlySubagents === true && !options.agentID) {
-        if (signal.aborted || input.isTurnEnded?.()) {
-          return Promise.resolve({
-            ...denied,
-            message:
-              'Cannot spawn read-only subagents after the active root turn has stopped or ended.',
-          })
-        }
-        const validation = validateReadOnlyClaudeAgentInput(toolInput)
-        if (validation.ok) {
-          return Promise.resolve({
-            behavior: 'allow' as const,
-            toolUseID: options.toolUseID,
-            updatedInput: validation.normalizedInput,
-          })
-        }
+      if (
+        toolName === 'TodoWrite' &&
+        input.allowAskUserQuestion &&
+        !options.agentID &&
+        !options.mcpServer &&
+        !options.blockedPath &&
+        !signal.aborted &&
+        !input.isTurnEnded?.()
+      ) {
         return Promise.resolve({
-          ...denied,
-          message: validation.reason,
+          behavior: 'allow' as const,
+          toolUseID: options.toolUseID,
+          updatedInput: toolInput,
         })
       }
       if (
         input.allowFullAccessLocalReadTools === true &&
-        CLAUDE_LOCAL_READ_TOOLS.has(toolName) &&
+        isClaudeStrictFrozenReadOnlyTool(toolName) &&
         !options.mcpServer &&
         (!options.agentID || input.allowReadOnlySubagents === true) &&
         !signal.aborted &&
@@ -757,43 +873,9 @@ export function permissionHandler(
           message: 'Direct repository file-edit tools are disabled for this read-only role.',
         })
       }
-      if (options.agentID && !isClaudeReadOnlyTool(toolName)) {
-        return Promise.resolve({
-          ...denied,
-          message:
-            'Read-only subagents may only use built-in read-only inspection tools (Read, Grep, Glob, LS, WebSearch, WebFetch).',
-        })
-      }
-      if (toolName === 'Agent') {
-        if (input.allowReadOnlySubagents !== true || options.agentID) {
-          return Promise.resolve({
-            ...denied,
-            message: 'Subagent spawning is not enabled for this read-only turn.',
-          })
-        }
-        if (signal.aborted || input.isTurnEnded?.()) {
-          return Promise.resolve({
-            ...denied,
-            message:
-              'Cannot spawn read-only subagents after the active root turn has stopped or ended.',
-          })
-        }
-        const validation = validateReadOnlyClaudeAgentInput(toolInput)
-        if (validation.ok) {
-          return Promise.resolve({
-            behavior: 'allow' as const,
-            toolUseID: options.toolUseID,
-            updatedInput: validation.normalizedInput,
-          })
-        }
-        return Promise.resolve({
-          ...denied,
-          message: validation.reason,
-        })
-      }
     }
     if (
-      CLAUDE_LOCAL_READ_TOOLS.has(toolName) &&
+      isClaudeStrictFrozenReadOnlyTool(toolName) &&
       !options.agentID &&
       !options.mcpServer &&
       allowLocalReadsAndProgress &&
@@ -877,63 +959,56 @@ export function permissionHandler(
           JSON.stringify(updates, null, 2),
         ])
       : undefined
-    const command = Reflect.get(toolInput, 'command'),
-      path = Reflect.get(toolInput, 'file_path')
-    const detailSource = [
-      typeof command === 'string' ? `Command: ${command}` : undefined,
-      typeof path === 'string' ? `File: ${path}` : undefined,
-      `Session directory: ${input.cwd}`,
-      options.blockedPath ? `Blocked path: ${options.blockedPath}` : undefined,
-      options.description,
-      options.decisionReason,
-    ]
-      .filter(Boolean)
-      .join('\n')
-    if (!nativeApprovalDisplayFits(detailSource))
-      return Promise.reject(
-        new Error(
-          'This native approval cannot be displayed completely within the safe request budget. No decision was supplied.',
-        ),
-      )
-    const detail = safeNativePermissionText(detailSource)
+    const { detailSource, targetsComplete } = claudeApprovalDetails(
+      toolName,
+      toolInput,
+      options,
+      input.cwd,
+    )
     const actions: NonNullable<NativePermissionRequest['actions']> = [
       { id: 'decline', label: 'Decline and continue', kind: 'decline' },
       { id: 'cancel', label: 'Cancel this turn', kind: 'cancel' },
-      { id: 'allow', label: 'Allow this tool call', kind: 'allow' },
-      ...(updateScope
-        ? [
-            {
-              id: 'native-updates',
-              label: 'Allow for this session…',
-              kind: 'rule' as const,
-              scope: updateScope,
-              confirmation:
-                'Allow this tool call and apply exactly the displayed permissions for this native session.',
-            },
-          ]
-        : []),
     ]
-    const approval = {
-      title: safeNativePermissionText(
-        options.title ?? `Claude Code wants to use ${options.displayName ?? toolName}`,
-        240,
-      ),
-      detail,
+    const approval: Omit<NativePermissionRequest, 'id' | 'createdAt'> = {
+      title:
+        safeNativePermissionText(
+          options.title ?? `Claude Code wants to use ${options.displayName ?? toolName}`,
+          240,
+        ) || 'Claude Code permission request',
+      detail: safeNativePermissionText(detailSource),
       actions,
       ...(options.defaultToNo ? { defaultToNo: true } : {}),
     }
-    if (
-      !nativePermissionRequestSchema.safeParse({
-        ...approval,
-        id: randomUUID(),
-        createdAt: new Date().toISOString(),
-      }).success
-    )
-      return Promise.reject(
-        new Error(
-          'This native approval cannot be displayed completely within the request budget. No decision was supplied.',
-        ),
-      )
+    const identity = {
+      id: randomUUID(),
+      operationId: randomUUID(),
+      createdAt: new Date().toISOString(),
+    }
+    const fits = () => nativePermissionRequestSchema.safeParse({ ...approval, ...identity }).success
+    if (targetsComplete && nativeApprovalDisplayFits(detailSource)) {
+      actions.push({ id: 'allow', label: 'Allow this tool call', kind: 'allow' })
+      if (updateScope) {
+        actions.push({
+          id: 'native-updates',
+          label: 'Allow for this session…',
+          kind: 'rule',
+          scope: updateScope,
+          confirmation:
+            'Allow this tool call and apply exactly the displayed permissions for this native session.',
+        })
+        if (!fits()) actions.pop()
+      }
+    }
+    if (actions.length === 2 || !fits()) {
+      actions.length = 2
+      approval.defaultToNo = true
+      const reason = targetsComplete
+        ? 'Approval is disabled because the complete tool details exceed the display budget.'
+        : 'Approval is disabled because a required tool target is missing or invalid.'
+      approval.detail = reason + '\n' + safeNativePermissionText(detailSource, 320)
+      if (!fits())
+        return Promise.reject(new Error('This native approval cannot be displayed safely.'))
+    }
     const endWait = wait.begin()
     const task: ReturnType<CanUseTool> = (async () => {
       try {
@@ -1583,7 +1658,7 @@ export function denyUnmanagedWorktree(name: string, input: unknown) {
   if (
     !CLAUDE_UNMANAGED_WORKTREE_DISALLOWED_TOOLS.some((tool) => tool === name) &&
     !(
-      (name === 'Agent' || name === 'Task') &&
+      isClaudeSubagentTool(name) &&
       typeof isolation === 'string' &&
       isolation.trim().toLowerCase() === 'worktree'
     )
@@ -1614,13 +1689,13 @@ export function buildClaudeToolPermissionOptions(params: {
       permissionMode: 'plan' as const,
       planModeInstructions: collaborationPlanningInstructions,
       tools: [
-        ...CLAUDE_WORKFLOW_READ_ONLY_TOOLS,
+        ...CLAUDE_STRICT_FROZEN_WORKFLOW_TOOLS,
         'Write',
         'Edit',
         'ExitPlanMode',
         ...(params.hasDeferredMcpTools ? ['ToolSearch'] : []),
       ],
-      disallowedTools: ['Agent', ...CLAUDE_UNMANAGED_WORKTREE_DISALLOWED_TOOLS],
+      disallowedTools: [...CLAUDE_SUBAGENT_TOOLS, ...CLAUDE_UNMANAGED_WORKTREE_DISALLOWED_TOOLS],
       strictMcpConfig: true,
     }
   }
@@ -1629,16 +1704,16 @@ export function buildClaudeToolPermissionOptions(params: {
       permissionMode: 'default' as const,
       tools: [
         ...(params.allowLeadInteractiveQuestions
-          ? CLAUDE_WORKFLOW_READ_ONLY_TOOLS
-          : CLAUDE_READ_ONLY_TOOLS),
-        ...(params.allowReadOnlySubagents ? ['Agent'] : []),
+          ? CLAUDE_STRICT_FROZEN_WORKFLOW_TOOLS
+          : CLAUDE_STRICT_FROZEN_READ_ONLY_TOOLS),
+        ...(params.allowReadOnlySubagents ? CLAUDE_SUBAGENT_TOOLS : []),
         ...(params.hasDeferredMcpTools ? ['ToolSearch'] : []),
       ],
       disallowedTools: params.allowReadOnlySubagents
         ? [...CLAUDE_READ_ONLY_DISALLOWED_TOOLS]
-        : [...CLAUDE_READ_ONLY_DISALLOWED_TOOLS, 'Agent'],
+        : [...CLAUDE_READ_ONLY_DISALLOWED_TOOLS, ...CLAUDE_SUBAGENT_TOOLS],
       ...(params.allowReadOnlySubagents
-        ? { agents: buildClaudeReadOnlySubagentDefinitions() }
+        ? { agents: buildClaudeReadOnlySubagentDefinitions({ strictFrozen: true }) }
         : {}),
       strictMcpConfig: true,
     }
@@ -1648,7 +1723,7 @@ export function buildClaudeToolPermissionOptions(params: {
       ...permissionOptions(params.effectivePermissionMode),
       disallowedTools: params.allowReadOnlySubagents
         ? [...CLAUDE_ROLE_READ_ONLY_DISALLOWED_TOOLS]
-        : [...CLAUDE_ROLE_READ_ONLY_DISALLOWED_TOOLS, 'Agent'],
+        : [...CLAUDE_ROLE_READ_ONLY_DISALLOWED_TOOLS, ...CLAUDE_SUBAGENT_TOOLS],
       ...(params.allowReadOnlySubagents
         ? { agents: buildClaudeReadOnlySubagentDefinitions() }
         : {}),

@@ -4,8 +4,10 @@ import { resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
+  clampCreatedSessionPermissionMode,
   clampCrossSessionPermissionMode,
   crossSessionReadOnlyEscalation,
+  crossSessionTargetExceedsSourcePrivilege,
   defaultBuiltInAdvisorRole,
   LEAD_ROLE_ID,
   nativeContextBusyMessageKey,
@@ -111,9 +113,12 @@ async function createDb() {
 }
 
 describe('Cross-Session Direct Send & Per-Turn Clamping (R01-R15)', () => {
-  it('R01/R02: clampCrossSessionPermissionMode preserves peer-rank ask/native and avoids clamping to native', () => {
+  it('R01/R02: clampCrossSessionPermissionMode clamps mixed/independent native to ask while preserving sameDomain side-chat native', () => {
     expect(clampCrossSessionPermissionMode('ask', 'native')).toBe('ask')
-    expect(clampCrossSessionPermissionMode('native', 'ask')).toBe('native')
+    expect(clampCrossSessionPermissionMode('native', 'ask')).toBe('ask')
+    expect(clampCrossSessionPermissionMode('native', 'native')).toBe('ask')
+    expect(clampCrossSessionPermissionMode('native', 'native', { sameDomain: true })).toBe('native')
+    expect(clampCrossSessionPermissionMode('native', 'ask', { sameDomain: true })).toBe('ask')
     expect(clampCrossSessionPermissionMode('auto', 'ask')).toBe('ask')
     expect(clampCrossSessionPermissionMode('full', 'ask')).toBe('ask')
     expect(clampCrossSessionPermissionMode('full', 'native')).toBe('ask')
@@ -121,6 +126,21 @@ describe('Cross-Session Direct Send & Per-Turn Clamping (R01-R15)', () => {
     expect(clampCrossSessionPermissionMode('auto', 'full')).toBe('auto')
     expect(clampCrossSessionPermissionMode('ask', 'full')).toBe('ask')
     expect(clampCrossSessionPermissionMode('full', undefined)).toBe('full')
+    expect(clampCreatedSessionPermissionMode('native', 'ask')).toBe('ask')
+    expect(clampCreatedSessionPermissionMode('native', 'native')).toBe('ask')
+    expect(
+      crossSessionTargetExceedsSourcePrivilege({ sourceMode: 'ask', targetMode: 'native' }),
+    ).toBe(true)
+    expect(
+      crossSessionTargetExceedsSourcePrivilege({ sourceMode: 'native', targetMode: 'native' }),
+    ).toBe(true)
+    expect(
+      crossSessionTargetExceedsSourcePrivilege({
+        sourceMode: 'native',
+        targetMode: 'native',
+        sameDomain: true,
+      }),
+    ).toBe(false)
 
     expect(crossSessionReadOnlyEscalation({ sourceReadOnly: true, targetReadOnly: false })).toBe(
       true,
@@ -131,6 +151,354 @@ describe('Cross-Session Direct Send & Per-Turn Clamping (R01-R15)', () => {
     expect(crossSessionReadOnlyEscalation({ sourceReadOnly: false, targetReadOnly: false })).toBe(
       false,
     )
+  })
+
+  it('Phase 1 (R02/R03): clamps ask->native & independent native->native, keeps inbox coalescing order-independent, and preserves same-domain side-chat native', async () => {
+    const { db, createSession, createRun } = await createDb()
+    const askSender = createSession('Ask Sender', 'ask')
+    const nativeSenderA = createSession('Native Sender A', 'native', { agentId: 'codex' })
+    const nativeTarget = createSession('Native Target', 'native', { agentId: 'codex' })
+    const sideChat = db.conversationRepository.createSideChat({
+      operationId: randomUUID(),
+      parentSessionId: nativeTarget,
+      origin: 'btw',
+    }).sideChat
+
+    const finishRun = (
+      sessionId: string,
+      runId: string,
+      agentId: 'claude' | 'codex' | 'agy' = 'codex',
+    ) => {
+      db.conversationRepository.applyEvent(sessionId, runId, {
+        agentId,
+        type: 'turn.completed',
+        turnId: runId,
+        outcome: 'completed',
+      })
+      db.conversationRepository.recordNativeEffects(runId, 'settled')
+    }
+
+    const broker = new SessionControlToolBroker({
+      projects: db.projectCatalogRepository,
+      sessions: db.sessionRepository,
+      conversations: db.conversationRepository,
+      publishPatch: () => undefined,
+      wakeTargetSession: () => undefined,
+    })
+
+    // 1. ask -> native clamps target Run to 'ask' (prevents silent native bypass escalation).
+    const askRun = createRun(askSender, 'Send to native')
+    const askPort = broker.createPortForRun({
+      sessionId: askSender,
+      runId: askRun.id,
+      roleId: LEAD_ROLE_ID,
+      subagentDepth: 0,
+      isSideChat: false,
+      hasReviewTool: false,
+      canCreateOrMessage: true,
+      canOrganize: true,
+      sourcePermissionMode: 'ask',
+      sourceReadOnly: false,
+      isTurnActive: () => true,
+    })!
+    expect(
+      await askPort.sendSessionMessage!(
+        { targetSessionId: nativeTarget, message: 'From ask' },
+        { nativeCallId: 'p1-ask-to-native' },
+      ),
+    ).toMatchObject({ ok: true })
+    const askQueued = db.conversationRepository.readReceivedInput(nativeTarget)!
+    const clampedFromAsk = db.conversationRepository.beginRun({
+      sessionId: nativeTarget,
+      clientMessageId: askQueued.id,
+      receivedInputId: askQueued.id,
+      content: askQueued.content,
+      commentIds: [],
+      agentId: 'codex',
+      roleId: LEAD_ROLE_ID,
+      model: null,
+      effort: null,
+      settingsRevision: db.sessionRepository.find(nativeTarget)!.settingsRevision,
+      expectedCommentsRevision: 0,
+      preserveDraftComments: true,
+      originCrossSession: askQueued.metadata.originCrossSession,
+    }).run
+    expect(clampedFromAsk.permissionMode).toBe('ask')
+    finishRun(nativeTarget, clampedFromAsk.id)
+
+    // 2. Independent native -> native clamps target Run to 'ask'.
+    const nativeSenderRun = createRun(nativeSenderA, 'Independent native send')
+    const nativePort = broker.createPortForRun({
+      sessionId: nativeSenderA,
+      runId: nativeSenderRun.id,
+      roleId: LEAD_ROLE_ID,
+      subagentDepth: 0,
+      isSideChat: false,
+      hasReviewTool: false,
+      canCreateOrMessage: true,
+      canOrganize: true,
+      sourcePermissionMode: 'native',
+      sourceReadOnly: false,
+      isTurnActive: () => true,
+    })!
+    expect(
+      await nativePort.sendSessionMessage!(
+        { targetSessionId: nativeTarget, message: 'From independent native' },
+        { nativeCallId: 'p1-ind-native' },
+      ),
+    ).toMatchObject({ ok: true })
+    const indQueued = db.conversationRepository.readReceivedInput(nativeTarget)!
+    const clampedFromIndNative = db.conversationRepository.beginRun({
+      sessionId: nativeTarget,
+      clientMessageId: indQueued.id,
+      receivedInputId: indQueued.id,
+      content: indQueued.content,
+      commentIds: [],
+      agentId: 'codex',
+      roleId: LEAD_ROLE_ID,
+      model: null,
+      effort: null,
+      settingsRevision: db.sessionRepository.find(nativeTarget)!.settingsRevision,
+      expectedCommentsRevision: 0,
+      preserveDraftComments: true,
+      originCrossSession: indQueued.metadata.originCrossSession,
+    }).run
+    expect(clampedFromIndNative.permissionMode).toBe('ask')
+    finishRun(nativeTarget, clampedFromIndNative.id)
+
+    // 3. Side chat -> parent main chat (sameDomain) preserves 'native' on the parent Run!
+    const sideRun = createRun(sideChat.id, 'Summarize for @Main')
+    const sidePort = broker.createPortForRun({
+      sessionId: sideChat.id,
+      runId: sideRun.id,
+      roleId: LEAD_ROLE_ID,
+      subagentDepth: 0,
+      isSideChat: true,
+      hasReviewTool: false,
+      sourcePermissionMode: 'native',
+      sourceReadOnly: false,
+      isTurnActive: () => true,
+    })!
+    expect(
+      await sidePort.sendParentMessage!(
+        { message: 'Summary from side chat' },
+        { nativeCallId: 'p1-side-to-parent' },
+      ),
+    ).toMatchObject({ ok: true })
+    const sideQueued = db.conversationRepository.readReceivedInput(nativeTarget)!
+    const parentRunFromSide = db.conversationRepository.beginRun({
+      sessionId: nativeTarget,
+      clientMessageId: sideQueued.id,
+      receivedInputId: sideQueued.id,
+      content: sideQueued.content,
+      commentIds: [],
+      agentId: 'codex',
+      roleId: LEAD_ROLE_ID,
+      model: null,
+      effort: null,
+      settingsRevision: db.sessionRepository.find(nativeTarget)!.settingsRevision,
+      expectedCommentsRevision: 0,
+      preserveDraftComments: true,
+      originCrossSession: sideQueued.metadata.originCrossSession,
+    }).run
+    expect(parentRunFromSide.permissionMode).toBe('native')
+    finishRun(nativeTarget, parentRunFromSide.id)
+
+    // 4. Inbox coalescing order independence: (native then ask) === (ask then native) === 'ask'.
+    const targetOrder1 = createSession('Inbox Order 1', 'full')
+    const targetOrder2 = createSession('Inbox Order 2', 'full')
+    // Hold active runs so both messages queue & coalesce in inbox.
+    const hold1 = createRun(targetOrder1, 'busy 1')
+    const hold2 = createRun(targetOrder2, 'busy 2')
+    expect(hold1.status).toBe('starting')
+    expect(hold2.status).toBe('starting')
+
+    await nativePort.sendSessionMessage!(
+      { targetSessionId: targetOrder1, message: 'First native', delivery: 'queue' },
+      { nativeCallId: 'p1-ord1-a' },
+    )
+    await askPort.sendSessionMessage!(
+      { targetSessionId: targetOrder1, message: 'Second ask', delivery: 'queue' },
+      { nativeCallId: 'p1-ord1-b' },
+    )
+    await askPort.sendSessionMessage!(
+      { targetSessionId: targetOrder2, message: 'First ask', delivery: 'queue' },
+      { nativeCallId: 'p1-ord2-a' },
+    )
+    await nativePort.sendSessionMessage!(
+      { targetSessionId: targetOrder2, message: 'Second native', delivery: 'queue' },
+      { nativeCallId: 'p1-ord2-b' },
+    )
+    expect(
+      db.conversationRepository.readReceivedInput(targetOrder1)?.metadata.originCrossSession
+        ?.sourcePermissionMode,
+    ).toBe('ask')
+    expect(
+      db.conversationRepository.readReceivedInput(targetOrder2)?.metadata.originCrossSession
+        ?.sourcePermissionMode,
+    ).toBe('ask')
+
+    // 5. Native + Native independent inbox coalesce converges to 'ask'.
+    const targetNatNat = createSession('Inbox Native Native', 'full')
+    const holdNatNat = createRun(targetNatNat, 'busy nat-nat')
+    expect(holdNatNat.status).toBe('starting')
+    finishRun(nativeSenderA, nativeSenderRun.id)
+    const nativeSenderRun2 = createRun(nativeSenderA, 'Native send batch 2')
+    const nativePort2 = broker.createPortForRun({
+      sessionId: nativeSenderA,
+      runId: nativeSenderRun2.id,
+      roleId: LEAD_ROLE_ID,
+      subagentDepth: 0,
+      isSideChat: false,
+      hasReviewTool: false,
+      canCreateOrMessage: true,
+      canOrganize: true,
+      sourcePermissionMode: 'native',
+      sourceReadOnly: false,
+      isTurnActive: () => true,
+    })!
+    expect(
+      await nativePort2.sendSessionMessage!(
+        { targetSessionId: targetNatNat, message: 'First nat', delivery: 'queue' },
+        { nativeCallId: 'p1-nn-a' },
+      ),
+    ).toMatchObject({ ok: true })
+    expect(
+      await nativePort2.sendSessionMessage!(
+        { targetSessionId: targetNatNat, message: 'Second nat', delivery: 'queue' },
+        { nativeCallId: 'p1-nn-b' },
+      ),
+    ).toMatchObject({ ok: true })
+    expect(
+      db.conversationRepository.readReceivedInput(targetNatNat)?.metadata.originCrossSession
+        ?.sourcePermissionMode,
+    ).toBe('ask')
+
+    // 6. Steer privilege quadrants on an active 'native' Run via real prepareQueuedSteer:
+    //    - ask -> active native: REJECTED
+    //    - independent native -> active native: REJECTED
+    //    - side_chat native -> active native parent (sameDomain: true): ALLOWED
+    const activeNativeTarget = createSession('Steer Native Target', 'native', { agentId: 'codex' })
+    const activeNativeSide = db.conversationRepository.createSideChat({
+      operationId: randomUUID(),
+      parentSessionId: activeNativeTarget,
+      origin: 'btw',
+    }).sideChat
+    const activeRun = createRun(activeNativeTarget, 'Active native run')
+    db.conversationRepository.applyEvent(activeNativeTarget, activeRun.id, {
+      agentId: 'codex',
+      type: 'session.started',
+      nativeSessionId: 'steer-native-thread',
+    })
+    db.conversationRepository.recordDispatch(
+      activeRun.id,
+      'accepted',
+      'steer-native-thread',
+      randomUUID(),
+    )
+    db.conversationRepository.applyEvent(activeNativeTarget, activeRun.id, {
+      agentId: 'codex',
+      type: 'turn.started',
+      turnId: 'nt-active-native',
+    })
+
+    const attemptSteerOnQueued = () => {
+      const q = db.conversationRepository.readReceivedInput(activeNativeTarget)!
+      const qs = db.conversationRepository.queueState(activeNativeTarget)
+      return db.conversationRepository.prepareQueuedSteer(
+        {
+          sessionId: activeNativeTarget,
+          inputId: q.id,
+          expectedRevision: qs.revision,
+          operationId: randomUUID(),
+        },
+        { runId: activeRun.id, bindingGeneration: 1, nativeTurnId: 'nt-active-native' },
+      )
+    }
+
+    // 6a. ask -> active native: prepareQueuedSteer MUST reject.
+    finishRun(askSender, askRun.id, 'claude')
+    const askRun2 = createRun(askSender, 'Ask steer attempt')
+    const askPort2 = broker.createPortForRun({
+      sessionId: askSender,
+      runId: askRun2.id,
+      roleId: LEAD_ROLE_ID,
+      subagentDepth: 0,
+      isSideChat: false,
+      hasReviewTool: false,
+      canCreateOrMessage: true,
+      canOrganize: true,
+      sourcePermissionMode: 'ask',
+      sourceReadOnly: false,
+      isTurnActive: () => true,
+    })!
+    expect(
+      await askPort2.sendSessionMessage!(
+        {
+          targetSessionId: activeNativeTarget,
+          message: 'Ask tries to steer native',
+          delivery: 'queue',
+        },
+        { nativeCallId: 'p1-steer-ask-native' },
+      ),
+    ).toMatchObject({ ok: true })
+    expect(() => attemptSteerOnQueued()).toThrow(/lower-permission session/iu)
+    {
+      const q = db.conversationRepository.readReceivedInput(activeNativeTarget)!
+      const qs = db.conversationRepository.queueState(activeNativeTarget)
+      db.conversationRepository.removeQueuedConversationMessage({
+        sessionId: activeNativeTarget,
+        inputId: q.id,
+        expectedRevision: qs.revision,
+        operationId: randomUUID(),
+      })
+    }
+
+    // 6b. independent native -> active native: prepareQueuedSteer MUST reject.
+    expect(
+      await nativePort2.sendSessionMessage!(
+        {
+          targetSessionId: activeNativeTarget,
+          message: 'Independent native tries to steer native',
+          delivery: 'queue',
+        },
+        { nativeCallId: 'p1-steer-ind-native' },
+      ),
+    ).toMatchObject({ ok: true })
+    expect(() => attemptSteerOnQueued()).toThrow(/lower-permission session/iu)
+    {
+      const q = db.conversationRepository.readReceivedInput(activeNativeTarget)!
+      const qs = db.conversationRepository.queueState(activeNativeTarget)
+      db.conversationRepository.removeQueuedConversationMessage({
+        sessionId: activeNativeTarget,
+        inputId: q.id,
+        expectedRevision: qs.revision,
+        operationId: randomUUID(),
+      })
+    }
+
+    // 6c. side_chat native -> active native parent (sameDomain): prepareQueuedSteer MUST succeed!
+    const steerSideRun = createRun(activeNativeSide.id, 'Side chat steer @Main')
+    const steerSidePort = broker.createPortForRun({
+      sessionId: activeNativeSide.id,
+      runId: steerSideRun.id,
+      roleId: LEAD_ROLE_ID,
+      subagentDepth: 0,
+      isSideChat: true,
+      hasReviewTool: false,
+      sourcePermissionMode: 'native',
+      sourceReadOnly: false,
+      isTurnActive: () => true,
+    })!
+    expect(
+      await steerSidePort.sendParentMessage!(
+        { message: 'Same-domain side chat summary' },
+        { nativeCallId: 'p1-steer-side-native' },
+      ),
+    ).toMatchObject({ ok: true })
+    const preparedSideSteer = attemptSteerOnQueued()
+    expect(preparedSideSteer.state).toBe('prepared')
+    expect(preparedSideSteer.runId).toBe(activeRun.id)
   })
 
   it('R01/R03/R04: enforces single-turn clamping, blocks unresumed read_only->write in beginRun, and prevents Hop-2 sourceReadOnly laundering', async () => {

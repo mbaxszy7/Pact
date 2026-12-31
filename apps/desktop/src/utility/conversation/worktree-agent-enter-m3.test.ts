@@ -281,7 +281,7 @@ describe('Module 3: Unified Agent enter_worktree MCP tool, Claude hard-block & t
       effectivePermissionMode: 'ask',
       inputPermissionMode: 'ask',
     })
-    expect(planOpts.disallowedTools).toEqual(['Agent', 'EnterWorktree', 'ExitWorktree'])
+    expect(planOpts.disallowedTools).toEqual(['Agent', 'Task', 'EnterWorktree', 'ExitWorktree'])
 
     // PreToolUse defense-in-depth blocks EnterWorktree, ExitWorktree, and Agent/Task isolation:worktree
     expect(

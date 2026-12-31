@@ -261,6 +261,8 @@ async function dispatchGuardedAgyPermissionReply(params: {
   readonly checkRoleReadOnlyGuard: boolean
   readonly strictLocalReadAppDataDirs?: readonly string[] | undefined
   readonly requireCwdInterior?: boolean | undefined
+  readonly allowedExactReadFiles?: readonly string[] | undefined
+  readonly requireExactReadFile?: boolean | undefined
   readonly mappedResponse: object
   readonly denyPermission: () => Promise<void>
   readonly trackedToolState: AgyToolState | undefined
@@ -310,6 +312,8 @@ async function dispatchGuardedAgyPermissionReply(params: {
           cwd,
           strictLocalReadAppDataDirs,
           params.requireCwdInterior,
+          params.allowedExactReadFiles,
+          params.requireExactReadFile,
         ))
     )
       return true
@@ -492,6 +496,8 @@ export async function runAgyRoleReadOnlyFullAutoAllow(
     readonly allowOnceOptionId: string
     readonly strictLocalReadAppDataDirs?: readonly string[] | undefined
     readonly requireCwdInterior?: boolean | undefined
+    readonly allowedExactReadFiles?: readonly string[] | undefined
+    readonly requireExactReadFile?: boolean | undefined
   },
 ): Promise<void> {
   await runWithinPermissionScope(wait, async (combinedSignal, denyPermission) => {
@@ -502,6 +508,8 @@ export async function runAgyRoleReadOnlyFullAutoAllow(
       roleReadOnly: wait.roleReadOnly,
       checkRoleReadOnlyGuard: true,
       requireCwdInterior: wait.requireCwdInterior,
+      allowedExactReadFiles: wait.allowedExactReadFiles,
+      requireExactReadFile: wait.requireExactReadFile,
       ...(wait.strictLocalReadAppDataDirs !== undefined
         ? { strictLocalReadAppDataDirs: wait.strictLocalReadAppDataDirs }
         : {}),

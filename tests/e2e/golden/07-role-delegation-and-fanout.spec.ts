@@ -505,7 +505,12 @@ test('writable role edits enforce Git session approval, 6/6 limit, non-Git Undo 
     await expect(page.getByText('Up to date', { exact: true })).toBeVisible({ timeout: 30_000 })
     await page.getByRole('button', { name: 'Close Session settings', exact: true }).click()
 
-    await expect(page.locator('[data-pact-lead-readonly-trigger]')).toBeVisible()
+    await expect(
+      page.getByRole('button', { name: /^Session permissions for the next task:/u }),
+    ).toBeVisible()
+    await page.getByRole('button', { name: /^Session permissions for the next task:/u }).click()
+    await expect(page.locator('[data-pact-permission-all-readonly-notice]')).toBeVisible()
+    await page.keyboard.press('Escape')
     await expect(page.locator('[data-pact-zero-writer-notice]')).toBeVisible()
     await expect(page.getByRole('button', { name: 'Implement plan', exact: true })).toBeDisabled()
   } finally {

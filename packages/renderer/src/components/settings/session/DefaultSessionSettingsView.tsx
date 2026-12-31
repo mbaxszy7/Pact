@@ -12,7 +12,7 @@ import {
 
 import { useI18n } from '../../../i18n/LocaleProvider'
 import { ScrollArea } from '../../ui/ScrollArea'
-import { DefaultPermissionCard, settingsHaveWritableRole } from './DefaultPermissionCard'
+import { DefaultPermissionCard } from './DefaultPermissionCard'
 import {
   deriveAgentAvailability,
   initialSessionSettings,
@@ -107,8 +107,7 @@ export function DefaultSessionSettingsView({
   const [fullAccessConfirmed, setFullAccessConfirmed] = useState<boolean | undefined>(undefined)
   const isFullAccessConfirmed = fullAccessConfirmed ?? savedPermissionMode === 'full'
   const settings = draft ?? resolveInitialDefaults(editorState, runtimePreparation)
-  const hasWritableRole = settingsHaveWritableRole(settings)
-  const showFullAccessConfirm = hasWritableRole && settings.permissionMode === 'full'
+  const showFullAccessConfirm = settings.permissionMode === 'full'
   const needsFullAccessConfirmation = showFullAccessConfirm && !isFullAccessConfirmed
   const agentAvailability = deriveAgentAvailability(runtimePreparation, t)
   const configuredAgents = resolveConfiguredAgents(settings)
@@ -258,9 +257,8 @@ export function DefaultSessionSettingsView({
                 onClick={() => {
                   if (needsFullAccessConfirmation || !leadInstructionsValid) return
                   const preserveExistingPermission =
-                    !hasWritableRole ||
-                    (settings.permissionMode === savedPermissionMode &&
-                      savedPermissionMode !== undefined)
+                    settings.permissionMode === savedPermissionMode &&
+                    savedPermissionMode !== undefined
                   const permissionChangedToFull =
                     !preserveExistingPermission && settings.permissionMode === 'full'
                   if (permissionChangedToFull && !isFullAccessConfirmed) return

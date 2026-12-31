@@ -54,6 +54,8 @@ import { mergeWorkflowInput, readWorkflowReview } from '../collaboration-answer'
 import {
   collaborationToolAllowed,
   isClaudeReadOnlyTool,
+  isClaudeStrictFrozenReadOnlyTool,
+  isClaudeSubagentTool,
   isClaudeRoleReadOnlyDisallowedTool,
   validateReadOnlyClaudeAgentInput,
 } from '../collaboration-prompt'
@@ -1521,20 +1523,23 @@ export class ClaudePlanCaptureCoordinator {
                   }
                   if (taskTool || proposal) return {}
                 }
+                if (!workflow && effectiveReadOnly && hook.agent_id) {
+                  const allowed = strictFrozenReadOnly
+                    ? isClaudeStrictFrozenReadOnlyTool
+                    : isClaudeReadOnlyTool
+                  if (allowReadOnlySubagents && allowed(hook.tool_name)) return {}
+                  return {
+                    hookSpecificOutput: {
+                      hookEventName: 'PreToolUse' as const,
+                      permissionDecision: 'deny' as const,
+                      permissionDecisionReason:
+                        'Read-only subagents may only use the inspection tools enabled for this turn.',
+                    },
+                  }
+                }
                 if (!workflow) {
                   if (!effectiveReadOnly) return {}
-                  if (hook.agent_id) {
-                    if (isClaudeReadOnlyTool(hook.tool_name)) return {}
-                    return {
-                      hookSpecificOutput: {
-                        hookEventName: 'PreToolUse' as const,
-                        permissionDecision: 'deny' as const,
-                        permissionDecisionReason:
-                          'Read-only subagents may only use built-in read-only inspection tools (Read, Grep, Glob, LS, WebSearch, WebFetch) and cannot spawn nested subagents or invoke Pact/MCP tools.',
-                      },
-                    }
-                  }
-                  if (allowReadOnlySubagents && hook.tool_name === 'Agent') {
+                  if (allowReadOnlySubagents && isClaudeSubagentTool(hook.tool_name)) {
                     if (
                       this.host.signal.aborted ||
                       hookOptions.signal.aborted ||
@@ -1571,22 +1576,23 @@ export class ClaudePlanCaptureCoordinator {
                   if (roleReadOnly) {
                     if (
                       isClaudeRoleReadOnlyDisallowedTool(hook.tool_name) ||
-                      hook.tool_name === 'Agent' ||
-                      hook.tool_name === 'Task'
+                      isClaudeSubagentTool(hook.tool_name)
                     ) {
                       return {
                         hookSpecificOutput: {
                           hookEventName: 'PreToolUse' as const,
                           permissionDecision: 'deny' as const,
-                          permissionDecisionReason:
-                            'Direct repository file-edit tools are disabled for this read-only role.',
+                          permissionDecisionReason: isClaudeSubagentTool(hook.tool_name)
+                            ? 'Subagent spawning is not enabled for this read-only turn.'
+                            : 'Direct repository file-edit tools are disabled for this read-only role.',
                         },
                       }
                     }
                     return {}
                   }
                   const allowed =
-                    !['Agent', 'Task', 'EnterPlanMode', 'ExitPlanMode'].includes(hook.tool_name) &&
+                    !isClaudeSubagentTool(hook.tool_name) &&
+                    !['EnterPlanMode', 'ExitPlanMode'].includes(hook.tool_name) &&
                     collaborationToolAllowed(hook.tool_name, peerServerName, {
                       allowCodeTrail: Boolean(codeTrail) && !hook.agent_id,
                       allowDelegateRole: delegateRoleAllowed,
@@ -1696,7 +1702,8 @@ export class ClaudePlanCaptureCoordinator {
                     },
                   }
                 const allowed =
-                  !['Agent', 'Task', 'EnterPlanMode', 'ExitPlanMode'].includes(hook.tool_name) &&
+                  !isClaudeSubagentTool(hook.tool_name) &&
+                  !['EnterPlanMode', 'ExitPlanMode'].includes(hook.tool_name) &&
                   (roleReadOnly
                     ? !isClaudeRoleReadOnlyDisallowedTool(hook.tool_name)
                     : !(readOnlyStage || strictFrozenReadOnly) ||

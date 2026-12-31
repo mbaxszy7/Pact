@@ -18,7 +18,6 @@ import { useI18n } from '../../i18n/LocaleProvider'
 import {
   DefaultPermissionCard,
   formatDefaultPermissionLabel,
-  settingsHaveWritableRole,
 } from '../settings/session/DefaultPermissionCard'
 import {
   deriveAgentAvailability,
@@ -103,9 +102,7 @@ export function ProjectDefaultsView({
 
   const savedPermissionMode = savedCustomSettings?.permissionMode
   const isFullAccessConfirmed = fullAccessConfirmed ?? savedPermissionMode === 'full'
-  const hasWritableRole = settings ? settingsHaveWritableRole(settings) : false
-  const showFullAccessConfirm =
-    mode === 'custom' && hasWritableRole && settings?.permissionMode === 'full'
+  const showFullAccessConfirm = mode === 'custom' && settings?.permissionMode === 'full'
   const needsFullAccessConfirmation = showFullAccessConfirm && !isFullAccessConfirmed
 
   const agentAvailability = deriveAgentAvailability(runtimePreparation, t)
@@ -464,7 +461,7 @@ export function ProjectDefaultsView({
                   return
                 }
                 if (needsFullAccessConfirmation || !leadInstructionsValid) return
-                const effectivePermission = hasWritableRole ? settings.permissionMode : undefined
+                const effectivePermission = settings.permissionMode
                 const normalized = normalizeSessionSettingsForSave(settings)
                 const payload: DefaultSessionSettings =
                   effectivePermission !== undefined

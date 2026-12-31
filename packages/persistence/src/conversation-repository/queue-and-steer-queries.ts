@@ -1684,6 +1684,7 @@ export function prepareQueuedSteer(
           targetReadOnly: sessionReadOnly,
         })
         const activeRunExceeds = crossSessionTargetExceedsSourcePrivilege({
+          sameDomain: meta.originCrossSession.kind === 'side_chat',
           sourceMode,
           sourceReadOnly,
           targetMode: run.permissionMode ?? targetMode,

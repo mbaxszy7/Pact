@@ -83,6 +83,11 @@ const unverifiedWorkspace: DelegationPreparationFailure = {
 }
 
 export interface RoleDelegationExecutionHost {
+  observeBlockedDelegationSettlement(
+    delegation: NonNullable<
+      ReturnType<ConversationRuntimeCore['conversations']['getRoleDelegation']>
+    >,
+  ): void
   readonly core: ConversationRuntimeCore
   readonly settleDelegatedSpecialistRun: ConversationRuntimeCore['conversations']['settleDelegatedSpecialistRun']
   readonly breakerPauses: DelegationBreakerPauseTracker
@@ -787,18 +792,34 @@ export class RoleDelegationExecution {
     if (this.host.dispatchingDelegationIds.has(delegationId)) {
       return this.host.core.conversations.metadataPatch(delegation.sessionId)
     }
-    if (
-      delegation.capability === 'write' &&
+    const writeGate = () =>
       this.host.core.conversations.bindingWriteGate(delegation.sessionId, delegation.targetRoleId)
-        .kind === 'unconfirmed'
-    ) {
+    // Settle blocked writes before launch so reconciliation cannot retry the same conflict.
+    const prepareApproval = (isGitRepo: boolean) => {
+      try {
+        return this.host.core.conversations.prepareDelegationApproval(delegationId, isGitRepo)
+      } catch (error) {
+        if (!(error instanceof RunOperationConflictError)) throw error
+        return error
+      }
+    }
+    if (delegation.capability === 'write' && writeGate().kind === 'unconfirmed') {
       const loc = this.host.core.writes.location(delegation.sessionId)
-      const review = this.host.core.conversations.prepareDelegationApproval(
-        delegation.id,
-        !!loc?.git,
-      )
+      const review = prepareApproval(!!loc?.git)
+      if (review instanceof RunOperationConflictError)
+        return this.host.settlePreLaunchFailure({
+          delegation,
+          stage: 'evaluate',
+          phase: 'blocked',
+          diagnosticReason: 'background_work_unconfirmed',
+          declineReason: review.message,
+          viaQueue: true,
+          publishFallbackPatch: true,
+        })
       if (review) {
-        return this.host.publish(review.patch)
+        const published = this.host.publish(review.patch)
+        if (review.blocked) this.host.observeBlockedDelegationSettlement(review.delegation)
+        return published
       }
     }
     const writes = this.host.core.writes
@@ -819,12 +840,18 @@ export class RoleDelegationExecution {
     // inside the unified global slot without gap; Layer-3 Git snapshots are owned per `run.id`
     // by `RunExecutor`.
     let dispatchResult:
+      | {
+          readonly kind: 'blocked_settled'
+          readonly delegation: typeof delegation
+          readonly patch: ConversationPatch | undefined
+        }
       | { readonly kind: 'stopped' }
       | { readonly kind: 'deferred' }
       | DelegationPreparationFailure
       | {
           readonly kind: 'blocked'
           readonly delegation: typeof delegation
+          readonly declineReason?: string | undefined
           readonly blockReason:
             | 'native_recovery_required'
             | 'background_work_active'
@@ -872,28 +899,54 @@ export class RoleDelegationExecution {
             if (gitProbe === 'indeterminate' && !prepSignal.aborted) return unverifiedWorkspace
             if (prepSignal.aborted)
               return { kind: 'prep_error' as const, code: 'prep_timeout' as const }
-            if (deferWrite()) return { kind: 'deferred' as const }
-            if (
-              this.host.core.conversations.bindingWriteGate(
-                delegation.sessionId,
-                delegation.targetRoleId,
-              ).kind === 'active'
-            )
-              return { kind: 'deferred' as const }
-            if (
-              delegation.capability === 'write' &&
-              this.host.core.conversations.writes.evidence(delegation.parentRunId)?.delivery
-            ) {
-              await this.host.core.freshness.revalidate(
-                delegation.parentRunId,
-                prepared.value.projectDirectory,
-                prepSignal,
-              )
+            if (deferWrite() || writeGate().kind === 'active') return { kind: 'deferred' as const }
+            if (this.host.core.conversations.writes.evidence(delegation.parentRunId)?.delivery) {
+              try {
+                await this.host.core.freshness.revalidate(
+                  delegation.parentRunId,
+                  prepared.value.projectDirectory,
+                  prepSignal,
+                )
+              } catch (error) {
+                if (this.host.isPrepCancelled(prepSignal)) return { kind: 'stopped' as const }
+                if (prepSignal.aborted) return { kind: 'prep_error', code: 'prep_timeout' } as const
+                return {
+                  kind: 'prep_error',
+                  code: 'dispatch_failed',
+                  detail:
+                    error instanceof Error
+                      ? error.message
+                      : 'Workspace review revalidation failed.',
+                } as const
+              }
+              if (this.host.isPrepCancelled(prepSignal)) return { kind: 'stopped' as const }
+              if (prepSignal.aborted) return { kind: 'prep_error', code: 'prep_timeout' } as const
+              if (deferWrite()) return { kind: 'deferred' as const }
             }
-            const waiting = this.host.core.conversations.prepareDelegationApproval(
-              delegation.id,
-              gitProbe === 'git',
-            )
+            const waiting = prepareApproval(gitProbe === 'git')
+            if (waiting instanceof RunOperationConflictError) {
+              // The writer may have changed while freshness was being rechecked.
+              const { kind } = writeGate()
+              if (kind === 'active') return { kind: 'deferred' as const }
+              if (kind === 'unconfirmed')
+                return {
+                  kind: 'blocked',
+                  delegation,
+                  blockReason: 'background_work_unconfirmed',
+                  declineReason: waiting.message,
+                } as const
+              return {
+                kind: 'prep_error',
+                code: 'dispatch_failed',
+                detail: waiting.message,
+              } as const
+            }
+            if (waiting?.blocked)
+              return {
+                kind: 'blocked_settled' as const,
+                delegation: waiting.delegation,
+                patch: this.host.core.publish(waiting.patch),
+              }
             if (waiting) {
               this.host.recordDelegationDiagnostic({
                 phase: 'blocked',
@@ -1009,14 +1062,21 @@ export class RoleDelegationExecution {
               latest.targetRoleId,
             )
             if (gate.kind === 'active') return { kind: 'deferred' as const }
-            // A changed risk must replace the prompt before recovery can reject the launch.
+            // Recheck changed risk before recovery and the final claim.
             if (gate.kind === 'unconfirmed') {
-              const waiting = this.host.core.conversations.prepareDelegationApproval(
-                latest.id,
-                finalIsGitRepo,
-              )
+              const waiting = prepareApproval(finalIsGitRepo)
+              if (waiting instanceof RunOperationConflictError)
+                return {
+                  kind: 'blocked',
+                  delegation: latest,
+                  blockReason: 'background_work_unconfirmed',
+                  declineReason: waiting.message,
+                } as const
               if (waiting) {
-                return { kind: 'patch' as const, patch: this.host.core.publish(waiting.patch) }
+                const patch = this.host.core.publish(waiting.patch)
+                return waiting.blocked
+                  ? { kind: 'blocked_settled' as const, delegation: waiting.delegation, patch }
+                  : { kind: 'patch' as const, patch }
               }
             }
           }
@@ -1242,16 +1302,32 @@ export class RoleDelegationExecution {
                 }),
               }
             }
-            const currentParent = this.host.core.conversations.findRun(latest.parentRunId)
+            const reason = error instanceof Error ? error.message : 'specialist_dispatch_failed'
+            if (current.turnWriteAccess === 'write') {
+              const { kind } = writeGate()
+              if (kind === 'active') return { kind: 'deferred' as const }
+              if (kind === 'unconfirmed')
+                return {
+                  kind: 'blocked',
+                  delegation: latest,
+                  blockReason: 'background_work_unconfirmed',
+                  declineReason: reason,
+                } as const
+            }
+            // A pending background reader can coexist with a writer that failed its claim.
             if (
-              currentParent?.nativeEffectsState === 'pending' ||
+              (current.capability !== 'write' &&
+                this.host.core.conversations.findRun(latest.parentRunId)?.nativeEffectsState ===
+                  'pending') ||
               this.host.core.gate.delegationBackgroundAdmission(current, 'read').kind === 'deferred'
             ) {
               return { kind: 'deferred' as const }
             }
-            const reason =
-              error instanceof Error ? error.message.slice(0, 160) : 'specialist_dispatch_failed'
-            return { kind: 'dispatch_error' as const, delegation: latest, reason }
+            return {
+              kind: 'dispatch_error' as const,
+              delegation: latest,
+              reason: reason.slice(0, 160),
+            }
           }
 
           if (!started.ok) {
@@ -1259,6 +1335,12 @@ export class RoleDelegationExecution {
             ticket = undefined
             adapterReservation.release()
             const published = this.host.core.publish(started.patch)
+            if (started.reason === 'dispatch_failed')
+              return {
+                kind: 'blocked_settled' as const,
+                delegation: started.delegation,
+                patch: published,
+              }
             if (started.reason === 'plan_superseded') {
               this.host.core.collaboration.schedulePendingRoutedContinuations()
             }
@@ -1358,6 +1440,10 @@ export class RoleDelegationExecution {
       return this.host.core.conversations.metadataPatch(delegation.sessionId)
     }
 
+    if (dispatchResult.kind === 'blocked_settled') {
+      this.host.observeBlockedDelegationSettlement(dispatchResult.delegation)
+      return dispatchResult.patch
+    }
     if (dispatchResult.kind === 'patch') {
       return dispatchResult.patch
     }
@@ -1368,6 +1454,7 @@ export class RoleDelegationExecution {
         stage: 'dispatch',
         phase: 'blocked',
         diagnosticReason: dispatchResult.blockReason,
+        declineReason: dispatchResult.declineReason,
         viaQueue: true,
         publishFallbackPatch: true,
       })

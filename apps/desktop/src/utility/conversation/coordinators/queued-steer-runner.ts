@@ -21,6 +21,7 @@ import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 import type { ActiveExecution } from '../conversation-types'
 
 import {
+  collaborationReadOnly,
   collaborationReviewOrInputCommand,
   isSessionEffectivelyReadOnly,
 } from '../collaboration-prompt'
@@ -188,6 +189,7 @@ export async function steerQueuedConversationMessage(
           targetReadOnly: targetSessionReadOnly,
         })
         const activeRunExceeds = crossSessionTargetExceedsSourcePrivilege({
+          sameDomain: queued.metadata.originCrossSession.kind === 'side_chat',
           sourceMode,
           sourceReadOnly,
           targetMode: run.permissionMode ?? targetSession?.settings.lead.permissionMode ?? 'ask',
@@ -220,7 +222,18 @@ export async function steerQueuedConversationMessage(
             { sessionId, content: queued.content, skills: queued.metadata.skills },
             [run.agentId],
             signal,
-            { frozenUniversal: queued.universalSkillInvocation ?? null },
+            {
+              frozenUniversal: queued.universalSkillInvocation ?? null,
+              rejectNativeSkillAgents:
+                run.agentId === 'claude' &&
+                (execution.strictFrozenReadOnly ||
+                  collaborationReadOnly(
+                    execution.promptEnvelope?.collaboration,
+                    execution.promptEnvelope?.collaborationAuthorization,
+                  ))
+                  ? new Set(['claude'])
+                  : undefined,
+            },
           )
       if (execution.steering?.operationId === input.operationId)
         execution.steering.invocation = invocation

@@ -2473,9 +2473,14 @@ test(
       await configureRealPairSettingsAndPermissions(ctx, ['agy', 'claude'], {
         leadReadOnly: true,
       })
-      const readOnlyTrigger = ctx.page.locator('[data-pact-lead-readonly-trigger]')
-      await expect(readOnlyTrigger).toBeVisible()
-      await readOnlyTrigger.click()
+      const permTrigger = ctx.page.getByRole('button', {
+        name: /^Session permissions for the next task:/u,
+      })
+      await expect(permTrigger).toBeVisible()
+      await permTrigger.click()
+      await expect(ctx.page.locator('[data-pact-permission-all-readonly-notice]')).toBeVisible()
+      await ctx.page.keyboard.press('Escape')
+      await ctx.page.getByRole('button', { name: 'Session settings', exact: true }).click()
       const settingsPanel = ctx.page.getByRole('region', { name: 'Session settings', exact: true })
       await expect(settingsPanel).toBeVisible()
       await expect(settingsPanel.locator('[data-pact-lead-readonly-hint]')).toBeVisible()

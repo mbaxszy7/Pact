@@ -18,6 +18,7 @@ import type {
 
 import {
   nativeContextBusyMessageKey,
+  nativeInvocationPart,
   agentDisplayName,
   buildLeadCompactRosterPrompt,
   BUILTIN_ADVISOR_ROLE_ID,
@@ -61,6 +62,11 @@ import type {
 
 import { buildAgentDisabledError } from '../../runtime-preparation/readiness-cache-store'
 import { assertAgySendCapacity, executionCapacityFailure } from '../adapter-capacity'
+import {
+  CLAUDE_FROZEN_SKILL_MESSAGE,
+  collaborationReadOnly,
+  hasClaudeNativeSkill,
+} from '../collaboration-prompt'
 import { patchReply } from '../conversation-patch-budget'
 import { persistentRoleSuffix } from '../conversation-types'
 import {
@@ -85,6 +91,7 @@ import {
   noteLocalTelemetryDirectFanoutLaunchDone,
   noteLocalTelemetryDirectFanoutPreExecFailure,
 } from '../local-telemetry-tracker'
+import { partitionSkillTokens } from '../pact-skills/admission'
 import { loadCollaborationBasis } from './collaboration-and-handoff-coordinator'
 import { resolveConversationAttachments } from './conversation-attachment-resolver'
 import { failConsumedSuccessor, submitClaudeSuccessor } from './post-terminal-successor-runner'
@@ -96,6 +103,7 @@ import {
   type CrossSessionSteerResult,
 } from './queued-steer-runner'
 import { preflightRoleSendPrompt } from './role-delegation-prompt'
+import { nativeSkillNames } from './skills-coordinator'
 import { resolveTerminalAttachments } from './terminal-attachment-resolver'
 type QueueAdmission = Extract<SendAdmission, { kind: 'queue' }>
 type SendPreparationResult =
@@ -279,14 +287,35 @@ export class SendAndSteerCoordinator {
         releaseImages = this.core.images.hold(input.imageIds)
       }
       const prefix = parseComposerCommandPrefix(content, input.skills)
-      if (prefix.error) throw new RunOperationConflictError(prefix.error)
+      const targetSession = this.core.sessions.find(input.sessionId)
+      if (prefix.error) {
+        // Mixed Pact/Skill commands fail parsing before normal Skill preparation.
+        if (prefix.pact && targetSession && !targetSession.parentSessionId) {
+          const [lead, advisor] = resolveSessionLeadAndAdvisor(targetSession.settings)
+          const actor =
+            prefix.pact === 'plan'
+              ? lead
+              : prefix.roleSlug
+                ? resolveRoleBySlug(targetSession.settings.roles, prefix.roleSlug)?.agentId
+                : advisor
+          const selected = new Set(input.skills?.map((skill) => skill.start))
+          if (
+            actor === 'claude' &&
+            (input.skills?.some((skill) => 'agentId' in skill && skill.agentId === 'claude') ||
+              prefix.skills.some((token) => !selected.has(token.start)))
+          )
+            throw new RunOperationConflictError(
+              `Send /${prefix.pact} separately. ${CLAUDE_FROZEN_SKILL_MESSAGE}`,
+            )
+        }
+        throw new RunOperationConflictError(prefix.error)
+      }
       if (input.route?.type === 'all')
         throw new RunOperationConflictError(RETIRED_ALL_MENTION_ERROR)
       if (prefix.btw)
         throw new RunOperationConflictError(
           '/btw opens a side chat instead of sending a regular message.',
         )
-      const targetSession = this.core.sessions.find(input.sessionId)
       if (targetSession?.parentSessionId && prefix.pact)
         throw new RunOperationConflictError('Side chats cannot run /plan or /review commands.')
       if (targetSession?.parentSessionId && input.conversationAttachments?.length)
@@ -575,6 +604,15 @@ export class SendAndSteerCoordinator {
           (prefix.skills.length || input.skills?.length)
             ? await this.core.skills.freezeUniversal({ ...input, content })
             : enqueueOptions.frozenUniversal
+        // Reject before the queue consumes the draft. Open Mode replies can still edit.
+        if (
+          actor === 'claude' &&
+          (prefix.skills.length || input.skills?.length) &&
+          (prefix.pact || input.askOnly || (task && !isCollaborationOpenMode(task))) &&
+          nativeSkillNames(partitionSkillTokens({ ...input, content }), frozenUniversal, actor)
+            .length
+        )
+          throw new RunOperationConflictError(CLAUDE_FROZEN_SKILL_MESSAGE)
         if (this.core.disposed) return this.core.shuttingDown()
         if (this.core.gate.nativeQuitSealed()) return this.core.quitPrepared()
         if (this.core.conversations.archives.blocksSession(input.sessionId))
@@ -1354,6 +1392,11 @@ export class SendAndSteerCoordinator {
         ? undefined
         : await this.core.skills.prepareSkillInvocation(input, targets, controller.signal, {
             frozenUniversal: options.frozenUniversal,
+            rejectNativeSkillAgents:
+              agentId === 'claude' &&
+              (commandPrefix.pact || input.askOnly || collaborationReadOnly(options.collaboration))
+                ? new Set(['claude'])
+                : undefined,
           })
       if (rolePersistence === 'persistent') {
         const binding = this.core.conversations.nativeContext(
@@ -1815,6 +1858,17 @@ export class SendAndSteerCoordinator {
           ticket = this.core.writes.reserveSend(input.sessionId, requestedAccess, true)
         if (ticket || inheritedWrite) turnWriteAccess = 'write'
       }
+      // Handoff access is final only after the write reservation above.
+      if (
+        admission.kind === 'handoff' &&
+        agentId === 'claude' &&
+        hasClaudeNativeSkill(nativeInvocationPart(skillInvocation)) &&
+        (admission.successorTurn?.requireBlockingReadOnlyHook ||
+          (roleConfig.roleId === LEAD_ROLE_ID &&
+            roleConfig.roleCapability === 'write' &&
+            turnWriteAccess === 'read_only'))
+      )
+        throw new RunOperationConflictError(CLAUDE_FROZEN_SKILL_MESSAGE)
       if (this.core.gate.hasBusyNativeContext(input.sessionId, options.allowDelegatedReaders))
         return this.core.nativeBusy()
       if (rolePersistence === 'persistent') {

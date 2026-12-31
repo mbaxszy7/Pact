@@ -5975,7 +5975,27 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         hasValidWriteGrant: false,
       }),
     ).toBeUndefined()
-    // Unknown parentRunPermissionMode MUST NOT grant full-only quota or non-Git exemptions.
+    // Unknown parentRunPermissionMode MUST NOT grant full-only quota, non-Git, or Git Auto exemptions.
+    expect(
+      resolveWriteDelegationApprovalBaseKind({
+        leadPermissionMode: 'auto',
+        parentRunPermissionMode: undefined,
+        isGitRepo: true,
+        writeUsed: 0,
+        limitDisabled: false,
+        hasValidWriteGrant: false,
+      }),
+    ).toBe('write_git')
+    expect(
+      resolveWriteDelegationApprovalBaseKind({
+        leadPermissionMode: 'full',
+        parentRunPermissionMode: undefined,
+        isGitRepo: true,
+        writeUsed: 0,
+        limitDisabled: false,
+        hasValidWriteGrant: false,
+      }),
+    ).toBe('write_git')
     expect(
       resolveWriteDelegationApprovalBaseKind({
         leadPermissionMode: 'full',

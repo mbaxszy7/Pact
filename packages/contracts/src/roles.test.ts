@@ -9,8 +9,10 @@ import {
 import {
   buildBoundedDelegationSummary,
   buildBoundedFanoutBatchProjection,
+  delegationPermissionMode,
   fanoutBatchProjectionSchema,
   fanoutDelegationSettlementFields,
+  intersectPermissionModes,
   leadAgentSettingsSchema,
   MAX_DELEGATION_SUMMARY_BYTES,
   MAX_FANOUT_BATCH_PROJECTION_BYTES,
@@ -20,6 +22,11 @@ import {
   roleDelegationSummarySchema,
   sessionLeadAgentSettingsSchema,
 } from './roles.js'
+import {
+  clampCreatedSessionPermissionMode,
+  clampCrossSessionPermissionMode,
+  crossSessionTargetExceedsSourcePrivilege,
+} from './session-control.js'
 
 const utf8Bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).byteLength
 const uuid = () => crypto.randomUUID()
@@ -616,5 +623,61 @@ describe('Silent Lead Q&A summary compaction & on-demand full clarification cont
     })
     expect(roleDelegationSummarySchema.parse(maxSummary)).toEqual(maxSummary)
     expect(utf8Bytes(maxSummary)).toBeLessThanOrEqual(MAX_DELEGATION_SUMMARY_BYTES)
+  })
+
+  it('Phase 1 (R01/R02): intersectPermissionModes, delegationPermissionMode & cross-session clamping satisfy 16-pair matrix and algebraic laws', () => {
+    const modes = ['native', 'ask', 'auto', 'full'] as const
+    const expectedSameDomain: Record<
+      (typeof modes)[number],
+      Record<(typeof modes)[number], (typeof modes)[number]>
+    > = {
+      native: { native: 'native', ask: 'ask', auto: 'ask', full: 'ask' },
+      ask: { native: 'ask', ask: 'ask', auto: 'ask', full: 'ask' },
+      auto: { native: 'ask', ask: 'ask', auto: 'auto', full: 'auto' },
+      full: { native: 'ask', ask: 'ask', auto: 'auto', full: 'full' },
+    }
+
+    for (const a of modes) {
+      expect(intersectPermissionModes(a, a)).toBe(a)
+      expect(delegationPermissionMode(a, null)).toBe('ask')
+      expect(delegationPermissionMode(a, undefined)).toBe('ask')
+      for (const b of modes) {
+        const ab = intersectPermissionModes(a, b)
+        const ba = intersectPermissionModes(b, a)
+        expect(ab).toBe(expectedSameDomain[a][b])
+        expect(ba).toBe(ab)
+        expect(delegationPermissionMode(a, b)).toBe(ab)
+
+        // Same-domain cross-session (side chat <-> parent) preserves native x native -> native.
+        expect(clampCrossSessionPermissionMode(a, b, { sameDomain: true })).toBe(ab)
+
+        // Independent cross-session clamps native x native -> ask as well as ask <-> native -> ask.
+        const expectedCross = a === 'native' && b === 'native' ? 'ask' : ab
+        expect(clampCrossSessionPermissionMode(a, b)).toBe(expectedCross)
+        expect(clampCreatedSessionPermissionMode(a, b, false)).toBe(expectedCross)
+        expect(clampCreatedSessionPermissionMode(a, b, true)).toBe('ask')
+
+        expect(
+          crossSessionTargetExceedsSourcePrivilege({
+            sourceMode: b,
+            targetMode: a,
+          }),
+        ).toBe(expectedCross !== a)
+        expect(
+          crossSessionTargetExceedsSourcePrivilege({
+            sourceMode: b,
+            targetMode: a,
+            sameDomain: true,
+          }),
+        ).toBe(ab !== a)
+
+        // Associativity across all 64 triples
+        for (const c of modes) {
+          expect(intersectPermissionModes(intersectPermissionModes(a, b), c)).toBe(
+            intersectPermissionModes(a, intersectPermissionModes(b, c)),
+          )
+        }
+      }
+    }
   })
 })

@@ -1,14 +1,14 @@
 import {
   Check,
   ChevronDown,
-  Eye,
   Hand,
+  Info,
   LoaderCircle,
   Settings2,
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react'
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 
 import {
   hasActiveWritableRole,
@@ -44,7 +44,6 @@ export function PermissionMenu({
   visible = true,
   onSave,
   onNotice,
-  onOpenSessionSettings,
 }: {
   session: CollaborationSession
   agent?: RuntimeAgentId | undefined
@@ -54,7 +53,6 @@ export function PermissionMenu({
   visible?: boolean | undefined
   onSave: (input: SessionPermissionSaveInput) => Promise<boolean>
   onNotice: (message: string) => void
-  onOpenSessionSettings?: (() => void) | undefined
 }): React.JSX.Element {
   const { t } = useI18n()
   const modes = {
@@ -82,6 +80,8 @@ export function PermissionMenu({
   const [confirming, setConfirming] = useState(false)
   const [saving, setSaving] = useState(false)
   const [expanded, setExpanded] = useState(false)
+  const [infoDismissed, setInfoDismissed] = useState(false)
+  const infoTooltipId = useId()
   const panel = useRef<HTMLDivElement>(null)
   const trigger = useRef<HTMLButtonElement>(null)
   const open = useRef(false)
@@ -107,33 +107,11 @@ export function PermissionMenu({
     }
   }, [visible])
   const allRolesReadOnly =
-    agent === session.settings.lead.agentId &&
     session.settings.lead.capability === 'read_only' &&
     !hasActiveWritableRole(session.settings.roles)
-  if (allRolesReadOnly) {
-    return (
-      <div className="flex min-h-8 min-w-0 max-w-full items-center text-caption">
-        <button
-          type="button"
-          data-pact-lead-readonly-trigger
-          disabled={disabled}
-          title={t('conversation.permission.readonly_title')}
-          aria-label={t('conversation.permission.readonly_aria')}
-          onClick={onOpenSessionSettings}
-          className="pact-agent-trigger max-w-full bg-status-info-muted/80 text-status-info-foreground hover:bg-status-info-muted"
-        >
-          <Eye aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.75} />
-          <span className="truncate">{t('conversation.expert.read_only')}</span>
-        </button>
-      </div>
-    )
-  }
-  const hasWritableSpecialist = hasActiveWritableRole(session.settings.roles)
-  const roleLabel =
-    agent === session.settings.lead.agentId &&
-    (session.settings.lead.capability === 'read_only' || hasWritableSpecialist)
-      ? t('conversation.permission.writable_roles')
-      : t('conversation.role.lead')
+  const hasReadOnlyRole =
+    session.settings.lead.capability === 'read_only' ||
+    session.settings.roles.some((role) => !role.retiredAt && role.capability === 'read_only')
   const fallbackMode: SessionPermissionMode = agent === 'codex' ? 'native' : 'ask'
   const selected: SessionPermissionMode =
     agent === session.settings.lead.agentId
@@ -145,15 +123,13 @@ export function PermissionMenu({
       ? run
       : undefined
   const currentMode = current ? modes[current.permissionMode ?? fallbackMode].label : undefined
-  const readOnly =
-    current?.turnWriteAccess === 'read_only' ||
-    Boolean(
-      current?.collaboration &&
-      !['implement', 'repair', 'collaborate'].includes(current.collaboration.stage),
-    )
+  const isFrozenWorkflowTask = Boolean(
+    current?.collaboration &&
+    !['implement', 'repair', 'collaborate'].includes(current.collaboration.stage),
+  )
   const currentScope = currentMode
     ? t(
-        readOnly
+        isFrozenWorkflowTask
           ? 'conversation.permission.current_task_ro'
           : 'conversation.permission.current_task',
         {
@@ -200,6 +176,7 @@ export function PermissionMenu({
   }
   const id = `permissions-${session.id}-${agent}`
   const anchor = `--${id}`
+  const infoAnchor = `--${id}-info`
   return (
     <div className="flex min-h-8 min-w-0 max-w-full items-center text-caption">
       <button
@@ -215,7 +192,7 @@ export function PermissionMenu({
               })
             : t('conversation.permission.trigger_title', { mode: label })
         }
-        aria-label={t('conversation.permission.trigger_aria', { role: roleLabel, mode: label })}
+        aria-label={t('conversation.permission.trigger_aria', { mode: label })}
         aria-haspopup="menu"
         aria-expanded={expanded}
         style={{ anchorName: anchor }}
@@ -246,7 +223,10 @@ export function PermissionMenu({
         onBeforeToggle={(event) => {
           open.current = event.newState === 'open'
           setExpanded(open.current)
-          if (event.newState === 'open') setConfirming(false)
+          if (event.newState === 'open') {
+            setConfirming(false)
+            setInfoDismissed(false)
+          }
         }}
         style={{
           positionAnchor: anchor,
@@ -254,16 +234,98 @@ export function PermissionMenu({
           bottom: 'anchor(top)',
           top: 'auto',
           margin: '0 0 8px',
-          width: 'min(360px, calc(100vw - 32px))',
+          width: 'min(308px, calc(100vw - 32px))',
           maxHeight: 'calc(100dvh - 64px)',
         }}
-        className="pact-agent-popover pact-composer-popover"
-        aria-label={t('conversation.permission.menu_aria', { role: roleLabel })}
+        className="pact-agent-popover pact-composer-popover !overflow-visible"
+        aria-label={t('conversation.permission.menu_aria')}
       >
-        <ScrollArea axis="y" inset="compact" className="min-h-0 flex-1 p-2">
-          <p className="pact-composer-menu-heading">
-            {t('conversation.permission.menu_aria', { role: roleLabel })}
-          </p>
+        <div className="flex shrink-0 items-center justify-between gap-2 px-3 pt-2 pb-1">
+          <p className="font-medium text-primary">{t('conversation.permission.menu_heading')}</p>
+          <span
+            className="group/perm-info relative inline-flex shrink-0 items-center"
+            onMouseEnter={() => setInfoDismissed(false)}
+          >
+            <button
+              type="button"
+              aria-label={t('conversation.permission.info_aria')}
+              aria-describedby={!infoDismissed ? infoTooltipId : undefined}
+              style={{ anchorName: infoAnchor }}
+              onFocus={() => setInfoDismissed(false)}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape' && !infoDismissed) {
+                  event.preventDefault()
+                  setInfoDismissed(true)
+                  event.stopPropagation()
+                }
+              }}
+              className="inline-flex size-5 cursor-help items-center justify-center rounded-full text-secondary transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
+            >
+              <Info aria-hidden="true" className="size-3.5" strokeWidth={1.85} />
+            </button>
+            {!infoDismissed ? (
+              <span
+                id={infoTooltipId}
+                role="tooltip"
+                data-pact-permission-info-tooltip
+                style={{
+                  inset: 'auto',
+                  positionAnchor: infoAnchor,
+                  bottom: 'anchor(top)',
+                  right: 'anchor(right)',
+                  margin: 0,
+                  paddingBlock: '6px',
+                  positionTryFallbacks: 'flip-block, flip-inline',
+                }}
+                className="pointer-events-none invisible fixed z-30 w-[284px] max-w-[calc(100vw-3rem)] opacity-0 transition-opacity duration-150 group-hover/perm-info:pointer-events-auto group-hover/perm-info:visible group-hover/perm-info:opacity-100 group-focus-within/perm-info:pointer-events-auto group-focus-within/perm-info:visible group-focus-within/perm-info:opacity-100 motion-reduce:transition-none"
+              >
+                <span
+                  style={{ maxHeight: 'min(360px, calc(50dvh - 28px))' }}
+                  className="block space-y-1.5 overflow-y-auto rounded-lg border border-border bg-surface-raised px-3 py-2.5 text-left text-caption font-normal leading-relaxed text-secondary shadow-popover"
+                >
+                  <span className="block font-medium text-primary">
+                    {t('conversation.permission.info_title')}
+                  </span>
+                  <span className="block">{t('conversation.permission.native.detail')}</span>
+                  <span className="block">{t('conversation.permission.ask.detail')}</span>
+                  <span className="block">{t('conversation.permission.auto.detail')}</span>
+                  <span className="block">{t('conversation.permission.full.detail')}</span>
+                  {currentScope ? (
+                    <span className="block border-t border-border pt-1.5 text-primary">
+                      {currentScope}
+                    </span>
+                  ) : null}
+                  {allRolesReadOnly ? (
+                    <span
+                      data-pact-permission-all-readonly-detail
+                      className="block border-t border-border pt-1.5 text-status-info-foreground"
+                    >
+                      {t('conversation.permission.all_readonly_detail')}
+                    </span>
+                  ) : null}
+                  {hasReadOnlyRole ? (
+                    <span
+                      data-pact-permission-readonly-disclaimer
+                      className="block border-t border-border pt-1.5 text-tertiary"
+                    >
+                      {t('conversation.permission.readonly_disclaimer')}
+                    </span>
+                  ) : null}
+                </span>
+              </span>
+            ) : null}
+          </span>
+        </div>
+        <ScrollArea axis="y" inset="compact" className="min-h-0 flex-1 px-2 pb-2">
+          {!confirming && allRolesReadOnly ? (
+            <p
+              data-pact-permission-all-readonly-notice
+              className="mx-1 mb-1.5 flex items-center gap-1.5 rounded-control bg-status-info-muted/75 px-2.5 py-1 text-caption text-status-info-foreground"
+            >
+              <Info aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.85} />
+              <span className="truncate">{t('conversation.permission.all_readonly_notice')}</span>
+            </p>
+          ) : null}
           {!confirming &&
             (['native', 'ask', 'auto', 'full'] as const).map((mode) => {
               const option = modes[mode]
@@ -281,7 +343,9 @@ export function PermissionMenu({
                   <option.Icon aria-hidden="true" className="size-4 shrink-0" strokeWidth={1.75} />
                   <span className="min-w-0 flex-1">
                     <span className="block font-medium">{option.label}</span>
-                    <span className="mt-0.5 block text-secondary">{option.description}</span>
+                    <span className="mt-0.5 block truncate text-secondary">
+                      {option.description}
+                    </span>
                   </span>
                   {mode === selected ? (
                     <Check aria-hidden="true" className="size-4 shrink-0" />
@@ -290,15 +354,15 @@ export function PermissionMenu({
               )
             })}
           {confirming ? (
-            <section id={`${id}-confirmation`} className="mt-1 px-3 pt-1 pb-1">
+            <section id={`${id}-confirmation`} className="mt-1 px-2.5 pt-1 pb-1">
               <p className="font-medium text-status-warning-foreground">
-                {t('conversation.permission.confirm_full_title', { role: roleLabel })}
+                {t('conversation.permission.confirm_full_title')}
               </p>
               <p className="mt-1.5 leading-relaxed text-secondary">
                 {t('conversation.permission.confirm_full_desc')}
               </p>
-              <p className="mt-1.5 leading-relaxed text-secondary">
-                {t('conversation.permission.confirm_full_scope', { role: roleLabel })}
+              <p className="mt-1 leading-relaxed text-tertiary">
+                {t('conversation.permission.confirm_full_scope')}
               </p>
               <div className="mt-2.5 flex justify-end gap-1.5">
                 <button
@@ -324,18 +388,22 @@ export function PermissionMenu({
               </div>
             </section>
           ) : (
-            <p className="pact-composer-menu-detail">
-              {saving ? (
-                <>
-                  <LoaderCircle aria-hidden="true" className="mr-1 inline size-3 animate-spin" />
-                  {t('common.saving')}
-                </>
-              ) : (
-                t('conversation.permission.applies_next', {
-                  scope: currentScope || t('conversation.permission.current_unchanged'),
-                })
-              )}
-            </p>
+            <div className="pact-composer-menu-detail leading-snug">
+              <p className="truncate">
+                {saving ? (
+                  <>
+                    <LoaderCircle aria-hidden="true" className="mr-1 inline size-3 animate-spin" />
+                    {t('common.saving')}
+                  </>
+                ) : (
+                  t('conversation.permission.applies_next', {
+                    scope: currentMode
+                      ? t('conversation.permission.current_task', { mode: currentMode })
+                      : t('conversation.permission.current_unchanged'),
+                  })
+                )}
+              </p>
+            </div>
           )}
         </ScrollArea>
       </div>

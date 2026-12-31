@@ -1545,6 +1545,7 @@ export class RunExecutor {
         promptEnvelope.availablePactSkills = skillTurn.availablePactSkills
       else delete promptEnvelope.availablePactSkills
 
+      execution.strictFrozenReadOnly = strictFrozenReadOnly
       execution.promptEnvelope = promptEnvelope
       broker.checkFanoutBudget(promptEnvelope, run.agentId, budgetRoleInstructions)
       adapter.preflightPrompt?.({
@@ -2387,9 +2388,17 @@ export class RunExecutor {
         }
         const handoffUnavailable =
           error instanceof ClaudeHandoffUnavailableError && provenUnsent && !hasRunBackground()
+        const blockedBeforeHandoff =
+          run.agentId === 'claude' &&
+          Boolean(expectedBackgroundHandoff) &&
+          provenUnsent &&
+          error instanceof AgentExecutionError &&
+          error.kind === 'permission_blocked'
         const withheldInput =
           (inheritedBackground ||
-            (error instanceof PermissionModeRejectedError && run.permissionMode === 'full')) &&
+            blockedBeforeHandoff ||
+            (error instanceof PermissionModeRejectedError &&
+              (run.permissionMode === 'full' || run.permissionMode === 'native'))) &&
           !dispatch.runDeliveryPossible &&
           !saved.nativeTurnId &&
           !saved.nativeOutcome &&
@@ -2410,6 +2419,7 @@ export class RunExecutor {
         const unchangedReadyBinding =
           confirmedUnsentBinding ||
           withheldSettled ||
+          blockedBeforeHandoff ||
           handoffUnavailable ||
           (context?.continuationState === 'ready' &&
             currentContext?.continuationState === 'ready' &&

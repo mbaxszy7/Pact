@@ -4068,7 +4068,12 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
       method: 'session/request_permission',
       params: {
         sessionId: 'sid-main-shared',
-        toolCall: { toolCallId: 'tc-main', name: 'run_command', title: 'Run test' },
+        toolCall: {
+          toolCallId: 'tc-main',
+          name: 'run_command',
+          title: 'Run test',
+          args: { CommandLine: 'echo test' },
+        },
         options: [
           { optionId: 'allow-main', kind: 'allow_once', name: 'Allow' },
           { optionId: 'reject-main', kind: 'reject_once', name: 'Reject' },
