@@ -179,6 +179,7 @@ export class AgyAcpConnectionPool {
   private isReusableEntry(entry: PooledConnectionEntry): boolean {
     return (
       !entry.retiring &&
+      !entry.closeWhenIdle &&
       !entry.closing &&
       (Boolean(entry.connection?.isOpen) || Boolean(entry.starting) || entry.processSlotReserved)
     )
@@ -496,7 +497,23 @@ export class AgyAcpConnectionPool {
                 connection,
               )
             } else {
+              // Retire before yielding so a new lease cannot cancel this generation's close.
+              if (pooledEntry.idleClose) return pooledEntry.idleClose.promise
+              const idleClose = Promise.withResolvers<void>()
+              pooledEntry.idleClose = idleClose
               pooledEntry.closeWhenIdle = true
+              this.markEntryRetiring(pooledEntry)
+              if (!pooledEntry.closing) {
+                // Bound a stuck drain. The close path still requires confirmed physical exit.
+                pooledEntry.idleTimer = setTimeout(() => {
+                  void this.closeEntryConnection(
+                    pooledEntry,
+                    new Error('Antigravity cold verification drain timed out.'),
+                    connection,
+                  ).catch(() => undefined)
+                }, AGY_CONTROL_RPC_TIMEOUT_MS)
+              }
+              await idleClose.promise
             }
           } else if (pooledEntry.closing) {
             await pooledEntry.closing
@@ -1545,6 +1562,8 @@ export class AgyAcpConnectionPool {
     })
     entry.closing = closing
     this.closingTasks.add(closing)
+    entry.idleClose?.resolve(closing)
+    delete entry.idleClose
     return closing
   }
 }

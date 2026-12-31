@@ -547,6 +547,8 @@ export interface PooledConnectionEntry {
   retiring: boolean
   /** Set when a zero-Turn cold check requested immediate close once pending physical work drains. */
   closeWhenIdle: boolean
+  /** Last-lease waiters adopt the actual close task, including any quarantine failure. */
+  idleClose?: PromiseWithResolvers<void>
   idleTimer: ReturnType<typeof setTimeout> | undefined
 }
 

@@ -5055,4 +5055,105 @@ describe('AgyIngress ordered stream, exit-drain separation, invalid_reply tainti
     expect(crossPlatformPool.activeLeaseCount).toBe(0)
     await crossPlatformPool.dispose()
   })
+
+  it('disposeIfIdle awaits physical drain/close when work is pending, blocks reuse while closeWhenIdle, and propagates close failure', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'pact-agy-dispose-if-idle-drain-'))
+    tempDirs.push(root)
+    let fakeCount = 0
+    let firstFake!: ReturnType<typeof fakeAcpChild>
+    const pool = new AgyAcpConnectionPool({
+      executablePath: '/usr/local/bin/agy',
+      processFactory() {
+        fakeCount += 1
+        const fake = fakeAcpChild()
+        if (fakeCount === 1) firstFake = fake
+        return fake.child
+      },
+    })
+
+    const lease = await pool.acquire({
+      cwd: root,
+      permissionScope: 'standard',
+      permissionMode: 'ask',
+      sessionId: 'sess-dispose-drain-1',
+    })
+    const dispatched = Promise.withResolvers<void>()
+    const inFlight = lease.connection.requestOwned(
+      'session/close',
+      { sessionId: 'sid-1' },
+      { timeoutMs: 5_000, onDispatch: () => dispatched.resolve() },
+    )
+    await dispatched.promise
+    expect(lease.connection.hasPendingPhysicalWork()).toBe(true)
+
+    let disposeSettled = false
+    const disposePromise = lease.disposeIfIdle().finally(() => {
+      disposeSettled = true
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    // Must wait for the in-flight RPC + physical close rather than returning early while closeWhenIdle is set.
+    expect(disposeSettled).toBe(false)
+    expect(lease.connection.isOpen).toBe(true)
+
+    // A concurrent acquire while closeWhenIdle is set must NOT reuse the retiring entry.
+    const secondLease = await pool.acquire({
+      cwd: root,
+      permissionScope: 'standard',
+      permissionMode: 'ask',
+      sessionId: 'sess-dispose-drain-2',
+    })
+    expect(secondLease.connection).not.toBe(lease.connection)
+    expect(fakeCount).toBe(2)
+
+    // Completing the pending RPC drains the retiring connection and resolves disposeIfIdle.
+    const frame = firstFake.receivedFrames.find((f) => f.method === 'session/close')!
+    firstFake.send({ jsonrpc: '2.0', id: frame.id, result: {} })
+    await inFlight.result
+    await disposePromise
+    expect(disposeSettled).toBe(true)
+    expect(lease.connection.isOpen).toBe(false)
+
+    secondLease.release()
+    await pool.dispose()
+
+    // Quarantine / close error propagation through disposeIfIdle.
+    const errRoot = await mkdtemp(join(tmpdir(), 'pact-agy-dispose-if-idle-err-'))
+    tempDirs.push(errRoot)
+    let errFake!: ReturnType<typeof fakeAcpChild>
+    const errRelease = Promise.withResolvers<void>()
+    const errPool = new AgyAcpConnectionPool({
+      executablePath: '/usr/local/bin/agy',
+      processFactory() {
+        errFake = fakeAcpChild()
+        return {
+          child: errFake.child,
+          close: async () => {
+            throw new Error('forced close failure during idle drain')
+          },
+          whenReleased: () => errRelease.promise,
+        }
+      },
+    })
+    const errLease = await errPool.acquire({
+      cwd: errRoot,
+      permissionScope: 'standard',
+      permissionMode: 'ask',
+      sessionId: 'sess-dispose-err',
+    })
+    const errDispatched = Promise.withResolvers<void>()
+    const errOp = errLease.connection.requestOwned(
+      'session/close',
+      { sessionId: 'sid-err' },
+      { timeoutMs: 5_000, onDispatch: () => errDispatched.resolve() },
+    )
+    await errDispatched.promise
+    const errDispose = errLease.disposeIfIdle()
+    const errFrame = errFake.receivedFrames.find((f) => f.method === 'session/close')!
+    errFake.send({ jsonrpc: '2.0', id: errFrame.id, result: {} })
+    await errOp.result
+    await expect(errDispose).rejects.toThrow(/forced close failure during idle drain/u)
+    errRelease.resolve()
+    await errPool.dispose().catch(() => undefined)
+  })
 })

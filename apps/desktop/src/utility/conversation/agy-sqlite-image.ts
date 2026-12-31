@@ -515,11 +515,22 @@ interface ValidatedWalIndexHeader {
   readonly aSaltRaw: Buffer
 }
 
+export function readWalIndexHeader(view: AgyLockedSqliteView): Buffer {
+  try {
+    return view.readShmAt(0, SQLITE_WAL_INDEX_HEADER_BYTES)
+  } catch (error) {
+    if (error instanceof Error && Reflect.get(error, 'code') === 'ERR_UNEXPECTED_EOF') {
+      throw new AgyTransientIdentityChurnError('SQLite wal-index header truncated during read.')
+    }
+    return mapNativeReadError(error)
+  }
+}
+
 function parseValidatedWalIndexHeader(
   shmBuf: Buffer,
   expectedPageSize: number,
   nativeLittleEndian: boolean,
-): ValidatedWalIndexHeader {
+): ValidatedWalIndexHeader | undefined {
   if (shmBuf.byteLength < SQLITE_WAL_INDEX_HEADER_BYTES) {
     throw new AgyTransientIdentityChurnError('SQLite wal-index header is incomplete.')
   }
@@ -528,6 +539,8 @@ function parseValidatedWalIndexHeader(
   if (!hdr1.equals(hdr2)) {
     throw new AgyTransientIdentityChurnError('SQLite wal-index dual header is being updated.')
   }
+  // SQLite can clear both header copies while leaving checkpoint metadata intact.
+  if (hdr1.every((byte) => byte === 0)) return undefined
   const iVersion = readUInt32Native(hdr1, 0, nativeLittleEndian)
   const isInit = hdr1[12]!
   const bigEndCksum = hdr1[13]!
@@ -1886,6 +1899,8 @@ export function withAgyReadImage<T>(
     const maxWalScanBytes = limits.maxWalScanBytes ?? MAX_IDENTITY_WAL_SCAN_BYTES
     const maxPageCacheEntries = limits.maxPageCacheEntries ?? MAX_TRAJECTORY_METADATA_PAGES
     let shmHeader: ValidatedWalIndexHeader | undefined
+    let rawShmHeaderBefore: Buffer | undefined
+    let emptyShmObserved = false
     let initialWalHeaderDigest: string | undefined
     let walHeaderLen = 0
     let stoppedWalFrameOffset: number | undefined
@@ -1913,14 +1928,18 @@ export function withAgyReadImage<T>(
           `Antigravity SQLite source changed during read (${check.reason ?? 'unknown'}).`,
         )
       }
-      if (shmHeader !== undefined) {
-        let shmAfter: Buffer
+      if (emptyShmObserved) {
+        // The native identity check pins the inode, but its opening size can be stale.
         try {
-          shmAfter = view.readShmAt(0, SQLITE_WAL_INDEX_HEADER_BYTES)
+          view.readShmAt(0, 1)
+          throw new AgyTransientIdentityChurnError('SQLite wal-index header changed during read.')
         } catch (error) {
-          mapNativeReadError(error)
+          if (!(error instanceof Error && Reflect.get(error, 'code') === 'ERR_UNEXPECTED_EOF'))
+            mapNativeReadError(error)
         }
-        if (!shmAfter.equals(shmHeader.bytes)) {
+      } else if (rawShmHeaderBefore !== undefined) {
+        const shmAfter = readWalIndexHeader(view)
+        if (!shmAfter.equals(rawShmHeaderBefore)) {
           throw new AgyTransientIdentityChurnError('SQLite wal-index header changed during read.')
         }
       }
@@ -2005,16 +2024,15 @@ export function withAgyReadImage<T>(
         ? dbHeaderPageCount
         : physicalDbPageCount
 
-    if (view.hasShm) {
+    if (view.hasShm && view.shmByteLength === 0) {
+      // An empty sidefile has no published wal-index. Verify the cold WAL directly.
+      emptyShmObserved = true
+    } else if (view.hasShm) {
       if (view.shmByteLength < SQLITE_WAL_INDEX_HEADER_BYTES) {
         throw new AgyTransientIdentityChurnError('SQLite wal-index file is still initializing.')
       }
-      let shmBeforeBuf: Buffer
-      try {
-        shmBeforeBuf = view.readShmAt(0, SQLITE_WAL_INDEX_HEADER_BYTES)
-      } catch (error) {
-        mapNativeReadError(error)
-      }
+      const shmBeforeBuf = readWalIndexHeader(view)
+      rawShmHeaderBefore = Buffer.from(shmBeforeBuf.subarray(0, SQLITE_WAL_INDEX_HEADER_BYTES))
       shmHeader = parseValidatedWalIndexHeader(shmBeforeBuf, pageSize, endianness() === 'LE')
     }
 

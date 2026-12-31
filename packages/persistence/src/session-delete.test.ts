@@ -990,10 +990,23 @@ describe('SessionRepository.deletePermanently (Module D)', () => {
       .run()
     expect(db.sessionRepository.hasActiveForkOperation(forkSourceId)).toBe(true)
     expect(db.sessionRepository.hasActiveForkOperation(forkChildId)).toBe(true)
-    // Active prepared fork blocks right at claim time as well as at deletePermanently commit time!
-    expect(() => claimStoppingOperation(db, projectId, forkSourceId)).toThrow(
-      WorkspaceArchiveConflictError,
-    )
+    // Active prepared fork blocks permanent deletion on both source and child even after generic archive claim succeeds.
+    const forkSourceOp = claimStoppingOperation(db, projectId, forkSourceId)
+    expect(() =>
+      db.sessionRepository.deletePermanently({
+        sessionId: forkSourceId,
+        operationId: forkSourceOp,
+        removeWorktree: false,
+      }),
+    ).toThrow(WorkspaceArchiveConflictError)
+    const forkChildOp = claimStoppingOperation(db, projectId, forkChildId)
+    expect(() =>
+      db.sessionRepository.deletePermanently({
+        sessionId: forkChildId,
+        operationId: forkChildOp,
+        removeWorktree: false,
+      }),
+    ).toThrow(WorkspaceArchiveConflictError)
 
     // Permanently failed Fork (ready=0, intent state='error', nativeWorkState='settled') CAN be deleted!
     const failedForkOpId = randomUUID()

@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3'
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
+import { truncateSync } from 'node:fs'
 import {
   appendFile,
   link,
@@ -25,6 +26,7 @@ import type { AgentNativeForkWitness } from '@pact/contracts'
 import { LogicalIpcWorkerTraffic } from '@pact/shared/logical-ipc-traffic'
 
 import {
+  AgyTransientIdentityChurnError,
   CORTEX_STEP_STATUS_DONE,
   CORTEX_STEP_TYPE_PLANNER_RESPONSE,
   CORTEX_STEP_TYPE_USER_INPUT,
@@ -37,7 +39,10 @@ import {
   encodeProtobufFields,
   encodeStringField,
   encodeVarintField,
+  inspectAgyFork,
+  prepareAgyFork,
 } from './agy-native-storage'
+import { setAgySqliteFileTestHooksForTesting } from './agy-sqlite-file'
 import {
   AgyStorageRunner,
   configureAgyStorageChildScriptForTesting,
@@ -4594,5 +4599,322 @@ it('M6A: resolves queued_command attachments across read-answer, prepare, fork, 
     }
   } finally {
     await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('agy-storage-child retries transient WAL-index churn on inspect/read while synchronous inspectAgyFork still throws immediately and aborts promptly', async () => {
+  const storageRoot = join(directory, `agy-transient-retry-${randomUUID()}`)
+  const cwd = await realpath(directory)
+  const sourceSid = randomUUID()
+  const candidateSid = randomUUID()
+  const { dbPath: sourceDbPath, trajectoryId: sourceTrajId } = await createAgyWorkerShellFixture(
+    storageRoot,
+    sourceSid,
+  )
+  await createAgyWorkerShellFixture(storageRoot, candidateSid)
+
+  const pactRunId = randomUUID()
+  const pactMsgId = randomUUID()
+  const db = new Database(sourceDbPath)
+  try {
+    const u0Meta = encodeCortexStepMetadata({
+      createdAtSeconds: 1_710_000_700n,
+      source: 1,
+      executionId: 'exec-retry-1',
+      trajectoryId: sourceTrajId,
+      stepIndex: 0,
+      cascadeId: sourceSid,
+      stepId: 'step-r0',
+    })
+    const u0Data = encodeAgyUserInputStep({
+      metadata: u0Meta,
+      text: `Retry prompt\n${JSON.stringify({
+        version: 'pact-agent-prompt-v1',
+        messageId: pactMsgId,
+        pactRunId,
+      })}`,
+    })
+    const p1Meta = encodeCortexStepMetadata({
+      createdAtSeconds: 1_710_000_701n,
+      source: 2,
+      executionId: 'exec-retry-1',
+      trajectoryId: sourceTrajId,
+      stepIndex: 1,
+      cascadeId: sourceSid,
+      stepId: 'step-r1',
+    })
+    const p1Data = encodeAgyPlannerResponseStep({
+      metadata: p1Meta,
+      response: 'Retry answer.',
+    })
+    const insertStep = db.prepare(
+      'INSERT INTO "steps" ("idx", "step_type", "status", "has_subtrajectory", "metadata", "step_payload", "step_format") VALUES (?, ?, ?, 0, ?, ?, 0)',
+    )
+    insertStep.run(0, CORTEX_STEP_TYPE_USER_INPUT, CORTEX_STEP_STATUS_DONE, u0Meta, u0Data)
+    insertStep.run(1, CORTEX_STEP_TYPE_PLANNER_RESPONSE, CORTEX_STEP_STATUS_DONE, p1Meta, p1Data)
+    const genData = encodeProtobufFields([
+      encodeBytesField(
+        1,
+        encodeProtobufFields([
+          encodeBytesField(
+            20,
+            encodeProtobufFields([
+              encodeStringField(1, 'trajectory_id'),
+              encodeStringField(2, sourceTrajId),
+            ]),
+          ),
+          encodeBytesField(
+            20,
+            encodeProtobufFields([
+              encodeStringField(1, 'cascade_id'),
+              encodeStringField(2, sourceSid),
+            ]),
+          ),
+        ]),
+      ),
+      encodeVarintField(2, 1),
+      encodeStringField(4, 'exec-retry-1'),
+    ])
+    db.prepare('INSERT INTO "gen_metadata" ("idx", "data", "size") VALUES (0, ?, ?)').run(
+      genData,
+      genData.byteLength,
+    )
+    const execData = encodeExecutorMetadata({
+      terminationReason: EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL,
+      numGeneratorInvocations: 1,
+      lastStepIdx: 1,
+      executionId: 'exec-retry-1',
+    })
+    db.prepare('INSERT INTO "executor_metadata" ("idx", "data", "size") VALUES (0, ?, ?)').run(
+      execData,
+      execData.byteLength,
+    )
+  } finally {
+    db.close()
+  }
+
+  const retryFiles = new NativeForkFiles(traffic)
+  const summaryShmPath = join(storageRoot, 'conversation_summaries.db-shm')
+  const responseHash = hash('Retry answer.')
+  try {
+    const boundary = await retryFiles.prepareAgyBoundary(
+      {
+        cwd,
+        storageRoot,
+        nativeSessionId: sourceSid,
+        nativeTurnId: pactRunId,
+        nativeInputIds: [pactRunId],
+        bindingGeneration: 1,
+        throughSequence: 2,
+        deliveryCursor: 2,
+        responseHash,
+      },
+      new AbortController().signal,
+    )
+    const forked = await retryFiles.forkAgy(
+      {
+        cwd,
+        storageRoot,
+        candidateNativeSessionId: candidateSid,
+        source: boundary,
+        responseHash,
+        model: 'gemini-3-flash',
+        effort: 'high',
+        permissionMode: 'ask',
+        markInitialized: true,
+      },
+      new AbortController().signal,
+    )
+
+    // Inject an initializing WAL-index shm file on shared conversation_summaries.db:
+    // 1. Synchronous inspectAgyFork MUST still throw AgyTransientIdentityChurnError immediately.
+    await writeFile(summaryShmPath, Buffer.alloc(16))
+    expect(() =>
+      inspectAgyFork({
+        cwd,
+        storageRoot,
+        nativeSessionId: forked.witness.nativeSessionId,
+        witness: forked.witness,
+      }),
+    ).toThrow(AgyTransientIdentityChurnError)
+
+    // 2. Isolated agy-storage-child inspect retries transient churn and succeeds once shm settles.
+    const clearTimer = setTimeout(() => {
+      void rm(summaryShmPath, { force: true })
+    }, 90)
+    try {
+      const verified = await retryFiles.execute(
+        {
+          provider: 'agy',
+          action: 'inspect',
+          cwd,
+          storageRoot,
+          nativeSessionId: forked.witness.nativeSessionId,
+          witness: forked.witness,
+        },
+        new AbortController().signal,
+      )
+      expect(verified.prefixHash).toBe(forked.witness.candidatePrefixHash)
+    } finally {
+      clearTimeout(clearTimer)
+      await rm(summaryShmPath, { force: true })
+    }
+
+    // 3. Abort during transient retry cancels promptly instead of waiting out the full backoff.
+    await writeFile(summaryShmPath, Buffer.alloc(16))
+    const abortController = new AbortController()
+    const abortTimer = setTimeout(() => abortController.abort(), 80)
+    const startedAt = Date.now()
+    try {
+      await expect(
+        retryFiles.execute(
+          {
+            provider: 'agy',
+            action: 'inspect',
+            cwd,
+            storageRoot,
+            nativeSessionId: forked.witness.nativeSessionId,
+            witness: forked.witness,
+          },
+          abortController.signal,
+        ),
+      ).rejects.toThrow(/cancel|abort/iu)
+      expect(Date.now() - startedAt).toBeLessThan(1_200)
+    } finally {
+      clearTimeout(abortTimer)
+      await rm(summaryShmPath, { force: true })
+    }
+
+    // 4. Quiescent persistent 0-byte -shm (and 0-byte -wal) left behind after process exit passes
+    //    both synchronous inspectAgyFork and isolated agy-storage-child inspect immediately!
+    const candidateShmPath = join(
+      storageRoot,
+      'conversations',
+      `${forked.witness.nativeSessionId}.db-shm`,
+    )
+    const candidateWalPath = join(
+      storageRoot,
+      'conversations',
+      `${forked.witness.nativeSessionId}.db-wal`,
+    )
+    await writeFile(candidateShmPath, Buffer.alloc(0))
+    await writeFile(candidateWalPath, Buffer.alloc(0))
+    await writeFile(summaryShmPath, Buffer.alloc(0))
+    try {
+      const syncZeroShm = inspectAgyFork({
+        cwd,
+        storageRoot,
+        nativeSessionId: forked.witness.nativeSessionId,
+        witness: forked.witness,
+      })
+      expect(syncZeroShm.prefixHash).toBe(forked.witness.candidatePrefixHash)
+      const childZeroShm = await retryFiles.execute(
+        {
+          provider: 'agy',
+          action: 'inspect',
+          cwd,
+          storageRoot,
+          nativeSessionId: forked.witness.nativeSessionId,
+          witness: forked.witness,
+        },
+        new AbortController().signal,
+      )
+      expect(childZeroShm.prefixHash).toBe(forked.witness.candidatePrefixHash)
+
+      // 5. SQLite walIndexZeroHdr (32 KiB -shm with bytes 0..95 zeroed and retained WalCkptInfo at offset 96)
+      //    also passes both synchronous inspectAgyFork and isolated agy-storage-child inspect immediately!
+      const zeroHdrShm = Buffer.alloc(32_768)
+      zeroHdrShm.writeUInt32LE(3, 96)
+      await writeFile(candidateShmPath, zeroHdrShm)
+      await writeFile(summaryShmPath, zeroHdrShm)
+      const syncZeroHdr = inspectAgyFork({
+        cwd,
+        storageRoot,
+        nativeSessionId: forked.witness.nativeSessionId,
+        witness: forked.witness,
+      })
+      expect(syncZeroHdr.prefixHash).toBe(forked.witness.candidatePrefixHash)
+      const childZeroHdr = await retryFiles.execute(
+        {
+          provider: 'agy',
+          action: 'inspect',
+          cwd,
+          storageRoot,
+          nativeSessionId: forked.witness.nativeSessionId,
+          witness: forked.witness,
+        },
+        new AbortController().signal,
+      )
+      expect(childZeroHdr.prefixHash).toBe(forked.witness.candidatePrefixHash)
+
+      // 6. In-place SHM truncation to 1..135 bytes after open / before verifyUnchanged maps to
+      //    AgyTransientIdentityChurnError (not AgyUnexpectedEofError), and prepare retries short SHM.
+      for (const hookPoint of ['onAfterOpen', 'onBeforeVerifyUnchanged'] as const) {
+        // oxlint-disable-next-line no-await-in-loop -- Each hook point mutates the same -shm file sequentially.
+        await writeFile(candidateShmPath, zeroHdrShm)
+        let truncated = false
+        setAgySqliteFileTestHooksForTesting({
+          [hookPoint]: ({ leafName }: { readonly leafName: string }) => {
+            if (truncated || leafName !== `${forked.witness.nativeSessionId}.db`) return
+            truncated = true
+            truncateSync(candidateShmPath, 16)
+          },
+        })
+        try {
+          expect(() =>
+            inspectAgyFork({
+              cwd,
+              storageRoot,
+              nativeSessionId: forked.witness.nativeSessionId,
+              witness: forked.witness,
+            }),
+          ).toThrow(AgyTransientIdentityChurnError)
+        } finally {
+          setAgySqliteFileTestHooksForTesting(undefined)
+        }
+      }
+
+      // Pure-read `prepare` action also retries transient short SHM on the source DB and succeeds once cleared.
+      const sourceShmPath = join(storageRoot, 'conversations', `${sourceSid}.db-shm`)
+      await writeFile(sourceShmPath, Buffer.alloc(16))
+      expect(() =>
+        prepareAgyFork({
+          cwd,
+          storageRoot,
+          nativeSessionId: sourceSid,
+          nativeTurnId: pactRunId,
+          nativeInputIds: [pactRunId],
+          responseHash,
+        }),
+      ).toThrow(AgyTransientIdentityChurnError)
+      const prepareClear = setTimeout(() => {
+        void rm(sourceShmPath, { force: true })
+      }, 90)
+      try {
+        const prepared = await retryFiles.execute(
+          {
+            provider: 'agy',
+            action: 'prepare',
+            cwd,
+            storageRoot,
+            nativeSessionId: sourceSid,
+            nativeTurnId: pactRunId,
+            nativeInputIds: [pactRunId],
+            responseHash,
+          },
+          new AbortController().signal,
+        )
+        expect(prepared.prefixHash).toBe(boundary.prefixHash)
+      } finally {
+        clearTimeout(prepareClear)
+        await rm(sourceShmPath, { force: true })
+      }
+    } finally {
+      await rm(candidateShmPath, { force: true })
+      await rm(candidateWalPath, { force: true })
+      await rm(summaryShmPath, { force: true })
+    }
+  } finally {
+    await retryFiles.dispose()
   }
 })

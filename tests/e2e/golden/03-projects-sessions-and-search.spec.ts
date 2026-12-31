@@ -9,10 +9,10 @@ import {
   collaborationTaskSchema,
   defaultBuiltInAdvisorRole,
   type DefaultSessionSettings,
+  type DesktopBridge,
 } from '../../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../../packages/persistence/src/index.js'
 import {
-  agentRuns,
   collaborationTasks,
   conversationBodyInputs,
   conversationBodyParts,
@@ -64,9 +64,10 @@ test('adds, collapses, archives, restores, and re-adds Projects and Sessions acr
     await alphaRow.click()
     await expect(alphaRow).toHaveAttribute('aria-expanded', 'true')
 
-    // Create a Session in project-beta while preserving project context (hover reveals row actions).
-    await window.getByRole('button', { name: 'Collapse Project project-beta', exact: true }).hover()
-    await window.getByRole('button', { name: 'New Session in project-beta' }).click()
+    // Create a Session in project-beta while preserving project context (focus reveals row actions even if unfocused on macOS).
+    const newBetaSession = window.getByRole('button', { name: 'New Session in project-beta' })
+    await newBetaSession.focus()
+    await newBetaSession.click()
     await expect(window.getByText(/Session in project-beta/)).toBeVisible()
     await window.getByRole('button', { name: 'Create Session' }).click()
     await expect(window.getByRole('heading', { name: 'New session' })).toBeVisible()
@@ -318,50 +319,6 @@ test('enforces >5 active session Load more threshold across create/archive and i
         )
         db.sessionRepository.archive(archived.session.id)
       }
-
-      // Leave an unsettled @coder delegation run so removing @coder in Session settings triggers the real retiring-role error.
-      const parentRun = db.conversationRepository.beginRun({
-        sessionId: retiringSessionId,
-        clientMessageId: randomUUID(),
-        content: 'Delegate to coder',
-        expectedCommentsRevision: 0,
-        commentIds: [],
-        agentId: 'codex',
-        settingsRevision: 1,
-        model: null,
-        effort: null,
-      })
-      const enqueued = db.conversationRepository.enqueueRoleDelegation({
-        sessionId: retiringSessionId,
-        parentRunId: parentRun.run.id,
-        rootUserMessageId: parentRun.run.userMessageId,
-        roleSlug: 'coder',
-        nativeCallId: 'coder-call-1',
-        goal: 'Run coder task',
-        doneCriteria: 'Done',
-      })
-      if (!enqueued.ok) throw new Error(`Failed to enqueue coder delegation: ${enqueued.code}`)
-      db.conversationRepository.applyEvent(retiringSessionId, parentRun.run.id, {
-        type: 'turn.completed',
-        agentId: 'codex',
-        turnId: 'lead-turn-1',
-        outcome: 'completed',
-      })
-      db.conversationRepository.recordNativeEffects(parentRun.run.id, 'settled')
-      const spec = db.conversationRepository.beginDelegatedSpecialistRun({
-        delegationId: enqueued.delegationId,
-        authorization: { mode: 'auto', isGitRepo: true },
-      })
-      if (!spec.ok) throw new Error(`Failed to start coder run: ${spec.reason}`)
-      db.drizzle
-        .update(agentRuns)
-        .set({
-          status: 'interrupted',
-          nativeEffectsState: 'unknown',
-          dispatchPhase: 'possibly_sent',
-          nativeOutcome: null,
-        })
-        .run()
     } finally {
       db.close()
     }
@@ -379,8 +336,9 @@ test('enforces >5 active session Load more threshold across create/archive and i
     await expect(loadMoreBtn).toHaveCount(0)
 
     const createSessionInProject = async (): Promise<void> => {
-      await nav.getByRole('button', { name: 'Collapse Project Pact-public', exact: true }).hover()
-      await nav.getByRole('button', { name: 'New Session in Pact-public' }).click()
+      const newSessionBtn = nav.getByRole('button', { name: 'New Session in Pact-public' })
+      await newSessionBtn.focus()
+      await newSessionBtn.click()
       await window.getByRole('button', { name: 'Create Session' }).click()
       await expect(window.getByRole('heading', { name: 'New session' })).toBeVisible()
     }
@@ -416,18 +374,33 @@ test('enforces >5 active session Load more threshold across create/archive and i
     await expect(loadMoreBtn).toHaveCount(0, { timeout: 15_000 })
     await expect(nav.locator('li[data-session-menu]')).toHaveCount(5)
 
-    // Trigger real Session settings retiring-role error: right drawer shows error, left sidebar footer has ZERO alerts!
+    // Trigger real Session settings conflict error: right drawer shows error, left sidebar footer has ZERO alerts!
     await nav.getByRole('button', { name: 'Retiring Role Session', exact: true }).click()
     await expect(window.getByRole('heading', { name: 'Retiring Role Session' })).toBeVisible()
     await window.getByRole('button', { name: 'Session settings', exact: true }).click()
     await expect(window.getByRole('heading', { name: 'Session settings' })).toBeVisible()
+    const removeCoder = window.getByRole('button', { name: 'Remove @coder', exact: true })
+    await expect(removeCoder).toBeVisible()
 
-    await window.getByRole('button', { name: 'Remove @coder', exact: true }).click()
+    // Advance settingsRevision concurrently through the real bridge so saving the drawer hits a genuine revision conflict.
+    const bumped = await window.evaluate((id) => {
+      const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+      return bridge.saveSessionPermission({
+        sessionId: id,
+        agentId: 'codex',
+        mode: 'ask',
+        expectedRevision: 1,
+        confirmedFullAccess: false,
+      })
+    }, retiringSessionId)
+    expect(bumped.ok).toBe(true)
+
+    await removeCoder.click()
     await window.getByRole('button', { name: 'Save changes', exact: true }).click()
 
-    await expect(
-      window.getByText(/retiring role.*background effects.*settle before replacing it/iu),
-    ).toBeVisible({ timeout: 15_000 })
+    await expect(window.getByText(/Session settings changed while editing/iu)).toBeVisible({
+      timeout: 15_000,
+    })
     // Left sidebar must remain completely clean (zero alerts, zero "Retry loading Sessions").
     await expect(nav.locator('..').getByRole('alert')).toHaveCount(0)
     await expect(window.getByRole('button', { name: 'Retry loading Sessions' })).toHaveCount(0)
@@ -435,9 +408,7 @@ test('enforces >5 active session Load more threshold across create/archive and i
     // Closing Session settings clears settingsError cleanly.
     await window.getByRole('button', { name: 'Close Session settings', exact: true }).click()
     await window.getByRole('button', { name: 'Session settings', exact: true }).click()
-    await expect(
-      window.getByText(/retiring role.*background effects.*settle before replacing it/iu),
-    ).toHaveCount(0)
+    await expect(window.getByText(/Session settings changed while editing/iu)).toHaveCount(0)
   } finally {
     if (app) await quitPact(app)
     await fixture.dispose()

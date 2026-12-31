@@ -31,6 +31,7 @@ import {
   type AgySchemaCatalogBudget,
   AgyTransientIdentityChurnError,
   MAX_FALLBACK_SNAPSHOT_TOTAL_BYTES,
+  readWalIndexHeader,
   SQLITE_WAL_INDEX_HEADER_BYTES,
   withAgyReadImage,
 } from '../agy-sqlite-image'
@@ -643,26 +644,17 @@ export function computePhysicalDbDigest(
         `Antigravity SQLite rollback journal (${sessionId}.db-journal) is present during physical digest.`,
       )
     }
-    const readShmHeader = (): Buffer => {
-      try {
-        return view.readShmAt(0, SQLITE_WAL_INDEX_HEADER_BYTES)
-      } catch (error) {
-        if (error instanceof Error && Reflect.get(error, 'code') === 'ERR_UNEXPECTED_EOF') {
-          throw new AgyTransientIdentityChurnError(
-            'Antigravity SQLite wal-index header truncated during physical digest.',
-          )
-        }
-        throw error
-      }
-    }
     let shmBefore: Buffer | undefined
-    if (view.hasShm) {
+    let emptyShmBefore = false
+    if (view.hasShm && view.shmByteLength === 0) {
+      emptyShmBefore = true
+    } else if (view.hasShm) {
       if (view.shmByteLength < SQLITE_WAL_INDEX_HEADER_BYTES) {
         throw new AgyTransientIdentityChurnError(
           'Antigravity SQLite wal-index file is still initializing during physical digest.',
         )
       }
-      shmBefore = readShmHeader()
+      shmBefore = readWalIndexHeader(view)
     }
     const hasher = createHash('sha256')
     hasher.update('pact-agy-sqlite-physical-v1\0')
@@ -713,8 +705,18 @@ export function computePhysicalDbDigest(
         `Antigravity database changed while computing physical digest (${verify.reason ?? 'unknown'}).`,
       )
     }
-    if (shmBefore !== undefined) {
-      const shmAfter = readShmHeader()
+    if (emptyShmBefore) {
+      try {
+        view.readShmAt(0, 1)
+        throw new AgyTransientIdentityChurnError(
+          'Antigravity SQLite wal-index header changed during physical digest.',
+        )
+      } catch (error) {
+        if (!(error instanceof Error && Reflect.get(error, 'code') === 'ERR_UNEXPECTED_EOF'))
+          throw error
+      }
+    } else if (shmBefore !== undefined) {
+      const shmAfter = readWalIndexHeader(view)
       if (!shmAfter.equals(shmBefore)) {
         throw new AgyTransientIdentityChurnError(
           'Antigravity SQLite wal-index header changed during physical digest.',

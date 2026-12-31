@@ -52,7 +52,7 @@ test('keeps complete local titles in the header, navigation and rename editor', 
     )
     const navigation = page.getByRole('button', { name: title, exact: true })
     await expect(navigation).toBeVisible()
-    await expect(navigation.locator('span[title]')).toHaveAttribute('title', title)
+    await expect(navigation.locator('.pact-nav-fade-title')).toHaveText(title)
     const divider = await page.getByRole('separator', { name: 'Resize navigation' }).boundingBox()
     expect(divider).not.toBeNull()
     const dividerY = divider!.y + divider!.height / 2
@@ -63,7 +63,7 @@ test('keeps complete local titles in the header, navigation and rename editor', 
     await expect
       .poll(() =>
         navigation
-          .locator('span[title]')
+          .locator('.pact-nav-fade-title')
           .evaluate((element) => element.scrollWidth <= element.clientWidth),
       )
       .toBe(true)

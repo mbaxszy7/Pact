@@ -27,12 +27,12 @@ test('counts real Bridge/Utility/Directory traffic and retains Browser Worker ph
       desktopRoot,
       'src/main/utility-process/directory-file-operations.ts',
     ),
-    'ipc-counter': resolve(desktopRoot, 'src/shared/logical-ipc-traffic.ts'),
+    'ipc-counter': resolve(desktopRoot, '../../packages/shared/src/logical-ipc-traffic.ts'),
   }
   const configFile = join(bundle, 'fixture.config.mjs')
   await writeFile(
     configFile,
-    `import {externalizeDepsPlugin} from ${JSON.stringify(compiler)};export default {main:{plugins:[externalizeDepsPlugin({exclude:['@pact/contracts']})],build:{outDir:${JSON.stringify(bundle)},emptyOutDir:false,rollupOptions:{input:${JSON.stringify(sources)}}}}};`,
+    `import {externalizeDepsPlugin} from ${JSON.stringify(compiler)};export default {main:{plugins:[externalizeDepsPlugin({exclude:['@pact/contracts','@pact/shared']})],build:{outDir:${JSON.stringify(bundle)},emptyOutDir:false,rollupOptions:{input:${JSON.stringify(sources)}}}}};`,
   )
   const compilerModule: unknown = await import(compiler)
   const build: unknown =

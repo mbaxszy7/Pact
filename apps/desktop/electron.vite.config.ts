@@ -190,8 +190,17 @@ function readRendererOptimizeDepsInclude(): string[] {
   }
   return [
     ...new Set([
-      'monaco-editor/editor/editor.api.js',
+      'monaco-editor/editor/common/services/resolverService.js',
+      'monaco-editor/editor/contrib/contextmenu/browser/contextmenu.js',
       'monaco-editor/editor/contrib/find/browser/findController.js',
+      'monaco-editor/editor/contrib/gotoSymbol/browser/goToCommands.js',
+      'monaco-editor/editor/contrib/gotoSymbol/browser/link/goToDefinitionAtPosition.js',
+      'monaco-editor/editor/contrib/hover/browser/hoverContribution.js',
+      'monaco-editor/editor/contrib/stickyScroll/browser/stickyScrollContribution.js',
+      'monaco-editor/editor/contrib/wordHighlighter/browser/wordHighlighter.js',
+      'monaco-editor/editor/editor.api.js',
+      'monaco-editor/editor/standalone/browser/referenceSearch/standaloneReferenceSearch.js',
+      'monaco-editor/editor/standalone/browser/standaloneServices.js',
       'monaco-editor/features/codicon/register.js',
       'monaco-editor/languages/features/json/register.js',
       ...languageRegisters,

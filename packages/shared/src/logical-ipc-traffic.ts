@@ -291,23 +291,34 @@ export function measureMonacoWorkerMessage(payload: unknown): IpcTrafficMeasurem
     if (
       !prototype ||
       typeof prototype !== 'object' ||
-      Object.getPrototypeOf(prototype) !== Object.prototype
+      Object.getPrototypeOf(prototype) !== Object.prototype ||
+      Object.getOwnPropertyNames(prototype).length !== 1 ||
+      Object.getOwnPropertySymbols(prototype).length !== 0
     )
       return direct
     const constructor: unknown = Object.getOwnPropertyDescriptor(prototype, 'constructor')?.value
-    const name: unknown =
-      typeof constructor === 'function'
-        ? Object.getOwnPropertyDescriptor(constructor, 'name')?.value
-        : undefined
-    const profiles: Record<string, readonly string[]> = {
-      RequestMessage: ['vsWorker', 'req', 'channel', 'method', 'args', 'type'],
-      ReplyMessage: ['vsWorker', 'seq', 'res', 'err', 'type'],
-      SubscribeEventMessage: ['vsWorker', 'req', 'channel', 'eventName', 'arg', 'type'],
-      EventMessage: ['vsWorker', 'req', 'event', 'type'],
-      UnsubscribeEventMessage: ['vsWorker', 'req', 'type'],
+    if (typeof constructor !== 'function') return direct
+    // Production minification changes class names but preserves Monaco's wire tags.
+    const typeDesc = Object.getOwnPropertyDescriptor(payload, 'type')
+    const vsWorkerDesc = Object.getOwnPropertyDescriptor(payload, 'vsWorker')
+    if ((typeDesc && !('value' in typeDesc)) || (vsWorkerDesc && !('value' in vsWorkerDesc)))
+      return { complete: false, jsonBytes: 0, binaryBytes: 0, totalBytes: 0, reason: 'accessor' }
+    if (
+      typeDesc?.enumerable !== true ||
+      vsWorkerDesc?.enumerable !== true ||
+      typeof typeDesc.value !== 'number' ||
+      (typeof vsWorkerDesc.value !== 'number' && typeof vsWorkerDesc.value !== 'string')
+    )
+      return direct
+    const profiles: Record<number, readonly string[]> = {
+      0: ['vsWorker', 'req', 'channel', 'method', 'args', 'type'],
+      1: ['vsWorker', 'seq', 'res', 'err', 'type'],
+      2: ['vsWorker', 'req', 'channel', 'eventName', 'arg', 'type'],
+      3: ['vsWorker', 'req', 'event', 'type'],
+      4: ['vsWorker', 'req', 'type'],
     }
-    if (typeof name !== 'string' || !Object.hasOwn(profiles, name)) return direct
-    const expected = profiles[name]
+    if (!Object.hasOwn(profiles, typeDesc.value)) return direct
+    const expected = profiles[typeDesc.value]
     if (!expected) return direct
     let fields = 0
     for (const key in payload) {

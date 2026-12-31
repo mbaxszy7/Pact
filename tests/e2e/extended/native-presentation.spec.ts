@@ -163,16 +163,16 @@ test('macOS native attention and cancel-exit preserve preview, Fork and composer
     }
     await page
       .getByRole('button', {
-        name: 'Lead permissions for the next task: Native settings',
+        name: 'Session permissions for the next task: Native settings',
         exact: true,
       })
       .click()
     await attention()
-    await expect(page.getByLabel('Lead permissions', { exact: true })).toBeHidden()
+    await expect(page.getByLabel('Session permissions', { exact: true })).toBeHidden()
     await back()
     await expect(
       page.getByRole('button', {
-        name: 'Lead permissions for the next task: Native settings',
+        name: 'Session permissions for the next task: Native settings',
         exact: true,
       }),
     ).toBeFocused()
@@ -226,14 +226,22 @@ test('macOS native attention and cancel-exit preserve preview, Fork and composer
     await expect(gallery.locator('header')).toContainText('2 / 2')
     await expect(close).toBeFocused()
     await page.emulateMedia({ colorScheme: 'dark' })
-    await gallery.evaluate(async (element) => {
-      await Promise.all(
-        element
-          .getAnimations({ subtree: true })
-          .filter((animation) => animation.effect?.getTiming().iterations !== Infinity)
-          .map((animation) => animation.finished.catch(() => undefined)),
+    await expect
+      .poll(() =>
+        gallery.evaluate(
+          (element) =>
+            element
+              .getAnimations({ subtree: true })
+              .filter(
+                (animation) =>
+                  animation.timeline === document.timeline &&
+                  animation.playState === 'running' &&
+                  animation.playbackRate !== 0 &&
+                  animation.effect?.getTiming().iterations !== Infinity,
+              ).length,
+        ),
       )
-    })
+      .toBe(0)
     await page.screenshot({ path: resolve('.pact-data/mac-validation/sixth-preview-dark.png') })
     await close.click()
     await editor.focus()
@@ -243,16 +251,23 @@ test('macOS native attention and cancel-exit preserve preview, Fork and composer
     await expect(attached.locator('img')).toHaveCount(2)
     await page.emulateMedia({ colorScheme: 'light' })
     await page.getByRole('button', { name: /^Project folder:/u }).click()
-    await page
-      .getByRole('menu', { name: 'Project folder actions', exact: true })
-      .evaluate(async (element) => {
-        await Promise.all(
-          element
-            .getAnimations({ subtree: true })
-            .filter((animation) => animation.effect?.getTiming().iterations !== Infinity)
-            .map((animation) => animation.finished.catch(() => undefined)),
-        )
-      })
+    const folderMenu = page.getByRole('menu', { name: 'Project folder actions', exact: true })
+    await expect
+      .poll(() =>
+        folderMenu.evaluate(
+          (element) =>
+            element
+              .getAnimations({ subtree: true })
+              .filter(
+                (animation) =>
+                  animation.timeline === document.timeline &&
+                  animation.playState === 'running' &&
+                  animation.playbackRate !== 0 &&
+                  animation.effect?.getTiming().iterations !== Infinity,
+              ).length,
+        ),
+      )
+      .toBe(0)
     await page.screenshot({ path: resolve('.pact-data/mac-validation/sixth-context-light.png') })
     await page.keyboard.press('Escape')
     expect(observer.conversationRepository.read(sourceId).messages).toHaveLength(2)

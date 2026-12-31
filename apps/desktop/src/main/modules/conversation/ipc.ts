@@ -1,5 +1,5 @@
 import { app, shell, BrowserWindow, ipcMain, dialog, type WebContents } from 'electron'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { lstat, mkdir, realpath } from 'node:fs/promises'
 import { join, relative } from 'node:path'
 
@@ -69,6 +69,38 @@ export type ConversationIpcRegistration = (() => void) & {
   setRemoteInterests: (sessionIds: string[]) => Promise<RpcResult<{ ready: true }>>
   clearWindowInterests: () => void
   resyncInterests: () => Promise<RpcResult<{ ready: true }>>
+}
+
+const BACKGROUND_SESSION_LIMIT = 256
+const BACKGROUND_SIGNATURE_TTL_MS = 30_000
+
+function backgroundSignature(raw: ConversationPatch, projected: ConversationPatch): string | null {
+  // Receipts, interactions and explicit invalidations must survive identical header state.
+  if (
+    projected.receivedInputIds?.length ||
+    projected.queuedInputIds?.length ||
+    projected.messages.length ||
+    projected.runs.length ||
+    projected.documentProjection ||
+    projected.forkOperation ||
+    projected.loopBreaker ||
+    raw.pendingNativeInteractions?.length ||
+    raw.sessionControlActions?.length ||
+    raw.skillChangeProposals !== undefined ||
+    raw.resync ||
+    raw.delegations?.length ||
+    raw.terminalPreStartDelegations?.length ||
+    raw.fanoutBatch
+  )
+    return null
+
+  // Ordinary metadata includes the queue even when empty. Compare it before stripping,
+  // retaining only a fixed-size digest. Send the original timestamps on every state change.
+  const { observation, session, ...facts } = projected
+  const { updatedAt: _updatedAt, ...header } = session
+  return createHash('sha256')
+    .update(JSON.stringify([observation.incarnation, header, facts, raw.queue]))
+    .digest('hex')
 }
 
 function projectBackgroundPatch(payload: ConversationPatch): ConversationPatch {
@@ -470,7 +502,13 @@ export function registerConversationIpcHandlers(
   // in-flight operation and one latest state, never a queue of UI transitions.
   const interests = new Map<
     object,
-    { sessionIds: string[]; generation: number; visible: () => boolean; release: () => void }
+    {
+      sessionIds: string[]
+      generation: number
+      visible: () => boolean
+      release: () => void
+      background: Map<string, { signature: string; expiresAt: number }>
+    }
   >()
   const visibilityListeners = new Set<() => void>()
   const notifyVisibility = (): void => {
@@ -712,7 +750,9 @@ export function registerConversationIpcHandlers(
           ok: false,
           error: { code: 'VALIDATION', message: 'Too many Conversation viewers.' },
         }
+      const background = new Map<string, { signature: string; expiresAt: number }>()
       const release = (): void => {
+        background.clear()
         sender.removeListener('destroyed', release)
         sender.removeListener('did-start-navigation', navigate)
         sender.removeListener('render-process-gone', release)
@@ -732,6 +772,7 @@ export function registerConversationIpcHandlers(
         notifyVisibility()
       }
       const visibilityChanged = (): void => {
+        background.clear()
         void syncWindowInterests(true)
         notifyVisibility()
       }
@@ -744,6 +785,7 @@ export function registerConversationIpcHandlers(
         if (mainFrame && !inPlace) release()
       }
       entry = {
+        background,
         sessionIds: [],
         generation: input.data.generation,
         release,
@@ -761,6 +803,7 @@ export function registerConversationIpcHandlers(
       ownerWindow.on('focus', focusChanged)
       ownerWindow.on('blur', focusChanged)
     }
+    entry.background.clear()
     entry.sessionIds = nextSessionIds
     entry.generation = input.data.generation
     notifyVisibility()
@@ -944,12 +987,32 @@ export function registerConversationIpcHandlers(
   // The local and remote transports validate patch DTOs before notifying subscribers.
   const unsubscribe = utilityClient.subscribeConversation((payload, progress) => {
     let backgroundPayload: ConversationPatch | undefined
+    let signature: string | null | undefined
     for (const window of trust.trustedWindows()) {
       const entry = interests.get(window.webContents)
       const interested = Boolean(entry?.sessionIds.includes(payload.sessionId) && entry.visible())
       if (progress && !interested) continue
       const routed = interested ? payload : (backgroundPayload ??= projectBackgroundPatch(payload))
+      const cache = entry?.background
+      if (interested || !cache) {
+        cache?.delete(payload.sessionId)
+        window.webContents.send(IPC_CHANNELS.conversationChanged, routed)
+        continue
+      }
+      if (signature === undefined) signature = backgroundSignature(payload, routed)
+      const previous = cache.get(payload.sessionId)
+      const now = performance.now()
+      if (previous && previous.signature === signature && previous.expiresAt > now) {
+        cache.delete(payload.sessionId)
+        cache.set(payload.sessionId, previous)
+        continue
+      }
       window.webContents.send(IPC_CHANNELS.conversationChanged, routed)
+      cache.delete(payload.sessionId)
+      if (signature !== null) {
+        if (cache.size >= BACKGROUND_SESSION_LIMIT) cache.delete(cache.keys().next().value!)
+        cache.set(payload.sessionId, { signature, expiresAt: now + BACKGROUND_SIGNATURE_TTL_MS })
+      }
     }
   })
 
@@ -1051,7 +1114,10 @@ export function registerConversationIpcHandlers(
   }
   const clearWindowInterests = (): void => {
     if (disposed) return
-    for (const entry of interests.values()) entry.sessionIds = []
+    for (const entry of interests.values()) {
+      entry.background.clear()
+      entry.sessionIds = []
+    }
     localRevision += 1
     remoteRevision += 1
     void syncLocalInterests()
@@ -1059,6 +1125,7 @@ export function registerConversationIpcHandlers(
   }
   const resyncInterests = (): Promise<RpcResult<{ ready: true }>> => {
     if (disposed) return Promise.resolve({ ok: true, value: { ready: true } })
+    for (const entry of interests.values()) entry.background.clear()
     lastSyncedRemote = undefined
     remoteForceGen += 1
     if (routing?.isRemoteActive?.()) {

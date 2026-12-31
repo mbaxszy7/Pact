@@ -14,7 +14,7 @@ import { createRuntimeFixture, type RuntimeFixture } from '../runtime-fixture.js
 const migrationsFolder = resolve(import.meta.dirname, '../../../packages/persistence/drizzle')
 
 async function seedSessions(fixture: RuntimeFixture, count: number): Promise<string[]> {
-  const directory = await fixture.createProjectDirectory('agent-capacity')
+  const directory = await fixture.createProjectDirectory('agent-capacity', false)
   const database = await PactDatabase.open({ filePath: fixture.databaseFile, migrationsFolder })
   const sessionIds: string[] = []
   try {
@@ -23,7 +23,7 @@ async function seedSessions(fixture: RuntimeFixture, count: number): Promise<str
       id: projectId,
       name: 'Agent capacity',
       directoryPath: directory,
-      kind: 'git',
+      kind: 'directory',
       createdAt: '2026-09-28T00:00:00.000Z',
     })
     for (let index = 0; index < count; index += 1) {

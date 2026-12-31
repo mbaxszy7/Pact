@@ -148,7 +148,7 @@ export function hasActiveForkOperation(
   return Boolean(
     database.get(sql`
     SELECT 1 FROM sessions WHERE (id = ${sessionId} OR parent_session_id = ${sessionId})
-      AND EXISTS (${liveForkWorkSql(sql`sessions.id`)}) LIMIT 1
+      AND EXISTS (${liveForkWorkSql(sql`sessions.id`, false, true)}) LIMIT 1
   `),
   )
 }

@@ -2209,6 +2209,7 @@ export class ConversationAdmissionGate {
       [...core.adapters].some(
         ([key, entry]) =>
           entry.sessionId === sessionId &&
+          !core.triage.owns(entry.adapter) &&
           (includeChecks || !this.checkingAdapter(key)) &&
           entry.adapter.hasActiveBackgroundWork?.(),
       ) ||

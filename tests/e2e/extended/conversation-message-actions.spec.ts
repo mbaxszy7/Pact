@@ -64,9 +64,10 @@ test('renders Pact command badges from saved user messages', async () => {
     await window.getByRole('button', { name: 'Pact message badges', exact: true }).click()
     const messages = window.locator('article[data-pact-speaker="user"]')
     await expect(messages).toHaveCount(3)
-    await expect(messages.locator('[data-pact-command]')).toHaveCount(3)
+    await expect(messages.locator('[data-pact-command]')).toHaveCount(2)
+    await expect(messages.locator('[data-pact-command="build"]')).toHaveCount(0)
     await Promise.all(
-      ['plan', 'review', 'build'].map(async (command) => {
+      ['plan', 'review'].map(async (command) => {
         const badge = messages.locator(`[data-pact-command="${command}"]`)
         await expect(badge).toBeVisible()
         await expect(badge).toHaveAttribute('title', `Pact · ${command}`)

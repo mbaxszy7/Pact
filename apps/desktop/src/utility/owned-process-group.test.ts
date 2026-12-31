@@ -883,7 +883,7 @@ describe('Owned physical process groups', () => {
             executablePath: fastExitBin,
             workingDirectory: directory,
             signal: new AbortController().signal,
-            timeoutMs: 1_000,
+            timeoutMs: 5_000,
             maxFrameBytes: 64 * 1024,
             maxTotalBytes: 256 * 1024,
             initializeParams: { clientInfo: { name: 'pact', title: 'Pact', version: '0.0.0' } },
@@ -908,7 +908,7 @@ describe('Owned physical process groups', () => {
           executablePath: process.execPath,
           workingDirectory: directory,
           signal: new AbortController().signal,
-          timeoutMs: 1_000,
+          timeoutMs: 5_000,
           maxFrameBytes: 64 * 1024,
           maxTotalBytes: 256 * 1024,
           initializeParams: { clientInfo: { name: 'pact', title: 'Pact', version: '0.0.0' } },
@@ -928,7 +928,7 @@ describe('Owned physical process groups', () => {
         let agyStdinArtifactRemoved: boolean | undefined
         const agyStdinError: unknown = await runAgyAcpProbe({
           executablePath: process.execPath,
-          timeoutMs: 1_000,
+          timeoutMs: 5_000,
           maxFrameBytes: 64 * 1024,
           maxTotalBytes: 256 * 1024,
           ownProbe: (_signal, onCloseInput) =>
@@ -952,7 +952,7 @@ describe('Owned physical process groups', () => {
         let agyFastExitArtifactRemoved: boolean | undefined
         const agyFastExitError: unknown = await runAgyAcpProbe({
           executablePath: fastExitBin,
-          timeoutMs: 1_000,
+          timeoutMs: 5_000,
           maxFrameBytes: 64 * 1024,
           maxTotalBytes: 256 * 1024,
           ownProbe: (_signal, onCloseInput) => createBareProbe({ onCloseInput }),

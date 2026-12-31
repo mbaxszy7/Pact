@@ -111,6 +111,19 @@ describe('physical Worker traffic seams', () => {
       complete: true,
       totalBytes: Buffer.byteLength(JSON.stringify(structuredClone(packet))),
     })
+    class MinifiedRequest {
+      vsWorker = 1
+      req = '2'
+      channel = 'default'
+      method = 'compute'
+      args = ['é😀']
+      type = 0
+    }
+    const minified = new MinifiedRequest()
+    expect(measureMonacoWorkerMessage(minified)).toMatchObject({
+      complete: true,
+      totalBytes: Buffer.byteLength(JSON.stringify(structuredClone(minified))),
+    })
     let getters = 0
     Object.defineProperty(packet, 'args', {
       get: () => {
@@ -131,5 +144,12 @@ describe('physical Worker traffic seams', () => {
       complete: false,
       reason: 'unsupported_prototype',
     })
+    for (const forged of [new Map(), new Set(), new Date(), new Error('x')]) {
+      Object.assign(forged, { vsWorker: 1, req: '9', type: 4 })
+      expect(measureMonacoWorkerMessage(forged)).toMatchObject({
+        complete: false,
+        reason: 'unsupported_prototype',
+      })
+    }
   })
 })

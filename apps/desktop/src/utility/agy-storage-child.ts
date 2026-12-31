@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { lstatSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 
 import {
   AGY_STORAGE_MAX_ERROR_BYTES,
@@ -22,6 +23,7 @@ import {
 
 import { AgentExecutionError } from './conversation/agent-execution-error'
 import {
+  AgyTransientIdentityChurnError,
   executeAgyFork,
   inspectAgyFork,
   inspectAgyTrajectory,
@@ -31,6 +33,7 @@ import {
   withAgyTempStagingRoot,
   type AgyForkOperationResult,
 } from './conversation/agy-native-storage'
+import { assertIdentityNotCancelledOrExpired } from './conversation/agy-sqlite-image'
 
 const INIT_TIMEOUT_MS = 10_000
 const REQUEST_TIMEOUT_MS = 10_000
@@ -199,38 +202,8 @@ async function executeAction(
       })
     }
 
-    if (input.action === 'prepare') {
-      return prepareAgyFork({
-        cwd: input.cwd,
-        nativeSessionId: input.nativeSessionId,
-        ...(input.nativeTurnId ? { nativeTurnId: input.nativeTurnId } : {}),
-        ...(input.nativeInputIds ? { nativeInputIds: input.nativeInputIds } : {}),
-        ...(input.responseHash ? { responseHash: input.responseHash } : {}),
-        ...(input.lastDispatchedPhase ? { lastDispatchedPhase: input.lastDispatchedPhase } : {}),
-        ...(input.source ? { source: input.source } : {}),
-        ...(input.storageRoot ? { storageRoot: input.storageRoot } : {}),
-        signal,
-        deadlineAt,
-      })
-    }
-
-    if (input.action === 'inspect') {
-      return inspectAgyFork({
-        cwd: input.cwd,
-        nativeSessionId: input.nativeSessionId,
-        ...(input.nativeTurnId ? { nativeTurnId: input.nativeTurnId } : {}),
-        ...(input.nativeInputIds ? { nativeInputIds: input.nativeInputIds } : {}),
-        ...(input.responseHash ? { responseHash: input.responseHash } : {}),
-        ...(input.lastDispatchedPhase ? { lastDispatchedPhase: input.lastDispatchedPhase } : {}),
-        ...(input.source ? { source: input.source } : {}),
-        ...(input.witness ? { witness: input.witness } : {}),
-        ...(input.storageRoot ? { storageRoot: input.storageRoot } : {}),
-        signal,
-        deadlineAt,
-      })
-    }
-
-    if (input.action === 'read') {
+    if (input.action === 'prepare' || input.action === 'inspect' || input.action === 'read') {
+      const inspect = input.action === 'inspect' || (input.action === 'read' && input.witness)
       const forkInput = {
         cwd: input.cwd,
         nativeSessionId: input.nativeSessionId,
@@ -239,12 +212,27 @@ async function executeAction(
         ...(input.responseHash ? { responseHash: input.responseHash } : {}),
         ...(input.lastDispatchedPhase ? { lastDispatchedPhase: input.lastDispatchedPhase } : {}),
         ...(input.source ? { source: input.source } : {}),
-        ...(input.witness ? { witness: input.witness } : {}),
+        ...(input.action !== 'prepare' && input.witness ? { witness: input.witness } : {}),
         ...(input.storageRoot ? { storageRoot: input.storageRoot } : {}),
         signal,
         deadlineAt,
       }
-      return input.witness ? inspectAgyFork(forkInput) : prepareAgyFork(forkInput)
+
+      // Other ACP processes can still be updating the shared summary WAL after session/close.
+      const backoff = [25, 50, 100, 200, 300, 400, 400]
+      for (let attempt = 0; ; attempt++) {
+        assertIdentityNotCancelledOrExpired(signal, deadlineAt)
+        try {
+          return inspect ? inspectAgyFork(forkInput) : prepareAgyFork(forkInput)
+        } catch (error) {
+          const wait = backoff[attempt]
+          if (!(error instanceof AgyTransientIdentityChurnError) || wait === undefined) throw error
+          const remaining = deadlineAt - Date.now()
+          if (remaining <= 0) throw error
+          // oxlint-disable-next-line no-await-in-loop -- Retry only this read within the original job deadline.
+          await delay(Math.min(wait, remaining), undefined, { signal })
+        }
+      }
     }
 
     // input.action === 'fork'

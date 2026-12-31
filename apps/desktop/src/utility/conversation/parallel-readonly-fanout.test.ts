@@ -789,7 +789,29 @@ describe('Incremental triage', () => {
       await f.flow.initializeNativePresence()
       expect(f.flow.getNativePresence()).toMatchObject({ ok: true, value: { running: [] } })
       expect(f.flow.hasActiveSessionWork(f.sessionId)).toBe(true)
-      expect(f.core.gate.forkBlocked(f.sessionId)).toBe(false)
+      const drainingTriageSlot = [...f.core.adapters.values()].find((a) =>
+        f.core.triage.owns(a.adapter),
+      )
+      expect(drainingTriageSlot).toBeDefined()
+      const prevHasActiveBgDesc = Object.getOwnPropertyDescriptor(
+        drainingTriageSlot!.adapter,
+        'hasActiveBackgroundWork',
+      )
+      drainingTriageSlot!.adapter.hasActiveBackgroundWork = () => true
+      try {
+        expect(f.core.gate.forkBlocked(f.sessionId)).toBe(false)
+        expect(f.core.gate.nativeOwnerBlock(f.sessionId)).toBeNull()
+      } finally {
+        if (prevHasActiveBgDesc) {
+          Object.defineProperty(
+            drainingTriageSlot!.adapter,
+            'hasActiveBackgroundWork',
+            prevHasActiveBgDesc,
+          )
+        } else {
+          delete drainingTriageSlot!.adapter.hasActiveBackgroundWork
+        }
+      }
       expect(f.core.gate.projectHasNativeWork(f.projectId)).toBe(true)
       expect(f.flow.hasActiveWorkInWorkspaceRoot(f.projectId, f.directory)).toBe(true)
       expect(f.core.archiveAndQuit.liveNativeRows().running.map((r) => r.sessionId)).not.toContain(

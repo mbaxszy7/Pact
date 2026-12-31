@@ -98,8 +98,9 @@ export function unreadyForkChildSql(sessionId: string) {
     WHERE session_id = ${sessionId} AND ready = 0`
 }
 
-// Pending effects and creation states have different indexes. An undispatched
-// prepared intent only blocks concurrent source forks, not archive or idle work.
+// Pending effects and creation states have different indexes. Concurrent source forks and
+// permanent deletion include undispatched prepared intents on unready forks. Archive,
+// quit, idle and settings checks keep the default live-work predicate.
 export function liveForkWorkSql(
   session: string | SQL | { after: string },
   sourceOnly = false,

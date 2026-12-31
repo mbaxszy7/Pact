@@ -1202,4 +1202,138 @@ describe('Conversation interest IPC owner', () => {
       invoke(IPC_CHANNELS.sideChatDiscardEmpty, { sideChatId: 'not-a-uuid' }),
     ).resolves.toMatchObject({ ok: false, error: { code: 'VALIDATION' } })
   })
+
+  it('deduplicates identical background header projections per window while preserving state transitions, ACKs, and critical invalidations', async () => {
+    const f = fixture(),
+      sender = f.viewer(),
+      activeSessionId = randomUUID(),
+      bgSessionId = randomUUID(),
+      incarnation = randomUUID()
+    await f.select(sender, activeSessionId, 1)
+    sender.send.mockClear()
+
+    const makeBgPatch = (
+      sequence: number,
+      overrides: Partial<ConversationPatch> = {},
+      sessionOverrides: Partial<ConversationPatch['session']> = {},
+    ): ConversationPatch => ({
+      ...patch(bgSessionId),
+      observation: { incarnation, sequence },
+      session: {
+        ...patch(bgSessionId).session,
+        updatedAt: `2026-12-31T00:00:${String(sequence).padStart(2, '0')}.000Z`,
+        ...sessionOverrides,
+      },
+      messages: [],
+      runs: [],
+      activities: [],
+      activityStates: [],
+      forkBlocked: true,
+      ...overrides,
+    })
+
+    // 1. First background patch passes; second identical patch (only updatedAt/sequence changed) is suppressed.
+    f.publish(makeBgPatch(1), false)
+    f.publish(makeBgPatch(2), false)
+    expect(sender.send).toHaveBeenCalledTimes(1)
+
+    // 2. Real session header state change (hasUnread / activity / forkBlocked) passes through.
+    f.publish(
+      makeBgPatch(3, {}, { hasUnread: true, status: 'idle', activity: { state: 'idle' } }),
+      false,
+    )
+    expect(sender.send).toHaveBeenCalledTimes(2)
+    f.publish(
+      makeBgPatch(4, {}, { hasUnread: true, status: 'idle', activity: { state: 'idle' } }),
+      false,
+    )
+    expect(sender.send).toHaveBeenCalledTimes(2)
+    f.publish(
+      makeBgPatch(
+        5,
+        { forkBlocked: false },
+        { hasUnread: true, status: 'idle', activity: { state: 'idle' } },
+      ),
+      false,
+    )
+    expect(sender.send).toHaveBeenCalledTimes(3)
+
+    // 3. ACKs (receivedInputIds), context_limit runs, raw resync, and queue changes bypass dedup.
+    f.publish(
+      makeBgPatch(
+        6,
+        { forkBlocked: false, receivedInputIds: [randomUUID()] },
+        { hasUnread: true, status: 'idle', activity: { state: 'idle' } },
+      ),
+      false,
+    )
+    expect(sender.send).toHaveBeenCalledTimes(4)
+
+    f.publish(
+      makeBgPatch(
+        7,
+        {
+          forkBlocked: false,
+          resync: { messages: true, drafts: false, activityRunIds: [] },
+        },
+        { hasUnread: true, status: 'idle', activity: { state: 'idle' } },
+      ),
+      false,
+    )
+    expect(sender.send).toHaveBeenCalledTimes(5)
+
+    // 4. Direct interest switch & hide/show clear cache ONLY for the affected window (no intervening resync).
+    const secondWindow = f.viewer()
+    await f.select(secondWindow, activeSessionId, 1)
+    f.publish(
+      makeBgPatch(
+        8,
+        { forkBlocked: false },
+        { hasUnread: true, status: 'idle', activity: { state: 'idle' } },
+      ),
+      false,
+    )
+    expect(sender.send).toHaveBeenCalledTimes(6)
+    expect(secondWindow.send).toHaveBeenCalledTimes(1)
+    // Duplicate is suppressed on both windows.
+    f.publish(
+      makeBgPatch(
+        9,
+        { forkBlocked: false },
+        { hasUnread: true, status: 'idle', activity: { state: 'idle' } },
+      ),
+      false,
+    )
+    expect(sender.send).toHaveBeenCalledTimes(6)
+    expect(secondWindow.send).toHaveBeenCalledTimes(1)
+    // Switching interest on window 1 clears ONLY window 1's dedup cache; window 2 still suppresses.
+    await f.select(sender, null, 2)
+    f.publish(
+      makeBgPatch(
+        10,
+        { forkBlocked: false },
+        { hasUnread: true, status: 'idle', activity: { state: 'idle' } },
+      ),
+      false,
+    )
+    expect(sender.send).toHaveBeenCalledTimes(7)
+    expect(secondWindow.send).toHaveBeenCalledTimes(1)
+    // Hide/show on window 2 clears window 2's dedup cache without affecting window 1.
+    secondWindow.visible = false
+    secondWindow.nativeEvents.emit('hide')
+    await Promise.resolve()
+    secondWindow.visible = true
+    secondWindow.nativeEvents.emit('show')
+    await Promise.resolve()
+    f.publish(
+      makeBgPatch(
+        11,
+        { forkBlocked: false },
+        { hasUnread: true, status: 'idle', activity: { state: 'idle' } },
+      ),
+      false,
+    )
+    expect(sender.send).toHaveBeenCalledTimes(7)
+    expect(secondWindow.send).toHaveBeenCalledTimes(2)
+  })
 })
