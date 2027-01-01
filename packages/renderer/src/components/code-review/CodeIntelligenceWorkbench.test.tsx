@@ -18,6 +18,8 @@ import type {
   ProjectFile,
 } from '@pact/contracts'
 
+import { createI18n, preloadLocaleCatalog } from '@pact/i18n/renderer'
+
 import {
   matchServerIdForPath,
   mergeCodeServerStatuses,
@@ -32,7 +34,11 @@ import {
   CodeReviewRichPreviewStage,
   resolveCodeReviewStageState,
 } from './CodeReviewRichPreviewStage'
-import { CodeReviewStatusBar } from './CodeReviewStatusBar'
+import {
+  CodeReviewStatusBar,
+  formatServerStateLabel,
+  resolveCodeServerPresentation,
+} from './CodeReviewStatusBar'
 import { CodeReviewWalkthroughBar } from './CodeReviewWalkthroughBar'
 
 const SESSION_ID = '11111111-1111-4111-8111-111111111111'
@@ -1293,5 +1299,343 @@ describe('Code Lens IDE read-only UI (Stage 2B)', () => {
       line: 1,
     })
     expect(result.current.canGoForward).toBe(false)
+  })
+
+  it('resolveCodeServerPresentation distinguishes initializing, ready, idle, failed, and warning states uniformly across en and zh-Hans', async () => {
+    await preloadLocaleCatalog('zh-Hans')
+    const enRuntime = createI18n('en')
+    const zhRuntime = createI18n('zh-Hans')
+
+    const init = resolveCodeServerPresentation(
+      {
+        serverId: 'typescript',
+        displayName: 'TypeScript',
+        availability: 'builtin',
+        phase: 'initializing',
+      },
+      enRuntime.t,
+    )
+    expect(init).toEqual({ kind: 'initializing', label: 'Initializing…' })
+
+    const initZh = resolveCodeServerPresentation(
+      {
+        serverId: 'typescript',
+        displayName: 'TypeScript',
+        availability: 'builtin',
+        phase: 'initializing',
+      },
+      zhRuntime.t,
+    )
+    expect(initZh).toEqual({ kind: 'initializing', label: '初始化中…' })
+
+    const failed = resolveCodeServerPresentation(
+      {
+        serverId: 'typescript',
+        displayName: 'TypeScript',
+        availability: 'builtin',
+        phase: 'failed',
+      },
+      enRuntime.t,
+    )
+    expect(failed).toEqual({ kind: 'failed', label: 'Failed' })
+    expect(
+      formatServerStateLabel(
+        {
+          serverId: 'typescript',
+          displayName: 'TypeScript',
+          availability: 'builtin',
+          phase: 'failed',
+        },
+        zhRuntime.t,
+      ),
+    ).toBe('启动失败')
+
+    const idleBuiltin = resolveCodeServerPresentation(
+      {
+        serverId: 'typescript',
+        displayName: 'TypeScript',
+        availability: 'builtin',
+        phase: 'idle',
+      },
+      enRuntime.t,
+    )
+    expect(idleBuiltin).toEqual({ kind: 'idle', label: 'Built-in' })
+
+    const ready = resolveCodeServerPresentation(
+      {
+        serverId: 'typescript',
+        displayName: 'TypeScript',
+        availability: 'builtin',
+        phase: 'ready',
+      },
+      enRuntime.t,
+    )
+    expect(ready).toEqual({ kind: 'ready', label: 'Ready' })
+  })
+
+  it('CodeReviewStatusBar renders inline Initializing pill and settles cleanly to language label on ready', async () => {
+    await preloadLocaleCatalog('zh-Hans')
+    const prevPact = window.pact
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Narrow test stub for initialLocale.
+    window.pact = { initialLocale: 'zh-Hans' } as unknown as DesktopBridge
+    try {
+      const view = render(
+        <LocaleProvider>
+          <CodeReviewStatusBar
+            languageLabel="TypeScript"
+            cursorPosition={{ line: 5, column: 12 }}
+            activeServer={{
+              serverId: 'typescript',
+              displayName: 'TypeScript',
+              availability: 'builtin',
+              phase: 'initializing',
+            }}
+            isRemote={false}
+            reprobing={false}
+            toastDismissed={false}
+            onDismissToast={() => undefined}
+            onRestartServer={() => undefined}
+            onRecheckServer={() => undefined}
+            onTrustWorkspace={() => undefined}
+            onOpenLanguageServices={() => undefined}
+          />
+        </LocaleProvider>,
+      )
+      const pill = view.container.querySelector('[data-pact-code-status-language]')
+      expect(pill?.getAttribute('data-pact-code-status-phase')).toBe('initializing')
+      expect(pill?.textContent).toContain('TypeScript · 初始化中…')
+      view.unmount()
+    } finally {
+      window.pact = prevPact
+    }
+  })
+
+  it('useCodeIntelligence preserves concurrent ready/failed pushes across in-flight reprobe, drains multi-pass dirty revisions, and never resurrects deleted custom servers', async () => {
+    const listeners: Array<(event: CodeIntelligenceChanged) => void> = []
+    let resolveReprobe!: (value: unknown) => void
+    let statusCallCount = 0
+    const statusResolvers: Array<(value: unknown) => void> = []
+
+    const prevPact = window.pact
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Narrow test stub for DesktopBridge.
+    window.pact = {
+      attachCodeIntelligence: vi.fn<() => Promise<unknown>>(async () => ({
+        ok: true,
+        value: {
+          leaseId: 'lease-r1',
+          sessionId: 'sess-r1',
+          projectId: 'proj-r1',
+          workspaceGeneration: 'wg-1',
+          statuses: [
+            {
+              serverId: 'typescript',
+              displayName: 'TypeScript',
+              availability: 'builtin',
+              phase: 'initializing',
+            },
+          ],
+        },
+      })),
+      releaseCodeIntelligence: vi.fn<() => Promise<unknown>>(async () => ({
+        ok: true,
+        value: { released: true },
+      })),
+      getCodeIntelligenceStatus: vi.fn<() => Promise<unknown>>(() => {
+        statusCallCount += 1
+        return new Promise((resolve) => {
+          statusResolvers.push(resolve)
+        })
+      }),
+      reprobeCodeIntelligenceServer: vi.fn<() => Promise<unknown>>(
+        () =>
+          new Promise((resolve) => {
+            resolveReprobe = resolve
+          }),
+      ),
+      syncCodeIntelligenceDocuments: vi.fn<() => Promise<unknown>>(async () => ({
+        ok: true,
+        value: { synced: [], unsupported: [] },
+      })),
+      onCodeIntelligenceChanged: vi.fn<
+        (cb: (event: CodeIntelligenceChanged) => void) => () => void
+      >((cb) => {
+        listeners.push(cb)
+        return () => {
+          const idx = listeners.indexOf(cb)
+          if (idx >= 0) listeners.splice(idx, 1)
+        }
+      }),
+    } as unknown as DesktopBridge
+
+    try {
+      const { result, unmount } = renderHook(() =>
+        useCodeIntelligence({
+          enabled: true,
+          sessionId: 'sess-r1',
+          projectId: 'proj-r1',
+          documents: [],
+        }),
+      )
+
+      // Wait for attach -> pass 0 status fetch to be in flight
+      await waitFor(() => expect(statusCallCount).toBe(1))
+
+      // During pass 0: rev 1 arrives (dirties pass 0 -> triggers pass 1) AND a deleted custom server emits a push
+      act(() => {
+        for (const cb of listeners) {
+          cb({
+            type: 'code-intelligence.changed',
+            sessionId: 'sess-r1',
+            projectId: 'proj-r1',
+            workspaceGeneration: 'wg-1',
+            statuses: [
+              {
+                serverId: 'deleted-custom',
+                displayName: 'Deleted Custom',
+                availability: 'available',
+                phase: 'ready',
+              },
+            ],
+          })
+          cb({
+            type: 'code-intelligence.changed',
+            sessionId: 'sess-r1',
+            projectId: 'proj-r1',
+            settingsRevision: 1,
+          })
+        }
+      })
+
+      // Resolve pass 0 with stale rev 0 (discarded, triggers pass 1)
+      await act(async () => {
+        statusResolvers[0]!({
+          ok: true,
+          value: {
+            sessionId: 'sess-r1',
+            projectId: 'proj-r1',
+            workspaceGeneration: 'wg-1',
+            settingsRevision: 0,
+            statuses: [
+              {
+                serverId: 'typescript',
+                displayName: 'TypeScript',
+                availability: 'builtin',
+                phase: 'initializing',
+              },
+            ],
+            customServers: [],
+          },
+        })
+      })
+
+      await waitFor(() => expect(statusCallCount).toBe(2))
+
+      // During pass 1: rapid rev 2 arrives (would have been dropped with pass < 1 cap!)
+      act(() => {
+        for (const cb of listeners) {
+          cb({
+            type: 'code-intelligence.changed',
+            sessionId: 'sess-r1',
+            projectId: 'proj-r1',
+            settingsRevision: 2,
+          })
+        }
+      })
+
+      // Resolve pass 1 with rev 1 (discarded -> must drain dirty pass 2!)
+      await act(async () => {
+        statusResolvers[1]!({
+          ok: true,
+          value: {
+            sessionId: 'sess-r1',
+            projectId: 'proj-r1',
+            workspaceGeneration: 'wg-1',
+            settingsRevision: 1,
+            statuses: [
+              {
+                serverId: 'typescript',
+                displayName: 'TypeScript',
+                availability: 'builtin',
+                phase: 'initializing',
+              },
+            ],
+            customServers: [],
+          },
+        })
+      })
+
+      await waitFor(() => expect(statusCallCount).toBe(3))
+
+      // Resolve pass 2 with rev 2 (without deleted-custom -> deleted-custom must NOT be resurrected!)
+      await act(async () => {
+        statusResolvers[2]!({
+          ok: true,
+          value: {
+            sessionId: 'sess-r1',
+            projectId: 'proj-r1',
+            workspaceGeneration: 'wg-1',
+            settingsRevision: 2,
+            statuses: [
+              {
+                serverId: 'typescript',
+                displayName: 'TypeScript',
+                availability: 'builtin',
+                phase: 'initializing',
+              },
+            ],
+            customServers: [],
+          },
+        })
+      })
+
+      expect(result.current.settingsRevision).toBe(2)
+      expect(result.current.statuses.some((s) => s.serverId === 'deleted-custom')).toBe(false)
+
+      // Now start reprobe({ refreshPath: true }); while in flight, a push transitions typescript -> 'ready'!
+      let reprobePromise!: Promise<unknown>
+      act(() => {
+        reprobePromise = result.current.reprobe({ refreshPath: true })
+      })
+      act(() => {
+        for (const cb of listeners) {
+          cb({
+            type: 'code-intelligence.changed',
+            sessionId: 'sess-r1',
+            projectId: 'proj-r1',
+            workspaceGeneration: 'wg-1',
+            statuses: [
+              {
+                serverId: 'typescript',
+                displayName: 'TypeScript',
+                availability: 'builtin',
+                phase: 'ready',
+              },
+            ],
+          })
+        }
+      })
+      // Reprobe returns stale 'initializing' -> must preserve concurrent 'ready' push!
+      await act(async () => {
+        resolveReprobe({
+          ok: true,
+          value: {
+            statuses: [
+              {
+                serverId: 'typescript',
+                displayName: 'TypeScript',
+                availability: 'builtin',
+                phase: 'initializing',
+              },
+            ],
+          },
+        })
+        await reprobePromise
+      })
+
+      expect(result.current.statuses.find((s) => s.serverId === 'typescript')?.phase).toBe('ready')
+      unmount()
+    } finally {
+      window.pact = prevPact
+    }
   })
 })

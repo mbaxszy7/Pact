@@ -1,5 +1,7 @@
 import { z } from 'zod'
 
+import { codeUnsupportedReasonSchema, codePartialReasonSchema } from './code-intelligence.js'
+
 export const LOG_RECORD_BYTES = 4096
 export const LOG_PRODUCER_ITEMS = 64
 export const LOG_WORKER_ITEMS = 128
@@ -959,6 +961,62 @@ export const diagnosticEventSchema = z.strictObject({
         v.completedCount + v.failedCount + v.declinedCount + v.cancelledCount === v.totalSiblings,
     )
     .optional(),
+  codeIntelligence: z
+    .strictObject({
+      serverId: z
+        .enum(['typescript', 'angular', 'vue', 'python', 'go', 'rust', 'cpp', 'java', 'custom'])
+        .optional(),
+      engineKind: z.enum(['tsgo', 'ts-legacy']).optional(),
+      stage: z.enum([
+        'discover',
+        'startup',
+        'project_load',
+        'sync',
+        'query',
+        'watchdog',
+        'shutdown',
+      ]),
+      queryKind: z
+        .enum([
+          'hover',
+          'definition',
+          'typeDefinition',
+          'implementation',
+          'references',
+          'document_symbols',
+          'workspace_symbols',
+          'search',
+        ])
+        .optional(),
+      outcome: z.enum([
+        'ok',
+        'empty',
+        'timeout',
+        'cancelled',
+        'busy',
+        'unsupported',
+        'partial',
+        'failed',
+      ]),
+      stopReason: z
+        .enum([
+          'idle',
+          'evicted',
+          'reconfigured',
+          'shutdown',
+          'startup_failed',
+          'process_exit',
+          'transport_error',
+          'watchdog',
+        ])
+        .optional(),
+      cold: z.boolean().optional(),
+      acquireMs: boundedCount.optional(),
+      remoteRestricted: z.boolean().optional(),
+      unsupportedReason: codeUnsupportedReasonSchema.optional(),
+      partialReason: codePartialReasonSchema.optional(),
+    })
+    .optional(),
   mediaPreview: z
     .strictObject({
       failureReason: z
@@ -1082,6 +1140,7 @@ export const diagnosticEventSchema = z.strictObject({
     'shutdown',
     'process',
     'media_preview',
+    'code_intelligence',
   ]),
   phase: z.enum([
     'started',

@@ -3,6 +3,7 @@ import { constants, type BigIntStats } from 'node:fs'
 import { lstat, open, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 import type { PactDatabase } from '@pact/persistence'
 
@@ -100,6 +101,9 @@ export async function workspaceScope(
     const binding = manager.resolveSessionWorkspaceRoot(live, catalog)
     if (binding.effectiveCwd !== cwd || binding.worktreeId !== root.worktreeId)
       throw new Error('Workspace changed')
+    await assertDirectoryPresent()
+  }
+  const assertDirectoryPresent = async () => {
     const current = await lstat(cwd, { bigint: true })
     if (
       !current.isDirectory() ||
@@ -132,6 +136,7 @@ export async function workspaceScope(
     repoPrefix,
     workspaceGeneration,
     assertPresent,
+    assertDirectoryPresent,
     blockedRoots: [
       repoRoot,
       project.directoryPath,
@@ -140,7 +145,8 @@ export async function workspaceScope(
   }
 }
 
-export type WorkspaceScope = Awaited<ReturnType<typeof workspaceScope>>
+export type ServerWorkspaceScope = Awaited<ReturnType<typeof workspaceScope>>
+export type WorkspaceScope = Omit<ServerWorkspaceScope, 'assertDirectoryPresent'>
 export function scopedRelative(scope: WorkspaceScope, file: string) {
   const path = relative(scope.cwd, file).split(sep).join('/')
   if (
@@ -211,9 +217,18 @@ export async function verifiedRead(file: string, limit: number, expected?: strin
     contentHash: createHash('sha256').update(data).digest('hex'),
   }
 }
+export function workspaceFileUri(scope: Pick<WorkspaceScope, 'cwd'>, relativePath: string) {
+  return pathToFileURL(join(scope.cwd, relativePath)).href
+}
+
 export async function readWorkspaceDocument(scope: WorkspaceScope, path: string) {
   const file = join(scope.cwd, path)
   if (scopedRelative(scope, file) !== path || /(^|\/)node_modules\//iu.test(path))
     throw new Error('Outside workspace')
-  return { file, ...(await verifiedRead(file, 1024 * 1024)) }
+  return {
+    relativePath: path,
+    file,
+    uri: workspaceFileUri(scope, path),
+    ...(await verifiedRead(file, 1024 * 1024)),
+  }
 }

@@ -654,54 +654,18 @@ function installGlobalCodeIntelligenceProviders(): void {
     },
   })
 
-  // Pure native VS Code Hover: signature + JSDoc ONLY, strictly isTrusted: false
-  monaco.languages.registerHoverProvider(SUPPORTED_LANGUAGES, {
-    async provideHover(model, position, token) {
-      const binding = activeBindingsByModelUri.get(model.uri.toString())
-      if (!binding || token.isCancellationRequested) return null
-      const operationId = nextOperationId('hover')
-      const cancelSub = token.onCancellationRequested(() => {
-        void window.pact
-          .cancelCodeIntelligenceRequest?.({
-            sessionId: binding.sessionId,
-            leaseId: binding.leaseId,
-            operationId,
-          })
-          .catch(() => undefined)
-      })
-      try {
-        const res = await window.pact.readCodeHover?.({
-          sessionId: binding.sessionId,
-          leaseId: binding.leaseId,
-          operationId,
-          relativePath: binding.relativePath,
-          contentHash: binding.contentHash,
-          sourceKind: binding.sourceKind,
-          position: toLspPosition(position),
-        })
-        if (!res?.ok || !res.value.hover || token.isCancellationRequested) return null
-        return {
-          contents: [{ value: res.value.hover.markdown, isTrusted: false }],
-          ...(res.value.hover.range ? { range: toMonacoRange(res.value.hover.range) } : {}),
-        }
-      } catch {
-        return null
-      } finally {
-        cancelSub.dispose()
-      }
-    },
-  })
-
-  async function queryLocations(
-    kind: 'definition' | 'typeDefinition' | 'implementation' | 'references',
+  async function withCurrentBinding<T>(
+    prefix: string,
     model: monaco.editor.ITextModel,
-    position: monaco.Position,
     token: monaco.CancellationToken,
-    includeDeclaration?: boolean,
-  ): Promise<readonly CodeTarget[] | null> {
-    const binding = activeBindingsByModelUri.get(model.uri.toString())
+    run: (binding: ActiveCodeIntelligenceBinding, operationId: string) => Promise<T | null>,
+  ): Promise<T | null> {
+    const uriString = model.uri.toString()
+    const binding = activeBindingsByModelUri.get(uriString)
     if (!binding || token.isCancellationRequested) return null
-    const operationId = nextOperationId(kind)
+    const startVersionId =
+      typeof model.getVersionId === 'function' ? model.getVersionId() : undefined
+    const operationId = nextOperationId(prefix)
     const cancelSub = token.onCancellationRequested(() => {
       void window.pact
         .cancelCodeIntelligenceRequest?.({
@@ -712,6 +676,55 @@ function installGlobalCodeIntelligenceProviders(): void {
         .catch(() => undefined)
     })
     try {
+      const result = await run(binding, operationId)
+      if (
+        token.isCancellationRequested ||
+        model.isDisposed?.() ||
+        activeBindingsByModelUri.get(uriString) !== binding ||
+        (startVersionId !== undefined &&
+          typeof model.getVersionId === 'function' &&
+          model.getVersionId() !== startVersionId)
+      ) {
+        return null
+      }
+      return result
+    } catch {
+      return null
+    } finally {
+      cancelSub.dispose()
+    }
+  }
+
+  // Pure native VS Code Hover: signature + JSDoc ONLY, strictly isTrusted: false
+  monaco.languages.registerHoverProvider(SUPPORTED_LANGUAGES, {
+    async provideHover(model, position, token) {
+      return withCurrentBinding('hover', model, token, async (binding, operationId) => {
+        const res = await window.pact.readCodeHover?.({
+          sessionId: binding.sessionId,
+          leaseId: binding.leaseId,
+          operationId,
+          relativePath: binding.relativePath,
+          contentHash: binding.contentHash,
+          sourceKind: binding.sourceKind,
+          position: toLspPosition(position),
+        })
+        if (!res?.ok || !res.value.hover) return null
+        return {
+          contents: [{ value: res.value.hover.markdown, isTrusted: false }],
+          ...(res.value.hover.range ? { range: toMonacoRange(res.value.hover.range) } : {}),
+        }
+      })
+    },
+  })
+
+  async function queryLocations(
+    kind: 'definition' | 'typeDefinition' | 'implementation' | 'references',
+    model: monaco.editor.ITextModel,
+    position: monaco.Position,
+    token: monaco.CancellationToken,
+    includeDeclaration?: boolean,
+  ): Promise<readonly CodeTarget[] | null> {
+    return withCurrentBinding(kind, model, token, async (binding, operationId) => {
       const res = await window.pact.queryCodeLocations?.({
         sessionId: binding.sessionId,
         leaseId: binding.leaseId,
@@ -723,13 +736,9 @@ function installGlobalCodeIntelligenceProviders(): void {
         position: toLspPosition(position),
         ...(includeDeclaration !== undefined ? { includeDeclaration } : {}),
       })
-      if (!res?.ok || token.isCancellationRequested) return null
+      if (!res?.ok) return null
       return res.value.targets
-    } catch {
-      return null
-    } finally {
-      cancelSub.dispose()
-    }
+    })
   }
 
   function recordSameFileJumpCandidate(
@@ -912,10 +921,16 @@ export function bindEditorCodeIntelligence(
     currentBinding = undefined
   }
 
+  const modelMatchesBindingPath = (model: monaco.editor.ITextModel): boolean => {
+    const modelPath = model.uri.path.replace(/^\/+/u, '')
+    const expectedPath = binding.relativePath.replace(/\\/gu, '/').replace(/^\/+/u, '')
+    return !modelPath || modelPath === expectedPath
+  }
+
   const registerCurrentModel = (): void => {
     unregister()
     const model = editor.getModel()
-    if (!model || model.isDisposed()) return
+    if (!model || model.isDisposed() || !modelMatchesBindingPath(model)) return
     const uriString = model.uri.toString()
     const authority = model.uri.authority || 'codelens'
     const fullBinding: ActiveCodeIntelligenceBinding = { ...binding, authority }

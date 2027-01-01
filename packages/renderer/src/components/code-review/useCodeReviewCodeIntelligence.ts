@@ -118,6 +118,15 @@ export function useCodeReviewCodeIntelligence({
   dependencyLoadFailedMessage,
 }: UseCodeReviewCodeIntelligenceOptions): UseCodeReviewCodeIntelligenceResult {
   const depNavNonceRef = useRef(0)
+  const workspaceScopeKey = `${hostKey}:${sessionId}:${worktreeId ?? ''}:${workspaceGeneration ?? 0}`
+  const workspaceScopeKeyRef = useRef(workspaceScopeKey)
+
+  useEffect(() => {
+    if (workspaceScopeKeyRef.current === workspaceScopeKey) return
+    workspaceScopeKeyRef.current = workspaceScopeKey
+    setDependencyTabs([])
+    setActiveDependencyTabId(undefined)
+  }, [setActiveDependencyTabId, setDependencyTabs, workspaceScopeKey])
 
   const activeDependencyTab = useMemo(
     () =>
@@ -224,6 +233,7 @@ export function useCodeReviewCodeIntelligence({
         })
       }
       const nonce = ++depNavNonceRef.current
+      const startScopeKey = workspaceScopeKeyRef.current
       const existingLoaded = dependencyTabs.find(
         (item) => item.tabId === tabId && item.content !== undefined && !item.error,
       )
@@ -256,11 +266,11 @@ export function useCodeReviewCodeIntelligence({
           leaseId,
           targetId: target.targetId,
         })
-        if (!mountedRef.current) return
+        if (!mountedRef.current || workspaceScopeKeyRef.current !== startScopeKey) return
         if (res?.ok) {
           setDependencyTabs((prev) =>
             prev.map((item) =>
-              item.tabId === tabId
+              item.tabId === tabId && item.nonce === nonce
                 ? {
                     ...item,
                     displayName: res.value.displayName,
@@ -277,7 +287,7 @@ export function useCodeReviewCodeIntelligence({
         } else {
           setDependencyTabs((prev) =>
             prev.map((item) =>
-              item.tabId === tabId
+              item.tabId === tabId && item.nonce === nonce
                 ? {
                     ...item,
                     loading: false,
@@ -288,10 +298,10 @@ export function useCodeReviewCodeIntelligence({
           )
         }
       } catch {
-        if (!mountedRef.current) return
+        if (!mountedRef.current || workspaceScopeKeyRef.current !== startScopeKey) return
         setDependencyTabs((prev) =>
           prev.map((item) =>
-            item.tabId === tabId
+            item.tabId === tabId && item.nonce === nonce
               ? { ...item, loading: false, error: dependencyLoadFailedMessage }
               : item,
           ),
@@ -462,7 +472,24 @@ export function useCodeReviewCodeIntelligence({
     rootRef,
   ])
 
-  // Bind active Code Lens Monaco editor model to the live LSP lease
+  const navHandlersRef = useRef({
+    onOpenWorkspaceFile: handleOpenWorkspaceFromLsp,
+    onOpenDependencyTarget: (target: Parameters<typeof openDependencyTarget>[0]) => {
+      void openDependencyTarget(target)
+    },
+    onNavigateSameFile: handleNavigateSameFile,
+  })
+  useEffect(() => {
+    navHandlersRef.current = {
+      onOpenWorkspaceFile: handleOpenWorkspaceFromLsp,
+      onOpenDependencyTarget: (target) => {
+        void openDependencyTarget(target)
+      },
+      onNavigateSameFile: handleNavigateSameFile,
+    }
+  }, [handleNavigateSameFile, handleOpenWorkspaceFromLsp, openDependencyTarget])
+
+  // Bind active Code Lens Monaco editor model to the live LSP lease (stable across unrelated parent re-renders)
   useEffect(() => {
     if (
       !activeMonacoEditor ||
@@ -483,11 +510,10 @@ export function useCodeReviewCodeIntelligence({
       relativePath: activePath,
       contentHash: afterContentHash,
       sourceKind: activeCodeSourceKind,
-      onOpenWorkspaceFile: handleOpenWorkspaceFromLsp,
-      onOpenDependencyTarget: (target) => {
-        void openDependencyTarget(target)
-      },
-      onNavigateSameFile: handleNavigateSameFile,
+      onOpenWorkspaceFile: (relativePath, location) =>
+        navHandlersRef.current.onOpenWorkspaceFile(relativePath, location),
+      onOpenDependencyTarget: (target) => navHandlersRef.current.onOpenDependencyTarget(target),
+      onNavigateSameFile: (jump) => navHandlersRef.current.onNavigateSameFile(jump),
     })
   }, [
     activeCodeSourceKind,
@@ -496,11 +522,8 @@ export function useCodeReviewCodeIntelligence({
     activePath,
     afterContentHash,
     codeIntelligence.leaseId,
-    handleNavigateSameFile,
-    handleOpenWorkspaceFromLsp,
     hostKey,
     isRetainedLoading,
-    openDependencyTarget,
     sessionId,
   ])
 

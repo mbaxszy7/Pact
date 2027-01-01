@@ -922,3 +922,167 @@ test('Legacy baseUrl/node10 TS 5.9 jumps, SlidersHorizontal Language Services me
     await fixture.dispose()
   }
 })
+
+test('Status bar reflects real LSP $/progress initializing pill -> ready settlement -> runtime crash failed state in en and zh-Hans', async () => {
+  const fixture = await createRuntimeFixture({ mode: 'ui' })
+  let app: ElectronApplication | undefined
+
+  try {
+    const projectRoot = await fixture.createProjectDirectory('lsp-status-progress-ui')
+    const binRoot = await fixture.createProjectDirectory('lsp-status-progress-bins')
+    await mkdir(join(projectRoot, 'src'), { recursive: true })
+    await writeFile(
+      join(projectRoot, 'src/main.go'),
+      ['package main', '', 'func main() {', '  ComputeScore(42)', '}', ''].join('\n'),
+      'utf8',
+    )
+    git(projectRoot, ['init', '-b', 'main', '--quiet'])
+    git(projectRoot, ['add', '.'])
+    git(projectRoot, ['commit', '--quiet', '-m', 'seed progress status fixture'])
+
+    const canonicalRoot = await realpath(projectRoot)
+    const canonicalBinRoot = await realpath(binRoot)
+    const gateFile = join(canonicalBinRoot, 'progress-end.flag')
+    const crashFile = join(canonicalBinRoot, 'crash-now.flag')
+    const lspImpl = join(canonicalBinRoot, 'progress-gopls.mjs')
+    const lspExec = join(canonicalBinRoot, 'progress-gopls')
+
+    await writeFile(
+      lspImpl,
+      `
+import { existsSync } from 'node:fs';
+let buf = Buffer.alloc(0);
+let progressStarted = false;
+function send(msg) {
+  const json = JSON.stringify(msg);
+  process.stdout.write('Content-Length: ' + Buffer.byteLength(json) + '\\r\\n\\r\\n' + json);
+}
+process.stdin.on('data', (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  for (;;) {
+    const idx = buf.indexOf('\\r\\n\\r\\n');
+    if (idx < 0) break;
+    const m = /Content-Length:\\s*(\\d+)/i.exec(buf.subarray(0, idx).toString('utf8'));
+    if (!m) break;
+    const len = Number(m[1]);
+    if (buf.length < idx + 4 + len) break;
+    const msg = JSON.parse(buf.subarray(idx + 4, idx + 4 + len).toString('utf8'));
+    buf = buf.subarray(idx + 4 + len);
+    if (msg.method === 'initialize') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { capabilities: { textDocumentSync: 1, hoverProvider: true } } });
+    } else if (msg.method === 'textDocument/didOpen' && !progressStarted) {
+      progressStarted = true;
+      send({ jsonrpc: '2.0', method: '$/progress', params: { token: 'idx-1', value: { kind: 'begin', title: 'Indexing workspace' } } });
+      let ended = false;
+      const timer = setInterval(() => {
+        if (existsSync(${JSON.stringify(crashFile)})) {
+          clearInterval(timer);
+          process.exit(1);
+        }
+        if (!ended && existsSync(${JSON.stringify(gateFile)})) {
+          ended = true;
+          send({ jsonrpc: '2.0', method: '$/progress', params: { token: 'idx-1', value: { kind: 'end' } } });
+        }
+      }, 100);
+    } else if (msg.method === 'shutdown') {
+      send({ jsonrpc: '2.0', id: msg.id, result: null });
+    } else if (msg.method === 'exit') {
+      process.exit(0);
+    }
+  }
+});
+`,
+      'utf8',
+    )
+    await writeFile(
+      lspExec,
+      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(lspImpl)} "$@"\n`,
+      'utf8',
+    )
+    await chmod(lspExec, 0o755)
+
+    const database = await PactDatabase.open({
+      filePath: fixture.databaseFile,
+      migrationsFolder,
+    })
+    const projectId = randomUUID()
+    const sessionId = randomUUID()
+    const sessionTitle = 'Progress Status UI Session'
+    const createdAt = new Date().toISOString()
+    try {
+      database.projectCatalogRepository.add({
+        id: projectId,
+        name: 'progress-app',
+        directoryPath: canonicalRoot,
+        kind: 'git',
+        createdAt,
+      })
+      database.sessionRepository.create(
+        { id: sessionId, projectId, title: sessionTitle, createdAt },
+        {
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('claude')],
+        },
+      )
+    } finally {
+      database.close()
+    }
+
+    app = await fixture.launch()
+    const page = await app.firstWindow()
+    await page.setViewportSize({ width: 1440, height: 900 })
+
+    await page.getByRole('button', { name: sessionTitle, exact: true }).click()
+    await page.locator('[data-pact-session-header-code-lens]').click()
+    await expect(page.locator('[data-pact-code-review-workbench]')).toBeVisible()
+
+    const configured = await page.evaluate(
+      async ({ sid, execPath }) => {
+        const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+        const st = await bridge.getCodeIntelligenceStatus({ sessionId: sid })
+        if (!st.ok) return false
+        const cfg = await bridge.configureCodeIntelligenceServer({
+          action: 'set_builtin_override',
+          expectedRevision: st.value.settingsRevision,
+          serverId: 'go',
+          executablePath: execPath,
+          enabled: true,
+        })
+        return cfg.ok
+      },
+      { sid: sessionId, execPath: lspExec },
+    )
+    expect(configured).toBe(true)
+
+    await page.locator('[data-pact-cr-tree-item="src"]').click()
+    await page.locator('[data-pact-cr-tree-item="src/main.go"]').click()
+
+    const statusPill = page.locator('[data-pact-code-status-language]')
+    await expect(statusPill).toHaveAttribute('data-pact-code-status-phase', 'initializing', {
+      timeout: 15_000,
+    })
+    await expect(statusPill).toContainText('Go · Initializing…')
+
+    await statusPill.click()
+    await expect(page.locator('[data-pact-status-flyout-badge="initializing"]')).toBeVisible()
+
+    await setAppLocale(page, 'zh-Hans')
+    await expect(statusPill).toContainText('Go · 初始化中…', { timeout: 5_000 })
+
+    await writeFile(gateFile, 'done', 'utf8')
+    await expect(statusPill).toHaveAttribute('data-pact-code-status-phase', 'ready', {
+      timeout: 10_000,
+    })
+    await expect(statusPill).toHaveText('Go')
+    await expect(page.locator('[data-pact-status-flyout-badge="ready"]')).toBeVisible()
+
+    await writeFile(crashFile, 'crash', 'utf8')
+    await expect(statusPill).toHaveAttribute('data-pact-code-status-phase', 'failed', {
+      timeout: 10_000,
+    })
+    await expect(page.locator('[data-pact-status-flyout-badge="failed"]')).toBeVisible()
+  } finally {
+    if (app) await quitPact(app)
+    await fixture.dispose()
+  }
+})

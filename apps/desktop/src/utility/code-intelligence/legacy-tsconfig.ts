@@ -31,7 +31,7 @@ export async function analyzeTsConfigCompatibility(
   scope: Pick<WorkspaceScope, 'cwd' | 'repoRoot'>,
   signal?: AbortSignal,
   dependencies?: Set<string>,
-  hintRelativePath?: string,
+  documentPath?: string,
 ): Promise<TsConfigCompatibility> {
   type Options = { baseUrl?: unknown; moduleResolution?: unknown }
   type Resolution = { options: Options; complete: boolean }
@@ -186,9 +186,9 @@ export async function analyzeTsConfigCompatibility(
     }
     return false
   }
-  if (hintRelativePath) {
+  if (documentPath) {
     for (
-      let dir = dirname(resolve(scope.cwd, hintRelativePath));
+      let dir = dirname(resolve(scope.cwd, documentPath));
       isPathInsideRoot(dir, scope.cwd);
       dir = dirname(dir)
     ) {
@@ -251,9 +251,9 @@ export async function usesLegacyTsConfig(
   scope: Pick<WorkspaceScope, 'cwd' | 'repoRoot'>,
   signal?: AbortSignal,
   dependencies?: Set<string>,
-  hintRelativePath?: string,
+  documentPath?: string,
 ): Promise<boolean> {
   return (
-    (await analyzeTsConfigCompatibility(scope, signal, dependencies, hintRelativePath)) === 'legacy'
+    (await analyzeTsConfigCompatibility(scope, signal, dependencies, documentPath)) === 'legacy'
   )
 }

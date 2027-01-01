@@ -1,48 +1,35 @@
-import { dirname } from 'node:path'
-
 import type {
   CodeIntelligenceChanged,
   CodeIntelligenceSettings,
   CodeServerStatus,
 } from '@pact/contracts'
 
-import type { Descriptor } from './server-descriptors'
-import type { ServerDiscovery } from './server-discovery'
-import type { WorkspaceScope } from './workspace-scope'
+import type { ServerWorkspaceScope as WorkspaceScope } from './workspace-scope'
 
-import { LanguageServerInstance } from './language-server-instance'
+import { LanguageServerInstance, type StopReason } from './language-server-instance'
 import { deadline, until } from './limits'
+import { descriptors, type Descriptor } from './server-descriptors'
+import { recordCodeDiagnostic, type Discovery, type ServerDiscovery } from './server-discovery'
+
+interface Slot {
+  server: LanguageServerInstance
+  status: CodeServerStatus
+  revision: string
+  probe: boolean
+  starting?: Promise<LanguageServerInstance | undefined>
+}
+type Match = (scope: WorkspaceScope, serverId: string) => boolean
+const keyOf = (scope: WorkspaceScope, id: string) => scope.workspaceGeneration + ':' + id
+const canEvict = (s: LanguageServerInstance) => s.transportReady && !s.busy && !s.pendingCount
 
 export class ServerPool {
-  readonly servers = new Set<LanguageServerInstance>()
+  private readonly slots = new Set<Slot>()
   private readonly life = new AbortController()
-  private readonly probes = new Set<LanguageServerInstance>()
-  private starting:
-    | {
-        scope: WorkspaceScope
-        serverId: string
-        cancel: AbortController
-        key: string | undefined
-        task: Promise<LanguageServerInstance | undefined>
-      }
-    | undefined
-  private readonly lastHints = new Map<
-    string,
-    { scope: WorkspaceScope; serverId: string; configRevision: number; hint: string }
-  >()
   private readonly failures = new Map<
     string,
-    {
-      scope: WorkspaceScope
-      serverId: string
-      retryAfter: number
-      settingsRevision: number
-      discoveryRevision: number
-      configRevision: number
-    }
+    { scope: WorkspaceScope; status: CodeServerStatus; revision: string; retryAfter: number }
   >()
   private readonly idle: NodeJS.Timeout
-  private stopped = false
   constructor(
     private readonly discovery: ServerDiscovery,
     private readonly settings: () => CodeIntelligenceSettings,
@@ -55,342 +42,287 @@ export class ServerPool {
     private readonly invalidate: (generation: string) => void,
   ) {
     this.idle = setInterval(() => {
-      this.recheckReleases()
-      for (const server of this.servers)
-        if (
-          server.ready &&
-          !server.busy &&
-          server.pendingCount === 0 &&
-          Date.now() - server.lastUsed >= (server.documents.size ? 900000 : 60000)
-        )
-          void server.close().catch(() => undefined)
+      const now = Date.now()
+      for (const { server, probe } of this.slots) {
+        void server.recheckRelease()
+        server.tickMaintenance(now)
+        if (probe || !canEvict(server)) continue
+        const ttl = server.documents.size
+          ? 900_000
+          : server.launch.engineKind === 'ts-legacy' && server.hasRespondedToQuery
+            ? 600_000
+            : 60_000
+        if (now - server.lastUsed >= ttl)
+          void server.close(undefined, 'idle').catch(() => undefined)
+      }
     }, 1000)
     this.idle.unref()
   }
-
-  clearFailures(match?: (scope: WorkspaceScope, serverId: string) => boolean) {
-    for (const [key, entry] of this.lastHints)
-      if (!match || match(entry.scope, entry.serverId)) this.lastHints.delete(key)
-    for (const [key, failure] of this.failures)
-      if (!match || match(failure.scope, failure.serverId)) this.failures.delete(key)
+  get servers() {
+    return [...this.slots].filter((slot) => !slot.probe).map((slot) => slot.server)
   }
-  hintFor(scope: WorkspaceScope, id: string) {
-    const active = this.active(scope, id)?.hintRelativePath
-    if (active) return active
-    const entry = this.lastHints.get(scope.workspaceGeneration + ':' + id)
-    if (
-      entry &&
-      (id !== 'typescript' || entry.configRevision === this.discovery.configRevision(scope))
-    )
-      return entry.hint
-    return undefined
+  private revision(scope: WorkspaceScope, id: string) {
+    return [
+      this.settings().revision,
+      this.discovery.revision,
+      id === 'typescript' ? this.discovery.configRevision(scope) : 0,
+    ].join(':')
+  }
+  clearFailures(match?: Match) {
+    for (const [key, f] of this.failures)
+      if (!match || match(f.scope, f.status.serverId)) this.failures.delete(key)
   }
   private failure(scope: WorkspaceScope, id: string) {
-    const key = scope.workspaceGeneration + ':' + id
-    const record = this.failures.get(key)
-    if (
-      record &&
-      (record.settingsRevision !== this.settings().revision ||
-        record.discoveryRevision !== this.discovery.revision ||
-        (id === 'typescript' && record.configRevision !== this.discovery.configRevision(scope)))
-    ) {
+    const key = keyOf(scope, id)
+    const f = this.failures.get(key)
+    if (f && f.revision !== this.revision(scope, id)) {
       this.failures.delete(key)
       return undefined
     }
-    return record
+    return f
   }
-  failedPhase(scope: WorkspaceScope, id: string) {
-    return this.failure(scope, id) && !this.active(scope, id) ? ('failed' as const) : undefined
-  }
-
-  private recheckReleases() {
-    for (const server of [...this.servers, ...this.probes]) void server.recheckRelease()
+  private slot(scope: WorkspaceScope, id: string) {
+    return [...this.slots].find(
+      (s) =>
+        !s.probe &&
+        s.server.scope.workspaceGeneration === scope.workspaceGeneration &&
+        s.status.serverId === id,
+    )
   }
   find(scope: WorkspaceScope, id: string) {
-    return [...this.servers].find(
-      (s) =>
-        s.scope.workspaceGeneration === scope.workspaceGeneration &&
-        s.launch.serverId === id &&
-        s.ready,
-    )
+    const server = this.slot(scope, id)?.server
+    return server?.transportReady ? server : undefined
   }
   active(scope: WorkspaceScope, id: string) {
-    return (
-      this.find(scope, id) ??
-      [...this.servers].find(
-        (s) =>
-          s.scope.workspaceGeneration === scope.workspaceGeneration &&
-          s.launch.serverId === id &&
-          !s.lifetime.signal.aborted,
-      )
-    )
+    const server = this.slot(scope, id)?.server
+    return server && !server.lifetime.signal.aborted ? server : undefined
   }
-  private async start(
+  projectServerStatus(
     scope: WorkspaceScope,
     d: Descriptor,
-    explicitCancel: AbortSignal,
-    startSignal: AbortSignal,
-    probe: boolean,
-    configDirKey: string,
-    hintRelativePath?: string,
-  ) {
-    const failureKey = scope.workspaceGeneration + ':' + d.id
-    const settings = this.settings()
-    const revision = this.discovery.revision
-    const configRevision = d.id === 'typescript' ? this.discovery.configRevision(scope) : 0
-    const current = () =>
-      !this.stopped &&
-      !explicitCancel.aborted &&
-      this.settings().revision === settings.revision &&
-      revision === this.discovery.revision &&
-      (!configRevision || configRevision === this.discovery.configRevision(scope))
-    const found = await this.discovery.discover(
-      d,
-      scope,
-      settings,
-      startSignal,
-      false,
-      hintRelativePath,
-    )
-    if (!current()) return undefined
-    const hint =
-      found.status.engineKind === 'ts-legacy' || found.status.compatibilityIssue !== undefined
-        ? hintRelativePath
+    found?: Discovery,
+    mode: 'remote' | 'local' | 'push' = 'local',
+  ): CodeServerStatus | undefined {
+    const slot = this.slot(scope, d.id)
+    const failure = this.failure(scope, d.id)
+    const active = this.active(scope, d.id)
+    const server =
+      !found?.launch || active?.launch.runtimeFingerprint === found.launch.runtimeFingerprint
+        ? active
         : undefined
-    if (hint) {
-      this.lastHints.delete(failureKey)
-      if (this.lastHints.size >= 16) this.lastHints.delete(this.lastHints.keys().next().value!)
-      this.lastHints.set(failureKey, { scope, serverId: d.id, configRevision, hint })
+    const source = found?.status ?? (server ? slot?.status : failure?.status)
+    if (!source) return undefined
+    const runnable = source.availability === 'available' || source.availability === 'builtin'
+    const status: CodeServerStatus = {
+      ...source,
+      phase: runnable ? (server?.reportedPhase ?? (failure ? 'failed' : 'idle')) : 'idle',
     }
-    await Promise.all(
-      [...this.servers, ...this.probes]
-        .map((server) => server.recheckRelease())
-        .filter((pending): pending is Promise<void> => pending !== undefined),
-    )
-    for (const old of this.servers) {
+    if (server && runnable) status.serverGeneration = server.generation
+    if (mode !== 'local') {
+      delete status.executablePath
+      delete status.nodeExecutablePath
+      if (d.custom) status.displayName = d.id
+      if (mode === 'remote') {
+        delete status.engineKind
+        delete status.compatibilityIssue
+      }
+    }
+    return status
+  }
+  retireGeneration(generation: string, reason: StopReason) {
+    const slot = [...this.slots].find((s) => s.server.generation === generation)
+    return slot?.server.close(undefined, reason) ?? Promise.resolve()
+  }
+  private changed(slot: Slot, d: Descriptor) {
+    const { server, status, probe } = slot
+    const { scope, stopReason } = server
+    if (probe) return
+    if (stopReason) {
+      this.invalidate(server.generation)
+      if (stopReason === 'shutdown' || stopReason === 'reconfigured') return
       if (
-        old.scope.workspaceGeneration === scope.workspaceGeneration &&
-        old.launch.serverId === d.id &&
-        !old.ready
+        stopReason !== 'idle' &&
+        stopReason !== 'evicted' &&
+        !this.life.signal.aborted &&
+        slot.revision.startsWith(this.settings().revision + ':')
       ) {
-        // oxlint-disable-next-line no-await-in-loop -- Release the previous generation before reusing its slot.
-        await old.close()
+        const key = keyOf(scope, d.id)
+        this.failures.delete(key)
+        if (this.failures.size >= 32) this.failures.delete(this.failures.keys().next().value!)
+        this.failures.set(key, {
+          scope,
+          status,
+          revision: this.revision(scope, d.id),
+          retryAfter: Date.now() + 3000,
+        })
       }
     }
-    if (!current()) return undefined
-    const existing = this.find(scope, d.id)
-    // A handshake has its own slot. The following status probe reconciles the live instance.
-    if (existing && !probe) {
-      // A legacy project upgrades the whole live workspace until its inputs change.
+    const row = this.projectServerStatus(scope, d, { status }, 'push')
+    if (row)
+      this.notify({
+        type: 'code-intelligence.changed',
+        projectId: scope.projectId,
+        workspaceGeneration: scope.workspaceGeneration,
+        statuses: [row],
+      })
+  }
+
+  async acquire(
+    scope: WorkspaceScope,
+    requested: Descriptor,
+    signal: AbortSignal,
+    probe = false,
+    documentPath?: string,
+    attempts = 0,
+  ): Promise<LanguageServerInstance | undefined> {
+    signal.throwIfAborted()
+    if (this.life.signal.aborted) return undefined
+    const settings = this.settings()
+    const d = descriptors(settings, scope.projectId).find((item) => item.id === requested.id)
+    if (!d) return undefined
+    const backingOff = () => !probe && (this.failure(scope, d.id)?.retryAfter ?? 0) > Date.now()
+    if (backingOff()) return undefined
+    const revision = this.revision(scope, d.id)
+    const retry = () =>
+      attempts < 3 ? this.acquire(scope, d, signal, probe, documentPath, attempts + 1) : undefined
+    const found = await this.discovery.discover(d, scope, settings, signal, false, documentPath)
+    signal.throwIfAborted()
+    if (this.life.signal.aborted) return undefined
+    if (revision !== this.revision(scope, d.id)) return retry()
+    // Both the creator and joiners can outlive the revision that started the slot.
+    const awaitStart = async (slot: Slot, task: NonNullable<Slot['starting']>) => {
+      const started = await until(task, signal)
+      signal.throwIfAborted()
+      if (this.life.signal.aborted) return undefined
+      if (started && slot.revision === this.revision(scope, d.id)) return started
+      if (!started && (probe || slot.server.stopReason !== 'reconfigured')) return undefined
+      return retry()
+    }
+    const existing = !probe && this.slot(scope, d.id)
+    if (existing) {
+      const { server } = existing
+      if (existing.starting && existing.revision !== revision)
+        return awaitStart(existing, existing.starting)
       if (
-        existing.launch.engineKind === 'ts-legacy' &&
-        found.launch?.engineKind === 'tsgo' &&
-        existing.settingsRevision === settings.revision &&
-        existing.discoveryRevision === revision &&
-        existing.configRevision === configRevision
-      )
-        return existing
-      if (existing.launch.runtimeFingerprint !== found.launch?.runtimeFingerprint) {
-        existing.superseded = true
-        await existing.close()
-      } else {
-        existing.settingsRevision = settings.revision
-        existing.discoveryRevision = revision
-        if (hint || existing.configRevision !== configRevision) existing.hintRelativePath = hint
-        existing.markConfigDirVerified(configDirKey, configRevision)
-        return existing
+        !server.stopReason &&
+        server.launch.runtimeFingerprint === found.launch?.runtimeFingerprint
+      ) {
+        if (existing.starting) return awaitStart(existing, existing.starting)
+        existing.status = found.status
+        existing.revision = revision
+        return server.transportReady ? server : undefined
       }
+      await until(this.retireGeneration(server.generation, 'reconfigured'), signal)
+      if (!found.launch) return undefined
+      return retry()
     }
-    if (!found.launch) return undefined
-    if (this.servers.size + this.probes.size >= 2) {
-      const victim = [...this.servers]
-        .filter((s) => !s.busy && s.ready)
+    if (!found.launch || backingOff()) return undefined
+    if (this.slots.size >= 2) {
+      const victim = this.servers
+        .filter(canEvict)
         .toSorted(
           (a, b) =>
             Number(b.launch.serverId === 'angular') - Number(a.launch.serverId === 'angular') ||
             Number(a.documents.size > 0) - Number(b.documents.size > 0) ||
             a.lastUsed - b.lastUsed,
         )[0]
-      if (!victim || probe) return undefined
-      await victim.close()
+      if (!victim || probe || attempts >= 3) return undefined
+      await until(victim.close(undefined, 'evicted'), signal)
+      return retry()
     }
-    if (!current() || this.servers.size + this.probes.size >= 2) return undefined
-    const status = found.status
-    const slots = probe ? this.probes : this.servers
-    const changed = () => {
-      if (probe) return
-      if (server.lifetime.signal.aborted) this.invalidate(server.generation)
-      if (server.superseded) return
-      const phase =
-        this.failedPhase(scope, d.id) ?? (this.servers.has(server) ? server.phase : 'idle')
-      if (phase === 'idle' && this.active(scope, d.id)) return
-      const eventStatus: CodeServerStatus = {
-        serverId: d.id,
-        displayName: d.custom ? d.id : d.displayName,
-        availability: status.availability,
-        engineKind: status.engineKind,
-        compatibilityIssue: status.compatibilityIssue,
-        phase,
-        ...(phase !== 'idle' && phase !== 'failed' ? { serverGeneration: server.generation } : {}),
-      }
-      this.notify({
-        type: 'code-intelligence.changed',
-        projectId: scope.projectId,
-        workspaceGeneration: scope.workspaceGeneration,
-        statuses: [eventStatus],
-      })
-    }
+
+    // No await between capacity check and reservation. Only physical release frees a slot.
     const server = new LanguageServerInstance(
       scope,
       found.launch,
-      settings.revision,
-      revision,
-      configRevision,
-      changed,
+      () => this.changed(slot, d),
       () => {
-        slots.delete(server)
-        if (server.superseded) this.invalidate(server.generation)
-        else if (!this.failedPhase(scope, d.id)) changed()
+        this.slots.delete(slot)
       },
     )
-    server.markConfigDirVerified(configDirKey)
-    server.hintRelativePath = hint
-    slots.add(server)
-    changed()
+    const slot: Slot = { server, probe, status: found.status, revision }
+    this.slots.add(slot)
+    slot.starting = this.start(slot, d).finally(() => {
+      delete slot.starting
+    })
+    return awaitStart(slot, slot.starting)
+  }
+  private async start(slot: Slot, d: Descriptor) {
+    const { server, probe, revision } = slot
+    const { scope, launch } = server
+    const current = () => !this.life.signal.aborted && revision === this.revision(scope, d.id)
+    const signal = AbortSignal.any([
+      this.life.signal,
+      server.lifetime.signal,
+      AbortSignal.timeout(d.id === 'java' ? 22000 : 20000),
+    ])
+    const started = performance.now()
+    this.changed(slot, d)
     try {
-      await until(server.start(startSignal, current), startSignal)
-      startSignal.throwIfAborted()
-      if (!current()) throw new Error('Stale server initialization')
+      await until(server.start(signal, current), signal)
+      if (!current()) throw new Error('Stale startup')
       if (probe) {
         await server.close()
-        if (!current() || !server.handshakeComplete) return undefined
+        if (!current() || !server.handshakeComplete) throw new Error('Handshake failed')
       } else {
-        const replaySignal = AbortSignal.any([
-          startSignal,
-          server.lifetime.signal,
-          AbortSignal.timeout(5000),
-        ])
+        const replaySignal = AbortSignal.any([signal, AbortSignal.timeout(5000)])
         await until(this.replay(server, d, replaySignal), replaySignal)
         replaySignal.throwIfAborted()
-        if (!current()) throw new Error('Stale document replay')
-        this.failures.delete(failureKey)
+        if (!current()) throw new Error('Stale replay')
+        this.failures.delete(keyOf(scope, d.id))
         server.markReady()
       }
+      recordCodeDiagnostic(
+        started,
+        { stage: 'startup', outcome: 'ok', engineKind: launch.engineKind },
+        d.id,
+      )
       return server
-    } catch {
-      const failed = !probe && current()
-      if (failed) {
-        this.failures.delete(failureKey)
-        if (this.failures.size >= 32) this.failures.delete(this.failures.keys().next().value!)
-        this.failures.set(failureKey, {
-          scope,
-          serverId: d.id,
-          retryAfter: Date.now() + 3000,
-          settingsRevision: settings.revision,
-          discoveryRevision: revision,
-          configRevision,
-        })
-        if (server.lifetime.signal.aborted) changed()
-      }
-      if (!server.lifetime.signal.aborted) await server.close().catch(() => undefined)
+    } catch (error) {
+      if (current() && server.stopReason !== 'reconfigured')
+        recordCodeDiagnostic(
+          started,
+          {
+            stage: 'startup',
+            outcome: error instanceof Error && error.name === 'TimeoutError' ? 'timeout' : 'failed',
+            engineKind: launch.engineKind,
+          },
+          d.id,
+        )
+      await server
+        .close(undefined, current() ? 'startup_failed' : 'reconfigured')
+        .catch(() => undefined)
       return undefined
     }
   }
-  async acquire(
-    scope: WorkspaceScope,
-    d: Descriptor,
-    signal: AbortSignal,
-    probe = false,
-    hintRelativePath?: string,
-  ): Promise<LanguageServerInstance | undefined> {
-    signal.throwIfAborted()
-    if (this.stopped) return undefined
-    if (!probe && (this.failure(scope, d.id)?.retryAfter ?? 0) > Date.now()) return undefined
-    const configDirKey = hintRelativePath && d.id === 'typescript' ? dirname(hintRelativePath) : '.'
-    const existing = !probe && this.find(scope, d.id)
-    const settingsRevision = this.settings().revision
-    const configRevision = d.id === 'typescript' ? this.discovery.configRevision(scope) : 0
-    if (
-      existing &&
-      existing.settingsRevision === settingsRevision &&
-      existing.discoveryRevision === this.discovery.revision &&
-      existing.configRevision === configRevision &&
-      (d.id !== 'typescript' ||
-        existing.launch.engineKind === 'ts-legacy' ||
-        existing.verifiedConfigDirs.has(configDirKey))
-    )
-      return existing
-    const key = probe
-      ? undefined
-      : JSON.stringify([
-          scope.workspaceGeneration,
-          d.id,
-          settingsRevision,
-          this.discovery.revision,
-          configRevision,
-          configDirKey,
-        ])
-    if (this.starting) {
-      const flight = this.starting
-      if (!flight.cancel.signal.aborted && key && flight.key === key)
-        return until(flight.task, signal)
-      await until(
-        flight.task.catch(() => undefined),
-        signal,
-      )
-      return this.acquire(scope, d, signal, probe, hintRelativePath)
-    }
-    const cancel = new AbortController()
-    const explicitCancel = AbortSignal.any([cancel.signal, this.life.signal])
-    const timeoutSignal = AbortSignal.timeout(d.id === 'java' ? 22000 : 20000)
-    const startSignal = AbortSignal.any([explicitCancel, timeoutSignal])
-    const task = this.start(
-      scope,
-      d,
-      explicitCancel,
-      startSignal,
-      probe,
-      configDirKey,
-      hintRelativePath,
-    )
-      .catch((error) => {
-        if (startSignal.aborted) return undefined
-        throw error
-      })
-      .finally(() => {
-        this.starting = undefined
-      })
-    this.starting = { key, task, scope, serverId: d.id, cancel }
-    return until(task, signal)
-  }
   async use<T>(server: LanguageServerInstance, work: () => Promise<T>) {
-    if (!server.ready) throw new Error('Server unavailable')
+    if (!server.transportReady) throw new Error('Server unavailable')
     server.busy++
     try {
-      const result = await work()
-      if (!server.ready) throw new Error('Server changed')
-      return result
+      const value = await work()
+      if (!server.transportReady) throw new Error('Server changed')
+      return value
     } finally {
       server.busy--
       server.lastUsed = Date.now()
     }
   }
-  async stop(match: (scope: WorkspaceScope, serverId: string) => boolean, at = Date.now() + 4000) {
+  async stop(match: Match, at = Date.now() + 4000) {
     this.clearFailures(match)
-    this.recheckReleases()
-    const flight = this.starting
-    const pending = flight && match(flight.scope, flight.serverId) ? flight : undefined
-    pending?.cancel.abort()
-    const closing = [...this.servers, ...this.probes]
-      .filter((s) => match(s.scope, s.launch.serverId))
-      .map((s) => {
-        s.superseded = true
-        return s.close(at)
-      })
-    await until(Promise.all([...closing, pending?.task.catch(() => undefined)]), deadline(at))
+    const pending = [...this.slots].filter(({ server }) =>
+      match(server.scope, server.launch.serverId),
+    )
+    await until(
+      Promise.all(
+        pending.flatMap(({ server, starting }) => [
+          server.close(at, this.life.signal.aborted ? 'shutdown' : 'reconfigured'),
+          starting ?? Promise.resolve(),
+        ]),
+      ),
+      deadline(at),
+    )
   }
   async dispose(at: number) {
-    this.stopped = true
     this.life.abort()
     clearInterval(this.idle)
     await this.stop(() => true, at)

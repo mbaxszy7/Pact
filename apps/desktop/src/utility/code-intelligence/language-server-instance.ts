@@ -20,12 +20,12 @@ import {
 
 import type { CodeServerPhase } from '@pact/contracts'
 
-import type { Launch } from './server-discovery'
-import type { WorkspaceScope } from './workspace-scope'
+import type { ServerWorkspaceScope as WorkspaceScope } from './workspace-scope'
 
 import { OwnedProcessGroup } from '../owned-process-group'
 import { HeaderLengthGuard } from './header-length-guard'
 import { until, deadline } from './limits'
+import { recordCodeDiagnostic, type CodeDiagnostic, type Launch } from './server-discovery'
 
 function environment(dir: string, launch: Launch) {
   const env: NodeJS.ProcessEnv = {
@@ -62,13 +62,12 @@ function environment(dir: string, launch: Launch) {
   return env
 }
 
+export type StopReason = NonNullable<CodeDiagnostic['stopReason']>
 interface Document {
   version: number
   hash: string
   owners: Set<string>
   writeTail: Promise<void>
-  pendingHash?: string
-  pendingWrite?: Promise<boolean>
 }
 export class LanguageServerInstance {
   readonly generation = randomUUID()
@@ -80,37 +79,60 @@ export class LanguageServerInstance {
   lastUsed = Date.now()
   busy = 0
   handshakeComplete = false
-  superseded = false
+  stopReason?: StopReason
+  private readonly createdAt = performance.now()
+  private writes = 0
   private connection?: ProtocolConnection
   private closing?: Promise<void>
   private physical?: Promise<void>
   private directory?: string
   private endInput?: () => void
   private readonly temp: Promise<string>
-  hasCompletedSemanticQuery = false
-  hintRelativePath: string | undefined
-  readonly verifiedConfigDirs = new Set<string>()
-  markConfigDirVerified(dirKey: string, revision = this.configRevision) {
-    if (revision !== this.configRevision) {
-      this.verifiedConfigDirs.clear()
-      this.configRevision = revision
+  hasRespondedToQuery = false
+  private observedOpen = false
+  private initialOpenAt?: number
+  private loadStarted?: number
+  get awaitingInitialLoad() {
+    return this.initialOpenAt !== undefined
+  }
+  get reportedPhase(): CodeServerPhase {
+    return this.transportReady && (this.isProjectLoading || this.awaitingInitialLoad)
+      ? 'initializing'
+      : this.phase
+  }
+  private updateLoading(change: () => void) {
+    const before = this.reportedPhase
+    change()
+    if (!this.isProjectLoading && !this.awaitingInitialLoad && this.loadStarted !== undefined) {
+      recordCodeDiagnostic(
+        this.loadStarted,
+        { stage: 'project_load', outcome: 'ok', engineKind: this.launch.engineKind },
+        this.launch.serverId,
+      )
+      delete this.loadStarted
     }
-    if (this.verifiedConfigDirs.size < 64) this.verifiedConfigDirs.add(dirKey)
+    if (this.reportedPhase !== before) this.changed()
   }
   private readonly progressTokens = new Map<string | number, number>()
-  private pruneProgressTokens(now = Date.now()) {
-    for (const [token, updatedAt] of this.progressTokens)
-      if (now - updatedAt >= 120000) this.progressTokens.delete(token)
+  tickMaintenance(now: number) {
+    if (!this.isProjectLoading && !this.awaitingInitialLoad) return
+    this.updateLoading(() => {
+      for (const [token, at] of this.progressTokens)
+        if (now - at >= 120000) this.progressTokens.delete(token)
+      if (this.initialOpenAt !== undefined && now - this.initialOpenAt >= 15000)
+        delete this.initialOpenAt
+      // Expiry is not proof of a completed load.
+      if (!this.isProjectLoading && !this.awaitingInitialLoad) delete this.loadStarted
+    })
   }
   private readonly pending = new Map<
     CancellationTokenSource,
     { method: string; cancelledAt?: number }
   >()
   get pendingCount() {
-    return this.pending.size
+    return this.pending.size + this.writes
   }
   get isProjectLoading() {
-    this.pruneProgressTokens()
     return this.progressTokens.size > 0
   }
   private lastResponseOrProgressAt = Date.now()
@@ -119,15 +141,12 @@ export class LanguageServerInstance {
   constructor(
     readonly scope: WorkspaceScope,
     readonly launch: Launch,
-    public settingsRevision: number,
-    public discoveryRevision: number,
-    public configRevision: number,
     private readonly changed: () => void,
     private readonly released: () => void,
   ) {
     this.temp = mkdtemp(join(tmpdir(), 'pact-lsp-'))
   }
-  get ready() {
+  get transportReady() {
     return this.phase === 'ready' && !this.lifetime.signal.aborted
   }
   async start(signal: AbortSignal, current: () => boolean) {
@@ -139,7 +158,7 @@ export class LanguageServerInstance {
     ])
     this.directory = await this.temp
     stop.throwIfAborted()
-    await scope.assertPresent()
+    await scope.assertDirectoryPresent()
     await launch.verify(stop)
     stop.throwIfAborted()
     const args =
@@ -158,13 +177,16 @@ export class LanguageServerInstance {
       env: environment(this.directory, launch),
       windowsHide: true,
     })
+    child.once('exit', () => {
+      if (!this.closing) void this.close(undefined, 'process_exit').catch(() => undefined)
+    })
     const fail = () => {
-      if (!this.closing) void this.close().catch(() => undefined)
+      if (!this.closing) void this.close(undefined, 'transport_error').catch(() => undefined)
     }
     this.exited = new Promise((resolve) =>
       child.once('close', () => {
         resolve()
-        fail()
+        if (!this.closing) void this.close(undefined, 'process_exit').catch(() => undefined)
       }),
     )
     this.endInput = () => {
@@ -223,18 +245,21 @@ export class LanguageServerInstance {
           return
         const kind = params.value?.kind
         const now = Date.now()
-        this.pruneProgressTokens(now)
         if (kind === 'end') {
-          if (!this.progressTokens.delete(token)) return
-        } else {
-          if (kind !== 'begin' && kind !== 'report') return
-          if (
-            !this.progressTokens.has(token) &&
-            (kind === 'report' || this.progressTokens.size >= 64)
-          )
-            return
+          if (!this.progressTokens.has(token)) return
+          this.updateLoading(() => {
+            this.progressTokens.delete(token)
+            if (!this.isProjectLoading) delete this.initialOpenAt
+          })
+        } else if (kind === 'begin') {
+          if (!this.progressTokens.has(token) && this.progressTokens.size >= 64) return
+          this.updateLoading(() => {
+            if (!this.hasRespondedToQuery) this.loadStarted ??= performance.now()
+            this.progressTokens.set(token, now)
+          })
+        } else if (kind === 'report' && this.progressTokens.has(token)) {
           this.progressTokens.set(token, now)
-        }
+        } else return
         this.lastResponseOrProgressAt = now
         if (this.watchdog) this.checkCancelledRequests()
       },
@@ -284,100 +309,122 @@ export class LanguageServerInstance {
   }
   markReady() {
     this.lifetime.signal.throwIfAborted()
+    const before = this.reportedPhase
     this.phase = 'ready'
-    this.changed()
+    if (this.reportedPhase !== before) this.changed()
   }
-  async sync(
-    leaseId: string,
+
+  // Last-owner close shares the same tail as open/change, including abandoned writes.
+  private enqueue<T>(uri: string, doc: Document, work: () => Promise<T>) {
+    this.writes++
+    const task = doc.writeTail.then(work)
+    const settle = async () => {
+      try {
+        if (doc.writeTail !== tail || doc.owners.size || this.lifetime.signal.aborted) return
+        if (doc.version) {
+          doc.version = 0
+          doc.hash = ''
+          await until(
+            this.connection!.sendNotification('textDocument/didClose', { textDocument: { uri } }),
+            AbortSignal.timeout(1000),
+          )
+        }
+        if (doc.writeTail === tail) this.documents.delete(uri)
+        this.lastUsed = Date.now()
+      } catch {
+        void this.close(undefined, 'transport_error').catch(() => undefined)
+      } finally {
+        this.writes--
+      }
+    }
+    const tail = task.then(settle, settle)
+    doc.writeTail = tail
+    return task
+  }
+
+  async commitDocument(
+    ownerToken: string,
     uri: string,
     languageId: string,
-    text: string,
-    hash: string,
+    readAndVerify: () => Promise<
+      { content: string; contentHash: string; current: () => boolean } | undefined
+    >,
     signal: AbortSignal,
   ) {
     signal.throwIfAborted()
-    if (!this.ready && this.phase !== 'initializing') throw new Error('Unavailable server')
-    const existing = this.documents.get(uri)
-    if (!existing && this.documents.size >= 16) return false
-    const doc: Document = existing ?? {
-      version: 0,
-      hash: '',
-      owners: new Set(),
-      writeTail: Promise.resolve(),
+    if (!this.transportReady && this.phase !== 'initializing') throw new Error('Unavailable server')
+    let doc = this.documents.get(uri)
+    if (!doc && this.documents.size >= 16) return { capacityExceeded: true as const }
+    if (this.writes >= 48) throw new Error('Server busy')
+    if (!doc) {
+      doc = { version: 0, hash: '', owners: new Set(), writeTail: Promise.resolve() }
+      this.documents.set(uri, doc)
     }
-    doc.owners.add(leaseId)
-    this.documents.set(uri, doc)
-    if (!doc.pendingWrite && doc.hash === hash) return true
-    if (doc.pendingWrite && doc.pendingHash === hash) return until(doc.pendingWrite, signal)
-
-    // A waiter can leave without cancelling a write shared by other owners.
-    const write = doc.writeTail
-      .then(async () => {
-        this.lifetime.signal.throwIfAborted()
-        if (doc.hash === hash) return true
+    const stop = AbortSignal.any([signal, this.lifetime.signal])
+    const task = this.enqueue(uri, doc, async () => {
+      stop.throwIfAborted()
+      const data = await readAndVerify()
+      stop.throwIfAborted()
+      if (!data?.current()) return undefined
+      if (doc.hash !== data.contentHash) {
         const version = doc.version + 1
-        if (doc.version) {
-          await this.connection!.sendNotification('textDocument/didChange', {
-            textDocument: { uri, version },
-            contentChanges: [{ text }],
-          })
-        } else {
-          await this.connection!.sendNotification('textDocument/didOpen', {
-            textDocument: { uri, languageId, text, version },
-          })
+        try {
+          const send = doc.version
+            ? this.connection!.sendNotification('textDocument/didChange', {
+                textDocument: { uri, version },
+                contentChanges: [{ text: data.content }],
+              })
+            : this.connection!.sendNotification('textDocument/didOpen', {
+                textDocument: { uri, languageId, text: data.content, version },
+              })
+          await until(send, AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(25000)]))
+        } catch (error) {
+          void this.close(undefined, 'transport_error').catch(() => undefined)
+          throw error
         }
         doc.version = version
-        doc.hash = hash
-        return true
-      })
-      .finally(() => {
-        if (doc.pendingWrite === write) {
-          delete doc.pendingWrite
-          delete doc.pendingHash
-        }
-      })
-    doc.pendingHash = hash
-    doc.pendingWrite = write
-    doc.writeTail = write.then(
-      () => undefined,
-      () => {
-        void this.close().catch(() => undefined)
-      },
-    )
-    return until(write, signal)
-  }
-  async release(leaseId: string, keep = new Set<string>()) {
-    const writes: Promise<void>[] = []
-    for (const [uri, doc] of this.documents) {
-      if (keep.has(uri) || !doc.owners.delete(leaseId) || doc.owners.size) continue
-      // Keep the entry until close settles so a concurrent reopen joins the same tail.
-      const close = doc.writeTail.then(async () => {
-        if (doc.owners.size || this.lifetime.signal.aborted) return undefined
-        if (doc.version) {
-          doc.hash = ''
-          doc.version = 0
-          await this.connection!.sendNotification('textDocument/didClose', {
-            textDocument: { uri },
+        doc.hash = data.contentHash
+        if (
+          version === 1 &&
+          this.launch.engineKind === 'ts-legacy' &&
+          !this.hasRespondedToQuery &&
+          !this.observedOpen
+        ) {
+          this.observedOpen = true
+          this.updateLoading(() => {
+            this.initialOpenAt = Date.now()
+            this.loadStarted ??= performance.now()
           })
         }
-        if (!doc.owners.size && this.documents.get(uri) === doc) {
-          this.documents.delete(uri)
-          this.lastUsed = Date.now()
-        }
-        return undefined
-      })
-      doc.writeTail = close
-      writes.push(close)
-    }
-    await until(Promise.all(writes), AbortSignal.timeout(1000)).catch(() => {
-      void this.close().catch(() => undefined)
+      }
+      stop.throwIfAborted()
+      if (!data.current()) return undefined
+      doc.owners.add(ownerToken)
+      return { doc, version: doc.version, hash: doc.hash }
     })
+    return until(task, stop)
+  }
+  retainDocument(uri: string, version: number, hash: string, owner: string) {
+    const doc = this.documents.get(uri)
+    if (!this.transportReady || !doc || doc.version !== version || doc.hash !== hash)
+      throw new Error('Document changed')
+    doc.owners.add(owner)
+  }
+  async release(ownerToken: string, keep = new Set<string>()) {
+    const writes: Promise<void>[] = []
+    for (const [uri, doc] of this.documents) {
+      if (keep.has(uri) || !doc.owners.delete(ownerToken) || doc.owners.size) continue
+      void this.enqueue(uri, doc, async () => undefined)
+      writes.push(doc.writeTail)
+    }
+    // A different lease may still be writing. The queued didClose owns its own timeout.
+    await until(Promise.all(writes), AbortSignal.timeout(1000)).catch(() => undefined)
   }
   private checkCancelledRequests() {
     clearTimeout(this.watchdog)
     this.watchdog = undefined
     if (this.lifetime.signal.aborted) return
-    const grace = !this.hasCompletedSemanticQuery || this.isProjectLoading ? 60000 : 30000
+    const grace = !this.hasRespondedToQuery || this.isProjectLoading ? 60000 : 30000
     let first = Infinity
     for (const { cancelledAt } of this.pending.values()) {
       if (cancelledAt === undefined) continue
@@ -390,7 +437,7 @@ export class LanguageServerInstance {
     if (!Number.isFinite(first)) return
     const remaining = first - Date.now()
     if (remaining <= 0) {
-      void this.close().catch(() => undefined)
+      void this.close(undefined, 'watchdog').catch(() => undefined)
       return
     }
     this.watchdog = setTimeout(() => this.checkCancelledRequests(), remaining)
@@ -399,7 +446,7 @@ export class LanguageServerInstance {
   async request<T>(method: string, params: unknown, signal: AbortSignal) {
     signal.throwIfAborted()
     if (this.lifetime.signal.aborted) throw new Error('Server stopped')
-    if (!this.ready || this.pending.size >= 16) throw new Error('Server busy')
+    if (!this.transportReady || this.pending.size >= 16) throw new Error('Server busy')
     if (
       method === 'textDocument/hover' &&
       [...this.pending.values()].filter((p) => p.method === method).length >= 4
@@ -416,7 +463,7 @@ export class LanguageServerInstance {
       void work
         .catch((error) => {
           if (error instanceof ResponseError && error.code === ErrorCodes.MessageWriteError)
-            return this.close()
+            return this.close(undefined, 'transport_error')
           return undefined
         })
         .finally(() => {
@@ -437,7 +484,11 @@ export class LanguageServerInstance {
           'workspace/symbol',
         ].includes(method)
       ) {
-        this.hasCompletedSemanticQuery = true
+        this.hasRespondedToQuery = true
+        if (!this.isProjectLoading && this.awaitingInitialLoad)
+          this.updateLoading(() => {
+            delete this.initialOpenAt
+          })
         if (this.watchdog) this.checkCancelledRequests()
       }
       return result
@@ -459,12 +510,24 @@ export class LanguageServerInstance {
     if (this.physical && this.group.settledAfterCloseTimeout()) return this.physical
     return undefined
   }
-  close(at = Date.now() + 4000) {
+  close(at = Date.now() + 4000, reason: StopReason = 'shutdown') {
     if (this.physical) {
       void this.recheckRelease()
       return until(this.physical, deadline(Math.min(at, Date.now() + 4000)))
     }
     if (!this.closing) {
+      this.stopReason = reason
+      if (reason === 'process_exit' || reason === 'transport_error' || reason === 'watchdog')
+        recordCodeDiagnostic(
+          this.createdAt,
+          {
+            stage: reason === 'watchdog' ? 'watchdog' : 'shutdown',
+            stopReason: reason,
+            outcome: reason === 'watchdog' ? 'timeout' : 'failed',
+            engineKind: this.launch.engineKind,
+          },
+          this.launch.serverId,
+        )
       this.progressTokens.clear()
       this.phase = 'stopping'
       this.lifetime.abort()

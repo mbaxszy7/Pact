@@ -10,10 +10,14 @@ import type {
   CodeServerAvailability,
   CodeServerStatus,
 } from '@pact/contracts'
+import type { DiagnosticEvent } from '@pact/contracts/diagnostics'
+
+import { codeBuiltinServerIdSchema } from '@pact/contracts'
 
 import type { RuntimePreparation } from '../runtime-preparation/runtime-preparation'
 import type { Descriptor } from './server-descriptors'
 
+import { recordDiagnostic } from '../../diagnostics/utility-log'
 import { OwnedProcessGroup } from '../owned-process-group'
 import { isPathInsideRoot } from '../workspace-changes/workspace-git'
 import { MissingDevelopmentDependency, resolveBundledResources } from './bundled-resources'
@@ -28,6 +32,31 @@ import {
   type WorkspaceScope,
 } from './workspace-scope'
 
+export type CodeDiagnostic = NonNullable<DiagnosticEvent['codeIntelligence']>
+export function recordCodeDiagnostic(
+  start: number,
+  details: Omit<CodeDiagnostic, 'serverId'>,
+  id?: string,
+) {
+  const { stage, outcome } = details
+  const durationMs = Math.max(0, Math.round(performance.now() - start))
+  const fault = outcome === 'failed' || outcome === 'busy' || outcome === 'timeout'
+  if (
+    outcome === 'cancelled' ||
+    (!fault && durationMs < 1000 && (stage === 'sync' || stage === 'query' || stage === 'discover'))
+  )
+    return
+  const serverId =
+    id === undefined ? undefined : (codeBuiltinServerIdSchema.safeParse(id).data ?? 'custom')
+  recordDiagnostic({
+    operation: 'code_intelligence',
+    phase: outcome === 'timeout' ? 'timeout' : fault ? 'failed' : 'completed',
+    durationMs,
+    level: fault ? 'warn' : 'info',
+    codeIntelligence: { ...details, serverId },
+  })
+}
+
 const windows = process.platform === 'win32'
 const configName = /^(?:ts|js)config(?:\..+)?\.json$/iu
 const script = /\.[cm]?js$/iu
@@ -40,7 +69,7 @@ export interface Launch {
   executablePath: string
   args: string[]
   searchPath: string
-  verify(signal: AbortSignal): Promise<void>
+  verify(signal: AbortSignal, cached?: boolean): Promise<void>
   privateValues: ReadonlySet<string>
   fingerprint: string
   runtimeFingerprint: string
@@ -220,6 +249,7 @@ function probeLocations(...paths: (string | undefined)[]) {
 }
 
 export class ServerDiscovery {
+  private readonly plans = new Map<string, { task: Promise<Discovery>; expires: number }>()
   private readonly life = new AbortController()
   private refreshedPath: string[] | undefined
   private readonly digests = new Map<string, { stamp: string; hash: string }>()
@@ -257,6 +287,7 @@ export class ServerDiscovery {
     string,
     {
       revision: number
+      legacyEvidence?: string
       dirResults: Map<string, Promise<boolean>>
       dependencies: Set<string>
       watchers: Map<string, FSWatcher>
@@ -265,6 +296,7 @@ export class ServerDiscovery {
   >()
 
   invalidateConfig(scope?: WorkspaceScope) {
+    this.plans.clear()
     for (const key of scope ? [scope.workspaceGeneration] : this.configs.keys())
       this.dropConfig(key)
   }
@@ -273,7 +305,6 @@ export class ServerDiscovery {
     if (
       snapshot &&
       (snapshot.incomplete ||
-        (!snapshot.watchers.size && !snapshot.dirResults.size) ||
         documents.some(
           (doc) =>
             configName.test(basename(doc.relativePath)) ||
@@ -287,7 +318,7 @@ export class ServerDiscovery {
     this.configs.delete(key)
     for (const watcher of snapshot?.watchers.values() ?? []) watcher.close()
   }
-  configRevision(scope: WorkspaceScope) {
+  configRevision(scope: Pick<WorkspaceScope, 'workspaceGeneration'>) {
     const key = scope.workspaceGeneration
     let snapshot = this.configs.get(key)
     if (!snapshot) {
@@ -303,10 +334,11 @@ export class ServerDiscovery {
     }
     return snapshot.revision
   }
-  private async classic(scope: Context, signal: AbortSignal, hintRelativePath?: string) {
+  private async classic(scope: Context, signal: AbortSignal, documentPath?: string) {
     const key = scope.workspaceGeneration
     const snapshot = key ? this.configs.get(key) : undefined
-    const dirKey = hintRelativePath ? dirname(hintRelativePath) : '.'
+    if (snapshot?.legacyEvidence) return true
+    const dirKey = documentPath ? dirname(documentPath) : '.'
     const cached = snapshot?.dirResults.get(dirKey)
     if (cached) return until(cached, signal)
     const dependencies = new Set<string>()
@@ -316,12 +348,13 @@ export class ServerDiscovery {
         scope,
         ownSignal,
         dependencies,
-        hintRelativePath,
+        documentPath,
       )
       const classic =
         result === 'legacy' || (result === 'indeterminate' && (await angularWorkspace(scope)))
       ownSignal.throwIfAborted()
       if (!snapshot || !key || this.configs.get(key) !== snapshot) return classic
+      if (classic) snapshot.legacyEvidence ??= dirKey
       const invalidate = () => {
         if (this.configs.get(key) === snapshot) this.dropConfig(key)
       }
@@ -333,9 +366,9 @@ export class ServerDiscovery {
         snapshot.dependencies.add(file)
       }
       const dirs = new Set([scope.cwd, scope.repoRoot, ...[...dependencies].map(dirname)])
-      if (hintRelativePath) {
+      if (documentPath) {
         for (
-          let dir = dirname(resolve(scope.cwd, hintRelativePath));
+          let dir = dirname(resolve(scope.cwd, documentPath));
           isPathInsideRoot(dir, scope.cwd);
           dir = dirname(dir)
         ) {
@@ -377,7 +410,10 @@ export class ServerDiscovery {
       if (results.size >= 16) results.delete(results.keys().next().value!)
       results.set(dirKey, task)
       void task.catch(() => {
-        if (results.get(dirKey) === task) results.delete(dirKey)
+        if (results.get(dirKey) === task) {
+          results.delete(dirKey)
+          snapshot.incomplete = true
+        }
       })
     }
     return until(task, signal)
@@ -386,6 +422,7 @@ export class ServerDiscovery {
     this.disposed = true
     this.life.abort()
     this.invalidateConfig()
+    this.plans.clear()
     this.digests.clear()
     this.versions.clear()
     await until(
@@ -425,6 +462,7 @@ export class ServerDiscovery {
       signal.throwIfAborted()
       this.refreshedPath = windowsPath(paths)
     }
+    this.plans.clear()
     this.digests.clear()
     this.versions.clear()
     this.revision++
@@ -636,7 +674,112 @@ export class ServerDiscovery {
     settings: CodeIntelligenceSettings,
     signal: AbortSignal,
     approve = false,
-    hintRelativePath?: string,
+    documentPath?: string,
+  ): Promise<Discovery> {
+    const started = performance.now()
+    signal.throwIfAborted()
+    const key = scope.workspaceGeneration
+    const ts =
+      d.id === 'typescript' &&
+      !approve &&
+      !(
+        settings.projectOverrides.find(
+          (p) => p.serverId === d.id && p.projectId === scope.projectId,
+        )?.executablePath ?? settings.servers.find((p) => p.serverId === d.id)?.executablePath
+      )
+    if (ts && key) this.configRevision({ workspaceGeneration: key })
+    const cachedScope = key ? this.configs.get(key) : undefined
+    const classic =
+      ts && ((await this.classic(scope, signal, documentPath)) || !!cachedScope?.legacyEvidence)
+    if (approve || !key) return this.resolvePlan(d, scope, settings, signal, approve, classic)
+    const cacheKey = sha(
+      JSON.stringify([
+        key,
+        scope.cwd,
+        scope.projectId,
+        scope.blockedRoots,
+        d.id,
+        settings.revision,
+        settings.projectOverrides.find(
+          (p) => p.projectId === scope.projectId && p.serverId === d.id,
+        ),
+        d.custom ?? settings.servers.find((s) => s.serverId === d.id),
+        this.revision,
+        ts ? cachedScope?.revision : 0,
+        classic,
+        this.directories(scope),
+        d.id === 'java' ? process.env.JAVA_HOME : undefined,
+      ]),
+    )
+    let entry = this.plans.get(cacheKey)
+    if (entry && entry.expires > performance.now()) {
+      const found = await until(entry.task, signal)
+      try {
+        await found.launch?.verify(signal, true)
+        if (this.plans.get(cacheKey) === entry) {
+          this.plans.delete(cacheKey)
+          this.plans.set(cacheKey, entry)
+        }
+        if (ts && !classic && cachedScope?.legacyEvidence)
+          return this.discover(d, scope, settings, signal)
+        return found
+      } catch {
+        signal.throwIfAborted()
+        if (this.plans.get(cacheKey) === entry) this.plans.delete(cacheKey)
+        return this.discover(d, scope, settings, signal, false, documentPath)
+      }
+    }
+    this.plans.delete(cacheKey)
+    if (this.plans.size >= 64) {
+      const victim = [...this.plans].find(([, plan]) => Number.isFinite(plan.expires))
+      if (!victim) throw new Error('Discovery busy')
+      this.plans.delete(victim[0])
+    }
+    const own = AbortSignal.any([this.life.signal, AbortSignal.timeout(10000)])
+    const task = this.resolvePlan(d, scope, settings, own, false, classic)
+    entry = { task, expires: Infinity }
+    this.plans.set(cacheKey, entry)
+    const plan = entry
+    void task.then(
+      (found) => {
+        plan.expires = performance.now() + (found.launch ? 15000 : 5000)
+        const failed = ['approval_invalidated', 'invalid_executable'].includes(
+          found.status.availability,
+        )
+        recordCodeDiagnostic(
+          started,
+          {
+            stage: 'discover',
+            engineKind: found.status.engineKind,
+            outcome: failed ? 'failed' : found.launch ? 'ok' : 'unsupported',
+          },
+          d.id,
+        )
+        return undefined
+      },
+      () => {
+        if (this.plans.get(cacheKey) === plan) this.plans.delete(cacheKey)
+        if (!this.disposed)
+          recordCodeDiagnostic(
+            started,
+            { stage: 'discover', outcome: own.aborted ? 'timeout' : 'failed' },
+            d.id,
+          )
+        return undefined
+      },
+    )
+    const found = await until(task, signal)
+    if (ts && !classic && cachedScope?.legacyEvidence)
+      return this.discover(d, scope, settings, signal)
+    return found
+  }
+  private async resolvePlan(
+    d: Descriptor,
+    scope: Context,
+    settings: CodeIntelligenceSettings,
+    signal: AbortSignal,
+    approve: boolean,
+    classic: boolean,
   ): Promise<Discovery> {
     const project = settings.projectOverrides.find(
       (p) => p.projectId === scope.projectId && p.serverId === d.id,
@@ -689,7 +832,6 @@ export class ServerDiscovery {
       )
     try {
       signal.throwIfAborted()
-      const classic = builtin && !approve && (await this.classic(scope, signal, hintRelativePath))
       const nodePin =
         !builtin || classic || approve
           ? (project?.nodeExecutablePath ?? base?.nodeExecutablePath)
@@ -697,6 +839,7 @@ export class ServerDiscovery {
       if ((pin && !permitted(pin)) || (nodePin && !permitted(nodePin)))
         return fail('blocked_by_policy')
       let entry: string | undefined
+      let directBinding: readonly [string, string] | undefined
       let exe: string | undefined
       let args = [...d.args]
       let extraFiles: string[] = []
@@ -849,6 +992,7 @@ export class ServerDiscovery {
         if (directNode) {
           if (!d.args[0] || nodePin) return fail('invalid_executable')
           entry = await canonical(d.args[0], scope.blockedRoots)
+          directBinding = [d.args[0], entry]
         }
         const scriptEntry = !!directNode || d.node || script.test(entry) || !!(d.custom && nodePin)
         if ((!scriptEntry && nodePin) || (scriptEntry && !d.node && !d.custom))
@@ -920,9 +1064,23 @@ export class ServerDiscovery {
         (approval ? approval !== fingerprint : !!pin || !!nodePin || !!d.custom)
       )
         return fail('approval_invalidated')
-      const verify = async (stop: AbortSignal) => {
+      const bindings = await Promise.all(
+        [pin, nodePin]
+          .filter((p): p is string => !!p)
+          .map(async (p) => [p, await realpath(p)] as const),
+      )
+      if (directBinding) bindings.push(directBinding)
+      const verify = async (stop: AbortSignal, cached = false) => {
+        stop.throwIfAborted()
+        await access(exe, constants.X_OK)
+        await Promise.all(
+          bindings.map(async ([path, original]) => {
+            if (!permitted(path) || !permitted(original) || (await realpath(path)) !== original)
+              throw new Error('Server approval invalidated')
+          }),
+        )
         // Repeat after a possible LRU shutdown, immediately before spawning.
-        if (bundled) {
+        if (bundled && !cached) {
           const fresh = await resolveBundledResources(
             bundled.tsserverPath ? 'ts-legacy' : 'tsc',
             true,

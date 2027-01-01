@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Copy,
   FolderOpen,
+  Loader2,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -23,7 +24,7 @@ import type {
 import type { ConfigureCodeServerDraft } from '../../app/useCodeIntelligence'
 
 import { useI18n } from '../../i18n/LocaleProvider'
-import { formatServerStateLabel } from './CodeReviewStatusBar'
+import { resolveCodeServerPresentation } from './CodeReviewStatusBar'
 
 export interface CodeLensLanguageServicesModalProps {
   readonly open: boolean
@@ -498,8 +499,8 @@ export function CodeLensLanguageServicesModal({
                   nodeDirty: rawDraft?.nodeDirty ?? false,
                 }
                 const hs = handshakeState[status.serverId]
-                const isReady =
-                  status.availability === 'builtin' || status.availability === 'available'
+                const presentation = resolveCodeServerPresentation(status, t)
+                const isProblem = presentation.kind === 'warning' || presentation.kind === 'failed'
                 const showInstallBanner =
                   Boolean(installCmd) &&
                   !isRemote &&
@@ -552,22 +553,29 @@ export function CodeLensLanguageServicesModal({
                         ) : null}
                         <span
                           data-pact-lsp-server-availability={status.availability}
+                          data-pact-lsp-server-phase={status.phase}
                           className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium ${
-                            isReady
-                              ? 'bg-surface-muted text-secondary'
-                              : 'bg-status-warning-muted text-status-warning-foreground'
+                            isProblem
+                              ? 'bg-status-warning-muted text-status-warning-foreground'
+                              : 'bg-surface-muted text-secondary'
                           }`}
                         >
-                          {isReady ? (
+                          {presentation.kind === 'initializing' ? (
+                            <Loader2
+                              aria-hidden="true"
+                              className="size-3 animate-spin text-accent"
+                              strokeWidth={2}
+                            />
+                          ) : presentation.kind === 'ready' ? (
                             <CheckCircle2
                               aria-hidden="true"
                               className="size-3 text-status-ready"
                               strokeWidth={2}
                             />
-                          ) : (
+                          ) : isProblem ? (
                             <AlertTriangle aria-hidden="true" className="size-3" strokeWidth={2} />
-                          )}
-                          {formatServerStateLabel(status, t)}
+                          ) : null}
+                          {presentation.label}
                         </span>
                       </div>
                       {!isRemote ? (
@@ -613,7 +621,8 @@ export function CodeLensLanguageServicesModal({
                             />
                             <span>{t('code_review.lsp_modal.enabled_label')}</span>
                           </label>
-                          {isReady ? (
+                          {status.availability === 'builtin' ||
+                          status.availability === 'available' ? (
                             <button
                               type="button"
                               data-pact-lsp-restart={status.serverId}
@@ -1027,11 +1036,44 @@ export function CodeLensLanguageServicesModal({
                             <span className="font-mono text-[11px] text-tertiary">
                               {server.fileExtensions.join(', ')}
                             </span>
-                            {status ? (
-                              <span className="rounded bg-surface-muted px-1.5 py-0.5 text-[10px] font-medium text-secondary">
-                                {formatServerStateLabel(status, t)}
-                              </span>
-                            ) : null}
+                            {status
+                              ? (() => {
+                                  const customPres = resolveCodeServerPresentation(status, t)
+                                  const customProblem =
+                                    customPres.kind === 'warning' || customPres.kind === 'failed'
+                                  return (
+                                    <span
+                                      data-pact-lsp-server-phase={status.phase}
+                                      className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                        customProblem
+                                          ? 'bg-status-warning-muted text-status-warning-foreground'
+                                          : 'bg-surface-muted text-secondary'
+                                      }`}
+                                    >
+                                      {customPres.kind === 'initializing' ? (
+                                        <Loader2
+                                          aria-hidden="true"
+                                          className="size-2.5 animate-spin text-accent"
+                                          strokeWidth={2}
+                                        />
+                                      ) : customPres.kind === 'ready' ? (
+                                        <CheckCircle2
+                                          aria-hidden="true"
+                                          className="size-2.5 text-status-ready"
+                                          strokeWidth={2}
+                                        />
+                                      ) : customProblem ? (
+                                        <AlertTriangle
+                                          aria-hidden="true"
+                                          className="size-2.5"
+                                          strokeWidth={2}
+                                        />
+                                      ) : null}
+                                      {customPres.label}
+                                    </span>
+                                  )
+                                })()
+                              : null}
                           </div>
                           <p className="mt-0.5 truncate font-mono text-[11px] text-tertiary">
                             {server.executablePath}

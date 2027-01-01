@@ -231,6 +231,12 @@ export const REMOTE_MUTATION_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new 
 )
 
 function timeoutForRemoteMethod(method: RemoteAllowedRpcMethod): number {
+  if (
+    method === 'code-intelligence.read-hover' ||
+    method === 'code-intelligence.query-locations' ||
+    method === 'code-intelligence.read-symbols'
+  )
+    return REMOTE_RPC_TIMEOUT_MS.codeIntelligenceQuery
   if (method.startsWith('code-intelligence.')) return REMOTE_RPC_TIMEOUT_MS.codeIntelligence
   if (REMOTE_SEND_TIMEOUT_METHODS.has(method)) return REMOTE_RPC_TIMEOUT_MS.send
   if (REMOTE_MEDIA_TIMEOUT_METHODS.has(method)) return REMOTE_RPC_TIMEOUT_MS.media

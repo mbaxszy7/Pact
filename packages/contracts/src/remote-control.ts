@@ -79,7 +79,8 @@ export const REMOTE_DEFAULT_MONTHLY_LIMIT_BYTES = 20 * 1024 * 1024 * 1024
 
 export const REMOTE_RPC_TIMEOUT_MS = {
   read: 18_000,
-  codeIntelligence: 35_000,
+  codeIntelligence: code.CODE_INTELLIGENCE_TIMEOUT_MS.remote.control,
+  codeIntelligenceQuery: code.CODE_INTELLIGENCE_TIMEOUT_MS.remote.query,
   media: 35_000,
   send: 65_000,
 } as const

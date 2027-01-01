@@ -74,41 +74,66 @@ export function formatLanguageDisplay(languageId: string): string {
   return LANGUAGE_DISPLAY_NAMES[languageId] ?? languageId.toUpperCase()
 }
 
-export function formatServerStateLabel(status: CodeServerStatus, t: I18nRuntime['t']): string {
-  if (
-    status.phase === 'starting' ||
-    status.phase === 'initializing' ||
-    status.phase === 'probing'
-  ) {
-    return t('code_review.status.state_starting')
+export type CodeServerPresentationKind = 'initializing' | 'ready' | 'idle' | 'warning' | 'failed'
+
+export interface CodeServerPresentation {
+  readonly kind: CodeServerPresentationKind
+  readonly label: string
+}
+
+export function resolveCodeServerPresentation(
+  status: CodeServerStatus,
+  t: I18nRuntime['t'],
+): CodeServerPresentation {
+  if (status.phase === 'initializing') {
+    return { kind: 'initializing', label: t('code_review.status.state_initializing') }
+  }
+  if (status.phase === 'starting' || status.phase === 'probing') {
+    return { kind: 'initializing', label: t('code_review.status.state_starting') }
+  }
+  if (status.phase === 'failed') {
+    return { kind: 'failed', label: t('code_review.status.state_failed') }
+  }
+  if (status.phase === 'degraded') {
+    return { kind: 'failed', label: t('code_review.status.state_degraded') }
+  }
+  if (WARNING_STATES.has(status.availability)) {
+    switch (status.availability) {
+      case 'missing':
+        return { kind: 'warning', label: t('code_review.status.state_missing') }
+      case 'untrusted_workspace':
+        return { kind: 'warning', label: t('code_review.status.state_untrusted') }
+      case 'dependencies_missing':
+        return { kind: 'warning', label: t('code_review.status.state_deps_missing') }
+      case 'incompatible_version':
+        return { kind: 'warning', label: t('code_review.status.state_incompatible') }
+      case 'invalid_executable':
+        return { kind: 'warning', label: t('code_review.status.state_invalid') }
+      case 'approval_invalidated':
+        return { kind: 'warning', label: t('code_review.status.state_approval_invalidated') }
+      case 'blocked_by_policy':
+        return { kind: 'warning', label: t('code_review.status.state_blocked') }
+      default:
+        return { kind: 'warning', label: t('code_review.status.state_missing') }
+    }
   }
   if (status.phase === 'ready') {
-    return t('code_review.status.state_ready')
+    return { kind: 'ready', label: t('code_review.status.state_ready') }
   }
   switch (status.availability) {
     case 'builtin':
-      return t('code_review.status.state_builtin')
+      return { kind: 'idle', label: t('code_review.status.state_builtin') }
     case 'available':
-      return t('code_review.status.state_available')
-    case 'missing':
-      return t('code_review.status.state_missing')
+      return { kind: 'idle', label: t('code_review.status.state_available') }
     case 'disabled':
-      return t('code_review.status.state_disabled')
-    case 'untrusted_workspace':
-      return t('code_review.status.state_untrusted')
-    case 'dependencies_missing':
-      return t('code_review.status.state_deps_missing')
-    case 'incompatible_version':
-      return t('code_review.status.state_incompatible')
-    case 'invalid_executable':
-      return t('code_review.status.state_invalid')
-    case 'approval_invalidated':
-      return t('code_review.status.state_approval_invalidated')
-    case 'blocked_by_policy':
-      return t('code_review.status.state_blocked')
+      return { kind: 'idle', label: t('code_review.status.state_disabled') }
     default:
-      return t('code_review.status.state_missing')
+      return { kind: 'warning', label: t('code_review.status.state_missing') }
   }
+}
+
+export function formatServerStateLabel(status: CodeServerStatus, t: I18nRuntime['t']): string {
+  return resolveCodeServerPresentation(status, t).label
 }
 
 export function CodeReviewStatusBar({
@@ -156,13 +181,12 @@ export function CodeReviewStatusBar({
     }
   }, [flyoutOpen])
 
+  const activePresentation = activeServer
+    ? resolveCodeServerPresentation(activeServer, t)
+    : undefined
   const hasWarning = Boolean(activeServer && WARNING_STATES.has(activeServer.availability))
-  const isStarting = Boolean(
-    activeServer &&
-    (activeServer.phase === 'starting' ||
-      activeServer.phase === 'initializing' ||
-      activeServer.phase === 'probing'),
-  )
+  const isInitializing = activePresentation?.kind === 'initializing'
+  const isProblem = activePresentation?.kind === 'warning' || activePresentation?.kind === 'failed'
   const showToast = Boolean(
     !isRichPreview &&
     activeServer &&
@@ -273,22 +297,29 @@ export function CodeReviewStatusBar({
                   {activeServer.displayName}
                 </span>
                 <span
+                  data-pact-status-flyout-badge={activePresentation?.kind ?? 'idle'}
                   className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                    hasWarning
+                    isProblem
                       ? 'bg-status-warning-muted text-status-warning-foreground'
                       : 'bg-surface-muted text-secondary'
                   }`}
                 >
-                  {hasWarning ? (
+                  {isInitializing ? (
+                    <Loader2
+                      aria-hidden="true"
+                      className="size-2.5 animate-spin text-accent"
+                      strokeWidth={2}
+                    />
+                  ) : isProblem ? (
                     <AlertTriangle aria-hidden="true" className="size-2.5" strokeWidth={2} />
-                  ) : (
+                  ) : activePresentation?.kind === 'ready' ? (
                     <CheckCircle2
                       aria-hidden="true"
                       className="size-2.5 text-status-ready"
                       strokeWidth={2}
                     />
-                  )}
-                  {formatServerStateLabel(activeServer, t)}
+                  ) : null}
+                  {activePresentation?.label ?? formatServerStateLabel(activeServer, t)}
                 </span>
               </div>
             </div>
@@ -397,16 +428,25 @@ export function CodeReviewStatusBar({
               <button
                 type="button"
                 data-pact-code-status-language
+                data-pact-code-status-phase={activeServer?.phase ?? 'idle'}
                 aria-expanded={flyoutOpen}
                 aria-label={t('code_review.status.language_aria', { language: languageLabel })}
                 onClick={() => setFlyoutOpen((prev) => !prev)}
                 className={`inline-flex h-5 cursor-pointer items-center gap-1 rounded px-1.5 transition-colors hover:bg-row-hover hover:text-primary ${
-                  hasWarning ? 'text-status-warning-foreground' : 'text-secondary'
+                  isInitializing
+                    ? 'bg-surface-raised/90 text-primary ring-1 ring-border/80'
+                    : isProblem
+                      ? 'text-status-warning-foreground'
+                      : 'text-secondary'
                 }`}
               >
-                {isStarting ? (
-                  <Loader2 aria-hidden="true" className="size-3 animate-spin" strokeWidth={2} />
-                ) : hasWarning ? (
+                {isInitializing ? (
+                  <Loader2
+                    aria-hidden="true"
+                    className="size-3 animate-spin text-accent"
+                    strokeWidth={2}
+                  />
+                ) : isProblem ? (
                   <AlertTriangle
                     aria-hidden="true"
                     className="size-3 text-status-warning"
@@ -415,7 +455,11 @@ export function CodeReviewStatusBar({
                 ) : (
                   <Braces aria-hidden="true" className="size-3 text-tertiary" strokeWidth={1.9} />
                 )}
-                <span>{languageLabel}</span>
+                <span>
+                  {isInitializing
+                    ? t('code_review.status.pill_initializing', { language: languageLabel })
+                    : languageLabel}
+                </span>
               </button>
             </>
           )}

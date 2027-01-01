@@ -1,5 +1,7 @@
 import type * as Code from '@pact/contracts'
 
+import { CODE_INTELLIGENCE_TIMEOUT_MS } from '@pact/contracts'
+
 import { CodeReviewClientMethods } from './code-review-client-methods'
 
 export abstract class CodeIntelligenceClientMethods extends CodeReviewClientMethods {
@@ -86,7 +88,7 @@ export abstract class CodeIntelligenceClientMethods extends CodeReviewClientMeth
     return this.transport.callResult(
       { ...owner, type: 'code-intelligence.locations.request', input },
       'code-intelligence.locations.response',
-      29000,
+      CODE_INTELLIGENCE_TIMEOUT_MS.main.locations,
       'Unexpected code intelligence locations response.',
     )
   }
@@ -94,7 +96,7 @@ export abstract class CodeIntelligenceClientMethods extends CodeReviewClientMeth
     return this.transport.callResult(
       { ...owner, type: 'code-intelligence.hover.request', input },
       'code-intelligence.hover.response',
-      24000,
+      CODE_INTELLIGENCE_TIMEOUT_MS.main.hover,
       'Unexpected code intelligence hover response.',
     )
   }
@@ -102,7 +104,7 @@ export abstract class CodeIntelligenceClientMethods extends CodeReviewClientMeth
     return this.transport.callResult(
       { ...owner, type: 'code-intelligence.symbols.request', input },
       'code-intelligence.symbols.response',
-      29000,
+      CODE_INTELLIGENCE_TIMEOUT_MS.main.symbols,
       'Unexpected code intelligence symbols response.',
     )
   }

@@ -3,6 +3,16 @@ import { z } from 'zod'
 import { validateRemoteWorkspaceRelativePath } from './path-guards.js'
 import { jsonUtf8WithinBytes } from './utf8.js'
 
+export const CODE_INTELLIGENCE_TIMEOUT_MS = {
+  query: {
+    hover: { warm: 6_000, cold: 45_000 },
+    locations: { warm: 12_000, cold: 50_000 },
+    symbols: { warm: 12_000, cold: 50_000 },
+  },
+  main: { hover: 49_000, locations: 54_000, symbols: 54_000 },
+  remote: { query: 60_000, control: 35_000 },
+} as const
+
 const id = z
   .string()
   .min(1)

@@ -7,7 +7,6 @@ import type {
 } from 'vscode-languageserver-protocol/node'
 
 import { homedir } from 'node:os'
-import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 import {
@@ -24,6 +23,7 @@ import type { ExternalTargetGrants, GrantOwner } from './external-target-grants'
 import type { LanguageServerInstance } from './language-server-instance'
 
 import { BoundedItems } from './limits'
+import { workspaceFileUri } from './workspace-scope'
 
 export type Query = QueryCodeLocationsInput | ReadCodeHoverInput | ReadCodeSymbolsInput
 export function method(input: Query) {
@@ -107,7 +107,7 @@ export async function hover(
   remote: boolean,
   signal: AbortSignal,
 ) {
-  const uri = pathToFileURL(join(server.scope.cwd, input.relativePath)).href
+  const uri = workspaceFileUri(server.scope, input.relativePath)
   const value = await server.request<Hover | null>(
     'textDocument/hover',
     { textDocument: { uri }, position: input.position },
@@ -145,9 +145,7 @@ export class CodeResults {
   async collect(server: LanguageServerInstance, input: Query, signal: AbortSignal) {
     const owner = { ...this.owner, serverGeneration: server.generation }
     const stop = AbortSignal.any([signal, server.lifetime.signal])
-    const uri = input.relativePath
-      ? pathToFileURL(join(server.scope.cwd, input.relativePath)).href
-      : ''
+    const uri = input.relativePath ? workspaceFileUri(server.scope, input.relativePath) : ''
     const params =
       'kind' in input && input.kind === 'workspace'
         ? { query: input.query ?? '' }

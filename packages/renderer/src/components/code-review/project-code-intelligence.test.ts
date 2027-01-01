@@ -7,8 +7,10 @@ import type { DesktopBridge } from '@pact/contracts'
 interface FakeModel {
   uri: { toString(): string; scheme: string; authority: string; path: string; query: string }
   disposed: boolean
+  versionId: number
   willDisposeListeners: Array<() => void>
   isDisposed(): boolean
+  getVersionId(): number
   dispose(): void
   onWillDispose(cb: () => void): { dispose(): void }
 }
@@ -35,6 +37,11 @@ const { modelsMap, createdModels, originalCreateRef, serviceObj, capturedHandler
       createModelReference: (resource) => origRef(resource),
     }
     const handlers: {
+      hoverProvider:
+        | {
+            provideHover: (model: unknown, position: unknown, token: unknown) => Promise<unknown>
+          }
+        | undefined
       definitionProvider:
         | {
             provideDefinition: (
@@ -58,6 +65,7 @@ const { modelsMap, createdModels, originalCreateRef, serviceObj, capturedHandler
           }
         | undefined
     } = {
+      hoverProvider: undefined,
       definitionProvider: undefined,
       editorOpener: undefined,
     }
@@ -146,9 +154,13 @@ vi.mock('monaco-editor/editor/editor.api.js', () => ({
       const m: FakeModel = {
         uri,
         disposed: false,
+        versionId: 1,
         willDisposeListeners: listeners,
         isDisposed() {
           return m.disposed
+        },
+        getVersionId() {
+          return m.versionId
         },
         dispose() {
           if (m.disposed) return
@@ -171,7 +183,13 @@ vi.mock('monaco-editor/editor/editor.api.js', () => ({
     },
   },
   languages: {
-    registerHoverProvider: () => ({ dispose: () => undefined }),
+    registerHoverProvider: (
+      _selector: unknown,
+      provider: typeof capturedHandlers.hoverProvider,
+    ) => {
+      capturedHandlers.hoverProvider = provider
+      return { dispose: () => undefined }
+    },
     registerDefinitionProvider: (
       _selector: unknown,
       provider: typeof capturedHandlers.definitionProvider,
@@ -745,5 +763,82 @@ describe('project-code-intelligence PeekModelPool (F1)', () => {
 
     unbind3()
     disposePeekModelsForAuthority('auth-overlap')
+  })
+
+  it('discards stale in-flight hover responses after model swap and never binds mismatched model path on onDidChangeModel', async () => {
+    let resolveHover!: (value: unknown) => void
+    const readCodeHover = vi.fn<() => Promise<unknown>>(
+      () =>
+        new Promise((resolve) => {
+          resolveHover = resolve
+        }),
+    )
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Narrow test stub for DesktopBridge.
+    window.pact = {
+      readCodeHover,
+      cancelCodeIntelligenceRequest: vi.fn<() => Promise<unknown>>(async () => ({
+        ok: true,
+        value: { cancelled: true },
+      })),
+    } as unknown as DesktopBridge
+
+    const modelA = monaco.editor.createModel(
+      'const alpha = 1\n',
+      'typescript',
+      monaco.Uri.parse('pact-code://auth-stale/src/a.ts'),
+    )
+    const modelB = monaco.editor.createModel(
+      'const beta = 2\n',
+      'typescript',
+      monaco.Uri.parse('pact-code://auth-stale/src/b.ts'),
+    )
+    let activeModel: monaco.editor.ITextModel = modelA
+    let modelChangedListener: (() => void) | undefined
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Narrow test stub for Monaco ICodeEditor.
+    const editor = {
+      getModel: () => activeModel,
+      onDidChangeModel: (cb: () => void) => {
+        modelChangedListener = cb
+        return { dispose: () => undefined }
+      },
+    } as unknown as monaco.editor.ICodeEditor
+
+    const unbind = bindEditorCodeIntelligence(editor, {
+      hostKey: 'local',
+      sessionId: '11111111-1111-4111-8111-111111111111',
+      leaseId: 'lease-stale',
+      relativePath: 'src/a.ts',
+      contentHash: 'a'.repeat(64),
+      sourceKind: 'file',
+      onOpenWorkspaceFile: vi.fn<() => void>(),
+      onOpenDependencyTarget: vi.fn<() => void>(),
+    })
+
+    const hoverProvider = capturedHandlers.hoverProvider
+    expect(hoverProvider).toBeDefined()
+    const token: monaco.CancellationToken = {
+      isCancellationRequested: false,
+      onCancellationRequested: () => ({ dispose: () => undefined }),
+    }
+
+    // Start hover on modelA, then swap editor model to modelB BEFORE hover resolves
+    const pendingHover = hoverProvider!.provideHover(modelA, new monaco.Position(1, 7), token)
+    activeModel = modelB
+    modelChangedListener?.()
+
+    // Mismatched modelB must NOT be bound to src/a.ts binding!
+    const hoverOnB = await hoverProvider!.provideHover(modelB, new monaco.Position(1, 7), token)
+    expect(hoverOnB).toBeNull()
+
+    // Resolve stale hover from modelA -> discarded because binding was unregistered!
+    resolveHover({
+      ok: true,
+      value: { hover: { markdown: 'stale-alpha' } },
+    })
+    expect(await pendingHover).toBeNull()
+
+    unbind()
+    modelA.dispose()
+    modelB.dispose()
   })
 })

@@ -1,13 +1,10 @@
 import { randomUUID } from 'node:crypto'
-import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
 
 import type {
   AttachCodeIntelligenceInput,
   CancelCodeIntelligenceRequestInput,
   CodeIntelligenceChanged,
   CodeIntelligenceOwner as Caller,
-  CodeIntelligenceSettings,
   CodeServerStatus,
   CodeUnsupportedReason,
   ConfigureCodeIntelligenceServerInput,
@@ -27,6 +24,8 @@ import type {
 } from '@pact/contracts'
 import type { PactDatabase } from '@pact/persistence'
 
+import { codeBuiltinServerIdSchema, CODE_INTELLIGENCE_TIMEOUT_MS } from '@pact/contracts'
+
 import type { RuntimePreparation } from '../runtime-preparation/runtime-preparation'
 import type { SessionWorktreeManager } from '../session-worktree/session-worktree-manager'
 import type { LanguageServerInstance } from './language-server-instance'
@@ -37,21 +36,46 @@ import { ExternalTargetGrants } from './external-target-grants'
 import { until, deadline } from './limits'
 import { RipgrepTextSearch } from './ripgrep-text-search'
 import { descriptors, languageFor, type Descriptor } from './server-descriptors'
-import { angularWorkspace, ServerDiscovery } from './server-discovery'
+import {
+  angularWorkspace,
+  ServerDiscovery,
+  recordCodeDiagnostic,
+  type CodeDiagnostic,
+  type Discovery,
+} from './server-discovery'
 import { ServerPool } from './server-pool'
 import { configure, publicServers } from './server-settings'
-import { workspaceScope, readWorkspaceDocument, type WorkspaceScope } from './workspace-scope'
+import {
+  workspaceScope,
+  workspaceFileUri,
+  readWorkspaceDocument,
+  type ServerWorkspaceScope as WorkspaceScope,
+} from './workspace-scope'
 
 interface Lease extends Caller {
   leaseId: string
   scope: WorkspaceScope
   cancel: AbortController
-  documents: Map<string, string>
-  desiredRevision: number
   desiredDocuments?: SyncCodeIntelligenceDocumentsInput['documents']
   syncActive?: boolean
-  pendingSync?: { start: () => void; supersede: () => void }
+  pendingSync?: PromiseWithResolvers<boolean>
   latestHover?: AbortController
+}
+type DocumentIntent = SyncCodeIntelligenceDocumentsInput['documents'][number]
+const leaseOwner = (lease: Lease) => 'lease:' + lease.leaseId
+function errorOutcome(error: unknown): CodeDiagnostic['outcome'] {
+  if (error instanceof Error) {
+    if (error.name === 'AbortError') return 'cancelled'
+    if (error.name === 'TimeoutError') return 'timeout'
+    if (
+      error.message === 'Server busy' ||
+      error.message === 'Code intelligence busy' ||
+      error.message === 'Location capacity exceeded' ||
+      error.message === 'Discovery busy'
+    )
+      return 'busy'
+  }
+  return 'failed'
 }
 type Operation = CancelCodeIntelligenceRequestInput
 function sameOwner(a: Caller, b: Caller) {
@@ -90,7 +114,7 @@ export class CodeIntelligenceService {
   private readonly operations = new Map<string, AbortController>()
   private readonly grants = new ExternalTargetGrants()
   private readonly discovery: ServerDiscovery
-  private readonly probes = new Map<string, Promise<CodeServerStatus[]>>()
+  private readonly locationTasks = new Set<Promise<CodeResults>>()
   private readonly pool: ServerPool
   private readonly search = new RipgrepTextSearch()
   private readonly latestSearch = new Map<string, AbortController>()
@@ -133,7 +157,7 @@ export class CodeIntelligenceService {
   }
   private async run<T>(
     ms: number,
-    work: (signal: AbortSignal, releaseSlot: () => void) => Promise<T>,
+    work: (signal: AbortSignal) => Promise<T>,
     extra?: AbortSignal,
     isHover = false,
   ) {
@@ -161,7 +185,7 @@ export class CodeIntelligenceService {
     }
     signal.addEventListener('abort', releaseSlot, { once: true })
     try {
-      const task = work(signal, releaseSlot)
+      const task = work(signal)
       this.inFlightTasks.add(task)
       void task.finally(() => this.inFlightTasks.delete(task)).catch(() => undefined)
       return await until(task, signal)
@@ -206,93 +230,47 @@ export class CodeIntelligenceService {
     lease?.cancel.signal.throwIfAborted()
     return scope
   }
-  private async statuses(scope: WorkspaceScope, remote: boolean, signal: AbortSignal) {
-    const settings = this.settings()
-    const key = JSON.stringify([
-      scope.workspaceGeneration,
-      settings.revision,
-      this.discovery.revision,
-      this.discovery.configRevision(scope),
-      remote,
-    ])
-    const current = this.probes.get(key)
-    if (current) return until(current, signal)
-    if (this.probes.size >= 2) throw new Error('Discovery busy')
-    const task = this.probeServers(scope, remote, signal, settings)
-    this.probes.set(key, task)
-    try {
-      return await task
-    } finally {
-      this.probes.delete(key)
-    }
-  }
-  private tsHintFor(scope: WorkspaceScope) {
-    const hint = this.pool.hintFor(scope, 'typescript')
-    if (hint) return hint
+  private activeTsPath(scope: WorkspaceScope) {
     for (const lease of this.leases.values()) {
       if (lease.scope.workspaceGeneration !== scope.workspaceGeneration) continue
-      for (const path of lease.documents.keys()) if (/\.[cm]?[jt]sx?$/iu.test(path)) return path
+      for (const doc of lease.desiredDocuments ?? []) {
+        if (!historical(doc.sourceKind) && /\.(?:[cm]?[jt]s|[jt]sx)$/iu.test(doc.relativePath))
+          return doc.relativePath
+      }
     }
     return undefined
   }
-  private async probeServers(
+  private async statuses(
     scope: WorkspaceScope,
     remote: boolean,
     signal: AbortSignal,
-    settings: CodeIntelligenceSettings,
+    attach = false,
   ) {
-    const revision = this.discovery.revision
-    const configRevision = this.discovery.configRevision(scope)
-    const statuses: CodeServerStatus[] = []
-    for (const descriptor of descriptors(settings, scope.projectId)) {
+    const settings = this.settings()
+    const discoveries: [Descriptor, Discovery | undefined][] = []
+    for (const d of descriptors(settings, scope.projectId)) {
       signal.throwIfAborted()
-      const running = this.pool.active(scope, descriptor.id)
-      // oxlint-disable-next-line no-await-in-loop -- Keep only one executable verification in memory per probe.
-      const { status, launch } = await this.discovery.discover(
-        descriptor,
-        scope,
-        settings,
-        signal,
-        false,
-        descriptor.id === 'typescript' ? this.tsHintFor(scope) : undefined,
-      )
-      const revoked = status.availability === 'approval_invalidated'
+      const generation = this.pool.active(scope, d.id)?.generation
+      const path = !attach && d.id === 'typescript' ? this.activeTsPath(scope) : undefined
+      const found = attach
+        ? undefined
+        : // oxlint-disable-next-line no-await-in-loop -- Bound probe memory and share individual discoveries.
+          await this.discovery.discover(d, scope, settings, signal, false, path)
       if (
-        revision === this.discovery.revision &&
-        (revoked ||
-          (!remote &&
-            running &&
-            !running.lifetime.signal.aborted &&
-            (descriptor.id !== 'typescript' ||
-              configRevision === this.discovery.configRevision(scope)) &&
-            running.launch.runtimeFingerprint !== launch?.runtimeFingerprint)) &&
+        generation &&
+        found?.status.availability === 'approval_invalidated' &&
         settings.revision === this.settings().revision
-      ) {
-        // Retire stale launches without waiting for shutdown or starting work from a status read.
-        void this.pool
-          .stop(
-            (candidate, id) =>
-              candidate.workspaceGeneration === scope.workspaceGeneration && id === descriptor.id,
-          )
-          .catch(() => undefined)
-      }
-      const active = !revoked && this.pool.active(scope, descriptor.id)
-      if (active) {
-        status.phase = active.phase
-        status.serverGeneration = active.generation
-      } else if (this.pool.failedPhase(scope, descriptor.id)) status.phase = 'failed'
-      if (remote) {
-        delete status.executablePath
-        delete status.nodeExecutablePath
-        delete status.engineKind
-        delete status.compatibilityIssue
-        if (descriptor.custom) status.displayName = descriptor.id
-      }
-      statuses.push(status)
+      )
+        void this.pool.retireGeneration(generation, 'reconfigured').catch(() => undefined)
+      discoveries.push([d, found])
     }
-    return remote && statuses.length > 23
-      ? statuses.filter((status) => status.serverId !== 'java')
-      : statuses
+    // Sample all live phases together after the slowest discovery has settled.
+    const statuses: CodeServerStatus[] = []
+    for (const [d, found] of discoveries) {
+      const status = this.pool.projectServerStatus(scope, d, found, remote ? 'remote' : 'local')
+      if (status) statuses.push(status)
+    }
+    return remote && statuses.length > 23 ? statuses.filter((s) => s.serverId !== 'java') : statuses
   }
   async releaseOwnerLeases(caller: Caller) {
     for (const [controller, owner] of this.pendingOwners)
@@ -309,7 +287,7 @@ export class CodeIntelligenceService {
         10000,
         async (signal) => {
           const scope = await this.scope(input, caller, signal)
-          const statuses = await this.statuses(scope, !!caller.remoteRestricted, signal)
+          const statuses = await this.statuses(scope, !!caller.remoteRestricted, signal, true)
           signal.throwIfAborted()
           if (this.leases.size >= 64) throw new Error('Too many leases')
           const leaseId = randomUUID()
@@ -320,8 +298,6 @@ export class CodeIntelligenceService {
             leaseId,
             scope,
             cancel: new AbortController(),
-            documents: new Map(),
-            desiredRevision: 0,
           })
           return {
             leaseId,
@@ -343,7 +319,7 @@ export class CodeIntelligenceService {
     this.leases.delete(leaseId)
     lease.cancel.abort()
     this.grants.revoke((g) => g.leaseId === leaseId)
-    await Promise.all([...this.pool.servers].map((s) => s.release(leaseId)))
+    await Promise.all([...this.pool.servers].map((s) => s.release(leaseOwner(lease))))
     return { released: true }
   }
   getCodeIntelligenceStatus(input: GetCodeIntelligenceStatusInput, caller: Caller) {
@@ -400,7 +376,8 @@ export class CodeIntelligenceService {
           candidate.workspaceGeneration === scope.workspaceGeneration &&
           (!input.serverId || id === input.serverId),
       )
-      this.discovery.invalidateConfig(scope)
+      if (!input.serverId || input.serverId === 'typescript' || input.refreshPath)
+        this.discovery.invalidateConfig(scope)
       if (input.refreshPath) await this.discovery.refresh(signal)
       const selected = descriptors(this.settings(), scope.projectId).filter(
         (d) => !input.serverId || d.id === input.serverId,
@@ -422,7 +399,7 @@ export class CodeIntelligenceService {
                 probe,
                 signal,
                 true,
-                probe.id === 'typescript' ? this.tsHintFor(scope) : undefined,
+                probe.id === 'typescript' ? this.activeTsPath(scope) : undefined,
               )),
             }
           : undefined
@@ -430,16 +407,20 @@ export class CodeIntelligenceService {
         const lease = [...this.leases.values()].find(
           (l) =>
             l.scope.workspaceGeneration === scope.workspaceGeneration &&
-            [...l.documents.keys()].some((path) => languageFor(d, path)),
+            l.desiredDocuments?.some(
+              (doc) => !historical(doc.sourceKind) && languageFor(d, doc.relativePath),
+            ),
         )
         if (lease)
-          // oxlint-disable-next-line no-await-in-loop -- Restore only previously active servers through the single startup slot.
+          // oxlint-disable-next-line no-await-in-loop -- Restore only previously active servers within the physical slot limit.
           await this.pool.acquire(
             lease.scope,
             d,
             AbortSignal.any([signal, lease.cancel.signal]),
             false,
-            [...lease.documents.keys()].find((path) => languageFor(d, path)),
+            lease.desiredDocuments?.find(
+              (doc) => !historical(doc.sourceKind) && languageFor(d, doc.relativePath),
+            )?.relativePath,
           )
       }
       return { statuses: await this.statuses(scope, false, signal), handshake }
@@ -458,164 +439,206 @@ export class CodeIntelligenceService {
       )
     })
   }
+  private async prepareDocument(
+    lease: Lease,
+    input: DocumentIntent,
+    signal: AbortSignal,
+    options: { owner?: string; target?: LanguageServerInstance; metrics?: CodeDiagnostic } = {},
+  ) {
+    const { relativePath: path, expectedContentHash: expected, sourceKind } = input
+    const { scope } = lease
+    if (historical(sourceKind)) return { reason: 'historical_snapshot_unsupported' } as const
+    if (sourceKind === 'diff_modified' && !expected) return { reason: 'content_stale' } as const
+    const d = this.route(scope, path)
+    const target = options.target
+    if (
+      !d ||
+      (target &&
+        target.launch.serverId !== d.id &&
+        !(target.launch.serverId === 'angular' && d.id === 'typescript' && /\.ts$/iu.test(path)))
+    )
+      return { reason: 'server_unavailable' } as const
+    if (!target) {
+      // Reject stale input before acquiring a slot. The URI write queue verifies again.
+      const data = await readWorkspaceDocument(scope, path).catch(() => undefined)
+      signal.throwIfAborted()
+      if (!data || (expected && data.contentHash !== expected))
+        return { reason: 'content_stale' } as const
+    }
+    const metrics = options.metrics
+    const started = performance.now()
+    let acquired = target
+    try {
+      acquired ??= await this.pool.acquire(scope, d, signal, false, path)
+    } finally {
+      if (metrics) {
+        metrics.acquireMs = (metrics.acquireMs ?? 0) + Math.round(performance.now() - started)
+        metrics.engineKind = acquired?.launch.engineKind
+        metrics.serverId = codeBuiltinServerIdSchema.safeParse(d.id).data ?? 'custom'
+        metrics.cold ||= !acquired?.hasRespondedToQuery || acquired.isProjectLoading
+      }
+    }
+    const server = acquired
+    if (!server) return { reason: 'server_unavailable' } as const
+    const uri = workspaceFileUri(scope, path)
+    const token = options.owner ?? leaseOwner(lease)
+    const current = () =>
+      !lease.cancel.signal.aborted &&
+      !signal.aborted &&
+      (!!options.owner || !!lease.desiredDocuments?.includes(input))
+    const commit = () =>
+      server.commitDocument(
+        token,
+        uri,
+        languageFor(d, path)!,
+        async () => {
+          if (!current()) return undefined
+          if (target && !options.owner) {
+            // A closed session cannot invalidate another lease sharing this process.
+            if (
+              !(await scope.assertPresent().then(
+                () => true,
+                () => false,
+              ))
+            )
+              return undefined
+          } else await scope.assertPresent()
+          const data = await readWorkspaceDocument(scope, path).catch(() => undefined)
+          signal.throwIfAborted()
+          if (!data || (expected && data.contentHash !== expected)) return undefined
+          return { ...data, current }
+        },
+        signal,
+      )
+    const committed = target ? await commit() : await this.pool.use(server, commit)
+    if (!committed) return { reason: 'content_stale' } as const
+    if ('capacityExceeded' in committed) return { reason: 'server_unavailable' } as const
+    return { server, uri, ...committed }
+  }
+
   private async replay(server: LanguageServerInstance, d: Descriptor, signal: AbortSignal) {
-    const settings = this.settings()
     for (const lease of this.leases.values()) {
       if (lease.scope.workspaceGeneration !== server.scope.workspaceGeneration) continue
-      for (const [path, hash] of lease.documents) {
-        if (
-          !languageFor(d, path) ||
-          (d.id !== 'angular' && this.route(lease.scope, path, settings)?.id !== d.id)
-        )
-          continue
-        const uri = pathToFileURL(join(lease.scope.cwd, path)).href
-        if (
-          server.documents.get(uri)?.owners.has(lease.leaseId) &&
-          server.documents.get(uri)?.hash === hash
-        )
-          continue
-        if (server.documents.size >= 16 && !server.documents.has(uri)) return
+      for (const doc of lease.desiredDocuments ?? []) {
         signal.throwIfAborted()
-        // oxlint-disable-next-line no-await-in-loop -- Replay a single verified document at a time.
-        const data = await readWorkspaceDocument(lease.scope, path).catch(() => undefined)
+        if (!languageFor(d, doc.relativePath) || lease.cancel.signal.aborted) continue
         if (
-          data?.contentHash !== hash ||
-          lease.cancel.signal.aborted ||
-          lease.documents.get(path) !== hash
+          server.documents.size >= 16 &&
+          !server.documents.has(workspaceFileUri(lease.scope, doc.relativePath))
         )
           continue
-        // oxlint-disable-next-line no-await-in-loop -- Preserve document ownership and version order on replay.
-        await server.sync(lease.leaseId, uri, languageFor(d, path)!, data.content, hash, signal)
+        // oxlint-disable-next-line no-await-in-loop -- Replay never acquires another slot.
+        await this.prepareDocument(lease, doc, signal, { target: server })
       }
     }
   }
-  syncCodeIntelligenceDocuments(input: SyncCodeIntelligenceDocumentsInput, caller: Caller) {
+
+  async syncCodeIntelligenceDocuments(input: SyncCodeIntelligenceDocumentsInput, caller: Caller) {
     const lease = this.lease(input.leaseId, caller)
     if (input.sessionId !== lease.scope.sessionId) throw new Error('Invalid session')
-    const desiredRevision = ++lease.desiredRevision
-    lease.desiredDocuments = input.documents
-    lease.pendingSync?.supersede()
-    delete lease.pendingSync
-    return this.run<SyncCodeIntelligenceDocumentsResult>(
-      25000,
-      (signal, releaseSlot) => {
-        const result = Promise.withResolvers<SyncCodeIntelligenceDocumentsResult>()
-        const start = () => {
-          signal.removeEventListener('abort', remove)
-          lease.syncActive = true
-          void this.syncDocuments(lease, input, desiredRevision, caller, signal)
-            .then(result.resolve, result.reject)
-            .finally(() => {
-              delete lease.syncActive
-              const next = lease.pendingSync
-              delete lease.pendingSync
-              next?.start()
-            })
-        }
-        const remove = () => {
-          if (lease.pendingSync?.start === start) delete lease.pendingSync
-          result.reject(signal.reason)
-        }
-        if (lease.syncActive) {
-          lease.pendingSync = {
-            start,
-            supersede: () => {
-              releaseSlot()
-              signal.removeEventListener('abort', remove)
-              result.resolve({ synced: [], unsupported: [] })
-            },
-          }
-          signal.addEventListener('abort', remove, { once: true })
-        } else start()
-        return result.promise
-      },
-      lease.cancel.signal,
-    )
-  }
-  private async syncDocuments(
-    lease: Lease,
-    input: SyncCodeIntelligenceDocumentsInput,
-    desiredRevision: number,
-    caller: Caller,
-    signal: AbortSignal,
-  ) {
-    const scope = await this.scope(input, caller, signal, true)
-    this.discovery.invalidateConfigOnSync(scope, input.documents)
+    const started = performance.now()
+    const metrics: CodeDiagnostic = {
+      stage: 'sync',
+      outcome: 'ok',
+      remoteRestricted: !!caller.remoteRestricted,
+      acquireMs: 0,
+      cold: false,
+    }
     const result: SyncCodeIntelligenceDocumentsResult = { synced: [], unsupported: [] }
     try {
-      const desired =
-        lease.desiredRevision === desiredRevision ? [] : (lease.desiredDocuments ?? [])
-      const keep = new Set(
-        [...input.documents, ...desired]
-          .filter((d) => !historical(d.sourceKind))
-          .map((d) => pathToFileURL(join(scope.cwd, d.relativePath)).href),
+      return await this.run(
+        25000,
+        async (signal) => {
+          // Publish only admitted snapshots. Only the latest waiter can become the next writer.
+          const docs = input.documents
+          lease.desiredDocuments = docs
+          while (lease.syncActive) {
+            lease.pendingSync?.resolve(false)
+            const gate = Promise.withResolvers<boolean>()
+            lease.pendingSync = gate
+            try {
+              // oxlint-disable-next-line no-await-in-loop -- A wakeup does not reserve the writer.
+              const woken = await until(gate.promise, signal)
+              signal.throwIfAborted()
+              if (!woken || lease.desiredDocuments !== docs) return result
+            } catch (error) {
+              if (lease.pendingSync === gate) delete lease.pendingSync
+              throw error
+            }
+          }
+          lease.syncActive = true
+          try {
+            const scope = await this.scope(input, caller, signal, true)
+            this.discovery.invalidateConfigOnSync(scope, docs)
+            await this.releaseUnwanted(lease)
+            for (const doc of docs) {
+              signal.throwIfAborted()
+              if (lease.desiredDocuments !== docs) break
+              // oxlint-disable-next-line no-await-in-loop -- One document buffer per sync.
+              const prepared = await this.prepareDocument(lease, doc, signal, { metrics })
+              if ('reason' in prepared) {
+                result.unsupported.push({ relativePath: doc.relativePath, reason: prepared.reason })
+                continue
+              }
+              result.synced.push(doc.relativePath)
+              const angular = this.pool.find(scope, 'angular')
+              if (
+                angular &&
+                prepared.server.launch.serverId === 'typescript' &&
+                /\.ts$/iu.test(doc.relativePath)
+              ) {
+                // Optional mirror writes are bounded by the instance's URI queue.
+                void this.prepareDocument(lease, doc, signal, { target: angular }).catch(
+                  () => undefined,
+                )
+              }
+            }
+            if (result.unsupported.length)
+              metrics.outcome = result.synced.length ? 'partial' : 'unsupported'
+            return result
+          } finally {
+            try {
+              await this.releaseUnwanted(
+                lease,
+                lease.desiredDocuments === docs ? result.synced : undefined,
+              )
+            } finally {
+              const next = lease.pendingSync
+              delete lease.pendingSync
+              delete lease.syncActive
+              next?.resolve(true)
+            }
+          }
+        },
+        lease.cancel.signal,
       )
-      for (const path of lease.documents.keys())
-        if (!keep.has(pathToFileURL(join(scope.cwd, path)).href)) lease.documents.delete(path)
-      await Promise.all([...this.pool.servers].map((s) => s.release(lease.leaseId, keep)))
-      for (const doc of input.documents) {
-        signal.throwIfAborted()
-        const { relativePath, sourceKind, expectedContentHash } = doc
-        const reject = (reason: CodeUnsupportedReason) =>
-          result.unsupported.push({ relativePath, reason })
-        if (historical(sourceKind)) {
-          reject('historical_snapshot_unsupported')
-          continue
-        }
-        // oxlint-disable-next-line no-await-in-loop -- Keep at most one disk document resident per sync.
-        const data = await readWorkspaceDocument(scope, relativePath).catch(() => undefined)
-        signal.throwIfAborted()
-        if (
-          !data ||
-          (sourceKind === 'diff_modified' && !expectedContentHash) ||
-          (expectedContentHash && data.contentHash !== expectedContentHash)
-        ) {
-          reject('content_stale')
-          continue
-        }
-        const d = this.route(scope, relativePath)
-        // oxlint-disable-next-line no-await-in-loop -- Server eviction and startup depend on the preceding document.
-        const server = d && (await this.pool.acquire(lease.scope, d, signal, false, relativePath))
-        if (!server || !d) {
-          reject('server_unavailable')
-          continue
-        }
-        const uri = pathToFileURL(data.file).href
-        const sync = (s: LanguageServerInstance) =>
-          this.pool.use(s, () =>
-            s.sync(
-              lease.leaseId,
-              uri,
-              languageFor(d, relativePath)!,
-              data.content,
-              data.contentHash,
-              signal,
-            ),
-          )
-        // oxlint-disable-next-line no-await-in-loop -- Write versions in the order admitted for this lease.
-        if (!(await sync(server))) {
-          reject('server_unavailable')
-          continue
-        }
-        lease.documents.set(relativePath, data.contentHash)
-        const angular = this.pool.find(scope, 'angular')
-        if (angular && d.id === 'typescript' && /\.ts$/iu.test(relativePath))
-          // oxlint-disable-next-line no-await-in-loop -- Send the supplemental copy after the primary accepts this version.
-          await sync(angular).catch(() => false)
-        result.synced.push(relativePath)
-      }
-      return result
+    } catch (error) {
+      metrics.outcome = errorOutcome(error)
+      throw error
     } finally {
-      // Stale and unsupported documents must not keep a previous overlay open.
-      const synced = new Set(result.synced)
-      if (lease.desiredRevision !== desiredRevision) {
-        for (const doc of lease.desiredDocuments ?? [])
-          if (!historical(doc.sourceKind)) synced.add(doc.relativePath)
-      }
-      for (const path of lease.documents.keys()) if (!synced.has(path)) lease.documents.delete(path)
-      const retained = new Set([...synced].map((path) => pathToFileURL(join(scope.cwd, path)).href))
-      await Promise.all([...this.pool.servers].map((s) => s.release(lease.leaseId, retained)))
+      recordCodeDiagnostic(started, metrics, metrics.serverId)
     }
+  }
+  private async releaseUnwanted(lease: Lease, synced?: string[]) {
+    const paths =
+      synced ??
+      lease.desiredDocuments?.filter((d) => !historical(d.sourceKind)).map((d) => d.relativePath) ??
+      []
+    const settings = this.settings()
+    const routes = paths.map((path) => ({ path, id: this.route(lease.scope, path, settings)?.id }))
+    await Promise.all(
+      this.pool.servers.map((server) => {
+        const keep = new Set<string>()
+        for (const { path, id } of routes) {
+          if (
+            id === server.launch.serverId ||
+            (server.launch.serverId === 'angular' && id === 'typescript' && /\.ts$/iu.test(path))
+          )
+            keep.add(workspaceFileUri(lease.scope, path))
+        }
+        return server.release(leaseOwner(lease), keep)
+      }),
+    )
   }
   private async operation<T>(
     input: Query | SearchWorkspaceTextInput,
@@ -666,26 +689,50 @@ export class CodeIntelligenceService {
     operation?.abort()
     return { cancelled: !!operation }
   }
-  searchWorkspaceText(input: SearchWorkspaceTextInput, caller: Caller) {
-    const at = Date.now() + 8000
-    return this.operation(
-      input,
-      caller,
-      8000,
-      (scope, signal) => {
-        // The shared rg owner replaces concurrent calls. Queue within the original deadline.
-        const task = this.searchTail.then(() => {
-          signal.throwIfAborted()
-          return this.search.search(scope, input, signal, at)
-        })
-        this.searchTail = task.then(
-          () => undefined,
-          () => undefined,
-        )
-        return task
-      },
-      true,
-    )
+  async searchWorkspaceText(input: SearchWorkspaceTextInput, caller: Caller) {
+    const started = performance.now()
+    const metrics: CodeDiagnostic = {
+      stage: 'query',
+      queryKind: 'search',
+      outcome: 'ok',
+      remoteRestricted: !!caller.remoteRestricted,
+    }
+    try {
+      const at = Date.now() + 8000
+      const result = await this.operation(
+        input,
+        caller,
+        8000,
+        (scope, signal) => {
+          // The shared rg owner replaces concurrent calls. Queue within the original deadline.
+          const task = this.searchTail.then(() => {
+            signal.throwIfAborted()
+            return this.search.search(scope, input, signal, at)
+          })
+          this.searchTail = task.then(
+            () => undefined,
+            () => undefined,
+          )
+          return task
+        },
+        true,
+      )
+      metrics.partialReason = result.partialReason
+      metrics.outcome =
+        result.partialReason === 'deadline'
+          ? 'timeout'
+          : result.truncated
+            ? 'partial'
+            : result.hits.length
+              ? 'ok'
+              : 'empty'
+      return result
+    } catch (error) {
+      metrics.outcome = errorOutcome(error)
+      throw error
+    } finally {
+      recordCodeDiagnostic(started, metrics)
+    }
   }
   readCodeTarget(input: ReadCodeTargetInput, caller: Caller) {
     const lease = this.lease(input.leaseId, caller)
@@ -694,7 +741,9 @@ export class CodeIntelligenceService {
       async (signal) => {
         await this.scope(input, caller, signal, true)
         return this.grants.read(grantOwner(lease), input.targetId, (generation) =>
-          [...this.pool.servers].some((server) => server.generation === generation && server.ready),
+          [...this.pool.servers].some(
+            (server) => server.generation === generation && server.transportReady,
+          ),
         )
       },
       lease.cancel.signal,
@@ -705,7 +754,7 @@ export class CodeIntelligenceService {
     key: string,
     lease: Lease,
     signal: AbortSignal,
-    work: (stop: AbortSignal) => Promise<CodeResults>,
+    work: (stop: AbortSignal, deadlineAt: number) => Promise<CodeResults>,
   ) {
     signal.throwIfAborted()
     let flight = this.inFlightLocations.get(key)
@@ -714,20 +763,21 @@ export class CodeIntelligenceService {
       flight = undefined
     }
     if (!flight) {
-      if (this.inFlightLocations.size >= 32) throw new Error('Location capacity exceeded')
+      if (this.locationTasks.size >= 32) throw new Error('Location capacity exceeded')
       const cancel = new AbortController()
+      const ms = CODE_INTELLIGENCE_TIMEOUT_MS.query.locations.cold
       const stop = AbortSignal.any([
         this.life.signal,
         lease.cancel.signal,
         cancel.signal,
-        AbortSignal.timeout(25000),
+        AbortSignal.timeout(ms),
       ])
-      const task = work(stop).finally(() => {
-        this.inFlightTasks.delete(task)
+      const task = work(stop, Date.now() + ms).finally(() => {
+        this.locationTasks.delete(task)
         clearTimeout(currentFlight.handoff)
         if (this.inFlightLocations.get(key) === currentFlight) this.inFlightLocations.delete(key)
       })
-      this.inFlightTasks.add(task)
+      this.locationTasks.add(task)
       flight = { cancel, waiters: 0, task }
       const currentFlight = flight
       this.inFlightLocations.set(key, flight)
@@ -752,22 +802,45 @@ export class CodeIntelligenceService {
   private activeServers(lease: Lease) {
     return [...this.pool.servers].filter(
       (s) =>
-        s.ready &&
+        s.transportReady &&
         s.scope.workspaceGeneration === lease.scope.workspaceGeneration &&
-        [...s.documents.values()].some((doc) => doc.owners.has(lease.leaseId)),
+        [...s.documents.values()].some((doc) => doc.owners.has(leaseOwner(lease))),
     )
   }
   private async query(input: Query, caller: Caller) {
     const lease = this.lease(input.leaseId, caller)
-    const revision = lease.desiredRevision
-    const duringSync = !!lease.syncActive
+    const started = performance.now()
+    const owner = 'op:' + randomUUID()
+    const initialIntent = lease.desiredDocuments
     const createResults = () =>
       new CodeResults(this.grants, grantOwner(lease), !!caller.remoteRestricted)
     let results = createResults()
     const kind = 'kind' in input ? input.kind : 'hover'
-    const outerMs = kind === 'hover' ? 20000 : 25000
+    const budget =
+      CODE_INTELLIGENCE_TIMEOUT_MS.query[
+        kind === 'hover'
+          ? 'hover'
+          : kind === 'workspace' || kind === 'document'
+            ? 'symbols'
+            : 'locations'
+      ]
+    const outerMs = budget.cold
+    const metrics: CodeDiagnostic = {
+      stage: 'query',
+      queryKind:
+        kind === 'workspace'
+          ? 'workspace_symbols'
+          : kind === 'document'
+            ? 'document_symbols'
+            : kind,
+      outcome: 'ok',
+      cold: true,
+      acquireMs: 0,
+      remoteRestricted: !!caller.remoteRestricted,
+    }
     const outerDeadlineAt = Date.now() + outerMs
-    const list = kind === 'workspace' || kind === 'document' ? results.symbols : results.locations
+    const symbolQuery = kind === 'workspace' || kind === 'document'
+    let list = symbolQuery ? results.symbols : results.locations
     let value: ReadCodeHoverResult['hover'] = null
     let serverId: string | undefined
     let unsupportedReason: CodeUnsupportedReason | undefined
@@ -785,9 +858,10 @@ export class CodeIntelligenceService {
           // Keep workspace symbol queries on servers with live, caller-owned documents.
           const active = this.activeServers(lease)
           if (!active.length) return reject('server_unavailable')
-          const allWarm = active.every((s) => s.hasCompletedSemanticQuery && !s.isProjectLoading)
+          const allWarm = active.every((s) => s.hasRespondedToQuery && !s.isProjectLoading)
+          metrics.cold = !allWarm
           const workspaceSignal = allWarm
-            ? AbortSignal.any([signal, AbortSignal.timeout(12000)])
+            ? AbortSignal.any([signal, AbortSignal.timeout(budget.warm)])
             : signal
           const providers = active.filter((s) => supported(s, input))
           if (!providers.length) return reject('capability_unsupported')
@@ -800,140 +874,145 @@ export class CodeIntelligenceService {
           }
           return
         }
-        if (!path || !input.contentHash) return reject('content_stale')
-        const data = await readWorkspaceDocument(scope, path).catch(() => undefined)
-        signal.throwIfAborted()
-        if (!data || data.contentHash !== input.contentHash) return reject('content_stale')
-        const d = this.route(scope, path)
-        if (!d) return reject('server_unavailable')
-        const server = await this.pool.acquire(lease.scope, d, signal, false, path)
-        if (!server) return reject('server_unavailable')
-        // An older query must not reopen a document removed by a newer snapshot.
-        if (
-          duringSync ||
-          lease.syncActive ||
-          lease.pendingSync ||
-          revision !== lease.desiredRevision
-        ) {
-          const wanted = lease.desiredDocuments?.find((doc) => doc.relativePath === path)
-          if (
-            lease.syncActive || lease.pendingSync
-              ? !wanted ||
-                historical(wanted.sourceKind) ||
-                (wanted.expectedContentHash && wanted.expectedContentHash !== data.contentHash)
-              : lease.documents.get(path) !== data.contentHash
-          )
-            return reject('content_stale')
+        if (!path || !input.contentHash || !input.sourceKind) return reject('content_stale')
+        const intent = {
+          relativePath: path,
+          expectedContentHash: input.contentHash,
+          sourceKind: input.sourceKind,
         }
-        if (!lease.documents.has(path) && lease.documents.size >= 16)
-          return reject('server_unavailable')
-        const uri = pathToFileURL(data.file).href
-        if (
-          !(await this.pool.use(server, () =>
-            server.sync(
+        try {
+          const prepared = await this.prepareDocument(lease, intent, signal, { owner, metrics })
+          if ('reason' in prepared) return reject(prepared.reason)
+          const { server, uri, doc, version } = prepared
+          serverId = server.launch.serverId
+          if (!supported(server, input)) return reject('capability_unsupported')
+          const warm = server.hasRespondedToQuery && !server.isProjectLoading
+          metrics.cold = !warm
+          const warmMs = budget.warm
+          const queryDeadlineAt = warm
+            ? Math.min(outerDeadlineAt, Date.now() + warmMs)
+            : outerDeadlineAt
+          const querySignal = warm ? AbortSignal.any([signal, AbortSignal.timeout(warmMs)]) : signal
+          const collect = (requestSignal: AbortSignal, output: CodeResults, deadlineAt: number) =>
+            this.pool.use(server, async () => {
+              if (!('kind' in input))
+                value = await hover(server, input, !!caller.remoteRestricted, requestSignal)
+              else await output.collect(server, input, requestSignal)
+              if (
+                output.locations.partialReason ||
+                serverId !== 'typescript' ||
+                !/\.ts$/iu.test(path) ||
+                (kind !== 'references' && kind !== 'definition') ||
+                (kind === 'definition' && output.locations.items.length > 0)
+              )
+                return
+              const remainingMs = deadlineAt - Date.now()
+              if (remainingMs <= 400) {
+                output.locations.partialReason ??= 'supplemental_unavailable'
+                return
+              }
+              const supplementMs =
+                kind === 'references' ? Math.min(2500, remainingMs - 250) : remainingMs - 250
+              const stop = AbortSignal.any([requestSignal, AbortSignal.timeout(supplementMs)])
+              try {
+                if (!(await until(angularWorkspace(scope), stop))) return
+                const angular = descriptors(this.settings(), scope.projectId).find(
+                  (descriptor) => descriptor.id === 'angular',
+                )!
+                const extra = await this.pool.acquire(lease.scope, angular, stop)
+                if (!extra || !supported(extra, input)) throw new Error('Supplement unavailable')
+                const extraOwner = 'op:' + randomUUID()
+                try {
+                  await this.pool.use(extra, async () => {
+                    const copy = await this.prepareDocument(lease, intent, stop, {
+                      target: extra,
+                      owner: extraOwner,
+                    })
+                    if ('reason' in copy) throw new Error('Supplement unavailable')
+                    await output.collect(extra, input, stop)
+                  })
+                } finally {
+                  void extra.release(extraOwner)
+                }
+              } catch {
+                requestSignal.throwIfAborted()
+                output.locations.partialReason ??= 'supplemental_unavailable'
+              }
+            })
+          if ('kind' in input && 'position' in input) {
+            const key = JSON.stringify([
               lease.leaseId,
+              server.generation,
               uri,
-              languageFor(d, path)!,
-              data.content,
-              data.contentHash,
-              signal,
-            ),
-          ))
-        )
-          return reject('server_unavailable')
-        const doc = server.documents.get(uri)
-        if (!doc || doc.hash !== input.contentHash || !doc.owners.has(lease.leaseId))
-          return reject('content_stale')
-        lease.documents.set(path, doc.hash)
-        const version = doc.version
-        serverId = server.launch.serverId
-        if (!supported(server, input)) return reject('capability_unsupported')
-        const warm = server.hasCompletedSemanticQuery && !server.isProjectLoading
-        const warmMs = kind === 'hover' ? 6000 : 12000
-        const queryDeadlineAt = warm
-          ? Math.min(outerDeadlineAt, Date.now() + warmMs)
-          : outerDeadlineAt
-        const querySignal = warm ? AbortSignal.any([signal, AbortSignal.timeout(warmMs)]) : signal
-        const collect = (requestSignal: AbortSignal, output: CodeResults, deadlineAt: number) =>
-          this.pool.use(server, async () => {
-            if (!('kind' in input))
-              value = await hover(server, input, !!caller.remoteRestricted, requestSignal)
-            else await output.collect(server, input, requestSignal)
-            if (
-              output.locations.partialReason ||
-              serverId !== 'typescript' ||
-              !/\.ts$/iu.test(path) ||
-              (kind !== 'references' && kind !== 'definition') ||
-              (kind === 'definition' && output.locations.items.length > 0)
+              version,
+              input.contentHash,
+              input.kind,
+              input.position.line,
+              input.position.character,
+              input.includeDeclaration ?? true,
+              !!caller.remoteRestricted,
+            ])
+            results = await this.sharedLocations(
+              key,
+              lease,
+              querySignal,
+              async (stop, flightDeadlineAt) => {
+                // Keep the committed version open across the preview-to-click handoff.
+                const flightOwner = 'op:' + randomUUID()
+                server.retainDocument(uri, version, input.contentHash, flightOwner)
+                try {
+                  const output = createResults()
+                  await collect(stop, output, flightDeadlineAt)
+                  return output
+                } finally {
+                  await server.release(flightOwner)
+                }
+              },
             )
-              return
-            const remainingMs = deadlineAt - Date.now()
-            if (remainingMs <= 400) {
-              output.locations.partialReason ??= 'supplemental_unavailable'
-              return
-            }
-            const supplementMs =
-              kind === 'references' ? Math.min(2500, remainingMs - 250) : remainingMs - 250
-            const stop = AbortSignal.any([requestSignal, AbortSignal.timeout(supplementMs)])
-            try {
-              if (!(await until(angularWorkspace(scope), stop))) return
-              const angular = descriptors(this.settings(), scope.projectId).find(
-                (descriptor) => descriptor.id === 'angular',
-              )!
-              const extra = await this.pool.acquire(lease.scope, angular, stop)
-              if (!extra || !supported(extra, input)) throw new Error('Supplement unavailable')
-              await this.pool.use(extra, async () => {
-                await this.replay(extra, angular, stop)
-                stop.throwIfAborted()
-                const copy = extra.documents.get(uri)
-                if (!copy?.owners.has(lease.leaseId) || copy.hash !== input.contentHash)
-                  throw new Error('Supplement unavailable')
-                await output.collect(extra, input, stop)
-              })
-            } catch {
-              requestSignal.throwIfAborted()
-              output.locations.partialReason ??= 'supplemental_unavailable'
-            }
-          })
-        if ('kind' in input && 'position' in input) {
-          const key = JSON.stringify([
-            lease.leaseId,
-            server.generation,
-            uri,
-            version,
-            input.contentHash,
-            input.kind,
-            input.position.line,
-            input.position.character,
-            input.includeDeclaration ?? true,
-            !!caller.remoteRestricted,
-          ])
-          results = await this.sharedLocations(key, lease, querySignal, async (stop) => {
-            // A timed-out waiter must never mutate another waiter's result.
-            const output = createResults()
-            await collect(stop, output, queryDeadlineAt)
-            return output
-          })
-        } else await collect(querySignal, results, queryDeadlineAt)
-        if (
-          !server.ready ||
-          server.documents.get(uri) !== doc ||
-          doc.version !== version ||
-          doc.hash !== input.contentHash ||
-          !doc.owners.has(lease.leaseId)
-        ) {
-          value = null
-          results = createResults()
-          reject('content_stale')
+            list = results.locations
+          } else await collect(querySignal, results, queryDeadlineAt)
+          if (
+            !server.transportReady ||
+            server.documents.get(uri) !== doc ||
+            doc.version !== version ||
+            doc.hash !== input.contentHash ||
+            !doc.owners.has(owner) ||
+            (initialIntent !== lease.desiredDocuments &&
+              !lease.desiredDocuments?.some(
+                (item) =>
+                  item.relativePath === path &&
+                  !historical(item.sourceKind) &&
+                  (!item.expectedContentHash || item.expectedContentHash === input.contentHash),
+              ))
+          ) {
+            value = null
+            results = createResults()
+            list = symbolQuery ? results.symbols : results.locations
+            reject('content_stale')
+          }
+        } finally {
+          await Promise.all(this.pool.servers.map((s) => s.release(owner)))
         }
       })
+      metrics.outcome = unsupportedReason
+        ? 'unsupported'
+        : list.partialReason
+          ? 'partial'
+          : (kind === 'hover' ? !!value : !!list.items.length)
+            ? 'ok'
+            : 'empty'
     } catch (error) {
-      const timeout = error instanceof Error && error.name === 'TimeoutError'
+      metrics.outcome = errorOutcome(error)
+      const timeout = metrics.outcome === 'timeout'
       if ((!admitted && !timeout) || (error instanceof Error && error.name === 'AbortError'))
         throw error
       if (supplement) list.partialReason = 'supplemental_unavailable'
       else if (timeout && kind !== 'hover') list.partialReason = 'deadline'
       else reject('server_unavailable')
+    } finally {
+      metrics.partialReason = list.partialReason
+      metrics.unsupportedReason = unsupportedReason
+      recordCodeDiagnostic(started, metrics, serverId ?? metrics.serverId)
     }
     return { results, value, serverId, unsupportedReason }
   }
@@ -976,6 +1055,7 @@ export class CodeIntelligenceService {
         this.discovery.dispose(at),
         this.search.dispose(at),
         Promise.allSettled(this.inFlightTasks),
+        Promise.allSettled(this.locationTasks),
       ]),
       deadline(at),
     )

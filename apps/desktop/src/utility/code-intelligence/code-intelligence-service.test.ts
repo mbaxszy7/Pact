@@ -1,11 +1,10 @@
 import { createHash } from 'node:crypto'
-import { access } from 'node:fs/promises'
-import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { access, chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { defaultBuiltInAdvisorRole } from '@pact/contracts'
+import { defaultBuiltInAdvisorRole, type CodeIntelligenceChanged } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 
 import type { RuntimePreparation } from '../runtime-preparation/runtime-preparation'
@@ -116,7 +115,7 @@ async function setupWorkspace() {
     prepareEnvironment: async () => undefined,
   } as unknown as RuntimePreparation
 
-  const events: unknown[] = []
+  const events: CodeIntelligenceChanged[] = []
   const service = new CodeIntelligenceService(db, manager, runtime, (ev) => events.push(ev))
   cleanups.push(() => service.dispose(Date.now() + 4000))
 
@@ -134,7 +133,11 @@ describe('CodeIntelligenceService', () => {
 
     const attached = await service.attachCodeIntelligence({ sessionId: session.id }, localCaller)
     expect(attached.projectId).toBe('proj-ci')
-    const tsStatus = attached.statuses.find((s) => s.serverId === 'typescript')
+    const initialStatus = await service.getCodeIntelligenceStatus(
+      { sessionId: session.id, leaseId: attached.leaseId },
+      localCaller,
+    )
+    const tsStatus = initialStatus.statuses.find((s) => s.serverId === 'typescript')
     expect(tsStatus?.availability).toBe('builtin')
 
     // 4-row Diff truth + stale hash check + src/credentials/ allowed (A8)
@@ -440,16 +443,15 @@ process.stdin.on('data', (chunk) => {
       { sessionId: session.id },
       remoteCaller,
     )
-    const remoteCustom = remoteAttach.statuses.find((s) => s.serverId === 'mini-custom')
-    expect(remoteCustom?.availability).toBe('available')
-    expect(remoteCustom?.executablePath).toBeUndefined()
-    expect(remoteCustom?.nodeExecutablePath).toBeUndefined()
-    expect(remoteCustom?.displayName).toBe('mini-custom')
-
     const remoteStatus = await service.getCodeIntelligenceStatus(
       { sessionId: session.id, leaseId: remoteAttach.leaseId },
       remoteCaller,
     )
+    const remoteCustom = remoteStatus.statuses.find((s) => s.serverId === 'mini-custom')
+    expect(remoteCustom?.availability).toBe('available')
+    expect(remoteCustom?.executablePath).toBeUndefined()
+    expect(remoteCustom?.nodeExecutablePath).toBeUndefined()
+    expect(remoteCustom?.displayName).toBe('mini-custom')
     expect(remoteStatus.customServers).toEqual([])
 
     // Remote hover preserves legitimate slashes/tags (F1), strips file:/// URI, and survives interleaved $/cancelRequest (F6)
@@ -664,7 +666,11 @@ process.stdin.on('data', (chunk) => {
     )
 
     const attached = await service.attachCodeIntelligence({ sessionId: session.id }, localCaller)
-    const tsStatus = attached.statuses.find((s) => s.serverId === 'typescript')
+    const initialStatus = await service.getCodeIntelligenceStatus(
+      { sessionId: session.id, leaseId: attached.leaseId },
+      localCaller,
+    )
+    const tsStatus = initialStatus.statuses.find((s) => s.serverId === 'typescript')
     expect(tsStatus?.availability).toBe('builtin')
     expect(tsStatus?.engineKind).toBe('ts-legacy')
     expect(tsStatus?.nodeExecutablePath).toBeTruthy()
@@ -1414,7 +1420,6 @@ process.stdin.on('data', (chunk) => {
     await defPreview
     await Promise.all(hoverPromises)
 
-    const { readFile } = await import('node:fs/promises')
     expect(JSON.parse(await readFile(metricsFile, 'utf8'))).toEqual({
       defCalls: 1,
       sawWorkDoneProgress: true,
@@ -1523,7 +1528,6 @@ process.exit(1);
       localCaller,
     )
     expect(hoverDuringBackoff.unsupportedReason).toBe('server_unavailable')
-    const { readFile } = await import('node:fs/promises')
     expect((await readFile(spawnCountFile, 'utf8')).length).toBe(1)
 
     // Explicit reprobe clears the failure record immediately
@@ -1759,13 +1763,21 @@ process.stdin.on('data', (chunk) => {
     const prevPath = process.env.PATH
     process.env.PATH = hungDirs.join(process.platform === 'win32' ? ';' : ':')
     try {
-      const startedAt = Date.now()
+      const attachStartedAt = Date.now()
       const hungAttach = await hungWs.service.attachCodeIntelligence(
         { sessionId: hungWs.session.id },
         localCaller,
       )
-      expect(Date.now() - startedAt).toBeLessThan(8500)
-      const ts = hungAttach.statuses.find((s) => s.serverId === 'typescript')
+      // Lightweight attach must not block on hung PATH probes (R07)
+      expect(Date.now() - attachStartedAt).toBeLessThan(2000)
+
+      const statusStartedAt = Date.now()
+      const hungStatus = await hungWs.service.getCodeIntelligenceStatus(
+        { sessionId: hungWs.session.id, leaseId: hungAttach.leaseId },
+        localCaller,
+      )
+      expect(Date.now() - statusStartedAt).toBeLessThan(8500)
+      const ts = hungStatus.statuses.find((s) => s.serverId === 'typescript')
       expect(ts?.availability).toBe('builtin')
       expect(ts?.engineKind).toBe('tsgo')
       expect(ts?.compatibilityIssue).toBe('node_incompatible')
@@ -1774,4 +1786,458 @@ process.stdin.on('data', (chunk) => {
       else process.env.PATH = prevPath
     }
   }, 20000)
+
+  it('enforces holistic ownership: F2 temporary query release, F5 shared discovery cancel isolation, F6 two-slot concurrency, reportedPhase progress lifecycle, and crash failed backoff', async () => {
+    const { dir, session, service, events } = await setupWorkspace()
+    const extDir = await mkdtemp(join(tmpdir(), 'pact-holistic-lsp-'))
+    cleanups.push(() => rm(extDir, { recursive: true, force: true }))
+
+    const logFile = join(extDir, 'lsp-events.jsonl')
+    const progressGate = join(extDir, 'end-progress.flag')
+    const crashFlag = join(extDir, 'crash.flag')
+    const fastServerScript = join(extDir, 'fast-progress-lsp.mjs')
+    const slowServerScript = join(extDir, 'slow-start-lsp.mjs')
+
+    await writeFile(
+      fastServerScript,
+      `
+import { appendFileSync, existsSync } from 'node:fs';
+let buf = Buffer.alloc(0);
+let progressArmed = false;
+function log(entry) { appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(entry) + '\\n'); }
+function send(msg) {
+  const s = JSON.stringify(msg);
+  process.stdout.write('Content-Length: ' + Buffer.byteLength(s) + '\\r\\n\\r\\n' + s);
+}
+process.stdin.on('data', (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  for (;;) {
+    const idx = buf.indexOf('\\r\\n\\r\\n');
+    if (idx < 0) break;
+    const m = /Content-Length:\\s*(\\d+)/i.exec(buf.subarray(0, idx).toString('utf8'));
+    if (!m) break;
+    const len = Number(m[1]);
+    if (buf.length < idx + 4 + len) break;
+    const msg = JSON.parse(buf.subarray(idx + 4, idx + 4 + len).toString('utf8'));
+    buf = buf.subarray(idx + 4 + len);
+    if (msg.method === 'initialize') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { capabilities: { textDocumentSync: 1, hoverProvider: true } } });
+    } else if (msg.method === 'textDocument/didOpen') {
+      log({ method: 'didOpen', uri: msg.params.textDocument.uri, text: msg.params.textDocument.text });
+      if (!progressArmed) {
+        progressArmed = true;
+        send({ jsonrpc: '2.0', method: '$/progress', params: { token: 'load-1', value: { kind: 'begin', title: 'Indexing' } } });
+        let ended = false;
+        const timer = setInterval(() => {
+          if (existsSync(${JSON.stringify(crashFlag)})) {
+            clearInterval(timer);
+            process.exit(1);
+          }
+          if (!ended && existsSync(${JSON.stringify(progressGate)})) {
+            ended = true;
+            send({ jsonrpc: '2.0', method: '$/progress', params: { token: 'load-1', value: { kind: 'end' } } });
+          }
+        }, 40);
+      }
+    } else if (msg.method === 'textDocument/didClose') {
+      log({ method: 'didClose', uri: msg.params.textDocument.uri });
+    } else if (msg.method === 'textDocument/hover') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { contents: { kind: 'markdown', value: 'ok-hover' } } });
+    } else if (msg.method === 'shutdown') {
+      send({ jsonrpc: '2.0', id: msg.id, result: null });
+    } else if (msg.method === 'exit') {
+      process.exit(0);
+    }
+  }
+});
+`,
+    )
+
+    // Second server delays initialize by 1800ms to prove Slot 2 does NOT block fast Server 1 (F6)
+    await writeFile(
+      slowServerScript,
+      `
+let buf = Buffer.alloc(0);
+function send(msg) {
+  const s = JSON.stringify(msg);
+  process.stdout.write('Content-Length: ' + Buffer.byteLength(s) + '\\r\\n\\r\\n' + s);
+}
+process.stdin.on('data', (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  for (;;) {
+    const idx = buf.indexOf('\\r\\n\\r\\n');
+    if (idx < 0) break;
+    const m = /Content-Length:\\s*(\\d+)/i.exec(buf.subarray(0, idx).toString('utf8'));
+    if (!m) break;
+    const len = Number(m[1]);
+    if (buf.length < idx + 4 + len) break;
+    const msg = JSON.parse(buf.subarray(idx + 4, idx + 4 + len).toString('utf8'));
+    buf = buf.subarray(idx + 4 + len);
+    if (msg.method === 'initialize') {
+      setTimeout(() => send({ jsonrpc: '2.0', id: msg.id, result: { capabilities: { textDocumentSync: 1, hoverProvider: true } } }), 1800);
+    } else if (msg.method === 'textDocument/hover') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { contents: { kind: 'markdown', value: 'slow-hover' } } });
+    } else if (msg.method === 'shutdown') {
+      send({ jsonrpc: '2.0', id: msg.id, result: null });
+    } else if (msg.method === 'exit') {
+      process.exit(0);
+    }
+  }
+});
+`,
+    )
+
+    await writeFile(join(dir, 'src/a.fast'), 'alpha = 1\n')
+    await writeFile(join(dir, 'src/b.fast'), 'beta = 2\n')
+    await writeFile(join(dir, 'src/s.slow'), 'gamma = 3\n')
+
+    const c1 = await service.configureCodeIntelligenceServer(
+      {
+        action: 'upsert_custom_server',
+        expectedRevision: 0,
+        sessionId: session.id,
+        server: {
+          id: 'fast-custom',
+          displayName: 'Fast Custom',
+          languageIds: ['fast'],
+          fileExtensions: ['.fast'],
+          executablePath: fastServerScript,
+          nodeExecutablePath: process.execPath,
+          args: [],
+          enabled: true,
+          scope: 'project',
+          projectId: 'proj-ci',
+          trustedWorkspace: true,
+        },
+      },
+      localCaller,
+    )
+    expect(c1?.revision).toBe(1)
+    const c2 = await service.configureCodeIntelligenceServer(
+      {
+        action: 'upsert_custom_server',
+        expectedRevision: 1,
+        sessionId: session.id,
+        server: {
+          id: 'slow-custom',
+          displayName: 'Slow Custom',
+          languageIds: ['slow'],
+          fileExtensions: ['.slow'],
+          executablePath: slowServerScript,
+          nodeExecutablePath: process.execPath,
+          args: [],
+          enabled: true,
+          scope: 'project',
+          projectId: 'proj-ci',
+          trustedWorkspace: true,
+        },
+      },
+      localCaller,
+    )
+    expect(c2?.revision).toBe(2)
+
+    const attached = await service.attachCodeIntelligence({ sessionId: session.id }, localCaller)
+
+    // 1. F6 Two-slot concurrency: start slow-custom in background (1800ms initialize) while fast-custom starts in parallel!
+    const slowSync = service.syncCodeIntelligenceDocuments(
+      {
+        sessionId: session.id,
+        leaseId: attached.leaseId,
+        documents: [
+          {
+            relativePath: 'src/s.slow',
+            expectedContentHash: sha256('gamma = 3\n'),
+            sourceKind: 'file',
+          },
+        ],
+      },
+      localCaller,
+    )
+    await new Promise((r) => setTimeout(r, 80))
+
+    // Attach second lease and start fast-custom immediately -> must finish well BEFORE slow-custom's 1800ms handshake!
+    const attached2 = await service.attachCodeIntelligence({ sessionId: session.id }, localCaller)
+    const fastStart = Date.now()
+    const fastSync = await service.syncCodeIntelligenceDocuments(
+      {
+        sessionId: session.id,
+        leaseId: attached2.leaseId,
+        documents: [
+          {
+            relativePath: 'src/b.fast',
+            expectedContentHash: sha256('beta = 2\n'),
+            sourceKind: 'file',
+          },
+        ],
+      },
+      localCaller,
+    )
+    expect(fastSync.synced).toEqual(['src/b.fast'])
+    expect(Date.now() - fastStart).toBeLessThan(1200)
+    await slowSync
+
+    // 2. R05: $/progress begin keeps reportedPhase = 'initializing' while STILL serving queued hover queries!
+    await vi.waitFor(async () => {
+      const st = await service.getCodeIntelligenceStatus(
+        { sessionId: session.id, leaseId: attached2.leaseId },
+        localCaller,
+      )
+      expect(st.statuses.find((s) => s.serverId === 'fast-custom')?.phase).toBe('initializing')
+    })
+
+    // 3. F2: Late query for removed/unsynced file `src/a.fast` works via temporary hold and immediately sends didClose!
+    const lateHover = await service.readCodeHover(
+      {
+        sessionId: session.id,
+        leaseId: attached2.leaseId,
+        operationId: 'op-late-a',
+        relativePath: 'src/a.fast',
+        contentHash: sha256('alpha = 1\n'),
+        sourceKind: 'file',
+        position: { line: 0, character: 1 },
+      },
+      localCaller,
+    )
+    expect(lateHover.hover?.markdown).toBe('ok-hover')
+
+    await vi.waitFor(async () => {
+      const raw = await readFile(logFile, 'utf8')
+      const lines = raw
+        .trim()
+        .split('\n')
+        .map((line) => {
+          const parsed: unknown = JSON.parse(line)
+          return typeof parsed === 'object' && parsed !== null
+            ? {
+                method: Reflect.get(parsed, 'method'),
+                uri: Reflect.get(parsed, 'uri'),
+              }
+            : { method: undefined, uri: undefined }
+        })
+      expect(
+        lines.some(
+          (e) =>
+            e.method === 'didClose' && typeof e.uri === 'string' && e.uri.endsWith('/src/a.fast'),
+        ),
+      ).toBe(true)
+    })
+
+    // 4. R05 auto-convergence: $/progress end transitions reportedPhase -> 'ready' without any user query!
+    await writeFile(progressGate, 'done')
+    await vi.waitFor(async () => {
+      const st = await service.getCodeIntelligenceStatus(
+        { sessionId: session.id, leaseId: attached2.leaseId },
+        localCaller,
+      )
+      expect(st.statuses.find((s) => s.serverId === 'fast-custom')?.phase).toBe('ready')
+    })
+
+    // 5. F1: Cross-lease monotonic disk verification — Lease A holding stale hash H1 cannot overwrite newer disk H2 committed by Lease B!
+    const monoFile = 'src/mono.fast'
+    const textOld = 'export const v = 1\n'
+    const textNew = 'export const v = 2\n'
+    await writeFile(join(dir, monoFile), textNew)
+    const syncBNew = await service.syncCodeIntelligenceDocuments(
+      {
+        sessionId: session.id,
+        leaseId: attached2.leaseId,
+        documents: [
+          {
+            relativePath: monoFile,
+            expectedContentHash: sha256(textNew),
+            sourceKind: 'file',
+          },
+        ],
+      },
+      localCaller,
+    )
+    expect(syncBNew.synced).toEqual([monoFile])
+    const syncAStale = await service.syncCodeIntelligenceDocuments(
+      {
+        sessionId: session.id,
+        leaseId: attached.leaseId,
+        documents: [
+          {
+            relativePath: monoFile,
+            expectedContentHash: sha256(textOld),
+            sourceKind: 'file',
+          },
+        ],
+      },
+      localCaller,
+    )
+    expect(syncAStale.synced).toEqual([])
+    expect(syncAStale.unsupported).toEqual([{ relativePath: monoFile, reason: 'content_stale' }])
+
+    // 6. F5: Concurrent status discovery survives one owner releasing while sibling caller completes cleanly!
+    const extraCaller = {
+      ownerKey: 'local-temp',
+      connectionId: 'main-temp',
+      remoteRestricted: false,
+    }
+    const [resA, resB] = await Promise.allSettled([
+      (async () => {
+        const p = service.getCodeIntelligenceStatus({ sessionId: session.id }, extraCaller)
+        void service.releaseOwnerLeases(extraCaller)
+        return p
+      })(),
+      service.getCodeIntelligenceStatus(
+        { sessionId: session.id, leaseId: attached2.leaseId },
+        localCaller,
+      ),
+    ])
+    expect(
+      resB.status === 'fulfilled' && resB.value.statuses.some((s) => s.serverId === 'fast-custom'),
+    ).toBe(true)
+    expect(resA.status === 'fulfilled' || resA.status === 'rejected').toBe(true)
+
+    // 7. F6 runtime crash transitions phase -> 'failed' (with 3s backoff), NOT silently 'idle'!
+    await writeFile(crashFlag, 'boom')
+    await vi.waitFor(
+      async () => {
+        const st = await service.getCodeIntelligenceStatus(
+          { sessionId: session.id, leaseId: attached2.leaseId },
+          localCaller,
+        )
+        expect(st.statuses.find((s) => s.serverId === 'fast-custom')?.phase).toBe('failed')
+      },
+      { timeout: 6000 },
+    )
+    expect(
+      events.some((ev) =>
+        ev.statuses?.some((s) => s.serverId === 'fast-custom' && s.phase === 'failed'),
+      ),
+    ).toBe(true)
+  }, 25000)
+
+  it('never permanently locks lease.syncActive when a pendingSync waiter is superseded or aborted concurrently with sync #1 finishing', async () => {
+    const { dir, session, service } = await setupWorkspace()
+    const extDir = await mkdtemp(join(tmpdir(), 'pact-sync-race-'))
+    cleanups.push(() => rm(extDir, { recursive: true, force: true }))
+    const slowStartScript = join(extDir, 'slow-init-lsp.mjs')
+    await writeFile(
+      slowStartScript,
+      `
+let buf = Buffer.alloc(0);
+function send(msg) {
+  const s = JSON.stringify(msg);
+  process.stdout.write('Content-Length: ' + Buffer.byteLength(s) + '\\r\\n\\r\\n' + s);
+}
+process.stdin.on('data', (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  for (;;) {
+    const idx = buf.indexOf('\\r\\n\\r\\n');
+    if (idx < 0) break;
+    const m = /Content-Length:\\s*(\\d+)/i.exec(buf.subarray(0, idx).toString('utf8'));
+    if (!m) break;
+    const len = Number(m[1]);
+    if (buf.length < idx + 4 + len) break;
+    const msg = JSON.parse(buf.subarray(idx + 4, idx + 4 + len).toString('utf8'));
+    buf = buf.subarray(idx + 4 + len);
+    if (msg.method === 'initialize') {
+      setTimeout(() => send({ jsonrpc: '2.0', id: msg.id, result: { capabilities: { textDocumentSync: 1, hoverProvider: true } } }), 120);
+    } else if (msg.method === 'shutdown') {
+      send({ jsonrpc: '2.0', id: msg.id, result: null });
+    } else if (msg.method === 'exit') {
+      process.exit(0);
+    }
+  }
+});
+`,
+    )
+    await writeFile(join(dir, 'src/a.sync'), 'a = 1\n')
+    await writeFile(join(dir, 'src/b.sync'), 'b = 2\n')
+    await writeFile(join(dir, 'src/c.sync'), 'c = 3\n')
+
+    await service.configureCodeIntelligenceServer(
+      {
+        action: 'upsert_custom_server',
+        expectedRevision: 0,
+        sessionId: session.id,
+        server: {
+          id: 'sync-custom',
+          displayName: 'Sync Custom',
+          languageIds: ['sync'],
+          fileExtensions: ['.sync'],
+          executablePath: slowStartScript,
+          nodeExecutablePath: process.execPath,
+          args: [],
+          enabled: true,
+          scope: 'project',
+          projectId: 'proj-ci',
+          trustedWorkspace: true,
+        },
+      },
+      localCaller,
+    )
+
+    const attached = await service.attachCodeIntelligence({ sessionId: session.id }, localCaller)
+    // Start Sync #1 (holds lease.syncActive while server initializes), queue Sync #2, then supersede/release race
+    const sync1 = service.syncCodeIntelligenceDocuments(
+      {
+        sessionId: session.id,
+        leaseId: attached.leaseId,
+        documents: [
+          {
+            relativePath: 'src/a.sync',
+            expectedContentHash: sha256('a = 1\n'),
+            sourceKind: 'file',
+          },
+        ],
+      },
+      localCaller,
+    )
+    const sync2 = service.syncCodeIntelligenceDocuments(
+      {
+        sessionId: session.id,
+        leaseId: attached.leaseId,
+        documents: [
+          {
+            relativePath: 'src/b.sync',
+            expectedContentHash: sha256('b = 2\n'),
+            sourceKind: 'file',
+          },
+        ],
+      },
+      localCaller,
+    )
+    // Sync #3 supersedes Sync #2 while Sync #1 is still in flight; all must settle cleanly without locking syncActive.
+    const sync3 = service.syncCodeIntelligenceDocuments(
+      {
+        sessionId: session.id,
+        leaseId: attached.leaseId,
+        documents: [
+          {
+            relativePath: 'src/c.sync',
+            expectedContentHash: sha256('c = 3\n'),
+            sourceKind: 'file',
+          },
+        ],
+      },
+      localCaller,
+    )
+    const [r1, r2, r3] = await Promise.all([sync1, sync2, sync3])
+    expect(r1.synced).toEqual([])
+    expect(r2.synced).toEqual([])
+    expect(r3.synced).toEqual(['src/c.sync'])
+
+    // Subsequent Sync #4 on the same lease completes immediately (<2s), proving syncActive is cleared.
+    const startedAt = Date.now()
+    const r4 = await service.syncCodeIntelligenceDocuments(
+      {
+        sessionId: session.id,
+        leaseId: attached.leaseId,
+        documents: [
+          {
+            relativePath: 'src/a.sync',
+            expectedContentHash: sha256('a = 1\n'),
+            sourceKind: 'file',
+          },
+        ],
+      },
+      localCaller,
+    )
+    expect(r4.synced).toEqual(['src/a.sync'])
+    expect(Date.now() - startedAt).toBeLessThan(2000)
+  }, 15000)
 })

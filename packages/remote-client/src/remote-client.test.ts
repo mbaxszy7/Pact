@@ -329,6 +329,7 @@ describe('@pact/remote-client pure WebCrypto primitives', () => {
       expect(REMOTE_MEDIA_TIMEOUT_METHODS.has(method)).toBe(true)
     }
     expect(REMOTE_RPC_TIMEOUT_MS.codeIntelligence).toBe(35_000)
+    expect(REMOTE_RPC_TIMEOUT_MS.codeIntelligenceQuery).toBe(60_000)
     expect(REMOTE_MEDIA_TIMEOUT_METHODS.has('code-trail.read.request')).toBe(false)
     for (const method of [
       'session-worktree.bind.request',

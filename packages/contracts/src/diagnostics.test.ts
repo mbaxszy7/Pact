@@ -250,6 +250,41 @@ describe('Diagnostic trust contract', () => {
       }).success,
     ).toBe(false)
   })
+  it('accepts structured code_intelligence diagnostics and rejects unsafe extra fields', () => {
+    const valid = diagnosticEventSchema.parse({
+      operation: 'code_intelligence',
+      phase: 'timeout',
+      level: 'warn',
+      durationMs: 45_010,
+      code: 'TIMEOUT',
+      codeIntelligence: {
+        serverId: 'typescript',
+        engineKind: 'ts-legacy',
+        stage: 'query',
+        queryKind: 'hover',
+        outcome: 'timeout',
+        cold: true,
+        acquireMs: 1200,
+        remoteRestricted: true,
+      },
+    })
+    expect(valid.operation).toBe('code_intelligence')
+    expect(valid.codeIntelligence?.acquireMs).toBe(1200)
+
+    expect(
+      diagnosticEventSchema.safeParse({
+        operation: 'code_intelligence',
+        phase: 'failed',
+        codeIntelligence: {
+          serverId: 'typescript',
+          stage: 'query',
+          outcome: 'failed',
+          relativePath: 'src/secret.ts',
+        },
+      }).success,
+    ).toBe(false)
+  })
+
   it('has a fixed safe name for every accepted Utility operation', () => {
     const names = utilityRequestSchema.options.map((option) => option.shape.type.value)
     expect(new Set(diagnosticRequestTypeSchema.options)).toEqual(new Set(names))
