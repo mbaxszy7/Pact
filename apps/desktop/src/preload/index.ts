@@ -131,6 +131,10 @@ const onAppearanceSettingsChanged: NonNullable<DesktopBridge['onAppearanceSettin
     false,
     guards.projectAppearance,
   )
+const onKeybindingsSettingsChanged: NonNullable<DesktopBridge['onKeybindingsSettingsChanged']> =
+  eventSubscription(IPC_CHANNELS.keybindingsChanged, guards.keybindingsSettings, 'business')
+const onOpenSettingsRequested: NonNullable<DesktopBridge['onOpenSettingsRequested']> =
+  eventSubscription(IPC_CHANNELS.appOpenSettings, guards.openSettingsRequest, 'business')
 const onLocaleChanged: NonNullable<DesktopBridge['onLocaleChanged']> = eventSubscription(
   IPC_CHANNELS.localeChanged,
   guards.localeSnapshot,
@@ -566,6 +570,10 @@ const bridge: DesktopBridge = {
   updateAppearanceSettings: (input) => invoke(IPC_CHANNELS.appearanceUpdate, input),
   resetAppearanceSettings: (input) => invoke(IPC_CHANNELS.appearanceReset, input),
   onAppearanceSettingsChanged,
+  getKeybindingsSettings: () => invoke(IPC_CHANNELS.keybindingsGet),
+  updateKeybindingsSettings: (input) => invoke(IPC_CHANNELS.keybindingsUpdate, input),
+  onKeybindingsSettingsChanged,
+  onOpenSettingsRequested,
   initialLocale: readInitialLocale(),
   getLocaleSettings: () => invoke(IPC_CHANNELS.localeGet),
   updateLocaleSettings: (input) => invoke(IPC_CHANNELS.localeUpdate, input),

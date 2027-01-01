@@ -22,6 +22,7 @@ import {
   LAZY_SURFACE_FALLBACK,
   LocalTelemetrySettingsView,
   RemoteControlSettingsView,
+  ShortcutsSettingsView,
   SkillsSettingsView,
 } from './lazy-views'
 
@@ -80,6 +81,8 @@ export function AppSettingsSurface({
           onRetry={appearance.retry}
           platform={runtime.appInfo?.platform}
         />
+      ) : page === 'shortcuts' ? (
+        <ShortcutsSettingsView />
       ) : page === 'remote-control' ? (
         <RemoteControlSettingsView flow={remoteControl} />
       ) : page === 'local-telemetry' && localTelemetry.enabled ? (

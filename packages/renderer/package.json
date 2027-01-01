@@ -16,6 +16,8 @@
     "@pact/contracts": "workspace:*",
     "@pact/i18n": "workspace:*",
     "@pact/shared": "workspace:*",
+    "@tanstack/hotkeys": "1.1.0",
+    "@tanstack/react-hotkeys": "1.1.0",
     "@tanstack/react-query": "5.102.8",
     "@tanstack/react-virtual": "3.14.13",
     "@xterm/addon-fit": "0.11.0",

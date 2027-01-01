@@ -20,12 +20,18 @@ import {
   type TerminalSummary,
 } from '@pact/contracts'
 
+import {
+  appendShortcutToTooltip,
+  useKeybinding,
+  useShortcutLabel,
+} from '../../app/keybindings/KeybindingsProvider'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { hidePopoverSafely } from '../conversation/conversation-view-helpers'
 import { ScrollArea } from '../ui/ScrollArea'
 import { ProjectScriptsSplitButton } from './ProjectScriptsControl'
 import {
   attachTerminalViewToSlot,
+  clearCachedTerminalView,
   detachTerminalView,
   fitAndResizeTerminalView,
   focusTerminalView,
@@ -839,6 +845,85 @@ export function TerminalPanel({
     onTakeOverControl,
   )
   const showTakeoverBar = showRemoteObserverTakeover || showLocalRemoteControlledTakeover
+  const closeTerminalShortcutLabel = useShortcutLabel('terminal.close', platform)
+  const newTerminalShortcutLabel = useShortcutLabel('terminal.new', platform)
+  const maximizeTerminalShortcutLabel = useShortcutLabel('terminal.toggleMaximize', platform)
+  const hideTerminalShortcutLabel = useShortcutLabel('terminal.toggle', platform)
+  const terminalShortcutsEnabled = visible && active && !nativePresentationSuspended
+
+  useKeybinding(
+    'terminal.close',
+    () => {
+      if (readOnly || !activeTerminal) return false
+      onRequestCloseTab(activeTerminal.id)
+      return true
+    },
+    {
+      enabled: Boolean(terminalShortcutsEnabled && !readOnly && activeTerminal),
+      scopeRef: panelRef,
+      platformHint: platform,
+    },
+  )
+
+  useKeybinding(
+    'terminal.previousTab',
+    () => {
+      if (terminals.length <= 1 || !activeTerminal) return false
+      const idx = terminals.findIndex((item) => item.id === activeTerminal.id)
+      const prev = terminals[(Math.max(0, idx) - 1 + terminals.length) % terminals.length]!
+      onSelectTab(prev.id)
+      focusTerminalView(prev.id)
+      return true
+    },
+    {
+      enabled: Boolean(terminalShortcutsEnabled && terminals.length > 1 && activeTerminal),
+      scopeRef: panelRef,
+      platformHint: platform,
+    },
+  )
+
+  useKeybinding(
+    'terminal.nextTab',
+    () => {
+      if (terminals.length <= 1 || !activeTerminal) return false
+      const idx = terminals.findIndex((item) => item.id === activeTerminal.id)
+      const next = terminals[(Math.max(0, idx) + 1) % terminals.length]!
+      onSelectTab(next.id)
+      focusTerminalView(next.id)
+      return true
+    },
+    {
+      enabled: Boolean(terminalShortcutsEnabled && terminals.length > 1 && activeTerminal),
+      scopeRef: panelRef,
+      platformHint: platform,
+    },
+  )
+
+  useKeybinding(
+    'terminal.toggleMaximize',
+    () => {
+      onToggleMaximize()
+    },
+    {
+      enabled: terminalShortcutsEnabled,
+      scopeRef: panelRef,
+      platformHint: platform,
+    },
+  )
+
+  useKeybinding(
+    'terminal.clear',
+    () => {
+      if (!activeTerminal) return false
+      clearCachedTerminalView(activeTerminal.id)
+      return true
+    },
+    {
+      enabled: Boolean(terminalShortcutsEnabled && activeTerminal),
+      scopeRef: panelRef,
+      platformHint: platform,
+    },
+  )
 
   return (
     <section
@@ -984,7 +1069,10 @@ export function TerminalPanel({
                           type="button"
                           className="pact-terminal-tab-close"
                           aria-label={t('terminal.tab.close', { title: tabTitle })}
-                          title={t('terminal.tab.close', { title: tabTitle })}
+                          title={appendShortcutToTooltip(
+                            t('terminal.tab.close', { title: tabTitle }),
+                            closeTerminalShortcutLabel,
+                          )}
                           onClick={(event) => {
                             event.stopPropagation()
                             onRequestCloseTab(tab.id)
@@ -1009,9 +1097,12 @@ export function TerminalPanel({
                   title={
                     !canAddMore
                       ? t('terminal.max_tabs', { max: MAX_TERMINALS_PER_PROJECT })
-                      : activeWorktreeBranch
-                        ? t('terminal.new_in_worktree_title', { branch: activeWorktreeBranch })
-                        : t('terminal.new')
+                      : appendShortcutToTooltip(
+                          activeWorktreeBranch
+                            ? t('terminal.new_in_worktree_title', { branch: activeWorktreeBranch })
+                            : t('terminal.new'),
+                          newTerminalShortcutLabel,
+                        )
                   }
                   disabled={busy || !canAddMore}
                   onClick={onCreateTab}
@@ -1168,7 +1259,10 @@ export function TerminalPanel({
                   className="pact-terminal-icon-btn"
                   aria-label={uiState.maximized ? t('terminal.restore') : t('terminal.maximize')}
                   aria-pressed={uiState.maximized}
-                  title={uiState.maximized ? t('terminal.restore') : t('terminal.maximize')}
+                  title={appendShortcutToTooltip(
+                    uiState.maximized ? t('terminal.restore') : t('terminal.maximize'),
+                    maximizeTerminalShortcutLabel,
+                  )}
                   onClick={onToggleMaximize}
                 >
                   {uiState.maximized ? (
@@ -1181,7 +1275,7 @@ export function TerminalPanel({
                   type="button"
                   className="pact-terminal-icon-btn"
                   aria-label={t('terminal.hide')}
-                  title={t('terminal.hide_tooltip')}
+                  title={appendShortcutToTooltip(t('terminal.hide'), hideTerminalShortcutLabel)}
                   onClick={onCollapse}
                 >
                   <ChevronDown aria-hidden="true" className="size-4" strokeWidth={1.75} />

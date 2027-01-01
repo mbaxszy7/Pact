@@ -20,6 +20,7 @@ import {
 import { IPC_TRAFFIC_UNIT, MAX_COMMENT_QUOTE_LENGTH } from '@pact/contracts'
 import { measureMonacoWorkerMessage } from '@pact/shared/logical-ipc-traffic'
 
+import { useKeybinding } from '../../app/keybindings/KeybindingsProvider'
 import { readActiveCodeFontMetrics } from '../../app/useAppearanceSettings'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { resolveFileLocation, type FileLocation } from './file-location'
@@ -622,7 +623,6 @@ export function ProjectCodeViewer({
         id: 'pact.create-file-comment',
         label: tRef.current('file.comment.action_label'),
         contextMenuGroupId: 'navigation',
-        keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyMod.Alt | monaco.KeyCode.KeyC],
         run: () => {
           const target = targetPropsRef.current
           const mounted = mountedModelRef.current
@@ -868,6 +868,39 @@ export function ProjectCodeViewer({
   useEffect(() => {
     editorRef.current?.updateOptions({ ariaLabel: t('file.code_viewer.aria_file', { path }) })
   }, [path, t])
+
+  useKeybinding(
+    'diff.addComment',
+    ({ event }) => {
+      const host = hostRef.current
+      if (!host) return false
+      const targetNode = event.target instanceof Node ? event.target : null
+      if (targetNode && !host.contains(targetNode)) return false
+      const currentEditor = editorRef.current
+      const target = targetPropsRef.current
+      const mounted = mountedModelRef.current
+      if (
+        !currentEditor ||
+        !target.onCreateComment ||
+        !mounted ||
+        !isCodeModelAligned(currentEditor, mounted, target)
+      ) {
+        return false
+      }
+      const selection = currentEditor.getSelection()
+      if (!selection || selection.isEmpty()) return false
+      selectionActionArmedRef.current = false
+      setSelectionAction(undefined)
+      emitSelectionComment(mounted.model, selection, target.onCreateComment)
+      return true
+    },
+    {
+      enabled: Boolean(onCreateComment),
+      priority: 25,
+      scopeRef: hostRef,
+      modalPolicy: 'search-exceptions',
+    },
+  )
 
   if (loadError) throw loadError
 
@@ -1325,16 +1358,11 @@ export function ProjectDiffViewer({
       const nextHunkDescriptor: monaco.editor.IActionDescriptor = {
         id: 'pact.diff-next-change',
         label: tRef.current('diff.viewer.next_change'),
-        keybindings: [monaco.KeyCode.F7, monaco.KeyMod.Alt | monaco.KeyCode.DownArrow],
         run: () => goToHunk(1),
       }
       const prevHunkDescriptor: monaco.editor.IActionDescriptor = {
         id: 'pact.diff-previous-change',
         label: tRef.current('diff.viewer.prev_change'),
-        keybindings: [
-          monaco.KeyMod.Shift | monaco.KeyCode.F7,
-          monaco.KeyMod.Alt | monaco.KeyCode.UpArrow,
-        ],
         run: () => goToHunk(-1),
       }
       nextHunkAction = modifiedEditor.addAction(nextHunkDescriptor)
@@ -1390,7 +1418,6 @@ export function ProjectDiffViewer({
         id: 'pact.create-diff-comment',
         label: tRef.current('file.comment.action_label'),
         contextMenuGroupId: 'navigation',
-        keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyMod.Alt | monaco.KeyCode.KeyC],
         run: () => {
           const target = targetPropsRef.current
           const mounted = mountedModelRef.current
@@ -1767,6 +1794,41 @@ export function ProjectDiffViewer({
     t,
     wordWrap,
   ])
+
+  useKeybinding(
+    'diff.addComment',
+    ({ event }) => {
+      const host = hostRef.current
+      if (!host) return false
+      const targetNode = event.target instanceof Node ? event.target : null
+      if (targetNode && !host.contains(targetNode)) return false
+      const currentEditor = diffEditorRef.current
+      const target = targetPropsRef.current
+      const mounted = mountedModelRef.current
+      if (
+        !currentEditor ||
+        !target.onCreateComment ||
+        !mounted ||
+        !isDiffModelAligned(currentEditor, mounted, target)
+      ) {
+        return false
+      }
+      const modifiedEditor = currentEditor.getModifiedEditor()
+      if (!modifiedEditor.hasTextFocus()) return false
+      const selection = modifiedEditor.getSelection()
+      if (!selection || selection.isEmpty()) return false
+      selectionActionArmedRef.current = false
+      setSelectionAction(undefined)
+      emitSelectionComment(mounted.modified, selection, target.onCreateComment)
+      return true
+    },
+    {
+      enabled: Boolean(onCreateComment),
+      priority: 25,
+      scopeRef: hostRef,
+      modalPolicy: 'search-exceptions',
+    },
+  )
 
   if (loadError) throw loadError
 

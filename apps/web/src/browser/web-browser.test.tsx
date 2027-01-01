@@ -1086,3 +1086,141 @@ describe('@pact/web WebRootShell auth gate, bilingual UI & 401 teardown', () => 
     )
   })
 })
+
+describe('@pact/web WebBridge browser-local keybindings settings', () => {
+  it('persists keybindings in localStorage with revision CAS, fail-closed formatVersion > 1 guard, and cross-tab storage sync', async () => {
+    const mockWorker = createMockWorker()
+    const mediaPool = new WebMediaResourcePool({
+      createObjectURL: () => 'blob:https://pact.example.com/kb',
+      revokeObjectURL: () => undefined,
+    })
+    const workerClient = new WorkerTransportClient({
+      mediaPool,
+      workerFactory: () => mockWorker.worker,
+    })
+    const bridge = createWebBridge({
+      worker: workerClient,
+      mediaPool,
+      webSession: createStubWebSession(),
+      isStandalonePwa: () => false,
+    })
+
+    try {
+      const initial = await bridge.getKeybindingsSettings!()
+      expect(initial).toEqual({
+        ok: true,
+        value: {
+          revision: 0,
+          terminalShortcutPolicy: 'pact-first',
+          overrides: {},
+        },
+      })
+
+      const updated = await bridge.updateKeybindingsSettings!({
+        expectedRevision: 0,
+        terminalShortcutPolicy: 'terminal-first',
+        overrides: { 'search.toggle': 'Mod+Alt+K' },
+      })
+      expect(updated).toEqual({
+        ok: true,
+        value: {
+          revision: 1,
+          terminalShortcutPolicy: 'terminal-first',
+          overrides: { 'search.toggle': 'Mod+Alt+K' },
+        },
+      })
+
+      // Stale expectedRevision returns CONFLICT.
+      const conflict = await bridge.updateKeybindingsSettings!({
+        expectedRevision: 0,
+        terminalShortcutPolicy: 'pact-first',
+      })
+      expect(conflict).toMatchObject({
+        ok: false,
+        error: { code: 'CONFLICT' },
+      })
+
+      // Invalid chords, Shift-only digit ranges, and invalid policy fail validation without corrupting localStorage.
+      const badResults = await Promise.all(
+        ['Control', 'Mod+', 'Bogus+K', 'Mod+1..9'].map((badChord) =>
+          bridge.updateKeybindingsSettings!({
+            expectedRevision: 1,
+            overrides: { 'search.toggle': badChord },
+          }),
+        ),
+      )
+      for (const badRes of badResults) {
+        expect(badRes).toMatchObject({ ok: false, error: { code: 'VALIDATION' } })
+      }
+      const badRange = await bridge.updateKeybindingsSettings!({
+        expectedRevision: 1,
+        overrides: { 'session.selectByIndex': 'Shift+1..9' },
+      })
+      expect(badRange).toMatchObject({ ok: false, error: { code: 'VALIDATION' } })
+      expect(await bridge.getKeybindingsSettings!()).toMatchObject({
+        ok: true,
+        value: { revision: 1, overrides: { 'search.toggle': 'Mod+Alt+K' } },
+      })
+
+      // Cross-tab StorageEvent notifies active subscribers cleanly.
+      const received: unknown[] = []
+      const unsub = bridge.onKeybindingsSettingsChanged!((next) => {
+        received.push(next)
+      })
+      const nextRaw = JSON.stringify({
+        formatVersion: 1,
+        revision: 2,
+        terminalShortcutPolicy: 'pact-first',
+        overrides: { 'navigation.toggleSidebar': null },
+      })
+      localStorage.setItem('pact-web:keybindings', nextRaw)
+      window.dispatchEvent(
+        new StorageEvent('storage', {
+          key: 'pact-web:keybindings',
+          newValue: nextRaw,
+        }),
+      )
+      expect(received).toEqual([
+        {
+          revision: 2,
+          terminalShortcutPolicy: 'pact-first',
+          overrides: { 'navigation.toggleSidebar': null },
+        },
+      ])
+      unsub()
+
+      // Future formatVersion > 1 fails closed on write without overwriting localStorage.
+      const futureRaw = JSON.stringify({ formatVersion: 2, revision: 9, future: true })
+      localStorage.setItem('pact-web:keybindings', futureRaw)
+      const unsupported = await bridge.updateKeybindingsSettings!({
+        expectedRevision: 0,
+        overrides: {},
+      })
+      expect(unsupported).toMatchObject({
+        ok: false,
+        error: { code: 'PERMISSION_DENIED' },
+      })
+      expect(localStorage.getItem('pact-web:keybindings')).toBe(futureRaw)
+
+      // Oversized localStorage payload (> MAX_KEYBINDINGS_WEB_STORAGE_BYTES) also fails closed without clobbering storage.
+      const oversizedRaw = JSON.stringify({
+        formatVersion: 2,
+        revision: 99,
+        blob: 'x'.repeat(35_000),
+      })
+      localStorage.setItem('pact-web:keybindings', oversizedRaw)
+      const oversizedWrite = await bridge.updateKeybindingsSettings!({
+        expectedRevision: 0,
+        overrides: {},
+      })
+      expect(oversizedWrite).toMatchObject({
+        ok: false,
+        error: { code: 'PERMISSION_DENIED' },
+      })
+      expect(localStorage.getItem('pact-web:keybindings')).toBe(oversizedRaw)
+    } finally {
+      workerClient.dispose()
+      mediaPool.revokeAll()
+    }
+  })
+})

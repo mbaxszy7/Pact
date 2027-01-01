@@ -237,6 +237,8 @@ export interface CodeReviewRichPreviewStageProps {
     location?: { readonly line?: number | undefined },
   ) => void
   readonly onSwitchToCode: () => void
+  readonly onCloseActiveTab?: (() => void) | undefined
+  readonly onCloseWorkbench?: (() => void) | undefined
   readonly onImageMetaChange: (meta: string | undefined) => void
   readonly onNotice: (message: string) => void
   readonly onToast: (message: string) => void
@@ -273,6 +275,8 @@ export function CodeReviewRichPreviewStage({
   htmlViewport,
   onOpenWorkspaceFile,
   onSwitchToCode,
+  onCloseActiveTab,
+  onCloseWorkbench,
   onImageMetaChange,
   onNotice,
   onToast,
@@ -504,6 +508,10 @@ export function CodeReviewRichPreviewStage({
           title={path}
           viewport={htmlViewport}
           reloadKey={refreshNonce}
+          onShortcut={(action) => {
+            if (action === 'close-preview') onCloseActiveTab?.()
+            else if (action === 'escape') onCloseWorkbench?.()
+          }}
           onNotice={onNotice}
         />
       </div>

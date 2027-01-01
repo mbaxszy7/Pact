@@ -3,6 +3,7 @@ import { runInNewContext } from 'node:vm'
 import { describe, expect, it, vi } from 'vitest'
 
 import {
+  buildSandboxBridgeScript,
   HTML_SANDBOX_BOOTSTRAP_HTML,
   HTML_SANDBOX_CSP,
   HTML_SANDBOX_FRAME_URL,
@@ -123,5 +124,130 @@ describe('shared html-sandbox-bootstrap', () => {
     expect(written).toHaveLength(1)
     expect(written[0]).toContain('<p>Modern</p>')
     expect(written[0]).not.toContain('window.__legacy')
+  })
+
+  it('matches Space, Digit, Punctuation, and + custom bindings in buildSandboxBridgeScript while blocking Dead and AltGraph events', () => {
+    const script = buildSandboxBridgeScript('tok_sandbox_1234', true)
+    const posted: unknown[] = []
+    const fakeParent = {
+      postMessage: (msg: unknown) => {
+        posted.push(msg)
+      },
+    }
+    const winListeners = new Map<string, ((ev: unknown) => void)[]>()
+    const docListeners = new Map<string, ((ev: unknown) => void)[]>()
+    const sandboxWin = {
+      parent: fakeParent,
+      addEventListener: (type: string, fn: (ev: unknown) => void) => {
+        const list = winListeners.get(type) ?? []
+        list.push(fn)
+        winListeners.set(type, list)
+      },
+    }
+    const sandboxDoc = {
+      documentElement: document.documentElement,
+      activeElement: document.body,
+      readyState: 'complete',
+      addEventListener: (type: string, fn: (ev: unknown) => void) => {
+        const list = docListeners.get(type) ?? []
+        list.push(fn)
+        docListeners.set(type, list)
+      },
+    }
+
+    runInNewContext(script, {
+      window: sandboxWin,
+      document: sandboxDoc,
+      requestAnimationFrame: () => 0,
+    })
+
+    const sendMsg = (data: unknown) => {
+      for (const fn of winListeners.get('message') ?? []) {
+        fn({ source: fakeParent, data })
+      }
+    }
+    const sendKey = (ev: Record<string, unknown>) => {
+      for (const fn of docListeners.get('keydown') ?? []) {
+        fn({ preventDefault: () => undefined, ...ev })
+      }
+    }
+
+    // Configure Space and Alt+1 custom bindings on macOS.
+    sendMsg({
+      type: 'pact-shortcuts',
+      platform: 'mac',
+      toggleExpand: 'Mod+Space',
+      closePreview: 'Alt+1',
+    })
+
+    // Dead and AltGraph are suppressed cleanly.
+    sendKey({ key: 'Dead', code: 'Digit1', altKey: true })
+    sendKey({
+      key: '1',
+      code: 'Digit1',
+      altKey: true,
+      getModifierState: (mod: string) => mod === 'AltGraph',
+    })
+    expect(posted).toHaveLength(0)
+
+    // Mod+Space -> toggle-expand; Alt+1 (even when macOS produces '¡' for event.key!) -> close-preview.
+    sendKey({ key: ' ', code: 'Space', metaKey: true })
+    sendKey({ key: '¡', code: 'Digit1', altKey: true })
+    expect(posted).toEqual([
+      { type: 'pact-sandbox-shortcut', token: 'tok_sandbox_1234', action: 'toggle-expand' },
+      { type: 'pact-sandbox-shortcut', token: 'tok_sandbox_1234', action: 'close-preview' },
+    ])
+
+    // Configure Mod++ and Alt+] custom bindings.
+    posted.length = 0
+    sendMsg({
+      type: 'pact-shortcuts',
+      platform: 'mac',
+      toggleExpand: 'Mod+Shift++',
+      closePreview: 'Alt+]',
+    })
+    sendKey({ key: '+', code: 'Equal', metaKey: true, shiftKey: true })
+    sendKey({ key: '‘', code: 'BracketRight', altKey: true })
+    expect(posted).toEqual([
+      { type: 'pact-sandbox-shortcut', token: 'tok_sandbox_1234', action: 'toggle-expand' },
+      { type: 'pact-sandbox-shortcut', token: 'tok_sandbox_1234', action: 'close-preview' },
+    ])
+
+    // AZERTY parity & unknown modifier rejection: Cmd+Z on AZERTY (key: 'z', code: 'KeyW') must NOT match Mod+W, while Option+W (altKey: true, key: '∑', code: 'KeyW') matches Alt+W.
+    posted.length = 0
+    sendMsg({
+      type: 'pact-shortcuts',
+      platform: 'mac',
+      toggleExpand: 'Bogus+W',
+      closePreview: 'Mod+W',
+    })
+    sendKey({ key: 'w', code: 'KeyZ', metaKey: false })
+    sendKey({ key: 'z', code: 'KeyW', metaKey: true })
+    expect(posted).toHaveLength(0)
+    sendKey({ key: 'w', code: 'KeyZ', metaKey: true })
+    expect(posted).toEqual([
+      { type: 'pact-sandbox-shortcut', token: 'tok_sandbox_1234', action: 'close-preview' },
+    ])
+
+    // Cmd / Option aliases match identically to Meta / Alt.
+    posted.length = 0
+    sendMsg({
+      type: 'pact-shortcuts',
+      platform: 'mac',
+      toggleExpand: 'Cmd+Option+F',
+      closePreview: 'CommandOrControl+W',
+    })
+    sendKey({ key: 'ƒ', code: 'KeyF', metaKey: true, altKey: true })
+    sendKey({ key: 'w', code: 'KeyW', metaKey: true })
+    expect(posted).toEqual([
+      { type: 'pact-sandbox-shortcut', token: 'tok_sandbox_1234', action: 'toggle-expand' },
+      { type: 'pact-sandbox-shortcut', token: 'tok_sandbox_1234', action: 'close-preview' },
+    ])
+    // Non-Latin Cyrillic layout (key: 'ц', code: 'KeyW') ALSO matches Mod+W via physical KeyW fallback!
+    posted.length = 0
+    sendKey({ key: 'ц', code: 'KeyW', metaKey: true })
+    expect(posted).toEqual([
+      { type: 'pact-sandbox-shortcut', token: 'tok_sandbox_1234', action: 'close-preview' },
+    ])
   })
 })

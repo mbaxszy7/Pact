@@ -44,6 +44,11 @@ import type { SettingsPage } from './SettingsNavigation'
 import type { QuickCreatingTarget, SessionWorkspaceFlow } from './useSessionWorkspace'
 
 import { isWebClientEnvironment } from '../../app/client-environment'
+import {
+  appendShortcutToTooltip,
+  useShortcutAria,
+  useShortcutLabel,
+} from '../../app/keybindings/KeybindingsProvider'
 import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
 import { ScrollArea } from '../ui/ScrollArea'
 import { ProviderUsagePanel } from './ProviderUsagePanel'
@@ -1339,6 +1344,10 @@ export function ProjectNavigation({
     />
   )
 
+  const searchShortcutLabel = useShortcutLabel('search.toggle', platform)
+  const searchShortcutAria = useShortcutAria('search.toggle', platform)
+  const openSettingsShortcutLabel = useShortcutLabel('app.openSettings', platform)
+
   return (
     <div
       ref={navContainerRef}
@@ -1353,9 +1362,7 @@ export function ProjectNavigation({
             type="button"
             className="mb-1.5 flex h-8 w-full items-center gap-2 rounded-control border border-border bg-row-hover px-2.5 text-caption text-secondary transition-colors duration-100 hover:border-border-strong hover:bg-navigation-selected hover:text-primary"
             aria-label={t('nav.search_aria')}
-            aria-keyshortcuts={
-              platform === 'darwin' ? 'Meta+K Meta+Shift+K' : 'Control+K Control+Shift+K'
-            }
+            aria-keyshortcuts={searchShortcutAria}
             data-testid="sidebar-search-trigger"
             onClick={onOpenSearch}
           >
@@ -1365,12 +1372,14 @@ export function ProjectNavigation({
               aria-hidden="true"
             />
             <span className="min-w-0 flex-1 truncate text-left">{t('nav.search_placeholder')}</span>
-            <span
-              className="shrink-0 rounded-[5px] border border-border px-1.5 py-0.5 font-sans text-[11px] leading-none font-medium text-tertiary"
-              aria-hidden="true"
-            >
-              {platform === 'darwin' ? '⌘K' : 'Ctrl+K'}
-            </span>
+            {searchShortcutLabel ? (
+              <span
+                className="shrink-0 rounded-[5px] border border-border px-1.5 py-0.5 font-sans text-[11px] leading-none font-medium text-tertiary"
+                aria-hidden="true"
+              >
+                {searchShortcutLabel}
+              </span>
+            ) : null}
           </button>
         )}
         <div className="flex h-8 items-center justify-between gap-group px-1">
@@ -1719,6 +1728,7 @@ export function ProjectNavigation({
                   data-group-color={group?.color}
                   data-group-head={row.bodyHead || undefined}
                   data-group-tail={row.bodyTail || undefined}
+                  data-shortcut-session-id={session.id}
                   aria-busy={row.pending || undefined}
                   onPointerDown={(event) => {
                     hoverCard.dismissImmediate()
@@ -1923,6 +1933,7 @@ export function ProjectNavigation({
           ref={settingsButtonRef}
           className="flex min-h-9 w-full items-center gap-group rounded-xl px-group py-2 text-left text-ui font-medium text-primary transition-colors duration-150 hover:bg-row-hover"
           type="button"
+          title={appendShortcutToTooltip(t('nav.settings'), openSettingsShortcutLabel)}
           onClick={() => {
             drag.cancel()
             onOpenSettings(isWebClientEnvironment() ? 'remote-control' : 'session-defaults')
@@ -1978,6 +1989,7 @@ function ProjectNavigationHeader({
   menuButton,
 }: ProjectNavigationHeaderProps): React.JSX.Element {
   const { t } = useI18n()
+  const newSessionShortcutLabel = useShortcutLabel('session.new')
   const rowButtonRef = useRef<HTMLButtonElement>(null)
   const returnFocus = useRef(false)
 
@@ -2067,7 +2079,10 @@ function ProjectNavigationHeader({
           className="grid size-7 place-items-center rounded-lg text-tertiary transition-colors duration-150 hover:bg-row-hover hover:text-primary disabled:cursor-wait disabled:opacity-55"
           type="button"
           aria-label={t('nav.project.new_session_aria', { name: project.name })}
-          title={t('nav.project.new_session_title')}
+          title={appendShortcutToTooltip(
+            t('nav.project.new_session_title'),
+            newSessionShortcutLabel,
+          )}
           disabled={actionsPending}
           data-busy={creatingSession || undefined}
           aria-busy={creatingSession || undefined}

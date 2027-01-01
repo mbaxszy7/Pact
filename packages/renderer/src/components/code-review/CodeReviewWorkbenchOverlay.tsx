@@ -17,6 +17,7 @@ import {
   WarmExplorerTreeStore,
   type WarmEvictionFilter,
 } from '../../app/code-review-warm-cache'
+import { useKeybinding } from '../../app/keybindings/KeybindingsProvider'
 import { WorkspaceHostKeyProvider } from '../../app/remote-host-scope'
 import {
   useCodeReviewWorkbench,
@@ -346,27 +347,6 @@ export function useCodeReviewEntry(input: {
     },
     [closeWorkbenchAndTrail, navigateMainMessageTarget, sessionId],
   )
-  useEffect(() => {
-    if (!canOpenCodeReview || workbench.open) return undefined
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.isComposing || event.keyCode === 229) return
-      if ((event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey) {
-        if (event.key.toLowerCase() !== 'e') return
-        const target = event.target instanceof HTMLElement ? event.target : null
-        if (
-          target &&
-          (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
-        ) {
-          return
-        }
-        event.preventDefault()
-        openNormalReview()
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [canOpenCodeReview, openNormalReview, workbench.open])
-
   const entryValue = useMemo<CodeReviewEntryContextValue>(
     () =>
       canOpenCodeReview
@@ -391,6 +371,8 @@ export function useCodeReviewEntry(input: {
       warmExplorerStore,
       warmLeasePool,
       entryValue,
+      canOpenViaShortcut: canOpenCodeReview && !workbench.open,
+      onOpenNormalReview: openNormalReview,
       workbench: workbenchWithTrailClose,
       codeTrail: codeTrailWithLiveThreads,
       onLocateChatMessage: locateChatMessage,
@@ -416,6 +398,8 @@ export function CodeReviewShell(props: {
   readonly warmExplorerStore?: WarmExplorerTreeStore | undefined
   readonly warmLeasePool?: CodeIntelligenceWarmPool | undefined
   readonly entryValue: CodeReviewEntryContextValue
+  readonly canOpenViaShortcut?: boolean | undefined
+  readonly onOpenNormalReview?: (() => void) | undefined
   readonly workbench: CodeReviewWorkbenchState
   readonly codeTrail?: CodeTrailState | undefined
   readonly onLocateChatMessage?: ((messageId: string) => void) | undefined
@@ -437,6 +421,20 @@ export function CodeReviewShell(props: {
 }): React.JSX.Element {
   const { t } = useI18n()
   const hidden = props.workbench.open || props.nativeAttentionOpen
+  useKeybinding(
+    'codeLens.toggle',
+    () => {
+      if (!props.onOpenNormalReview) return false
+      props.onOpenNormalReview()
+      return true
+    },
+    {
+      enabled: Boolean(
+        props.canOpenViaShortcut && props.onOpenNormalReview && !hidden && !props.nativeQuitOpen,
+      ),
+      platformHint: props.platform,
+    },
+  )
   const nativeInputBlocked = Boolean(
     props.snapshot?.nativeContexts?.some((ctx) => ctx.continuationState === 'waiting_user'),
   )

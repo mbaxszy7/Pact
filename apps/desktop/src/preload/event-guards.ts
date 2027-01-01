@@ -5,6 +5,8 @@ import type {
   ComposerEditCommand,
   ConversationPatch,
   UpdateState,
+  KeybindingsSettings,
+  OpenSettingsRequest,
   LocaleSnapshot,
   RemoteControlStatus,
   SessionCatalogPushEvent,
@@ -22,6 +24,11 @@ import type {
 } from '@pact/contracts'
 
 import { IPC_TRAFFIC_UNIT } from '@pact/contracts/channels'
+import {
+  isValidKeybindingChord,
+  KEYBINDING_ACTION_IDS,
+  type KeybindingActionId,
+} from '@pact/contracts/keybindings-chord'
 import { isIpcTrafficMeasurement } from '@pact/shared/logical-ipc-traffic'
 
 import {
@@ -58,6 +65,29 @@ export const diagnosticStatus = fields<DiagnosticStatus>({
   dropped: count,
   debugUntil: count,
 })
+const keybindingActionIds = new Set<string>(KEYBINDING_ACTION_IDS)
+function isKeybindingActionId(id: string): id is KeybindingActionId {
+  return keybindingActionIds.has(id)
+}
+
+export function keybindingsSettings(v: unknown): v is KeybindingsSettings {
+  return (
+    record(v) &&
+    count(v.revision) &&
+    (v.terminalShortcutPolicy === 'pact-first' || v.terminalShortcutPolicy === 'terminal-first') &&
+    record(v.overrides) &&
+    Object.entries(v.overrides).every(
+      ([id, value]) =>
+        isKeybindingActionId(id) &&
+        (value === null || (typeof value === 'string' && isValidKeybindingChord(value, id))),
+    )
+  )
+}
+
+export function openSettingsRequest(v: unknown): v is OpenSettingsRequest {
+  return record(v) && (v.page === undefined || v.page === 'appearance' || v.page === 'shortcuts')
+}
+
 export const appearanceSnapshot = fields<AppearanceSnapshot>(
   {
     requested: fields<AppearanceSnapshot['requested']>(

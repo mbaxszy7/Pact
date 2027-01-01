@@ -8,6 +8,7 @@ import {
   type TerminalSummary,
 } from '@pact/contracts'
 
+import { getActiveTerminalKeybindingsEngine } from '../../app/keybindings/engine'
 import { readActiveCodeFontMetrics } from '../../app/useAppearanceSettings'
 
 export type TerminalInputErrorNotice =
@@ -450,6 +451,106 @@ function installKeyHandler(view: CachedTerminalView, platform?: string): void {
   const { term } = view
   const isMac = platform === 'darwin'
   term.attachCustomKeyEventHandler((event: KeyboardEvent) => {
+    // 1. Preserve clipboard copy/paste & selection-aware Windows Ctrl+C unconditionally.
+    if (event.type === 'keydown') {
+      if (isMac) {
+        if (
+          event.metaKey &&
+          !event.ctrlKey &&
+          !event.altKey &&
+          !event.shiftKey &&
+          event.key.toLowerCase() === 'c'
+        ) {
+          if (term.hasSelection()) {
+            void navigator.clipboard?.writeText(term.getSelection()).catch(() => undefined)
+            clearSelectionWithDom(view)
+            event.preventDefault()
+            event.stopPropagation()
+            return false
+          }
+          return true
+        }
+        if (
+          event.metaKey &&
+          !event.ctrlKey &&
+          !event.altKey &&
+          !event.shiftKey &&
+          event.key.toLowerCase() === 'v'
+        ) {
+          clearSelectionWithDom(view)
+          event.stopPropagation()
+          return true
+        }
+      } else {
+        if (event.ctrlKey && event.shiftKey && !event.altKey && event.key.toLowerCase() === 'c') {
+          if (term.hasSelection()) {
+            void navigator.clipboard?.writeText(term.getSelection()).catch(() => undefined)
+            clearSelectionWithDom(view)
+          }
+          event.preventDefault()
+          event.stopPropagation()
+          return false
+        }
+        if (event.ctrlKey && event.shiftKey && !event.altKey && event.key.toLowerCase() === 'v') {
+          clearSelectionWithDom(view)
+          void navigator.clipboard
+            ?.readText()
+            .then((text) => {
+              if (text) term.paste(text)
+              return undefined
+            })
+            .catch(() => undefined)
+          event.preventDefault()
+          event.stopPropagation()
+          return false
+        }
+        if (
+          platform === 'win32' &&
+          event.ctrlKey &&
+          !event.shiftKey &&
+          !event.altKey &&
+          !event.metaKey &&
+          event.key.toLowerCase() === 'c'
+        ) {
+          if (term.hasSelection()) {
+            void navigator.clipboard?.writeText(term.getSelection()).catch(() => undefined)
+            clearSelectionWithDom(view)
+            event.preventDefault()
+            event.stopPropagation()
+            return false
+          }
+          return true
+        }
+      }
+    }
+
+    // 2. Delegate shortcut arbitration to the live KeybindingsEngine (reacts immediately to user customization & terminalShortcutPolicy).
+    const engine = getActiveTerminalKeybindingsEngine()
+    if (engine) {
+      if (event.type !== 'keydown') {
+        if (
+          event.ctrlKey &&
+          !event.metaKey &&
+          !event.altKey &&
+          (event.code === 'Backquote' || event.key === '`')
+        ) {
+          return false
+        }
+        return true
+      }
+      const decision = engine.decideXtermKeyEvent(event)
+      if (decision === 'clear') {
+        term.clear()
+        event.preventDefault()
+        return false
+      }
+      if (decision === 'intercept') {
+        return false
+      }
+      return true
+    }
+
+    // 3. Fallback when rendered in standalone tests without KeybindingsProvider mounted.
     if (
       event.ctrlKey &&
       !event.metaKey &&
@@ -458,18 +559,8 @@ function installKeyHandler(view: CachedTerminalView, platform?: string): void {
     ) {
       return false
     }
-
     if (event.type !== 'keydown') return true
-
     if (isMac) {
-      if (event.metaKey && !event.ctrlKey && !event.altKey && event.key.toLowerCase() === 'c') {
-        if (term.hasSelection()) {
-          void navigator.clipboard?.writeText(term.getSelection()).catch(() => undefined)
-          clearSelectionWithDom(view)
-          return false
-        }
-        return true
-      }
       if (
         event.metaKey &&
         !event.ctrlKey &&
@@ -490,14 +581,8 @@ function installKeyHandler(view: CachedTerminalView, platform?: string): void {
       ) {
         return false
       }
-      if (event.metaKey && !event.ctrlKey && !event.altKey && event.key.toLowerCase() === 'v') {
-        clearSelectionWithDom(view)
-        return true
-      }
       return true
     }
-
-    // Windows / Linux: Ctrl+Shift+K bubbles to global workspace search without typing into PTY.
     if (
       event.ctrlKey &&
       event.shiftKey &&
@@ -507,42 +592,12 @@ function installKeyHandler(view: CachedTerminalView, platform?: string): void {
     ) {
       return false
     }
-    // Windows / Linux: Ctrl+Shift+C/V and Ctrl+C copies when selection exists, or sends \x03 when empty.
-    if (event.ctrlKey && event.shiftKey && !event.altKey && event.key.toLowerCase() === 'c') {
-      if (term.hasSelection()) {
-        void navigator.clipboard?.writeText(term.getSelection()).catch(() => undefined)
-        clearSelectionWithDom(view)
-      }
-      return false
-    }
-    if (event.ctrlKey && event.shiftKey && !event.altKey && event.key.toLowerCase() === 'v') {
-      clearSelectionWithDom(view)
-      void navigator.clipboard
-        ?.readText()
-        .then((text) => {
-          if (text) term.paste(text)
-          return undefined
-        })
-        .catch(() => undefined)
-      return false
-    }
-    if (
-      platform === 'win32' &&
-      event.ctrlKey &&
-      !event.shiftKey &&
-      !event.altKey &&
-      !event.metaKey &&
-      event.key.toLowerCase() === 'c'
-    ) {
-      if (term.hasSelection()) {
-        void navigator.clipboard?.writeText(term.getSelection()).catch(() => undefined)
-        clearSelectionWithDom(view)
-        return false
-      }
-      return true
-    }
     return true
   })
+}
+
+export function clearCachedTerminalView(terminalId: string): void {
+  views.get(terminalId)?.term.clear()
 }
 
 async function flushRemoteInputQueue(view: CachedTerminalView): Promise<void> {

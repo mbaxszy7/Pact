@@ -6,6 +6,10 @@ import type {
   ClientEnvironment,
   ConversationImage,
   DesktopBridge,
+  KeybindingActionId,
+  KeybindingsOverrides,
+  KeybindingsSettings,
+  KeybindingsSettingsUpdate,
   LocalePreference,
   LocaleSnapshot,
   LocaleUpdateInput,
@@ -14,6 +18,13 @@ import type {
   UpdateState,
 } from '@pact/contracts'
 
+import {
+  DEFAULT_KEYBINDINGS_SETTINGS,
+  isValidKeybindingChord,
+  KEYBINDING_ACTION_IDS,
+  MAX_KEYBINDINGS_SETTINGS_UTF8_BYTES,
+  utf8ByteLength,
+} from '@pact/contracts/keybindings-chord'
 import { createI18n, resolveLocale } from '@pact/i18n/renderer'
 
 import type { WebMediaResourcePool } from './media-pool.js'
@@ -21,7 +32,14 @@ import type { WorkerTransportClient } from './worker-client.js'
 import type { BrowserImageUploadItem } from './worker-protocol.js'
 
 const APPEARANCE_STORAGE_KEY = 'pact-web:appearance'
+const KEYBINDINGS_STORAGE_KEY = 'pact-web:keybindings'
 const LOCALE_STORAGE_KEY = 'pact-web:locale'
+const MAX_KEYBINDINGS_WEB_STORAGE_BYTES = MAX_KEYBINDINGS_SETTINGS_UTF8_BYTES + 128
+const WEB_KEYBINDING_ACTION_SET = new Set<string>(KEYBINDING_ACTION_IDS)
+
+function isWebKeybindingActionId(value: string): value is KeybindingActionId {
+  return WEB_KEYBINDING_ACTION_SET.has(value)
+}
 const MAX_UPLOAD_IMAGES_PER_PICK = 16
 // Matches IMAGE_ORIGINAL_WORK_BYTES in @pact/contracts/images without pulling Zod into the Web Sign-In bundle.
 const MAX_UPLOAD_BATCH_BYTES = 64 * 1024 * 1024
@@ -171,6 +189,75 @@ export function loadStoredAppearance(): AppearanceSettings {
   }
 }
 
+const DEFAULT_WEB_KEYBINDINGS: KeybindingsSettings = DEFAULT_KEYBINDINGS_SETTINGS
+
+type StoredWebKeybindings =
+  | { readonly kind: 'current'; readonly settings: KeybindingsSettings }
+  | { readonly kind: 'unsupported_version'; readonly formatVersion: number }
+
+function readStoredWebKeybindings(rawText?: string | null): StoredWebKeybindings {
+  try {
+    const text = rawText !== undefined ? rawText : localStorage.getItem(KEYBINDINGS_STORAGE_KEY)
+    if (!text) {
+      return { kind: 'current', settings: { ...DEFAULT_WEB_KEYBINDINGS, overrides: {} } }
+    }
+    if (utf8ByteLength(text) > MAX_KEYBINDINGS_WEB_STORAGE_BYTES) {
+      return { kind: 'unsupported_version', formatVersion: 0 }
+    }
+    const parsed: unknown = JSON.parse(text)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { kind: 'current', settings: { ...DEFAULT_WEB_KEYBINDINGS, overrides: {} } }
+    }
+    const formatVersion = Reflect.get(parsed, 'formatVersion')
+    if (typeof formatVersion === 'number' && Number.isInteger(formatVersion) && formatVersion > 1) {
+      return { kind: 'unsupported_version', formatVersion }
+    }
+    if (formatVersion !== 1) {
+      return { kind: 'current', settings: { ...DEFAULT_WEB_KEYBINDINGS, overrides: {} } }
+    }
+    const revision = Reflect.get(parsed, 'revision')
+    const policy = Reflect.get(parsed, 'terminalShortcutPolicy')
+    const rawOverrides = Reflect.get(parsed, 'overrides')
+    if (
+      typeof revision !== 'number' ||
+      !Number.isSafeInteger(revision) ||
+      revision < 0 ||
+      revision >= Number.MAX_SAFE_INTEGER ||
+      (policy !== 'pact-first' && policy !== 'terminal-first') ||
+      !rawOverrides ||
+      typeof rawOverrides !== 'object' ||
+      Array.isArray(rawOverrides)
+    ) {
+      return { kind: 'current', settings: { ...DEFAULT_WEB_KEYBINDINGS, overrides: {} } }
+    }
+    const overrides: KeybindingsOverrides = {}
+    for (const [key, val] of Object.entries(rawOverrides)) {
+      if (!isWebKeybindingActionId(key)) {
+        return { kind: 'current', settings: { ...DEFAULT_WEB_KEYBINDINGS, overrides: {} } }
+      }
+      if (val !== null && (typeof val !== 'string' || !isValidKeybindingChord(val, key))) {
+        return { kind: 'current', settings: { ...DEFAULT_WEB_KEYBINDINGS, overrides: {} } }
+      }
+      overrides[key] = val
+    }
+    return {
+      kind: 'current',
+      settings: {
+        revision,
+        terminalShortcutPolicy: policy,
+        overrides,
+      },
+    }
+  } catch {
+    return { kind: 'current', settings: { ...DEFAULT_WEB_KEYBINDINGS, overrides: {} } }
+  }
+}
+
+export function loadStoredKeybindings(): KeybindingsSettings {
+  const stored = readStoredWebKeybindings()
+  return stored.kind === 'current' ? stored.settings : { ...DEFAULT_WEB_KEYBINDINGS, overrides: {} }
+}
+
 export function resolveEffectiveThemeFromStorage(): 'light' | 'dark' {
   const settings = loadStoredAppearance()
   return settings.theme === 'system' ? detectSystemTheme() : settings.theme
@@ -275,10 +362,31 @@ export function createWebBridge(options: {
   const openExternal = options.openExternalWindow ?? openIsolatedExternalWindow
 
   let appearanceState = loadStoredAppearance()
+  let keybindingsState = loadStoredKeybindings()
   let localePreference = loadStoredLocalePreference()
   let localeRevision = 0
   const appearanceListeners = new Set<(snapshot: AppearanceSnapshot) => void>()
+  const keybindingsListeners = new Set<(settings: KeybindingsSettings) => void>()
   const localeListeners = new Set<(snapshot: LocaleSnapshot) => void>()
+  let keybindingsStorageWatchAttached = false
+
+  const handleKeybindingsStorageEvent = (event: StorageEvent): void => {
+    if (event.key !== KEYBINDINGS_STORAGE_KEY && event.key !== null) return
+    const next = loadStoredKeybindings()
+    keybindingsState = next
+    for (const listener of keybindingsListeners) listener(next)
+  }
+
+  const syncKeybindingsStorageListener = (): void => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
+    if (keybindingsListeners.size > 0 && !keybindingsStorageWatchAttached) {
+      window.addEventListener('storage', handleKeybindingsStorageEvent)
+      keybindingsStorageWatchAttached = true
+    } else if (keybindingsListeners.size === 0 && keybindingsStorageWatchAttached) {
+      window.removeEventListener('storage', handleKeybindingsStorageEvent)
+      keybindingsStorageWatchAttached = false
+    }
+  }
 
   const getCurrentLocaleSnapshot = (): LocaleSnapshot =>
     buildLocaleSnapshot(localePreference, localeRevision)
@@ -763,6 +871,115 @@ export function createWebBridge(options: {
       appearanceListeners.add(listener)
       return () => {
         appearanceListeners.delete(listener)
+      }
+    },
+    getKeybindingsSettings: async () => {
+      keybindingsState = loadStoredKeybindings()
+      return { ok: true, value: keybindingsState }
+    },
+    updateKeybindingsSettings: async (input: KeybindingsSettingsUpdate) => {
+      if (
+        !input ||
+        typeof input !== 'object' ||
+        Array.isArray(input) ||
+        !Number.isSafeInteger(input.expectedRevision) ||
+        input.expectedRevision < 0 ||
+        input.expectedRevision >= Number.MAX_SAFE_INTEGER ||
+        (input.terminalShortcutPolicy === undefined && input.overrides === undefined) ||
+        (input.terminalShortcutPolicy !== undefined &&
+          input.terminalShortcutPolicy !== 'pact-first' &&
+          input.terminalShortcutPolicy !== 'terminal-first') ||
+        (input.overrides !== undefined &&
+          (input.overrides === null ||
+            typeof input.overrides !== 'object' ||
+            Array.isArray(input.overrides)))
+      ) {
+        return {
+          ok: false,
+          error: { code: 'VALIDATION', message: 'Invalid keyboard shortcut settings.' },
+        }
+      }
+      if (utf8ByteLength(JSON.stringify(input)) > MAX_KEYBINDINGS_SETTINGS_UTF8_BYTES) {
+        return {
+          ok: false,
+          error: {
+            code: 'VALIDATION',
+            message: 'Keybindings settings update exceeds wire budget.',
+          },
+        }
+      }
+      const stored = readStoredWebKeybindings()
+      if (stored.kind === 'unsupported_version') {
+        return {
+          ok: false,
+          error: {
+            code: 'PERMISSION_DENIED',
+            message: 'Keyboard shortcut settings were saved by a newer version of Pact.',
+          },
+        }
+      }
+      const latest = stored.settings
+      if (input.expectedRevision !== latest.revision) {
+        keybindingsState = latest
+        return {
+          ok: false,
+          error: {
+            code: 'CONFLICT',
+            message: 'Keyboard shortcut settings changed in another tab. Reloaded latest settings.',
+          },
+        }
+      }
+      const nextOverrides: KeybindingsOverrides = {}
+      const sourceOverrides = input.overrides ?? latest.overrides
+      for (const [key, val] of Object.entries(sourceOverrides)) {
+        if (val === undefined) continue
+        if (
+          !isWebKeybindingActionId(key) ||
+          (val !== null && (typeof val !== 'string' || !isValidKeybindingChord(val, key)))
+        ) {
+          return {
+            ok: false,
+            error: { code: 'VALIDATION', message: 'Invalid keyboard shortcut settings.' },
+          }
+        }
+        nextOverrides[key] = val
+      }
+      const next: KeybindingsSettings = {
+        revision: latest.revision + 1,
+        terminalShortcutPolicy: input.terminalShortcutPolicy ?? latest.terminalShortcutPolicy,
+        overrides: nextOverrides,
+      }
+      if (utf8ByteLength(JSON.stringify(next)) > MAX_KEYBINDINGS_SETTINGS_UTF8_BYTES) {
+        return {
+          ok: false,
+          error: { code: 'VALIDATION', message: 'Keybindings settings exceed wire budget.' },
+        }
+      }
+      const serialized = JSON.stringify({ formatVersion: 1, ...next })
+      if (utf8ByteLength(serialized) > MAX_KEYBINDINGS_WEB_STORAGE_BYTES) {
+        return {
+          ok: false,
+          error: { code: 'VALIDATION', message: 'Keybindings settings exceed wire budget.' },
+        }
+      }
+      try {
+        localStorage.setItem(KEYBINDINGS_STORAGE_KEY, serialized)
+      } catch {
+        return {
+          ok: false,
+          error: { code: 'INTERNAL', message: 'Could not save keyboard shortcuts to storage.' },
+        }
+      }
+      keybindingsState = next
+      for (const listener of keybindingsListeners) listener(next)
+      return { ok: true, value: next }
+    },
+    onKeybindingsSettingsChanged(listener) {
+      keybindingsListeners.add(listener)
+      syncKeybindingsStorageListener()
+      return () => {
+        keybindingsListeners.delete(listener)
+        syncKeybindingsStorageListener()
       }
     },
     initialLocale: getCurrentLocaleSnapshot().effective.locale,

@@ -24,6 +24,10 @@ import type {
 } from '@pact/contracts'
 import type { I18nRuntime } from '@pact/i18n'
 
+import {
+  appendShortcutToTooltip,
+  useShortcutLabel,
+} from '../../app/keybindings/KeybindingsProvider'
 import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
 import { useCodeReviewEntry } from '../code-review/CodeReviewEntryContext'
 import { hidePopoverSafely } from '../conversation/conversation-view-helpers'
@@ -197,6 +201,17 @@ export function SessionHeader({
     : t('session_header.plan')
   const resolvedFileLabel = fileLabel ?? t('workspace.shell.tab_file')
   const hasSideChatCount = sideChatAttentionCount > 0 || sideChatActiveCount > 0
+  const planShortcutLabel = useShortcutLabel('inspector.plan')
+  const codeLensShortcutLabel = useShortcutLabel('codeLens.toggle')
+  const changesShortcutLabel = useShortcutLabel('inspector.changes')
+  const fileShortcutLabel = useShortcutLabel('inspector.file')
+  const sideChatsShortcutLabel = useShortcutLabel('inspector.sideChats')
+  const terminalShortcutLabel = useShortcutLabel('terminal.toggle')
+  const sessionSettingsShortcutLabel = useShortcutLabel('inspector.sessionSettings')
+  const terminalBaseTooltip = appendShortcutToTooltip(
+    t('workspace.shell.terminal'),
+    terminalShortcutLabel,
+  )
 
   const isRemote = remoteHost?.kind === 'remote'
   const remoteOnline = isRemote && remoteHost.connectionState === 'connected'
@@ -365,7 +380,7 @@ export function SessionHeader({
             type="button"
             aria-label={t('session_header.plan')}
             aria-expanded={planOpen}
-            title={planTitle}
+            title={appendShortcutToTooltip(planTitle, planShortcutLabel)}
             onClick={onTogglePlan}
           >
             <BookOpen aria-hidden="true" className="size-4" strokeWidth={1.75} />
@@ -377,12 +392,13 @@ export function SessionHeader({
             type="button"
             data-pact-session-header-code-lens
             aria-label={t('code_review.entry.code_lens')}
-            title={t('code_review.entry.code_lens_shortcut', {
-              shortcut:
-                typeof navigator !== 'undefined' && /Mac/iu.test(navigator.userAgent)
-                  ? '⌘⇧E'
-                  : 'Ctrl+Shift+E',
-            })}
+            title={
+              codeLensShortcutLabel
+                ? t('code_review.entry.code_lens_shortcut', {
+                    shortcut: codeLensShortcutLabel,
+                  })
+                : t('code_review.entry.code_lens')
+            }
             onClick={() => codeReviewEntry.openCodeReview()}
           >
             <Code2 aria-hidden="true" className="size-4" strokeWidth={1.75} />
@@ -394,7 +410,7 @@ export function SessionHeader({
             type="button"
             aria-label={t('session_header.changes')}
             aria-expanded={changesOpen}
-            title={t('session_header.changes')}
+            title={appendShortcutToTooltip(t('session_header.changes'), changesShortcutLabel)}
             onClick={onToggleChanges}
           >
             <FileDiff aria-hidden="true" className="size-4" strokeWidth={1.75} />
@@ -406,7 +422,7 @@ export function SessionHeader({
             type="button"
             aria-label={resolvedFileLabel}
             aria-expanded={fileOpen}
-            title={resolvedFileLabel}
+            title={appendShortcutToTooltip(resolvedFileLabel, fileShortcutLabel)}
             onClick={onToggleFile}
           >
             <FileText aria-hidden="true" className="size-4" strokeWidth={1.75} />
@@ -419,7 +435,7 @@ export function SessionHeader({
             type="button"
             aria-label={t('session_header.side_chats')}
             aria-expanded={sideChatsOpen}
-            title={t('session_header.side_chats')}
+            title={appendShortcutToTooltip(t('session_header.side_chats'), sideChatsShortcutLabel)}
             onClick={onOpenSideChats}
           >
             <MessagesSquare aria-hidden="true" className="size-4 shrink-0" strokeWidth={1.75} />
@@ -470,8 +486,8 @@ export function SessionHeader({
               aria-expanded={terminalOpen}
               title={
                 hasQuickScriptsMenu && primaryScript
-                  ? `${t('workspace.shell.terminal_tooltip')} · ${t('scripts.header_menu_hint', { name: primaryScript.name })}`
-                  : t('workspace.shell.terminal_tooltip')
+                  ? `${terminalBaseTooltip} · ${t('scripts.header_menu_hint', { name: primaryScript.name })}`
+                  : terminalBaseTooltip
               }
               onClick={onToggleTerminal}
               onContextMenu={
@@ -521,7 +537,10 @@ export function SessionHeader({
             type="button"
             aria-label={t('session_settings.panel_title')}
             aria-expanded={settingsOpen}
-            title={t('session_settings.panel_title')}
+            title={appendShortcutToTooltip(
+              t('session_settings.panel_title'),
+              sessionSettingsShortcutLabel,
+            )}
             onClick={onOpenSettings}
           >
             <SlidersHorizontal aria-hidden="true" className="size-4" strokeWidth={1.75} />
@@ -538,6 +557,7 @@ function EditableSessionTitle({
   onSave,
 }: Pick<SessionHeaderProps, 'session' | 'saving' | 'onSave'>): React.JSX.Element {
   const { t } = useI18n()
+  const renameShortcutLabel = useShortcutLabel('session.rename')
   const displayTitle = resolveDisplayTitle(session.title, session.titlePlaceholderKind, t)
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState(displayTitle)
@@ -586,10 +606,11 @@ function EditableSessionTitle({
           {displayTitle}
         </h1>
         <button
+          data-pact-session-rename-trigger
           className="grid size-7 shrink-0 place-items-center rounded-lg text-tertiary opacity-0 transition-opacity duration-150 hover:bg-row-hover hover:text-primary focus-visible:opacity-100 group-hover/title:opacity-100 group-focus-within/title:opacity-100 max-[699px]:hidden"
           type="button"
           aria-label={t('session_header.rename')}
-          title={t('session_header.rename')}
+          title={appendShortcutToTooltip(t('session_header.rename'), renameShortcutLabel)}
           onClick={beginEditing}
         >
           <Pencil aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
@@ -681,6 +702,7 @@ export function ProjectTitlebarHeader({
   onToggleTerminal: () => void
 }): React.JSX.Element {
   const { t } = useI18n()
+  const terminalShortcutLabel = useShortcutLabel('terminal.toggle')
   return (
     <div className="flex h-full min-w-0 items-center justify-between gap-group">
       <div className="flex min-w-0 items-center gap-2">
@@ -697,7 +719,7 @@ export function ProjectTitlebarHeader({
           type="button"
           aria-label={t('workspace.shell.terminal')}
           aria-expanded={terminalOpen}
-          title={t('workspace.shell.terminal_tooltip')}
+          title={appendShortcutToTooltip(t('workspace.shell.terminal'), terminalShortcutLabel)}
           onClick={onToggleTerminal}
           data-titlebar-interactive
           className={`pact-pressable relative inline-flex h-8 shrink-0 items-center justify-center rounded-xl border text-caption font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus ${

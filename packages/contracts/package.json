@@ -7,6 +7,8 @@
   "sideEffects": false,
   "exports": {
     "./channels": "./src/channels.ts",
+    "./keybindings": "./src/keybindings.ts",
+    "./keybindings-chord": "./src/keybindings-chord.ts",
     "./locale-constants": "./src/locale-constants.ts",
     "./utf8": "./src/utf8.ts",
     ".": "./src/index.ts",
@@ -32,6 +34,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json --composite false"
   },
   "dependencies": {
+    "@tanstack/hotkeys": "1.1.0",
     "zod": "4.6.1"
   }
 }

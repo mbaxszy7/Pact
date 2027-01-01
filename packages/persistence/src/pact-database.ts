@@ -35,6 +35,10 @@ import { ConversationRepository } from './conversation-repository.js'
 import { DatabasePerformance } from './database-performance.js'
 import { DefaultSessionSettingsRepository } from './default-session-settings-repository.js'
 import {
+  DrizzleKeybindingsSettingsRepository,
+  type KeybindingsSettingsRepository,
+} from './keybindings-settings-repository.js'
+import {
   DrizzleLocaleSettingsRepository,
   type LocaleSettingsRepository,
 } from './locale-settings-repository.js'
@@ -125,6 +129,7 @@ export class PactDatabase {
   readonly appUpdatesRepository: AppUpdatesRepository
   readonly appearanceSettingsRepository: AppearanceSettingsRepository
   readonly localeSettingsRepository: LocaleSettingsRepository
+  readonly keybindingsSettingsRepository: KeybindingsSettingsRepository
   readonly codeIntelligenceSettingsRepository: CodeIntelligenceSettingsRepository
   readonly preferredEditorRepository: PreferredEditorRepository
   readonly conversationRepository: ConversationRepository
@@ -154,6 +159,7 @@ export class PactDatabase {
     this.appUpdatesRepository = new AppUpdatesRepository(drizzle)
     this.appearanceSettingsRepository = new DrizzleAppearanceSettingsRepository(drizzle)
     this.localeSettingsRepository = new DrizzleLocaleSettingsRepository(drizzle)
+    this.keybindingsSettingsRepository = new DrizzleKeybindingsSettingsRepository(drizzle)
     this.codeIntelligenceSettingsRepository = new DrizzleCodeIntelligenceSettingsRepository(drizzle)
     this.preferredEditorRepository = new DrizzlePreferredEditorRepository(drizzle)
     this.conversationRepository = new ConversationRepository(drizzle)

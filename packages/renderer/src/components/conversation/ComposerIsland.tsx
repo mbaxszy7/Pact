@@ -59,6 +59,11 @@ import type {
 } from './useConversation'
 import type { ComposerEdit, ComposerSkillOption, useSkillComposer } from './useSkillComposer'
 
+import {
+  appendShortcutToTooltip,
+  useShortcutLabel,
+} from '../../app/keybindings/KeybindingsProvider'
+import { useComposerKeybindings } from '../../app/keybindings/useComposerKeybindings'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { InputReplacement } from '../ui/InputReplacement'
 import { ScrollArea } from '../ui/ScrollArea'
@@ -782,8 +787,57 @@ function InteractiveComposerIsland({
     return roleIds.size > 0 ? roleIds : undefined
   }, [delegationProposalBar, isSideChat, snapshot?.delegations])
 
+  const islandRootRef = useRef<HTMLDivElement>(null)
+  const stopShortcutLabel = useShortcutLabel('composer.stopRun', platform)
+  const canSteerViaShortcut = Boolean(
+    queue?.input?.state === 'queued' &&
+    queueActions &&
+    !queueActions.pending &&
+    activeRun?.status === 'running' &&
+    !activeRun.collaboration &&
+    !hasUnfinishedTask &&
+    !queuedInput?.workflowCommand &&
+    !inputTakeover &&
+    !stopping &&
+    canSteerQueuedInput,
+  )
+  const canRecallViaShortcut = Boolean(
+    queue?.input &&
+    queueActions &&
+    !queueActions.pending &&
+    queue.input.state !== 'dispatching' &&
+    queue.input.state !== 'unknown' &&
+    !inputTakeover,
+  )
+  useComposerKeybindings({
+    platform,
+    visible,
+    isSideChat,
+    composerDisabled,
+    inputTakeover,
+    nativePresentationSuspended,
+    isDraftEmpty:
+      !editorValue.text.trim() &&
+      composerImages.length === 0 &&
+      composerTerminals.length === 0 &&
+      composerConversations.length === 0,
+    showStop,
+    stopping,
+    agentActionsEnabled,
+    canSteerQueued: canSteerViaShortcut,
+    canRecallQueued: canRecallViaShortcut,
+    rootRef: islandRootRef,
+    onFocusComposer: () => composerRef.current?.focus(),
+    onRequestStop: () => {
+      void onRequestStop()
+    },
+    onSteerQueued: queueActions ? () => void queueActions.steer() : undefined,
+    onRecallQueued: () => void onReturnQueueMessageToComposer(false),
+  })
+
   return (
     <div
+      ref={islandRootRef}
       data-pact-surface
       className="pact-conversation-input-dock relative shrink-0 bg-surface px-section pt-3 pb-4 max-[699px]:px-4 max-[699px]:pt-2 max-[699px]:pb-3"
     >
@@ -1557,7 +1611,12 @@ function InteractiveComposerIsland({
                     }
                     disabled={composerDisabled || inputTakeover}
                     onKeyDown={(event) => {
-                      if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+                      if (
+                        event.key === 'Enter' &&
+                        (event.metaKey || event.ctrlKey) &&
+                        !event.shiftKey &&
+                        !event.altKey
+                      ) {
                         event.preventDefault()
                         if (sending) return
                         void onSubmit()
@@ -2110,7 +2169,7 @@ function InteractiveComposerIsland({
                       <button
                         type="button"
                         aria-label={stopLabel}
-                        title={stopLabel}
+                        title={appendShortcutToTooltip(stopLabel, stopShortcutLabel)}
                         disabled={stopping || !agentActionsEnabled}
                         onClick={() => void onRequestStop()}
                         className={`pact-pressable grid size-9 cursor-pointer place-items-center rounded-xl focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-default ${showSend ? 'border border-border bg-surface-muted text-secondary enabled:hover:border-border-strong enabled:hover:text-primary' : 'bg-surface-inverse text-inverse hover:opacity-85'}`}

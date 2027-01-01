@@ -5,6 +5,7 @@ import type { LocaleCatalog } from './translator.js'
 import { enConversationCatalog } from './catalogs/en/conversation.js'
 import { enFoundationCatalog } from './catalogs/en/foundation.js'
 import { enSettingsShellCatalog } from './catalogs/en/settings-shell.js'
+import { enShortcutsCatalog } from './catalogs/en/shortcuts.js'
 import { enWorkspaceCatalog } from './catalogs/en/workspace.js'
 import { createFormatters, type LocaleFormatters } from './formatters.js'
 import { createTranslator, type Translator } from './translator.js'
@@ -51,6 +52,7 @@ export {
 export const enRendererCatalog = {
   ...enFoundationCatalog,
   ...enSettingsShellCatalog,
+  ...enShortcutsCatalog,
   ...enWorkspaceCatalog,
   ...enConversationCatalog,
 } as const

@@ -632,6 +632,7 @@ export function ProjectScriptsMenuPopover({
       id={menuId}
       ref={menuRef}
       popover="auto"
+      data-pact-quick-scripts-popover
       role="menu"
       tabIndex={-1}
       aria-label={t('scripts.menu_aria')}

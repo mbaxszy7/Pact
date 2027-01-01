@@ -8,6 +8,7 @@ export const enSettingsShellCatalog = {
   'settings.nav.agent_clis_attention_aria': 'Agent CLIs need attention',
   'settings.nav.skills': 'Skills',
   'settings.nav.appearance': 'Appearance',
+  'settings.nav.shortcuts': 'Shortcuts',
   'settings.nav.remote_control': 'Remote control',
   'settings.nav.local_telemetry': 'Local telemetry',
   'settings.nav.local_telemetry_analyzing': 'Analyzing',

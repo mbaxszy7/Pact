@@ -9,6 +9,11 @@ import {
   usePanelRef,
 } from 'react-resizable-panels'
 
+import {
+  appendShortcutToTooltip,
+  useKeybinding,
+  useShortcutLabel,
+} from '../../app/keybindings/KeybindingsProvider'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { ScrollArea } from '../ui/ScrollArea'
 
@@ -513,34 +518,17 @@ export function WorkspaceShell({
   }
   const toggleContext = (): void => (isContextOpen ? closeContext() : openContext())
 
-  // Cmd/Ctrl + J toggles the right ContextInspector cleanly.
-  const handleGlobalShortcut = useEffectEvent((event: KeyboardEvent): void => {
-    if (
-      event.defaultPrevented ||
-      isSettingsView ||
-      !hasContextPanel ||
-      nativePresentationSuspended ||
-      Boolean(shellRef.current?.closest('[inert]')) ||
-      Boolean(document.querySelector('dialog[open]'))
-    ) {
-      return
-    }
-    if (
-      (event.metaKey || event.ctrlKey) &&
-      !event.altKey &&
-      !event.shiftKey &&
-      event.key.toLowerCase() === 'j'
-    ) {
-      event.preventDefault()
+  const canUseShellShortcuts = !isSettingsView && !nativePresentationSuspended
+  useKeybinding(
+    'inspector.toggle',
+    () => {
       toggleContext()
-    }
-  })
-
-  useEffect(() => {
-    const listener = (event: KeyboardEvent): void => handleGlobalShortcut(event)
-    window.addEventListener('keydown', listener)
-    return () => window.removeEventListener('keydown', listener)
-  }, [])
+    },
+    {
+      enabled: canUseShellShortcuts && hasContextPanel,
+      scopeRef: shellRef,
+    },
+  )
 
   const closeNavigation = (): void => {
     if (!navigationAvailable) return
@@ -569,6 +557,54 @@ export function WorkspaceShell({
     setLayoutState((state) => ({ ...state, navigationPanel: 'open' }))
   }
   const toggleNavigation = (): void => (isNavigationOpen ? closeNavigation() : openNavigation())
+
+  useKeybinding(
+    'navigation.toggleSidebar',
+    () => {
+      toggleNavigation()
+    },
+    {
+      enabled: canUseShellShortcuts && navigationAvailable,
+      scopeRef: shellRef,
+    },
+  )
+
+  useKeybinding(
+    'workspace.focusNext',
+    () => {
+      const root = shellRef.current
+      if (!root) return false
+      const regionSelectors = [
+        '#workspace-navigation',
+        '#workspace-center',
+        '.pact-terminal-dock[data-open="true"]',
+        '#workspace-context[data-open="true"]',
+      ]
+      const regions = regionSelectors
+        .map((sel) => root.querySelector<HTMLElement>(sel))
+        .filter((el): el is HTMLElement =>
+          Boolean(el && !el.closest('[inert], [hidden], [aria-hidden="true"]')),
+        )
+      if (regions.length === 0) return false
+      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null
+      const currentIdx = active ? regions.findIndex((region) => region.contains(active)) : -1
+      for (let step = 1; step <= regions.length; step += 1) {
+        const candidate = regions[(currentIdx + step + regions.length) % regions.length]!
+        const focusable = candidate.querySelector<HTMLElement>(
+          '.pact-composer-editor, .xterm-helper-textarea, textarea:not([disabled]), input:not([disabled]), [contenteditable="true"], button:not([disabled]), [tabindex="0"]',
+        )
+        if (focusable && availableFocusTarget(focusable)) {
+          focusable.focus({ preventScroll: true })
+          return true
+        }
+      }
+      return false
+    },
+    {
+      enabled: canUseShellShortcuts,
+      scopeRef: shellRef,
+    },
+  )
 
   const syncPanelStateFromLayout = (
     panel: keyof WorkspaceLayoutState,
@@ -695,12 +731,16 @@ export function WorkspaceShell({
   useEffect(() => {
     notifyNavigationVisibility(isNavigationContentVisible)
   }, [isNavigationContentVisible])
+  const navShortcutLabel = useShortcutLabel('navigation.toggleSidebar')
+  const inspectorShortcutLabel = useShortcutLabel('inspector.toggle')
   const contextToggleLabel = isContextOpen
     ? t('workspace.shell.close_context_panel')
     : t('workspace.shell.open_context_panel')
   const navigationToggleLabel = isNavigationVisible
     ? t('workspace.shell.hide_navigation_panel')
     : t('workspace.shell.show_navigation_panel')
+  const navigationToggleTooltip = appendShortcutToTooltip(navigationToggleLabel, navShortcutLabel)
+  const contextToggleTooltip = appendShortcutToTooltip(contextToggleLabel, inspectorShortcutLabel)
   const shellSubtitle =
     workspaceSubtitle === undefined
       ? viewport === 'wide'
@@ -724,7 +764,9 @@ export function WorkspaceShell({
           isContextOpen={isContextOpen}
           isNavigationOpen={isNavigationContentVisible}
           contextLabel={contextToggleLabel}
+          contextTooltip={contextToggleTooltip}
           navigationLabel={navigationToggleLabel}
+          navigationTooltip={navigationToggleTooltip}
           onToggleContext={toggleContext}
           onToggleNavigation={toggleNavigation}
           contextToggleRef={toggleButtonRef}
@@ -829,7 +871,9 @@ export function WorkspaceShell({
           isNavigationOpen={isNavigationContentVisible}
           isMobile
           contextLabel={contextToggleLabel}
+          contextTooltip={contextToggleTooltip}
           navigationLabel={navigationToggleLabel}
+          navigationTooltip={navigationToggleTooltip}
           onToggleContext={toggleContext}
           onToggleNavigation={toggleNavigation}
           contextToggleRef={toggleButtonRef}
@@ -1019,7 +1063,9 @@ interface ShellHeaderProps {
   isNavigationOpen: boolean
   isMobile?: boolean
   contextLabel: string
+  contextTooltip?: string | undefined
   navigationLabel: string
+  navigationTooltip?: string | undefined
   onToggleContext: () => void
   onToggleNavigation: () => void
   contextToggleRef: React.RefObject<HTMLButtonElement | null>
@@ -1036,7 +1082,9 @@ function ShellHeader({
   isNavigationOpen,
   isMobile = false,
   contextLabel,
+  contextTooltip,
   navigationLabel,
+  navigationTooltip,
   onToggleContext,
   onToggleNavigation,
   contextToggleRef,
@@ -1080,7 +1128,7 @@ function ShellHeader({
               type="button"
               aria-expanded={isNavigationOpen}
               aria-label={navigationLabel}
-              title={navigationLabel}
+              title={navigationTooltip ?? navigationLabel}
               onClick={onToggleNavigation}
             >
               <PanelLeft aria-hidden="true" className="size-4" strokeWidth={1.75} />
@@ -1094,6 +1142,7 @@ function ShellHeader({
             className="pact-pressable h-8 shrink-0 rounded-xl border border-border bg-surface-raised px-3 text-caption font-medium text-primary hover:bg-surface-muted"
             type="button"
             aria-expanded={isContextOpen}
+            title={contextTooltip ?? contextLabel}
             onClick={onToggleContext}
           >
             {contextLabel}

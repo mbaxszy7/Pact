@@ -13,6 +13,7 @@ import { registerAppearanceIpcHandlers } from './appearance/ipc'
 import { registerCodeIntelligenceIpc } from './code-intelligence/ipc'
 import { registerConversationIpcHandlers } from './conversation/ipc'
 import { registerFoundationIpcHandlers } from './foundation/ipc'
+import { registerKeybindingsIpcHandlers } from './keybindings/ipc'
 import { registerLocalTelemetryIpcHandlers } from './local-telemetry/ipc'
 import { registerLocaleIpcHandlers } from './locale/ipc'
 import {
@@ -136,6 +137,7 @@ export function registerDesktopModules(
     codeIpc.dispose,
     registerFoundationIpcHandlers(trust, utilityClient),
     registerAppearanceIpcHandlers(trust, appearance),
+    registerKeybindingsIpcHandlers(trust, utilityClient),
     ...(locale ? [registerLocaleIpcHandlers(trust, locale)] : []),
     conversation,
     ...(remoteHostService

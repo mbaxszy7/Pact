@@ -193,40 +193,13 @@ uses a transparent Template image. Clicking the tray icon shows and focuses the 
 Right-click opens a native menu with Show Pact, Needs attention, Running, Recent Sessions and Exit.
 Window closure does not authorize Stop, archive or another Agent Turn.
 
-Needs attention includes actual pending approvals/questions and unresolved native recovery, using
-the same facts as the workspace. An ordinary unread answer alone is not attention. The menu shows
-up to five entries and the total, with a paginated App view for additional entries. Running shows
-up to five Sessions with an actual native Adapter, including recovery and native checks. Waiting
-for an Adapter is Starting, rather than Running. Recent Sessions are the five most recently opened
-visible Sessions across Projects, excluding the other groups and filling any resulting gaps.
-Repeated selection of the already visible Session is not a new opening. Native entries identify
-Session and Project names and state without conversation bodies, Project paths or private requests.
-The full attention view also retains unread indication.
+Needs attention covers pending approvals/questions and unresolved native recovery (matching workspace facts; unread answers alone do not qualify), showing up to five entries plus total and a paginated App view. Running shows up to five Sessions with an active native Adapter, including recovery and native checks (waiting for an Adapter is Starting). Recent Sessions lists the five most recently opened visible Sessions across Projects, excluding other groups and filling gaps; reselecting the visible Session is a no-op. Native entries identify Session/Project names and state without bodies, paths or private requests; the full attention view retains unread markers.
 
-Selecting a native entry reveals the workspace and opens that Session without sending input,
-restarting work, restoring an archived entry or initializing a native context. A newer deliberate
-Session choice supersedes an older pending navigation. Archived or unavailable entries report their
-current state and leave the selection available. Recent ordering persists across restarts.
+Selecting a native entry reveals the workspace and opens that Session without sending input, restarting work, restoring archived items or initializing native context. Newer Session choices supersede pending navigation; archived or unavailable entries report current state and preserve selection. Recent order persists across restarts.
 
-Packaged Windows applications publish the same Session groups in their taskbar JumpList. Entries
-launch that exact application identity with only the Session identifier; a second launch reveals its instance. A normal confirmed exit retains recent entries for cold launch and removes live
-groups. Windows privacy or policy can disable custom categories, and removing a Session from the
-JumpList suppresses it until a later deliberate App opening. Windows development publishes the same
-groups for its running repository-specific instance, with the Pact development name and icon.
-Development taskbar entries only reveal or navigate that instance; after a full exit,
-start it with `pnpm dev`. They never launch bare Electron or an older Renderer build. Normal
-development exit clears custom categories unless pending Windows removal records must be preserved.
-macOS publishes the groups in its Dock menu while Pact is running; macOS development bundles
-register the active checkout instance and exit ownerless cold launches rather than opening bare Electron.
+Packaged Windows publishes these Session groups in its taskbar JumpList: entries launch that exact application identity with only the Session ID (revealing a running instance), while normal exit retains recent entries for cold launch and clears live groups. Windows privacy/policy can disable custom categories, and removing a JumpList Session suppresses it until reopened in Pact. Windows dev publishes the same groups for the running checkout instance under the Pact dev name/icon, revealing/navigating only that instance (after exit, start via `pnpm dev`; never bare Electron or stale builds) and clearing categories on exit unless pending Windows removals require retention. macOS publishes the groups in its Dock menu while running, and dev bundles exit ownerless cold launches rather than opening bare Electron.
 
-Exit, the application Quit command and macOS Cmd+Q use the safe shutdown owner. Known idle
-work exits directly. Active or unsettled work opens a Pact confirmation listing affected Sessions;
-Cancel keeps working, and Exit Pact confirms that work may be interrupted. Unavailable or uncertain
-runtime state requires confirmation rather than assuming idle. Cancellation is confirmed before
-the dialog closes. During shutdown the workspace and tray remain available until the runtime
-exit is established. Saved conversations and files remain on the device; unsent ordinary drafts
-retain their restart behavior. System shutdown or logout does not wait for this user
-confirmation. A system dialog is a fallback only when the Pact interface is unavailable.
+Exit, Quit and macOS Cmd+Q use the safe shutdown owner: proven idle work exits directly, while active, unsettled or uncertain runtime state opens a Pact confirmation listing affected Sessions (Cancel keeps working after confirmed cancellation; Exit Pact confirms possible interruption). Workspace and tray stay available until runtime exit settles, keeping saved data and draft restart semantics; OS shutdown/logout skips confirmation, and a system dialog is used only if Pact UI is unavailable.
 
 ## Messages, routing, delegation and observability
 
@@ -619,7 +592,7 @@ App-global persisted appearance covers System/Light/Dark theme, System/Solid/Tra
 
 Windows background-mode changes save immediately for the next full start (closing to tray is not a restart): Appearance marks pending restart, returning to startup choice clears it, and Pact never auto-restarts or discards drafts. Theme/strength stay live; accessibility can paint transparent workspaces Solid immediately, whereas opaque windows wait for full restart. Startup awaits local runtime and saved-settings read before creating the workspace; read failure offers Retry/Exit without guessing Solid or overwriting settings. Pending-restart state is transient; persisted settings/revision remain authoritative.
 
-Use calm dense controls, progressive disclosure, non-color identity/state cues, WCAG 2.2 AA semantics, near-opaque Code/Diff/permissions, and no-drag titlebar controls with native safe areas (details in Design). Diagnostics writes bounded local metadata JSONL (dev/prod separate, not Journal/audit), excluding body/image/source/Diff/args/raw streams/URLs/credentials/env; explicit Debug ends in 30 min or restart, one failure cannot block business/streaming, and native rejection is not labeled process crash without exit evidence.
+Use calm dense controls, progressive disclosure, non-color identity/state cues, WCAG 2.2 AA semantics, near-opaque Code/Diff/permissions, and no-drag titlebar controls with native safe areas (details in Design). App-global keyboard shortcuts live in **Settings → Shortcuts** (and browser `localStorage` on Pact Web) as a client-local sparse override map with revision CAS, single-slot click-to-record (`Backspace`/`Delete` unassigns, `Escape` cancels, inline conflict replacement), a **Shortcuts in terminal** toggle (`Pact first` default vs `Terminal first`), and live shortcut tooltips/ARIA without extra toolbar chrome; `Mod+W` closes only active Terminal/Preview/Code Lens tabs (never closing or hiding the window), and `terminal.runPrimaryScript` defaults unassigned so scripts run only when explicitly triggered or user-bound. Diagnostics writes bounded local metadata JSONL (dev/prod separate, not Journal/audit), excluding body/image/source/Diff/args/raw streams/URLs/credentials/env; explicit Debug ends in 30 min or restart, one failure cannot block business/streaming, and native rejection is not labeled process crash without exit evidence.
 
 ## Language and localization
 

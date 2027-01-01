@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 
 import { isWebClientEnvironment } from '../../../app/client-environment'
+import { resolvePrimaryBindingChord } from '../../../app/keybindings/engine'
+import { useKeybindingsSettings } from '../../../app/keybindings/KeybindingsProvider'
 import { useI18n } from '../../../i18n/LocaleProvider'
 import {
   HTML_SANDBOX_DEFAULT_HEIGHT,
@@ -35,6 +37,20 @@ export function HtmlSandboxEmbed({
   onExternalLinkBlocked,
 }: HtmlSandboxEmbedProps): React.JSX.Element {
   const { t } = useI18n()
+  const { settings: keybindingsSettings, platform: keybindingPlatform } = useKeybindingsSettings()
+  const toggleExpandChord = resolvePrimaryBindingChord(
+    'preview.toggleHtmlExpand',
+    keybindingsSettings,
+    keybindingPlatform,
+  )
+  const closePreviewChord = resolvePrimaryBindingChord(
+    'preview.closeTab',
+    keybindingsSettings,
+    keybindingPlatform,
+  )
+  const shortcutsActive = Boolean(onShortcut)
+  const effectiveToggleExpandChord = shortcutsActive ? toggleExpandChord : null
+  const effectiveClosePreviewChord = shortcutsActive ? closePreviewChord : null
   const slotId = useId()
   const [nonceToken] = useState<string>(() =>
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -128,7 +144,38 @@ export function HtmlSandboxEmbed({
       '*',
     )
     target.postMessage({ type: 'pact-theme', theme }, '*')
-  }, [fullHeight, html, nonceToken])
+    target.postMessage(
+      {
+        type: 'pact-shortcuts',
+        platform: keybindingPlatform,
+        toggleExpand: effectiveToggleExpandChord,
+        closePreview: effectiveClosePreviewChord,
+      },
+      '*',
+    )
+  }, [
+    effectiveClosePreviewChord,
+    effectiveToggleExpandChord,
+    fullHeight,
+    html,
+    keybindingPlatform,
+    nonceToken,
+  ])
+
+  useEffect(() => {
+    if (!mounted) return
+    const target = iframeRef.current?.contentWindow
+    if (!target || deliveredIframeRef.current !== iframeRef.current) return
+    target.postMessage(
+      {
+        type: 'pact-shortcuts',
+        platform: keybindingPlatform,
+        toggleExpand: effectiveToggleExpandChord,
+        closePreview: effectiveClosePreviewChord,
+      },
+      '*',
+    )
+  }, [effectiveClosePreviewChord, effectiveToggleExpandChord, keybindingPlatform, mounted])
 
   // Lightweight ready probe on iframe load in case the initial bootstrap ready raced listener attach.
   const probeSandboxReady = useCallback((): void => {
@@ -160,6 +207,8 @@ export function HtmlSandboxEmbed({
       }
       const shortcutAction = parseSandboxShortcutMessage(event, expectedWindow, nonceToken)
       if (shortcutAction) {
+        const frame = iframeRef.current
+        if (!frame || frame.closest('[inert], [hidden], [aria-hidden="true"]')) return
         onShortcutRef.current?.(shortcutAction)
         return
       }

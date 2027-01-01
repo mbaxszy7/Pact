@@ -2,6 +2,11 @@ export {
   DrizzleCodeIntelligenceSettingsRepository,
   type CodeIntelligenceSettingsRepository,
 } from './code-intelligence-settings-repository.js'
+export {
+  DrizzleKeybindingsSettingsRepository,
+  type KeybindingsSettingsMutation,
+  type KeybindingsSettingsRepository,
+} from './keybindings-settings-repository.js'
 export { PactSkillsRepository, type CreateSkillChangeProposal } from './pact-skills-repository.js'
 export { type PactDrizzleDatabase, type PactDrizzleTransaction } from './drizzle-database.js'
 export {

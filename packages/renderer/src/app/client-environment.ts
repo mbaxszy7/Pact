@@ -27,7 +27,9 @@ export function normalizeActiveHostKey(
 
 export function clampSettingsPageForClient(page: SettingsPage, isWeb: boolean): SettingsPage {
   if (!isWeb || page === null) return page
-  return page === 'appearance' || page === 'remote-control' ? page : 'remote-control'
+  return page === 'appearance' || page === 'shortcuts' || page === 'remote-control'
+    ? page
+    : 'remote-control'
 }
 
 export function deriveWorkspaceTarget(

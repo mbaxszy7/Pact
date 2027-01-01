@@ -13,6 +13,7 @@ interface RichPreviewInspectorPanelProps {
   tabStrip?: ReactNode | undefined
   onExpandedChange: (expanded: boolean) => void
   onClose: () => void
+  onCloseTab?: (() => void) | undefined
   onBackToSideChat?: (() => void) | undefined
 }
 
@@ -41,6 +42,7 @@ export function RichPreviewInspectorPanel({
   tabStrip,
   onExpandedChange,
   onClose,
+  onCloseTab,
   onBackToSideChat,
 }: RichPreviewInspectorPanelProps): React.JSX.Element {
   const { t } = useI18n()
@@ -129,6 +131,11 @@ export function RichPreviewInspectorPanel({
           sourcePath={payload.sourcePath}
           defaultView="preview"
           fullHeight
+          onSandboxShortcut={(action) => {
+            if (action === 'escape') onClose()
+            else if (action === 'close-preview') (onCloseTab ?? onClose)()
+            else if (action === 'toggle-expand') onExpandedChange(!expanded)
+          }}
         />
       </div>
     </section>

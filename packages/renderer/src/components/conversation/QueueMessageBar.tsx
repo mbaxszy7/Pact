@@ -19,6 +19,10 @@ import {
   type SessionSettings,
 } from '@pact/contracts'
 
+import {
+  appendShortcutToTooltip,
+  useShortcutLabel,
+} from '../../app/keybindings/KeybindingsProvider'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { ScrollArea } from '../ui/ScrollArea'
 import { hidePopoverSafely, resolveSessionRoleLabel } from './conversation-view-helpers'
@@ -64,6 +68,7 @@ export function QueueMessageBar({
   onSetEnabled,
 }: QueueMessageBarProps): React.JSX.Element | null {
   const { t, tKey } = useI18n()
+  const steerShortcutLabel = useShortcutLabel('composer.steerQueued')
   const id = useId().replaceAll(':', '')
   const menuId = `queue-actions-${id}`
   const trigger = useRef<HTMLButtonElement>(null)
@@ -354,7 +359,10 @@ export function QueueMessageBar({
             <button
               type="button"
               disabled={busy}
-              title={t('conversation.queue.steer_title')}
+              title={appendShortcutToTooltip(
+                t('conversation.queue.steer_title'),
+                steerShortcutLabel,
+              )}
               className={primaryActionButton}
               onClick={() => void onSteer()}
             >

@@ -182,6 +182,7 @@ export function PermissionMenu({
       <button
         ref={trigger}
         type="button"
+        data-pact-composer-permission-trigger
         popoverTarget={id}
         disabled={disabled || saving}
         title={

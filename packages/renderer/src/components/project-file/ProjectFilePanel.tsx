@@ -101,6 +101,7 @@ interface ProjectFilePanelProps {
   onOpenProjectFile?: ((target: ProjectFileTarget) => void) | undefined
   onStartComment?: (() => void) | undefined
   onClose: () => void
+  onCloseTab?: (() => void) | undefined
   onBackToSideChat?: (() => void) | undefined
   backLabel?: string | undefined
   onExpandedChange: (expanded: boolean) => void
@@ -216,6 +217,7 @@ export function ProjectFilePanel({
   onOpenProjectFile,
   onStartComment,
   onClose,
+  onCloseTab,
   onBackToSideChat,
   backLabel,
   onExpandedChange,
@@ -861,6 +863,7 @@ export function ProjectFilePanel({
               onOpenInBrowser={canOpenHtmlBrowser ? () => void handleOpenInBrowser() : undefined}
               onShortcut={(action) => {
                 if (action === 'escape') onClose()
+                else if (action === 'close-preview') (onCloseTab ?? onClose)()
                 else if (action === 'toggle-expand') onExpandedChange(!expanded)
               }}
               onNotice={onNotice}

@@ -1,6 +1,8 @@
 export const enNativeCatalog = {
   // Application Menu
   'native.menu.check_for_updates': 'Check for Updates…',
+  'native.menu.settings': 'Settings…',
+  'native.menu.close_window': 'Close Window',
   'native.menu.undo': 'Undo',
   'native.menu.redo': 'Redo',
   'native.menu.diagnostics': 'Diagnostics',

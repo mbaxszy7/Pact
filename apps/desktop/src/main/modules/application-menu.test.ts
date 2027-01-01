@@ -266,4 +266,96 @@ describe('ApplicationMenu locale hot-rebuilding', () => {
     }
     expect(liveDebugItems.size).toBe(0)
   })
+
+  it('strips Cmd/Ctrl+W from Close Window (R01), removes native zoom roles (R11), strips reload accelerators, and dispatches Settings…', () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
+    const closeSpy = vi.fn<() => void>()
+    const reloadSpy = vi.fn<() => void>()
+    const reloadIgnoringCacheSpy = vi.fn<() => void>()
+    const openSettingsSpy = vi.fn<() => void>()
+
+    harness.setCurrentAppMenu(
+      harness.buildMenu([
+        { role: 'appMenu', submenu: [{ role: 'about' }, { role: 'quit' }] },
+        { role: 'editMenu', submenu: [{ role: 'undo' }, { role: 'redo' }] },
+        {
+          label: 'View',
+          submenu: [
+            { label: 'Reload', role: 'reload', accelerator: 'CommandOrControl+R' },
+            { label: 'Force Reload', role: 'forceReload', accelerator: 'CommandOrControl+Shift+R' },
+            { label: 'Zoom In', role: 'zoomIn', accelerator: 'CommandOrControl+Plus' },
+            { label: 'Zoom Out', role: 'zoomOut', accelerator: 'CommandOrControl+-' },
+            { label: 'Actual Size', role: 'resetZoom', accelerator: 'CommandOrControl+0' },
+          ],
+        },
+        {
+          role: 'windowMenu',
+          submenu: [{ label: 'Close', role: 'close', accelerator: 'CommandOrControl+W' }],
+        },
+      ]),
+    )
+
+    const trust = createRendererTrust({ isPackaged: true })
+    const window = Object.assign(new EventEmitter(), {
+      isDestroyed: () => false,
+      close: closeSpy,
+      reload: reloadSpy,
+      webContents: Object.assign(new EventEmitter(), {
+        mainFrame: { url: 'app://bundle/index.html' },
+        getURL: () => 'app://bundle/index.html',
+        isDestroyed: () => false,
+        reloadIgnoringCache: reloadIgnoringCacheSpy,
+        send: vi.fn<() => void>(),
+      }),
+    })
+    const unregisterWindow = trust.registerWindow(window)
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Controlled BrowserWindow test double.
+    const browserWindow = window as unknown as BrowserWindow
+    harness.setFocusedWindow(browserWindow)
+
+    const menuOwner = new ApplicationMenu(
+      trust,
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Controlled MenuItem double.
+      () => ({ label: 'Diagnostics', click: () => undefined }) as unknown as MenuItem,
+      () => undefined,
+      openSettingsSpy,
+      'en',
+    )
+    try {
+      const built = harness.getCurrentAppMenu()!
+      const closeItem = built.getMenuItemById('pact-window-close')
+      expect(closeItem).toBeDefined()
+      expect(closeItem?.label).toBe('Close Window')
+      expect(closeItem?.role).toBeUndefined()
+      expect(closeItem?.accelerator).toBeUndefined()
+      // Clicking the menu item still closes the window explicitly.
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Controlled click invocation.
+      closeItem?.click({} as MenuItem, browserWindow, {})
+      expect(closeSpy).toHaveBeenCalledTimes(1)
+
+      // View menu stripped zoom roles and removed reload accelerators.
+      const viewMenu = built.items.find((item) => item.label === 'View')!
+      expect(viewMenu.submenu!.items.map((item) => item.label)).toEqual(['Reload', 'Force Reload'])
+      for (const item of viewMenu.submenu!.items) {
+        expect(item.role).toBeUndefined()
+        expect(item.accelerator).toBeUndefined()
+      }
+
+      // Settings… item dispatches openSettings callback and localizes to zh-Hans without accelerator hijack.
+      const settingsItem = built.getMenuItemById('pact-open-settings')
+      expect(settingsItem?.label).toBe('Settings…')
+      expect(settingsItem?.accelerator).toBeUndefined()
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Controlled click invocation.
+      settingsItem?.click({} as MenuItem, browserWindow, {})
+      expect(openSettingsSpy).toHaveBeenCalledTimes(1)
+
+      menuOwner.setLocale('zh-Hans')
+      const zhBuilt = harness.getCurrentAppMenu()!
+      expect(zhBuilt.getMenuItemById('pact-open-settings')?.label).toBe('设置…')
+      expect(zhBuilt.getMenuItemById('pact-window-close')?.label).toBe('关闭窗口')
+    } finally {
+      menuOwner.dispose()
+      unregisterWindow()
+    }
+  })
 })

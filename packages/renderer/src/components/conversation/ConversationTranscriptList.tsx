@@ -35,6 +35,11 @@ import type { SkillDocumentTarget } from './SkillDocumentPanel'
 import type { ConversationHistoryControls } from './useConversation'
 import type { ConversationMessageNavigation } from './useConversationPlanPreview'
 
+import {
+  appendShortcutToTooltip,
+  useKeybinding,
+  useShortcutLabel,
+} from '../../app/keybindings/KeybindingsProvider'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { isRemoteConnectionFailure } from '../../rpc-result'
 import { ScrollArea } from '../ui/ScrollArea'
@@ -469,10 +474,28 @@ export const ConversationTranscriptList = memo(function ConversationTranscriptLi
       : history.pageError
   const visibleReadError = readErrorSuppressedByRemote ? undefined : history.readError
   const isRemoteReadMismatch = Boolean(remoteReadFailureKind)
+  const jumpLatestShortcutLabel = useShortcutLabel('conversation.jumpToLatest')
+  const transcriptRootRef = useRef<HTMLDivElement>(null)
+
+  useKeybinding(
+    'conversation.jumpToLatest',
+    () => {
+      if (showFloatingJumpLatest) {
+        if (!history.loadingPage) void loadLatest()
+        return true
+      }
+      scrollToBottom()
+      return true
+    },
+    {
+      enabled: showFloatingJumpLatest || showFloatingScrollBottom,
+      scopeRef: transcriptRootRef,
+    },
+  )
 
   return (
     <>
-      <div className="relative flex min-h-0 flex-1 flex-col">
+      <div ref={transcriptRootRef} className="relative flex min-h-0 flex-1 flex-col">
         {showEdgeLoadingPill === 'top' ? (
           <div
             aria-hidden="true"
@@ -819,6 +842,10 @@ export const ConversationTranscriptList = memo(function ConversationTranscriptLi
                 className="pact-pressable pointer-events-auto inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-pill border border-border-strong/80 bg-surface-raised/96 px-3.5 py-1 text-caption font-medium text-primary shadow-md transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-55"
                 type="button"
                 disabled={history.loadingPage}
+                title={appendShortcutToTooltip(
+                  t('conversation.transcript.jump_latest'),
+                  jumpLatestShortcutLabel,
+                )}
                 onClick={() => void loadLatest()}
               >
                 {responseInProgress ? (
@@ -839,6 +866,10 @@ export const ConversationTranscriptList = memo(function ConversationTranscriptLi
                 data-pact-transcript-pill="scroll-bottom"
                 className="pact-pressable pointer-events-auto inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-pill border border-border-strong/80 bg-surface-raised/96 px-3.5 py-1 text-caption font-medium text-primary shadow-md transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus"
                 type="button"
+                title={appendShortcutToTooltip(
+                  t('conversation.transcript.scroll_bottom'),
+                  jumpLatestShortcutLabel,
+                )}
                 onClick={scrollToBottom}
               >
                 {responseInProgress ? (

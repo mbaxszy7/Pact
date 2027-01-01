@@ -20,6 +20,11 @@ export const AppearanceSettingsView = lazy(async () => {
   return { default: m.AppearanceSettingsView }
 })
 
+export const ShortcutsSettingsView = lazy(async () => {
+  const m = await import('../components/settings/shortcuts/ShortcutsSettingsView')
+  return { default: m.ShortcutsSettingsView }
+})
+
 export const LocalTelemetrySettingsView = lazy(async () => {
   const m = await import('../components/settings/local-telemetry/LocalTelemetrySettingsView')
   return { default: m.LocalTelemetrySettingsView }

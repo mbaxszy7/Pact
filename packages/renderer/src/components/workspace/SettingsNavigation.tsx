@@ -4,6 +4,7 @@ import {
   Camera,
   Globe,
   Info,
+  Keyboard,
   LoaderCircle,
   Palette,
   SlidersHorizontal,
@@ -19,6 +20,7 @@ export type SettingsPage =
   | 'agent-clis'
   | 'skills'
   | 'appearance'
+  | 'shortcuts'
   | 'remote-control'
   | 'local-telemetry'
   | 'updates'
@@ -148,6 +150,23 @@ export function SettingsNavigation({
           </button>
           <button
             className={navItemClass}
+            data-active={settingsPage === 'shortcuts'}
+            data-pact-settings-nav="shortcuts"
+            aria-current={settingsPage === 'shortcuts' ? 'page' : undefined}
+            type="button"
+            onClick={() => onOpenSettings('shortcuts')}
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <Keyboard
+                aria-hidden="true"
+                className="size-[15px] shrink-0 text-tertiary group-data-[active=true]:text-focus"
+                strokeWidth={1.75}
+              />
+              <span className="truncate">{t('settings.nav.shortcuts')}</span>
+            </span>
+          </button>
+          <button
+            className={navItemClass}
             data-active={settingsPage === 'remote-control'}
             aria-current={settingsPage === 'remote-control' ? 'page' : undefined}
             type="button"
@@ -248,6 +267,7 @@ export function MobileSettingsHeader({
         ]
       : []),
     { page: 'appearance', label: t('settings.nav.appearance') },
+    { page: 'shortcuts', label: t('settings.nav.shortcuts') },
     { page: 'remote-control', label: t('settings.nav.remote_control') },
     ...(!isWeb && localTelemetryEnabled
       ? [{ page: 'local-telemetry' as const, label: t('settings.nav.local_telemetry') }]

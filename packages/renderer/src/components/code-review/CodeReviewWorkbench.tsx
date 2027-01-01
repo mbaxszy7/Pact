@@ -28,11 +28,13 @@ import type { DiffHunkState, ProjectDiffViewerHandle } from '../project-file/Pro
 import type { FileCommentSaveOutcome } from '../project-file/ProjectFilePanel'
 import type { HtmlViewportMode } from '../project-file/ProjectHtmlViewer'
 
+import { useShortcutLabel } from '../../app/keybindings/KeybindingsProvider'
+import { useCodeReviewKeybindings } from '../../app/keybindings/useCodeReviewKeybindings'
 import { useIsRemoteHost, useWorkspaceHostKey } from '../../app/remote-host-scope'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { PreviewTabStrip } from '../project-file/PreviewTabStrip'
 import { projectFileLanguage } from '../project-file/project-file-language'
-import { isDiffPanelShortcutBlocked, SavedCodeBoundary } from '../project-file/WholeSessionDiffView'
+import { SavedCodeBoundary } from '../project-file/WholeSessionDiffView'
 import { CodeLensLanguageServicesModal } from './CodeLensLanguageServicesModal'
 import {
   CodeReviewEditorOverlay,
@@ -892,10 +894,7 @@ export function CodeReviewWorkbench({
     ],
   )
 
-  const quickOpenShortcut =
-    platform === 'darwin'
-      ? t('code_review.header.quick_open_shortcut')
-      : t('code_review.header.quick_open_shortcut_win')
+  const quickOpenShortcut = useShortcutLabel('codeLens.quickOpen', platform) ?? ''
 
   const {
     activeDependencyTab,
@@ -1143,105 +1142,38 @@ export function CodeReviewWorkbench({
     [activePath, workbench],
   )
 
-  // Global workbench keyboard shortcuts (`Cmd/Ctrl+P`, `Cmd/Ctrl+Shift+O` -> @, `Cmd/Ctrl+T` -> #, `Ctrl+G` -> :, `Cmd/Ctrl+Shift+F` -> Search, `Cmd/Ctrl+B`, `Alt+[` / `Alt+]`).
-  useEffect(() => {
-    const isMac = platform === 'darwin'
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (isDiffPanelShortcutBlocked(rootRef.current, event)) return
-      if (
-        (event.metaKey || event.ctrlKey) &&
-        !event.altKey &&
-        !event.shiftKey &&
-        (event.code === 'KeyP' || event.key.toLowerCase() === 'p')
-      ) {
-        event.preventDefault()
-        setQuickOpenPrefix('')
-        setQuickOpenVisible(true)
-        return
-      }
-      if (
-        (event.metaKey || event.ctrlKey) &&
-        event.shiftKey &&
-        !event.altKey &&
-        (event.code === 'KeyO' || event.key.toLowerCase() === 'o')
-      ) {
-        event.preventDefault()
-        setQuickOpenPrefix('@')
-        setQuickOpenVisible(true)
-        return
-      }
-      if (
-        (event.metaKey || event.ctrlKey) &&
-        !event.shiftKey &&
-        !event.altKey &&
-        (event.code === 'KeyT' || event.key.toLowerCase() === 't')
-      ) {
-        event.preventDefault()
-        setQuickOpenPrefix('#')
-        setQuickOpenVisible(true)
-        return
-      }
-      if (
-        event.ctrlKey &&
-        !event.metaKey &&
-        !event.shiftKey &&
-        !event.altKey &&
-        (event.code === 'KeyG' || event.key.toLowerCase() === 'g')
-      ) {
-        event.preventDefault()
-        setQuickOpenPrefix(':')
-        setQuickOpenVisible(true)
-        return
-      }
-      if (
-        (event.metaKey || event.ctrlKey) &&
-        event.shiftKey &&
-        !event.altKey &&
-        (event.code === 'KeyF' || event.key.toLowerCase() === 'f')
-      ) {
-        event.preventDefault()
-        if (!explorerOpen) toggleExplorer()
-        setSearchFocusNonce((n) => n + 1)
-        return
-      }
-      const modKeyMatches = isMac
-        ? event.metaKey && !event.ctrlKey
-        : event.ctrlKey && !event.metaKey
-      if (modKeyMatches && !event.altKey && event.code === 'KeyB') {
-        event.preventDefault()
-        toggleExplorer()
-        return
-      }
-      // Use physical key codes so macOS Option+[ (which types `“`) triggers file navigation reliably.
-      if (event.altKey && (event.code === 'BracketLeft' || event.key === '[')) {
-        event.preventDefault()
-        stepChangedFile(-1)
-      } else if (event.altKey && (event.code === 'BracketRight' || event.key === ']')) {
-        event.preventDefault()
-        stepChangedFile(1)
-      } else if (
-        codeTrail?.activeTrail &&
-        !event.altKey &&
-        !event.metaKey &&
-        !event.ctrlKey &&
-        event.key === '['
-      ) {
-        event.preventDefault()
-        codeTrail.prevStep()
-      } else if (
-        codeTrail?.activeTrail &&
-        !event.altKey &&
-        !event.metaKey &&
-        !event.ctrlKey &&
-        event.key === ']'
-      ) {
-        event.preventDefault()
-        codeTrail.nextStep()
-      }
+  const navBackShortcutLabel = useShortcutLabel('codeLens.navigateBack', platform)
+  const navForwardShortcutLabel = useShortcutLabel('codeLens.navigateForward', platform)
+  const activeTabIdForClose = activeDependencyTab ? activeDependencyTab.tabId : activePath
+  const handleCloseActiveCodeLensTab = (): void => {
+    if (!activeTabIdForClose) return
+    if (activeTabIdForClose.startsWith('dep:')) {
+      setDependencyTabs((prev) => prev.filter((item) => item.tabId !== activeTabIdForClose))
+      setActiveDependencyTabId((prev) => (prev === activeTabIdForClose ? undefined : prev))
+    } else {
+      workbench.closeTab(activeTabIdForClose)
     }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [codeTrail, explorerOpen, platform, stepChangedFile, toggleExplorer])
+  }
+  useCodeReviewKeybindings({
+    platform,
+    rootRef,
+    explorerOpen,
+    canCloseActiveTab: Boolean(activeTabIdForClose),
+    canStepHunk: !activeDependencyTab && displayedMode === 'diff' && !isRichPreviewActive,
+    hasActiveTrail: Boolean(codeTrail?.activeTrail),
+    onOpenQuickOpen: (prefix) => {
+      setQuickOpenPrefix(prefix)
+      setQuickOpenVisible(true)
+    },
+    onFocusProjectSearch: () => setSearchFocusNonce((n) => n + 1),
+    onToggleExplorer: toggleExplorer,
+    onCloseActiveTab: handleCloseActiveCodeLensTab,
+    onCloseWorkbench: workbench.closeWorkbench,
+    onStepChangedFile: stepChangedFile,
+    onStepHunk: (delta) => diffViewerHandleRef.current?.goToHunk(delta),
+    onPrevTrailStep: codeTrail ? () => codeTrail.prevStep() : undefined,
+    onNextTrailStep: codeTrail ? () => codeTrail.nextStep() : undefined,
+  })
 
   // Adapt workbench open paths + read-only external dependency tabs to PreviewTabStrip.
   const stripTabs = useMemo<PreviewTab[]>(
@@ -1603,15 +1535,13 @@ export function CodeReviewWorkbench({
                   type="button"
                   disabled={!workbench.canGoBack && !(activeDependencyTab && activePath)}
                   aria-label={t('code_review.walkthrough.back_aria')}
-                  title={t('code_review.walkthrough.back_tooltip', {
-                    shortcut:
-                      (platform ??
-                        (typeof navigator !== 'undefined' && /mac/iu.test(navigator.platform)
-                          ? 'darwin'
-                          : 'win32')) === 'darwin'
-                        ? '⌃-'
-                        : 'Alt+←',
-                  })}
+                  title={
+                    navBackShortcutLabel
+                      ? t('code_review.walkthrough.back_tooltip', {
+                          shortcut: navBackShortcutLabel,
+                        })
+                      : t('code_review.walkthrough.back_aria')
+                  }
                   data-pact-cr-history-back
                   className="grid size-6.5 cursor-pointer place-items-center rounded-md text-secondary transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-35"
                   onClick={handleNavigateBack}
@@ -1622,15 +1552,13 @@ export function CodeReviewWorkbench({
                   type="button"
                   disabled={!workbench.canGoForward}
                   aria-label={t('code_review.walkthrough.forward_aria')}
-                  title={t('code_review.walkthrough.forward_tooltip', {
-                    shortcut:
-                      (platform ??
-                        (typeof navigator !== 'undefined' && /mac/iu.test(navigator.platform)
-                          ? 'darwin'
-                          : 'win32')) === 'darwin'
-                        ? '⌃⇧-'
-                        : 'Alt+→',
-                  })}
+                  title={
+                    navForwardShortcutLabel
+                      ? t('code_review.walkthrough.forward_tooltip', {
+                          shortcut: navForwardShortcutLabel,
+                        })
+                      : t('code_review.walkthrough.forward_aria')
+                  }
                   data-pact-cr-history-forward
                   className="grid size-6.5 cursor-pointer place-items-center rounded-md text-secondary transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-35"
                   onClick={handleNavigateForward}
@@ -1896,6 +1824,8 @@ export function CodeReviewWorkbench({
               })
             }}
             onSwitchToCode={() => setViewMode('file')}
+            onCloseActiveTab={handleCloseActiveCodeLensTab}
+            onCloseWorkbench={workbench.closeWorkbench}
             onImageMetaChange={handleImageMetaChange}
             onNotice={onNotice}
             onToast={onToast}

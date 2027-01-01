@@ -20,6 +20,7 @@ import type {
 import type { CodeReviewWorkbenchState } from '../../app/useCodeReviewWorkbench'
 
 import { warmOwnerKey } from '../../app/code-review-warm-cache'
+import { useKeybinding } from '../../app/keybindings/KeybindingsProvider'
 import { useCodeIntelligence, type SyncedCodeDocument } from '../../app/useCodeIntelligence'
 import { projectFileLanguage } from '../project-file/project-file-language'
 import {
@@ -482,51 +483,33 @@ export function useCodeReviewCodeIntelligence({
   }, [openDependencyTarget, setActiveDependencyTabId, workbench])
 
   // VS Code 1:1 Go Back / Go Forward keyboard shortcuts & mouse side buttons
+  const canUseHistoryShortcuts = !quickOpenVisible && !lspModalOpen && !feedbackOpen
+  useKeybinding(
+    'codeLens.navigateBack',
+    () => {
+      handleNavigateBack()
+    },
+    {
+      enabled: canUseHistoryShortcuts,
+      priority: 30,
+      scopeRef: rootRef,
+      platformHint: platform,
+    },
+  )
+  useKeybinding(
+    'codeLens.navigateForward',
+    () => {
+      handleNavigateForward()
+    },
+    {
+      enabled: canUseHistoryShortcuts,
+      priority: 30,
+      scopeRef: rootRef,
+      platformHint: platform,
+    },
+  )
+
   useEffect(() => {
-    const isMacPlatform = platform
-      ? platform === 'darwin'
-      : typeof navigator !== 'undefined' && /mac/iu.test(navigator.platform)
-    const isBlockedEditableTarget = (target: EventTarget | null): boolean => {
-      if (!(target instanceof HTMLElement)) return false
-      if (target.closest('.monaco-editor')) return false
-      return target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable
-    }
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (
-        quickOpenVisible ||
-        lspModalOpen ||
-        feedbackOpen ||
-        document.querySelector('dialog[open][aria-modal="true"]')
-      )
-        return
-      if (isBlockedEditableTarget(event.target)) return
-      if (isMacPlatform) {
-        if (
-          event.ctrlKey &&
-          !event.metaKey &&
-          !event.altKey &&
-          (event.code === 'Minus' || event.key === '-' || event.key === '_')
-        ) {
-          event.preventDefault()
-          event.stopPropagation()
-          if (event.shiftKey) {
-            handleNavigateForward()
-          } else {
-            handleNavigateBack()
-          }
-        }
-      } else if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
-        if (event.key === 'ArrowLeft') {
-          event.preventDefault()
-          event.stopPropagation()
-          handleNavigateBack()
-        } else if (event.key === 'ArrowRight') {
-          event.preventDefault()
-          event.stopPropagation()
-          handleNavigateForward()
-        }
-      }
-    }
     const onMouseNavUp = (event: MouseEvent): void => {
       if (event.button !== 3 && event.button !== 4) return
       if (quickOpenVisible || lspModalOpen) return
@@ -545,23 +528,13 @@ export function useCodeReviewCodeIntelligence({
       event.stopPropagation()
     }
     const rootEl = rootRef.current
-    window.addEventListener('keydown', onKeyDown, true)
     rootEl?.addEventListener('mouseup', onMouseNavUp)
     rootEl?.addEventListener('auxclick', onMouseNavAuxClick)
     return () => {
-      window.removeEventListener('keydown', onKeyDown, true)
       rootEl?.removeEventListener('mouseup', onMouseNavUp)
       rootEl?.removeEventListener('auxclick', onMouseNavAuxClick)
     }
-  }, [
-    feedbackOpen,
-    handleNavigateBack,
-    handleNavigateForward,
-    lspModalOpen,
-    platform,
-    quickOpenVisible,
-    rootRef,
-  ])
+  }, [handleNavigateBack, handleNavigateForward, lspModalOpen, quickOpenVisible, rootRef])
 
   const navHandlersRef = useRef({
     onOpenWorkspaceFile: handleOpenWorkspaceFromLsp,

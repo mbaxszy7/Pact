@@ -24,6 +24,7 @@ import type { ProjectScriptsService } from './terminal/project-scripts-service'
 import type { TerminalManager } from './terminal/terminal-manager'
 
 import { handleAppearanceRequest } from './appearance/handler'
+import { handleKeybindingsRequest } from './keybindings/handler'
 import { handleLocaleRequest } from './locale/handler'
 import { handleWorktreeRpcRequest } from './session-worktree/worktree-rpc-router'
 
@@ -272,6 +273,16 @@ export function dispatchUtilityRpcRequest(
           request,
           ctx.shouldFailAppearanceWrites,
         ),
+      )
+      return
+    case 'keybindings.get.request':
+      replySync('keybindings.get.response', request.requestId, () =>
+        handleKeybindingsRequest(openedDatabase.keybindingsSettingsRepository, request),
+      )
+      return
+    case 'keybindings.update.request':
+      replySync('keybindings.update.response', request.requestId, () =>
+        handleKeybindingsRequest(openedDatabase.keybindingsSettingsRepository, request),
       )
       return
     case 'locale.get.request':

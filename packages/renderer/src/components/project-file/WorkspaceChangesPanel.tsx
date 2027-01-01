@@ -35,6 +35,7 @@ import type {
 } from './ProjectCodeViewer'
 import type { FileCommentSaveOutcome } from './ProjectFilePanel'
 
+import { useKeybinding } from '../../app/keybindings/KeybindingsProvider'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { useCodeReviewEntry } from '../code-review/CodeReviewEntryContext'
 import { ScrollArea } from '../ui/ScrollArea'
@@ -1307,67 +1308,89 @@ function SavedChangesPanel({
     return () => animation.cancel()
   }, [effectiveState.path, currentIndex])
 
-  // Alt+[ / Alt+] for Prev/Next file, Alt+ArrowUp / Alt+ArrowDown / F7 / Shift+F7 for Prev/Next hunk,
-  // and Escape to close the changed-file dropdown drawer without closing the narrow-viewport Inspector.
+  // Escape closes the changed-file dropdown drawer without closing the narrow-viewport Inspector.
   useEffect(() => {
-    if (scope !== 'reply') return undefined
+    if (scope !== 'reply' || !drawerOpen) return undefined
     const handleKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape' && drawerOpen) {
+      if (event.key === 'Escape') {
         if (isDiffPanelShortcutBlocked(panelRef.current, event, { allowEditableTarget: true })) {
           return
         }
         event.preventDefault()
         setDrawerOpen(false)
-        return
-      }
-      const isAltOnly = event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey
-      const isPrev = isAltOnly && (event.code === 'BracketLeft' || event.key === '[')
-      const isNext = isAltOnly && (event.code === 'BracketRight' || event.key === ']')
-      const isPrevHunk =
-        mode === 'diff' &&
-        ((isAltOnly && event.key === 'ArrowUp') ||
-          (!event.altKey &&
-            !event.ctrlKey &&
-            !event.metaKey &&
-            event.shiftKey &&
-            event.key === 'F7'))
-      const isNextHunk =
-        mode === 'diff' &&
-        ((isAltOnly && event.key === 'ArrowDown') ||
-          (!event.altKey &&
-            !event.ctrlKey &&
-            !event.metaKey &&
-            !event.shiftKey &&
-            event.key === 'F7'))
-      if (!isPrev && !isNext && !isPrevHunk && !isNextHunk) return
-      if (isDiffPanelShortcutBlocked(panelRef.current, event)) return
-      if (isPrev && onSelectFile && prevPath) {
-        event.preventDefault()
-        handleStepPrev()
-      } else if (isNext && onSelectFile && (resolvedNextPath || nextFile.error)) {
-        event.preventDefault()
-        handleStepNext()
-      } else if (isPrevHunk) {
-        event.preventDefault()
-        replyDiffViewerRef.current?.goToHunk(-1)
-      } else if (isNextHunk) {
-        event.preventDefault()
-        replyDiffViewerRef.current?.goToHunk(1)
       }
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [
-    drawerOpen,
-    handleStepNext,
-    handleStepPrev,
-    mode,
-    nextFile.error,
-    onSelectFile,
-    prevPath,
-    resolvedNextPath,
-    scope,
-  ])
+  }, [drawerOpen, scope])
+
+  const replyShortcutsEnabled = scope === 'reply'
+  useKeybinding(
+    'diff.previousFile',
+    ({ event }) => {
+      if (isDiffPanelShortcutBlocked(panelRef.current, event) || !onSelectFile || !prevPath) {
+        return false
+      }
+      handleStepPrev()
+      return true
+    },
+    {
+      enabled: Boolean(replyShortcutsEnabled && onSelectFile && prevPath),
+      priority: 15,
+      scopeRef: panelRef,
+      modalPolicy: 'search-exceptions',
+    },
+  )
+  useKeybinding(
+    'diff.nextFile',
+    ({ event }) => {
+      if (
+        isDiffPanelShortcutBlocked(panelRef.current, event) ||
+        !onSelectFile ||
+        !(resolvedNextPath || nextFile.error)
+      ) {
+        return false
+      }
+      handleStepNext()
+      return true
+    },
+    {
+      enabled: Boolean(
+        replyShortcutsEnabled && onSelectFile && (resolvedNextPath || nextFile.error),
+      ),
+      priority: 15,
+      scopeRef: panelRef,
+      modalPolicy: 'search-exceptions',
+    },
+  )
+  useKeybinding(
+    'diff.previousHunk',
+    ({ event }) => {
+      if (isDiffPanelShortcutBlocked(panelRef.current, event) || mode !== 'diff') return false
+      replyDiffViewerRef.current?.goToHunk(-1)
+      return true
+    },
+    {
+      enabled: replyShortcutsEnabled && mode === 'diff',
+      priority: 15,
+      scopeRef: panelRef,
+      modalPolicy: 'search-exceptions',
+    },
+  )
+  useKeybinding(
+    'diff.nextHunk',
+    ({ event }) => {
+      if (isDiffPanelShortcutBlocked(panelRef.current, event) || mode !== 'diff') return false
+      replyDiffViewerRef.current?.goToHunk(1)
+      return true
+    },
+    {
+      enabled: replyShortcutsEnabled && mode === 'diff',
+      priority: 15,
+      scopeRef: panelRef,
+      modalPolicy: 'search-exceptions',
+    },
+  )
 
   const currentBadge = currentFile ? FILE_KIND_BADGE[currentFile.kind] : undefined
   const indexLabel =

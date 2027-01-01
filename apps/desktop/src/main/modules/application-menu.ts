@@ -32,6 +32,7 @@ export class ApplicationMenu {
   private readonly base: Menu
   private nativeMenu!: Menu
   private composerMenu!: Menu
+  private readonly openSettings: () => void
   private locale: SupportedUiLocale
   private releaseDiagnosticItems: (() => void)[] = []
   private readonly windows = new Map<WebContents, () => void>()
@@ -52,9 +53,11 @@ export class ApplicationMenu {
     private readonly trust: RendererTrust,
     private readonly diagnostics: DiagnosticMenuFactory,
     private readonly checkForUpdates: () => void = () => undefined,
+    openSettings: (() => void) | SupportedUiLocale = () => undefined,
     initialLocale: SupportedUiLocale = 'en',
   ) {
-    this.locale = initialLocale
+    this.openSettings = typeof openSettings === 'function' ? openSettings : () => undefined
+    this.locale = typeof openSettings === 'string' ? openSettings : initialLocale
     this.base =
       this.previous ??
       Menu.buildFromTemplate(
@@ -62,7 +65,7 @@ export class ApplicationMenu {
           ? [{ role: 'appMenu' }, { role: 'editMenu' }, { role: 'windowMenu' }]
           : [{ role: 'fileMenu' }, { role: 'editMenu' }],
       )
-    this.rebuildMenus(initialLocale)
+    this.rebuildMenus(this.locale)
     ipcMain.handle(IPC_CHANNELS.composerEditingState, (event, raw: unknown) => {
       trust.assertTrustedMainFrame(event)
       const input = composerEditingStateSchema.safeParse(raw)
@@ -132,7 +135,28 @@ export class ApplicationMenu {
   private rebuildMenus(locale: SupportedUiLocale): void {
     for (const release of this.releaseDiagnosticItems.splice(0)) release()
     const { t } = createNativeTranslator(locale)
-    const clone = (item: MenuItem, composer: boolean): MenuItemConstructorOptions => {
+    const clone = (item: MenuItem, composer: boolean): MenuItemConstructorOptions | null => {
+      // Native roles can restore default accelerators on macOS. Keep these actions click-only.
+      const role = typeof item.role === 'string' ? item.role.toLowerCase() : ''
+      if (role === 'close') {
+        return {
+          id: 'pact-window-close',
+          label: t('native.menu.close_window'),
+          click: (_clicked, window) => (window ?? BrowserWindow.getFocusedWindow())?.close(),
+        }
+      }
+      if (role === 'reload' || role === 'forcereload') {
+        return {
+          label: item.label,
+          click: (_clicked, window) => {
+            const target = window ?? BrowserWindow.getFocusedWindow()
+            if (!(target instanceof BrowserWindow)) return
+            if (role === 'reload') target.reload()
+            else target.webContents.reloadIgnoringCache()
+          },
+        }
+      }
+      if (role === 'zoomin' || role === 'zoomout' || role === 'resetzoom') return null
       if (composer && (item.role === 'undo' || item.role === 'redo')) {
         const action = item.role
         return {
@@ -152,7 +176,11 @@ export class ApplicationMenu {
         ...(item.accelerator ? { accelerator: item.accelerator } : {}),
         id: item.id,
         ...(item.submenu
-          ? { submenu: item.submenu.items.map((child) => clone(child, composer)) }
+          ? {
+              submenu: item.submenu.items
+                .map((child) => clone(child, composer))
+                .filter((child) => child !== null),
+            }
           : {}),
         click: (clicked, window, event) => item.click(clicked, window, event),
       }
@@ -161,18 +189,43 @@ export class ApplicationMenu {
       label: t('native.menu.check_for_updates'),
       click: this.checkForUpdates,
     }
+    const settingsItem: MenuItemConstructorOptions = {
+      id: 'pact-open-settings',
+      label: t('native.menu.settings'),
+      click: this.openSettings,
+    }
     const withUpdates = (composer: boolean): MenuItemConstructorOptions[] => {
-      const template = this.base.items.map((item) => clone(item, composer))
+      const template = this.base.items
+        .map((item) => clone(item, composer))
+        .filter((item) => item !== null)
       if (process.platform === 'darwin') {
         const application = template.find((item) => String(item.role).toLowerCase() === 'appmenu')
         if (application && Array.isArray(application.submenu))
-          application.submenu.splice(1, 0, updateItem, { type: 'separator' })
+          application.submenu.splice(1, 0, updateItem, { type: 'separator' }, settingsItem)
         else
           template.unshift({
             label: app.getName(),
-            submenu: [{ role: 'about' }, updateItem, { type: 'separator' }, { role: 'quit' }],
+            submenu: [
+              { role: 'about' },
+              updateItem,
+              { type: 'separator' },
+              settingsItem,
+              { type: 'separator' },
+              { role: 'quit' },
+            ],
           })
-      } else template.push({ role: 'help', submenu: [updateItem] })
+      } else {
+        const file = template.find((item) => item.role?.toLowerCase() === 'filemenu')
+        if (file && Array.isArray(file.submenu)) {
+          file.submenu.unshift(settingsItem, { type: 'separator' })
+          template.push({ role: 'help', submenu: [updateItem] })
+        } else {
+          template.push({
+            role: 'help',
+            submenu: [settingsItem, { type: 'separator' }, updateItem],
+          })
+        }
+      }
       return template
     }
     const createDiagnosticEntry = (): MenuItem => {

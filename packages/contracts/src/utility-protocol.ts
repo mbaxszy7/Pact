@@ -526,6 +526,11 @@ import {
   type CodeReviewBridge,
 } from './utility-code-review-protocol.js'
 import {
+  keybindingsRequests,
+  keybindingsResponses,
+  type KeybindingsBridge,
+} from './utility-keybindings-protocol.js'
+import {
   workspaceArchivePrepareInputSchema,
   workspaceArchiveOperationInputSchema,
   workspaceArchivePreviewSchema,
@@ -1104,6 +1109,7 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
   ...workspaceChangeRequests,
   ...codeReviewRequests,
   ...codeIntelligenceRequests,
+  ...keybindingsRequests,
   z.strictObject({
     type: z.literal('preferred-editor.get.request'),
     requestId: z.string().uuid(),
@@ -1632,6 +1638,7 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
   ...workspaceChangeResponses,
   ...codeReviewResponses,
   ...codeIntelligenceResponses,
+  ...keybindingsResponses,
   z.strictObject({
     type: z.literal('preferred-editor.response'),
     requestId: z.string().uuid(),
@@ -1923,7 +1930,7 @@ export const utilityEventSchema = z.discriminatedUnion('type', [
 ])
 export type UtilityEvent = z.infer<typeof utilityEventSchema>
 
-export interface DesktopBridge extends CodeReviewBridge, CodeIntelligenceBridge {
+export interface DesktopBridge extends CodeReviewBridge, CodeIntelligenceBridge, KeybindingsBridge {
   getUpdateState(): Promise<RpcResult<UpdateState>>
   checkForUpdates(): Promise<RpcResult<UpdateState>>
   setUpdatePreferences(input: UpdatePreferencesInput): Promise<RpcResult<UpdateState>>

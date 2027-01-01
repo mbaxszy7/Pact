@@ -11,6 +11,7 @@ export const zhHansSettingsShellCatalog: LocaleCatalog<SettingsShellCatalog> = {
   'settings.nav.agent_clis_attention_aria': '有 Agent CLI 需要关注',
   'settings.nav.skills': '技能',
   'settings.nav.appearance': '外观',
+  'settings.nav.shortcuts': '快捷键',
   'settings.nav.remote_control': '远程控制',
   'settings.nav.local_telemetry': '本地诊断快照',
   'settings.nav.local_telemetry_analyzing': '分析中',

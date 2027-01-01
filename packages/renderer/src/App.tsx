@@ -32,6 +32,11 @@ import type { SettingsPage } from './components/workspace/SettingsNavigation'
 
 import { AppSettingsSurface } from './app/AppSettingsSurface'
 import { clampSettingsPageForClient, isWebClientEnvironment } from './app/client-environment'
+import { KeybindingsProvider } from './app/keybindings/KeybindingsProvider'
+import {
+  useAppGlobalKeybindings,
+  type UseAppGlobalKeybindingsInput,
+} from './app/keybindings/useAppGlobalKeybindings'
 import {
   ArchiveConfirmation,
   DefaultSessionOnboardingView,
@@ -1535,18 +1540,48 @@ function App(): React.JSX.Element {
       : settingsPage,
     isWebClient,
   )
+
+  const { preparation, readyAgentSet } = runtime
+  const onboardingLocked = isWebClient
+    ? !remoteControl.hostResolved
+    : !remoteControl.isRemoteActive &&
+      !runtime.workspaceBootstrapped &&
+      (!preparation || preparation.firstUse)
+  const openSettingsPage = (page: Exclude<SettingsPage, null>): void => {
+    presence.beginUserSelection()
+    bumpInspectorNavigationEpoch()
+    presence.setNativeAttentionOpen(false)
+    panels.clearContextPanels()
+    projectDefaults.clear()
+    sessionSettings.setSessionSettingsOpen(false)
+    setSideChatsOpen(false)
+    setPreviewBackToSideChatId(undefined)
+    setSettingsPage(clampSettingsPageForClient(page, isWebClient))
+  }
+  const openRuntimeSetup = (): void => openSettingsPage('agent-clis')
   const renderWithLocalTelemetry = (screen: React.JSX.Element): React.JSX.Element => (
-    <>
+    <KeybindingsProvider
+      platform={runtime.appInfo?.platform}
+      localTelemetryShortcut={localTelemetry.enabled ? localTelemetry.status?.shortcut : null}
+    >
+      <AppGlobalKeybindingsBridge
+        settingsPage={effectiveSettingsPage}
+        onboardingLocked={onboardingLocked}
+        nativePresentationSuspended={
+          presence.nativeAttentionOpen || Boolean(presence.nativeQuitState)
+        }
+        appearance={appearance}
+        openSettingsPage={openSettingsPage}
+        backToWorkspace={backToWorkspace}
+      />
       {screen}
       <LocalTelemetryOverlay
         sessionId={activeLocalTelemetrySessionId}
         suspended={Boolean(presence.nativeQuitState)}
         telemetry={localTelemetry}
       />
-    </>
+    </KeybindingsProvider>
   )
-
-  const { preparation, readyAgentSet } = runtime
   useEffect(() => {
     const scopeKey = `${remoteControl.activeHostKey}:${selectedSessionId ?? ''}:${activeSideChatId ?? ''}`
     const mainLoaded = !selectedSessionId || conversation.snapshot?.session.id === selectedSessionId
@@ -1870,18 +1905,6 @@ function App(): React.JSX.Element {
       remoteBlocked:
         remoteControl.isRemoteActive && remoteControl.activeHost?.connectionState !== 'connected',
     })
-  const openSettingsPage = (page: Exclude<SettingsPage, null>): void => {
-    presence.beginUserSelection()
-    bumpInspectorNavigationEpoch()
-    presence.setNativeAttentionOpen(false)
-    panels.clearContextPanels()
-    projectDefaults.clear()
-    sessionSettings.setSessionSettingsOpen(false)
-    setSideChatsOpen(false)
-    setPreviewBackToSideChatId(undefined)
-    setSettingsPage(clampSettingsPageForClient(page, isWebClient))
-  }
-  const openRuntimeSetup = (): void => openSettingsPage('agent-clis')
 
   const editingProjectDefaults = projectDefaults.editingProjectId
     ? ((projectDefaults.editingTargetHostKey.startsWith('remote:')
@@ -1916,7 +1939,7 @@ function App(): React.JSX.Element {
           openingId: crypto.randomUUID(),
         })}
         nativePresentationSuspended={
-          presence.nativeAttentionOpen || Boolean(presence.nativeQuitState)
+          presence.nativeAttentionOpen || Boolean(presence.nativeQuitState) || codeReview.open
         }
         platform={runtime.appInfo?.platform}
         onForkSessionCreated={(change, enter, opening) => {
@@ -2413,6 +2436,11 @@ function App(): React.JSX.Element {
       />
     </codeReviewUi.CodeReviewShell>,
   )
+}
+
+function AppGlobalKeybindingsBridge(props: UseAppGlobalKeybindingsInput): null {
+  useAppGlobalKeybindings(props)
+  return null
 }
 
 export default App

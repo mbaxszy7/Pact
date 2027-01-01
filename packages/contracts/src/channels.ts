@@ -30,6 +30,10 @@ export const IPC_CHANNELS = {
   appearanceUpdate: 'pact:appearance:update',
   appearanceReset: 'pact:appearance:reset',
   appearanceChanged: 'pact:appearance:changed',
+  keybindingsGet: 'pact:keybindings:get',
+  keybindingsUpdate: 'pact:keybindings:update',
+  keybindingsChanged: 'pact:keybindings:changed',
+  appOpenSettings: 'pact:app:open-settings',
   localeGet: 'pact:locale:get',
   localeUpdate: 'pact:locale:update',
   localeChanged: 'pact:locale:changed',
@@ -344,3 +348,72 @@ export const MAX_TERMINAL_COLS = 400
 export const MIN_TERMINAL_ROWS = 1
 
 export const MAX_TERMINAL_ROWS = 160
+
+export const KEYBINDING_ACTION_IDS = [
+  // Workspace & Layout
+  'search.toggle',
+  'app.openSettings',
+  'app.openShortcuts',
+  'navigation.toggleSidebar',
+  'inspector.toggle',
+  'inspector.toggleExpand',
+  'workspace.focusNext',
+  // Sessions
+  'session.new',
+  'session.newWithOptions',
+  'session.previous',
+  'session.next',
+  'session.selectByIndex',
+  'session.togglePin',
+  'session.rename',
+  'session.archive',
+  // Chat & Composer
+  'composer.focus',
+  'composer.stopRun',
+  'composer.steerQueued',
+  'composer.editQueued',
+  'composer.openModelRoster',
+  'composer.openPermissions',
+  'composer.openWorkspaceMenu',
+  'conversation.jumpToLatest',
+  // Panels & External Editor
+  'inspector.plan',
+  'inspector.changes',
+  'inspector.file',
+  'inspector.sideChats',
+  'sideChat.new',
+  'inspector.sessionSettings',
+  'codeLens.toggle',
+  'editor.openPreferred',
+  // Terminal & Scripts
+  'terminal.toggle',
+  'terminal.new',
+  'terminal.close',
+  'terminal.previousTab',
+  'terminal.nextTab',
+  'terminal.toggleMaximize',
+  'terminal.clear',
+  'terminal.openScriptsMenu',
+  'terminal.runPrimaryScript',
+  // Diff, Preview & Code Lens
+  'preview.closeTab',
+  'preview.toggleHtmlExpand',
+  'diff.previousFile',
+  'diff.nextFile',
+  'diff.previousHunk',
+  'diff.nextHunk',
+  'diff.addComment',
+  'codeLens.quickOpen',
+  'codeLens.goToSymbol',
+  'codeLens.goToWorkspaceSymbol',
+  'codeLens.goToLine',
+  'codeLens.searchInProject',
+  'codeLens.navigateBack',
+  'codeLens.navigateForward',
+  // Appearance
+  'appearance.increaseTextSize',
+  'appearance.decreaseTextSize',
+  'appearance.resetTextSize',
+] as const
+
+export const MAX_KEYBINDING_CHORD_LENGTH = 64

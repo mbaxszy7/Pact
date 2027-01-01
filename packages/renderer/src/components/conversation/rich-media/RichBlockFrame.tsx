@@ -1,6 +1,8 @@
 import { Check, Copy, Maximize2 } from 'lucide-react'
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 
+import type { HtmlSandboxShortcutAction } from './html-sandbox'
+
 import { useI18n } from '../../../i18n/LocaleProvider'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { ChartEmbed } from './ChartEmbed'
@@ -24,6 +26,7 @@ interface RichBlockFrameProps {
   title?: string | undefined
   sourcePath?: string | undefined
   codeChildren?: ReactNode | undefined
+  onSandboxShortcut?: ((action: HtmlSandboxShortcutAction) => void) | undefined
 }
 
 export function RichBlockFrame({
@@ -36,6 +39,7 @@ export function RichBlockFrame({
   title,
   sourcePath,
   codeChildren,
+  onSandboxShortcut,
 }: RichBlockFrameProps): React.JSX.Element {
   const { t } = useI18n()
   const { onExpandPreview } = useRichPreviewContext()
@@ -168,7 +172,12 @@ export function RichBlockFrame({
               </div>
             ) : null}
             {kind === 'html' ? (
-              <HtmlSandboxEmbed html={code} title={kindLabel} fullHeight={fullHeight} />
+              <HtmlSandboxEmbed
+                html={code}
+                title={kindLabel}
+                fullHeight={fullHeight}
+                onShortcut={onSandboxShortcut}
+              />
             ) : kind === 'mermaid' ? (
               <MermaidEmbed code={code} title={kindLabel} onShowCode={() => setView('code')} />
             ) : kind === 'chart' ? (
@@ -185,7 +194,12 @@ export function RichBlockFrame({
               </div>
             ) : null}
             {kind === 'html' ? (
-              <HtmlSandboxEmbed html={code} title={kindLabel} fullHeight={fullHeight} />
+              <HtmlSandboxEmbed
+                html={code}
+                title={kindLabel}
+                fullHeight={fullHeight}
+                onShortcut={onSandboxShortcut}
+              />
             ) : kind === 'mermaid' ? (
               <MermaidEmbed code={code} title={kindLabel} onShowCode={() => setView('code')} />
             ) : kind === 'chart' ? (

@@ -77,6 +77,7 @@ import type {
 } from './useSessionWorkspace'
 
 import { isWebClientEnvironment } from '../../app/client-environment'
+import { useWorkspaceKeybindings } from '../../app/keybindings/useWorkspaceKeybindings'
 import { WorkspaceHostKeyProvider } from '../../app/remote-host-scope'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { resolveActiveConversationRun } from '../conversation/conversation-view-helpers'
@@ -1075,51 +1076,6 @@ export const WorkspaceView = memo(function WorkspaceView(
     })
   }, [activeTerminalProjectId, selectedSession, workspaceTerminals])
 
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent): void => {
-      if (
-        event.isComposing ||
-        !event.ctrlKey ||
-        event.metaKey ||
-        event.altKey ||
-        event.shiftKey ||
-        (event.code !== 'Backquote' && event.key !== '`')
-      ) {
-        return
-      }
-      if (
-        !activeTerminalProjectId ||
-        props.settingsPage ||
-        creatingProject ||
-        props.projectDefaultsView ||
-        props.nativePresentationSuspended ||
-        isContextExpanded
-      ) {
-        return
-      }
-      if (document.querySelector('dialog[open]')) return
-      if (
-        document.querySelector(
-          '[data-workspace-viewport="narrow"] #workspace-navigation[data-open="true"]',
-        ) ||
-        document.querySelector('.workspace-context-overlay[data-open="true"]')
-      ) {
-        return
-      }
-      event.preventDefault()
-      handleToggleActiveProjectTerminal()
-    }
-    window.addEventListener('keydown', handleKeyDown)
-    return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [
-    activeTerminalProjectId,
-    props.settingsPage,
-    creatingProject,
-    props.projectDefaultsView,
-    props.nativePresentationSuspended,
-    isContextExpanded,
-    handleToggleActiveProjectTerminal,
-  ])
   const sideChatsMounted = Boolean(
     hasSideChatsTab &&
     selectedSession &&
@@ -1203,38 +1159,6 @@ export const WorkspaceView = memo(function WorkspaceView(
   if (searchSuspended && searchOpen) {
     setSearchOpen(false)
   }
-
-  const isMacPlatform = props.platform === 'darwin'
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent): void => {
-      if (event.isComposing || event.keyCode === 229 || event.defaultPrevented || event.altKey) {
-        return
-      }
-      const matchesShortcut = isMacPlatform
-        ? event.metaKey && !event.ctrlKey && event.key.toLowerCase() === 'k'
-        : event.ctrlKey && !event.metaKey && event.key.toLowerCase() === 'k'
-      if (!matchesShortcut) return
-      if (!activeProject || props.settingsPage || props.nativePresentationSuspended) return
-      if (
-        !searchOpen &&
-        document.querySelector(
-          'dialog[open]:not(.workspace-context-dialog):not([data-provider-usage-popover])',
-        )
-      ) {
-        return
-      }
-      event.preventDefault()
-      setSearchOpen((current) => !current)
-    }
-    window.addEventListener('keydown', handleKeyDown)
-    return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [
-    isMacPlatform,
-    activeProject,
-    props.settingsPage,
-    props.nativePresentationSuspended,
-    searchOpen,
-  ])
 
   const { onSelectSearchHit } = props
   const activeProjectIdForSearch = activeProject?.id
@@ -1501,6 +1425,136 @@ export const WorkspaceView = memo(function WorkspaceView(
     ],
   )
 
+  const activePreviewFilePath =
+    props.projectFilePanel?.target.path ??
+    (isInspectorOpen && effectiveActiveTab === 'changes'
+      ? props.workspaceChangesPanel?.path
+      : undefined)
+  const showingHtmlFilePreview = Boolean(
+    (props.richPreviewPanel && props.richPreviewPanel.kind === 'html') ||
+    (props.projectFilePanel &&
+      /\.html?$/iu.test(props.projectFilePanel.target.path) &&
+      !props.skillDocumentPanel),
+  )
+
+  const workspaceRootRef = useRef<HTMLDivElement>(null)
+  const handleCloseActivePreviewOrInspector = (): void => {
+    if (effectiveActiveTab !== 'file') return
+    if (props.previewWorkbench?.activeTabId) {
+      props.previewWorkbench.onCloseTab(props.previewWorkbench.activeTabId)
+    } else if (props.skillDocumentPanel || props.richPreviewPanel || props.projectFilePanel) {
+      closeInspector()
+    }
+  }
+
+  useWorkspaceKeybindings({
+    platform: props.platform,
+    workspaceRootRef,
+    settingsPage: props.settingsPage,
+    creatingProject: Boolean(creatingProject),
+    projectDefaultsOpen: Boolean(props.projectDefaultsView),
+    nativePresentationSuspended: Boolean(props.nativePresentationSuspended),
+    remoteActive,
+    activeRemoteHostId,
+    activeProject,
+    selectedSession,
+    archivedSession: Boolean(props.archivedSession),
+    visibleSessions,
+    sessionWorkspace: props.sessionWorkspace,
+    searchOpen,
+    onToggleSearch: () => setSearchOpen((current) => !current),
+    activeTerminalProjectId,
+    activeTerminalOpen,
+    terminalReadOnly: remoteTerminalReadOnly,
+    isContextExpanded,
+    workspaceTerminals,
+    onToggleTerminal: handleToggleActiveProjectTerminal,
+    scriptsAvailable: Boolean(scriptsScopedProjectId && projectScripts.scripts.length > 0),
+    primaryScript: scriptsScopedProjectId ? projectScripts.primaryScript : undefined,
+    runningScriptId: scriptsScopedProjectId ? projectScripts.runningScriptId : undefined,
+    onRunPrimaryScript: scriptsScopedProjectId
+      ? (script) => void handleRunProjectScript(script)
+      : undefined,
+    onOpenManageScripts: localScopedProjectId
+      ? () => setManageScriptsProjectId(localScopedProjectId)
+      : undefined,
+    isInspectorOpen,
+    effectiveActiveTab,
+    isPlanActive,
+    planAvailable,
+    changesAvailable: Boolean(props.workspaceChangesPanel || canShowUncommittedChanges),
+    fileAvailable: Boolean(
+      props.projectFilePanel || props.skillDocumentPanel || props.richPreviewPanel,
+    ),
+    sideChatsAvailable: Boolean(hasSideChatsTab && props.onOpenSideChats),
+    sessionSettingsAvailable: !props.archivedSession,
+    activePreviewFilePath,
+    showingHtmlFilePreview,
+    onTogglePlan: () => {
+      if (isPlanActive) closeInspector()
+      else if (showCurrentPlanHandlerRef.current) showCurrentPlanHandlerRef.current()
+      else handleSelectInspectorTab('plan')
+    },
+    onToggleChanges: () => {
+      if (isInspectorOpen && effectiveActiveTab === 'changes') {
+        closeInspector()
+      } else {
+        if (!props.workspaceChangesPanel && canShowUncommittedChanges && selectedSession) {
+          setSpecialistReturnOrigin(undefined)
+          setUncommittedChangesSessionId(selectedSession.id)
+        }
+        handleSelectInspectorTab('changes')
+      }
+    },
+    onToggleFile: () => {
+      if (isInspectorOpen && effectiveActiveTab === 'file') closeInspector()
+      else handleSelectInspectorTab('file')
+    },
+    onToggleSideChats: props.onOpenSideChats
+      ? () => {
+          if (isInspectorOpen && effectiveActiveTab === 'sidechats') closeInspector()
+          else handleSelectInspectorTab('sidechats')
+        }
+      : undefined,
+    onNewSideChat: hasSideChatsTab
+      ? () => {
+          const panel = props.sideChatsPanel
+          if (!isValidElement(panel)) return
+          const panelProps: unknown = panel.props
+          const createFn =
+            panelProps && typeof panelProps === 'object'
+              ? Reflect.get(panelProps, 'onNewSideChat')
+              : undefined
+          if (typeof createFn === 'function') {
+            handleSelectInspectorTab('sidechats')
+            createFn()
+          }
+        }
+      : undefined,
+    onToggleSessionSettings: props.archivedSession
+      ? undefined
+      : () => {
+          if (isInspectorOpen && effectiveActiveTab === 'settings') closeInspector()
+          else if (props.sessionSettingsOpen) handleSelectInspectorTab('settings')
+          else if (selectedSession) props.onOpenSessionSettings(selectedSession.id)
+        },
+    onToggleExpandInspector: () => {
+      if (isPlanActive) {
+        setPlanExpanded(!(planPane?.expanded ?? false))
+      } else if (effectiveActiveTab === 'file' || effectiveActiveTab === 'changes') {
+        props.onProjectFilePanelExpandedChange(!props.projectFilePanelExpanded)
+      }
+    },
+    onCloseActivePreview: handleCloseActivePreviewOrInspector,
+    onCloseInspector: closeInspector,
+    onStartSession: props.onStartSession,
+    onStartRemoteSession: props.onStartRemoteSession,
+    onSelectSession: props.onSelectSession,
+    onSelectRemoteSession: props.onSelectRemoteSession,
+    onArchiveSession: props.onArchiveSession,
+    onNotice: props.onNotice,
+  })
+
   const navigationAvailable = Boolean(
     isWebClientEnvironment() ||
     props.settingsPage ||
@@ -1646,6 +1700,7 @@ export const WorkspaceView = memo(function WorkspaceView(
           tabStrip={previewTabStrip}
           onExpandedChange={props.onProjectFilePanelExpandedChange}
           onClose={closeInspector}
+          onCloseTab={handleCloseActivePreviewOrInspector}
           onBackToSideChat={props.onBackToSideChat}
         />
       )
@@ -1673,6 +1728,7 @@ export const WorkspaceView = memo(function WorkspaceView(
             onOpenProjectFile={props.onOpenProjectFile}
             onStartComment={props.previewWorkbench?.onStartComment}
             onClose={closeInspector}
+            onCloseTab={handleCloseActivePreviewOrInspector}
             onBackToSideChat={
               activeSpecialistFileBackOrigin ? handleBackToSpecialist : props.onBackToSideChat
             }
@@ -1846,429 +1902,437 @@ export const WorkspaceView = memo(function WorkspaceView(
 
   return (
     <WorkspaceHostKeyProvider hostKey={props.remoteControl?.activeHostKey ?? 'local'}>
-      <WorkspaceShell
-        workspaceTitle={null}
-        workspaceSubtitle={null}
-        navigationAvailable={navigationAvailable}
-        initialState={{ navigationPanel: 'open', contextPanel: 'closed' }}
-        onNavigationVisibilityChange={setNavigationVisible}
-        mobileAutoCloseNavKey={`${props.selectedSessionId ?? ''}|${props.settingsPage ?? ''}|${creatingProject?.id ?? ''}|${props.projectDefaultsView ? '1' : '0'}|${mobileNavCommitNonce}`}
-        mobileShouldInitialOpenNav={
-          isWebClientEnvironment() &&
-          (props.remoteControl?.status?.addedHosts.length ?? 0) > 0 &&
-          !props.selectedSessionId &&
-          !props.settingsPage &&
-          !creatingProject &&
-          !props.projectDefaultsView
-        }
-        navigation={
-          props.settingsPage ? (
-            <SettingsNavigation
-              updateAvailable={props.updateAvailable ?? false}
-              agentClisAttention={props.agentClisAttention ?? false}
-              remoteControlActive={props.remoteControlActive ?? false}
-              localTelemetryEnabled={props.localTelemetryEnabled ?? false}
-              localTelemetryAnalyzingCount={props.localTelemetryAnalyzingCount ?? 0}
-              settingsPage={props.settingsPage}
-              onBackToApp={wrapMobileNav(props.onBackToApp)}
-              onOpenSettings={wrapMobileNav(props.onOpenSettings)}
-            />
-          ) : (
-            <ProjectNavigation
-              updateAvailable={props.updateAvailable ?? false}
-              agentClisAttention={props.agentClisAttention ?? false}
-              navigationVisible={
-                navigationAvailable && navigationVisible && !props.nativePresentationSuspended
-              }
-              projects={props.projects}
-              sessions={props.sessions}
-              workspace={props.sessionWorkspace}
-              navigationIntent={props.navigationIntent}
-              loading={props.loading || props.sessionsLoading}
-              adding={props.adding}
-              archivingProjectId={props.archivingProjectId}
-              renamingProjectId={props.renamingProjectId}
-              quickCreating={props.quickCreating}
-              archivingSessionId={props.archivingSessionId}
-              selectedSessionId={props.selectedSessionId}
-              platform={props.platform}
-              searchButtonRef={searchButtonRef}
-              settingsButtonRef={props.settingsButtonRef}
-              onOpenSearch={activeProject ? wrapMobileNav(() => setSearchOpen(true)) : undefined}
-              onAddProject={props.onAddProject}
-              onArchiveProject={props.onArchiveProject}
-              onRenameProject={props.onRenameProject}
-              onOpenSettings={wrapMobileNav(props.onOpenSettings)}
-              onOpenProjectDefaults={wrapMobileNav(props.onOpenProjectDefaults)}
-              onPinNotice={props.onNotice}
-              onCopyNotice={props.onNotice}
-              onStartSession={wrapMobileNav(props.onStartSession)}
-              onSelectSession={wrapMobileNav(props.onSelectSession)}
-              onArchiveSession={props.onArchiveSession}
-              onDeleteSession={props.onDeleteSession}
-              remoteControl={props.remoteControl}
-              onSelectRemoteSession={wrapMobileNav(props.onSelectRemoteSession)}
-              onStartRemoteSession={wrapMobileNav(props.onStartRemoteSession)}
-            />
-          )
-        }
-        workspaceHeader={
-          selectedSession &&
-          !props.settingsPage &&
-          !creatingProject &&
-          !props.projectDefaultsView ? (
-            <div className="flex h-full min-w-0 items-center gap-group">
-              <div className="min-w-0 flex-1">
-                <SessionHeader
-                  session={selectedSession}
-                  collaborationTask={props.collaborationTask}
-                  projectName={selectedProject?.name}
-                  remoteHost={remoteActive ? props.remoteControl?.activeHost : undefined}
-                  saving={props.renamingSessionId === selectedSession.id}
-                  onSave={(title) => props.onRenameSession(selectedSession.id, title)}
-                  settingsOpen={isInspectorOpen && effectiveActiveTab === 'settings'}
-                  onOpenSettings={
-                    props.archivedSession
-                      ? undefined
-                      : () => {
-                          if (isInspectorOpen && effectiveActiveTab === 'settings') closeInspector()
-                          else if (props.sessionSettingsOpen) handleSelectInspectorTab('settings')
-                          else props.onOpenSessionSettings(selectedSession.id)
-                        }
-                  }
-                  settingsButtonRef={sessionSettingsFocusRef}
-                  planAvailable={planAvailable}
-                  planOpen={isPlanActive}
-                  planVersion={activePlanVersion}
-                  onTogglePlan={() => {
-                    if (isPlanActive) closeInspector()
-                    else if (showCurrentPlanHandlerRef.current) showCurrentPlanHandlerRef.current()
-                    else handleSelectInspectorTab('plan')
-                  }}
-                  planButtonRef={planRestoreFocusRef}
-                  changesAvailable={Boolean(
-                    props.workspaceChangesPanel || canShowUncommittedChanges,
-                  )}
-                  changesOpen={isInspectorOpen && effectiveActiveTab === 'changes'}
-                  onToggleChanges={() => {
-                    if (isInspectorOpen && effectiveActiveTab === 'changes') {
-                      closeInspector()
-                    } else {
-                      if (
-                        !props.workspaceChangesPanel &&
-                        canShowUncommittedChanges &&
-                        selectedSession
-                      ) {
-                        setSpecialistReturnOrigin(undefined)
-                        setUncommittedChangesSessionId(selectedSession.id)
-                      }
-                      handleSelectInspectorTab('changes')
-                    }
-                  }}
-                  fileAvailable={Boolean(
-                    props.projectFilePanel || props.skillDocumentPanel || props.richPreviewPanel,
-                  )}
-                  fileOpen={isInspectorOpen && effectiveActiveTab === 'file'}
-                  fileLabel={
-                    props.skillDocumentPanel
-                      ? t('workspace.shell.tab_skill')
-                      : props.richPreviewPanel
-                        ? t('workspace.shell.tab_preview')
-                        : t('workspace.shell.tab_file')
-                  }
-                  onToggleFile={() => {
-                    if (isInspectorOpen && effectiveActiveTab === 'file') closeInspector()
-                    else handleSelectInspectorTab('file')
-                  }}
-                  sideChatsOpen={isInspectorOpen && effectiveActiveTab === 'sidechats'}
-                  sideChatActiveCount={props.sideChatActiveCount}
-                  sideChatAttentionCount={props.sideChatAttentionCount}
-                  sideChatUnreadCount={props.sideChatUnreadCount}
-                  onOpenSideChats={
-                    props.onOpenSideChats
-                      ? () => {
-                          if (isInspectorOpen && effectiveActiveTab === 'sidechats')
-                            closeInspector()
-                          else handleSelectInspectorTab('sidechats')
-                        }
-                      : undefined
-                  }
-                  sideChatsButtonRef={sideChatsButtonRef}
-                  terminalOpen={activeTerminalOpen}
-                  terminalCount={activeTerminalList.length}
-                  onToggleTerminal={
-                    activeTerminalProjectId ? handleToggleActiveProjectTerminal : undefined
-                  }
-                  terminalButtonRef={terminalButtonRef}
-                  projectScripts={scriptsScopedProjectId ? projectScripts.scripts : undefined}
-                  primaryScript={scriptsScopedProjectId ? projectScripts.primaryScript : undefined}
-                  runningScriptId={
-                    scriptsScopedProjectId ? projectScripts.runningScriptId : undefined
-                  }
-                  nativePresentationSuspended={props.nativePresentationSuspended}
-                  onRunProjectScript={
-                    scriptsScopedProjectId
-                      ? (script) => void handleRunProjectScript(script)
-                      : undefined
-                  }
-                  onOpenManageScripts={
-                    localScopedProjectId
-                      ? () => setManageScriptsProjectId(localScopedProjectId)
-                      : undefined
-                  }
-                />
-              </div>
-            </div>
-          ) : activeProject &&
+      <div ref={workspaceRootRef} className="contents">
+        <WorkspaceShell
+          workspaceTitle={null}
+          workspaceSubtitle={null}
+          navigationAvailable={navigationAvailable}
+          initialState={{ navigationPanel: 'open', contextPanel: 'closed' }}
+          onNavigationVisibilityChange={setNavigationVisible}
+          mobileAutoCloseNavKey={`${props.selectedSessionId ?? ''}|${props.settingsPage ?? ''}|${creatingProject?.id ?? ''}|${props.projectDefaultsView ? '1' : '0'}|${mobileNavCommitNonce}`}
+          mobileShouldInitialOpenNav={
+            isWebClientEnvironment() &&
+            (props.remoteControl?.status?.addedHosts.length ?? 0) > 0 &&
+            !props.selectedSessionId &&
+            !props.settingsPage &&
+            !creatingProject &&
+            !props.projectDefaultsView
+          }
+          navigation={
+            props.settingsPage ? (
+              <SettingsNavigation
+                updateAvailable={props.updateAvailable ?? false}
+                agentClisAttention={props.agentClisAttention ?? false}
+                remoteControlActive={props.remoteControlActive ?? false}
+                localTelemetryEnabled={props.localTelemetryEnabled ?? false}
+                localTelemetryAnalyzingCount={props.localTelemetryAnalyzingCount ?? 0}
+                settingsPage={props.settingsPage}
+                onBackToApp={wrapMobileNav(props.onBackToApp)}
+                onOpenSettings={wrapMobileNav(props.onOpenSettings)}
+              />
+            ) : (
+              <ProjectNavigation
+                updateAvailable={props.updateAvailable ?? false}
+                agentClisAttention={props.agentClisAttention ?? false}
+                navigationVisible={
+                  navigationAvailable && navigationVisible && !props.nativePresentationSuspended
+                }
+                projects={props.projects}
+                sessions={props.sessions}
+                workspace={props.sessionWorkspace}
+                navigationIntent={props.navigationIntent}
+                loading={props.loading || props.sessionsLoading}
+                adding={props.adding}
+                archivingProjectId={props.archivingProjectId}
+                renamingProjectId={props.renamingProjectId}
+                quickCreating={props.quickCreating}
+                archivingSessionId={props.archivingSessionId}
+                selectedSessionId={props.selectedSessionId}
+                platform={props.platform}
+                searchButtonRef={searchButtonRef}
+                settingsButtonRef={props.settingsButtonRef}
+                onOpenSearch={activeProject ? wrapMobileNav(() => setSearchOpen(true)) : undefined}
+                onAddProject={props.onAddProject}
+                onArchiveProject={props.onArchiveProject}
+                onRenameProject={props.onRenameProject}
+                onOpenSettings={wrapMobileNav(props.onOpenSettings)}
+                onOpenProjectDefaults={wrapMobileNav(props.onOpenProjectDefaults)}
+                onPinNotice={props.onNotice}
+                onCopyNotice={props.onNotice}
+                onStartSession={wrapMobileNav(props.onStartSession)}
+                onSelectSession={wrapMobileNav(props.onSelectSession)}
+                onArchiveSession={props.onArchiveSession}
+                onDeleteSession={props.onDeleteSession}
+                remoteControl={props.remoteControl}
+                onSelectRemoteSession={wrapMobileNav(props.onSelectRemoteSession)}
+                onStartRemoteSession={wrapMobileNav(props.onStartRemoteSession)}
+              />
+            )
+          }
+          workspaceHeader={
+            selectedSession &&
             !props.settingsPage &&
             !creatingProject &&
             !props.projectDefaultsView ? (
-            <ProjectTitlebarHeader
-              projectName={activeProject.name}
-              showTerminal={Boolean(activeTerminalProjectId)}
-              terminalOpen={activeTerminalOpen}
-              terminalCount={activeTerminalList.length}
-              terminalButtonRef={terminalButtonRef}
-              onToggleTerminal={handleToggleActiveProjectTerminal}
-            />
-          ) : undefined
-        }
-        mobileSettingsHeader={
-          props.settingsPage ? (
-            <MobileSettingsHeader
-              settingsPage={props.settingsPage}
-              localTelemetryEnabled={props.localTelemetryEnabled ?? false}
-              onBackToApp={props.onBackToApp}
-              onOpenSettings={props.onOpenSettings}
-            />
-          ) : undefined
-        }
-        workspaceNotice={
-          <>
-            {props.archiveNotice}
-            {props.sessionReminderNotice}
-            {props.toastNotice}
-          </>
-        }
-        agentActionsEnabled={props.agentActionsEnabled}
-        isSettingsView={Boolean(props.settingsPage)}
-        nativePresentationSuspended={props.nativePresentationSuspended}
-        contextPanelOpen={isInspectorOpen}
-        contextPanelExpanded={
-          isPlanActive
-            ? planPane?.expanded
-            : effectiveActiveTab === 'file' || effectiveActiveTab === 'changes'
-              ? props.projectFilePanelExpanded
-              : false
-        }
-        contextPanelWidthLimited={!isPlanActive}
-        contextPanelRestoreFocusRef={
-          isPlanActive
-            ? planRestoreFocusRef
-            : effectiveActiveTab === 'sidechats'
-              ? sideChatsButtonRef
-              : effectiveActiveTab === 'settings'
-                ? sessionSettingsFocusRef
-                : undefined
-        }
-        onContextPanelOpenChange={(open) => {
-          if (open === isInspectorOpen) return
-          if (open) openInspector()
-          else closeInspector()
-        }}
-        showContextToggle={false}
-        centerSheetManaged
-        contextPanel={
-          canRenderInspector ? (
-            <ContextInspector
-              key={props.remoteControl?.activeHostKey ?? 'local'}
-              activeTab={effectiveActiveTab}
-              sessionId={sessionId}
-              inspectorOpen={isInspectorOpen}
-              onClosePanel={closeInspector}
-              planAvailable={planAvailable}
-              onPlanHostRef={setPlanHost}
-              sideChatsMounted={sideChatsMounted}
-              sideChatsHostRef={sideChatsHostRef}
-              sideChatsPanel={embeddedSideChatsPanel}
-              sideChatsResetKey={
-                isValidElement<SideChatsPanelProps>(props.sideChatsPanel) &&
-                props.sideChatsPanel.type === SideChatsPanel
-                  ? props.sideChatsPanel.props.activeSideChatId
-                    ? `detail:${props.sideChatsPanel.props.activeSideChatId}`
-                    : 'list'
+              <div className="flex h-full min-w-0 items-center gap-group">
+                <div className="min-w-0 flex-1">
+                  <SessionHeader
+                    session={selectedSession}
+                    collaborationTask={props.collaborationTask}
+                    projectName={selectedProject?.name}
+                    remoteHost={remoteActive ? props.remoteControl?.activeHost : undefined}
+                    saving={props.renamingSessionId === selectedSession.id}
+                    onSave={(title) => props.onRenameSession(selectedSession.id, title)}
+                    settingsOpen={isInspectorOpen && effectiveActiveTab === 'settings'}
+                    onOpenSettings={
+                      props.archivedSession
+                        ? undefined
+                        : () => {
+                            if (isInspectorOpen && effectiveActiveTab === 'settings')
+                              closeInspector()
+                            else if (props.sessionSettingsOpen) handleSelectInspectorTab('settings')
+                            else props.onOpenSessionSettings(selectedSession.id)
+                          }
+                    }
+                    settingsButtonRef={sessionSettingsFocusRef}
+                    planAvailable={planAvailable}
+                    planOpen={isPlanActive}
+                    planVersion={activePlanVersion}
+                    onTogglePlan={() => {
+                      if (isPlanActive) closeInspector()
+                      else if (showCurrentPlanHandlerRef.current)
+                        showCurrentPlanHandlerRef.current()
+                      else handleSelectInspectorTab('plan')
+                    }}
+                    planButtonRef={planRestoreFocusRef}
+                    changesAvailable={Boolean(
+                      props.workspaceChangesPanel || canShowUncommittedChanges,
+                    )}
+                    changesOpen={isInspectorOpen && effectiveActiveTab === 'changes'}
+                    onToggleChanges={() => {
+                      if (isInspectorOpen && effectiveActiveTab === 'changes') {
+                        closeInspector()
+                      } else {
+                        if (
+                          !props.workspaceChangesPanel &&
+                          canShowUncommittedChanges &&
+                          selectedSession
+                        ) {
+                          setSpecialistReturnOrigin(undefined)
+                          setUncommittedChangesSessionId(selectedSession.id)
+                        }
+                        handleSelectInspectorTab('changes')
+                      }
+                    }}
+                    fileAvailable={Boolean(
+                      props.projectFilePanel || props.skillDocumentPanel || props.richPreviewPanel,
+                    )}
+                    fileOpen={isInspectorOpen && effectiveActiveTab === 'file'}
+                    fileLabel={
+                      props.skillDocumentPanel
+                        ? t('workspace.shell.tab_skill')
+                        : props.richPreviewPanel
+                          ? t('workspace.shell.tab_preview')
+                          : t('workspace.shell.tab_file')
+                    }
+                    onToggleFile={() => {
+                      if (isInspectorOpen && effectiveActiveTab === 'file') closeInspector()
+                      else handleSelectInspectorTab('file')
+                    }}
+                    sideChatsOpen={isInspectorOpen && effectiveActiveTab === 'sidechats'}
+                    sideChatActiveCount={props.sideChatActiveCount}
+                    sideChatAttentionCount={props.sideChatAttentionCount}
+                    sideChatUnreadCount={props.sideChatUnreadCount}
+                    onOpenSideChats={
+                      props.onOpenSideChats
+                        ? () => {
+                            if (isInspectorOpen && effectiveActiveTab === 'sidechats')
+                              closeInspector()
+                            else handleSelectInspectorTab('sidechats')
+                          }
+                        : undefined
+                    }
+                    sideChatsButtonRef={sideChatsButtonRef}
+                    terminalOpen={activeTerminalOpen}
+                    terminalCount={activeTerminalList.length}
+                    onToggleTerminal={
+                      activeTerminalProjectId ? handleToggleActiveProjectTerminal : undefined
+                    }
+                    terminalButtonRef={terminalButtonRef}
+                    projectScripts={scriptsScopedProjectId ? projectScripts.scripts : undefined}
+                    primaryScript={
+                      scriptsScopedProjectId ? projectScripts.primaryScript : undefined
+                    }
+                    runningScriptId={
+                      scriptsScopedProjectId ? projectScripts.runningScriptId : undefined
+                    }
+                    nativePresentationSuspended={props.nativePresentationSuspended}
+                    onRunProjectScript={
+                      scriptsScopedProjectId
+                        ? (script) => void handleRunProjectScript(script)
+                        : undefined
+                    }
+                    onOpenManageScripts={
+                      localScopedProjectId
+                        ? () => setManageScriptsProjectId(localScopedProjectId)
+                        : undefined
+                    }
+                  />
+                </div>
+              </div>
+            ) : activeProject &&
+              !props.settingsPage &&
+              !creatingProject &&
+              !props.projectDefaultsView ? (
+              <ProjectTitlebarHeader
+                projectName={activeProject.name}
+                showTerminal={Boolean(activeTerminalProjectId)}
+                terminalOpen={activeTerminalOpen}
+                terminalCount={activeTerminalList.length}
+                terminalButtonRef={terminalButtonRef}
+                onToggleTerminal={handleToggleActiveProjectTerminal}
+              />
+            ) : undefined
+          }
+          mobileSettingsHeader={
+            props.settingsPage ? (
+              <MobileSettingsHeader
+                settingsPage={props.settingsPage}
+                localTelemetryEnabled={props.localTelemetryEnabled ?? false}
+                onBackToApp={props.onBackToApp}
+                onOpenSettings={props.onOpenSettings}
+              />
+            ) : undefined
+          }
+          workspaceNotice={
+            <>
+              {props.archiveNotice}
+              {props.sessionReminderNotice}
+              {props.toastNotice}
+            </>
+          }
+          agentActionsEnabled={props.agentActionsEnabled}
+          isSettingsView={Boolean(props.settingsPage)}
+          nativePresentationSuspended={props.nativePresentationSuspended}
+          contextPanelOpen={isInspectorOpen}
+          contextPanelExpanded={
+            isPlanActive
+              ? planPane?.expanded
+              : effectiveActiveTab === 'file' || effectiveActiveTab === 'changes'
+                ? props.projectFilePanelExpanded
+                : false
+          }
+          contextPanelWidthLimited={!isPlanActive}
+          contextPanelRestoreFocusRef={
+            isPlanActive
+              ? planRestoreFocusRef
+              : effectiveActiveTab === 'sidechats'
+                ? sideChatsButtonRef
+                : effectiveActiveTab === 'settings'
+                  ? sessionSettingsFocusRef
+                  : undefined
+          }
+          onContextPanelOpenChange={(open) => {
+            if (open === isInspectorOpen) return
+            if (open) openInspector()
+            else closeInspector()
+          }}
+          showContextToggle={false}
+          centerSheetManaged
+          contextPanel={
+            canRenderInspector ? (
+              <ContextInspector
+                key={props.remoteControl?.activeHostKey ?? 'local'}
+                activeTab={effectiveActiveTab}
+                sessionId={sessionId}
+                inspectorOpen={isInspectorOpen}
+                onClosePanel={closeInspector}
+                planAvailable={planAvailable}
+                onPlanHostRef={setPlanHost}
+                sideChatsMounted={sideChatsMounted}
+                sideChatsHostRef={sideChatsHostRef}
+                sideChatsPanel={embeddedSideChatsPanel}
+                sideChatsResetKey={
+                  isValidElement<SideChatsPanelProps>(props.sideChatsPanel) &&
+                  props.sideChatsPanel.type === SideChatsPanel
+                    ? props.sideChatsPanel.props.activeSideChatId
+                      ? `detail:${props.sideChatsPanel.props.activeSideChatId}`
+                      : 'list'
+                    : undefined
+                }
+                changesPanel={changesPanelNode}
+                filePanel={filePanelNode}
+                settingsPanel={settingsPanelNode}
+                specialistResetKey={activeSpecialistRun?.id}
+                specialistPanel={specialistPanelNode}
+                worktreeResetKey={activeLinkedAction?.id}
+                worktreePanel={
+                  activeLinkedAction ? (
+                    <Suspense fallback={LAZY_INSPECTOR_FALLBACK}>
+                      <LinkedWorktreeDetailPanel
+                        key={activeLinkedAction.id}
+                        action={activeLinkedAction}
+                        recoveryGeneration={props.recoveryGeneration ?? 0}
+                        remoteConnected={remoteConnected}
+                        onRemoteConnectionBlocked={props.onRemoteConnectionBlocked}
+                        onClose={() => setInspectedLinkedAction(undefined)}
+                        onOpenSession={props.onOpenSession}
+                        onArchiveSession={(childId) =>
+                          props.onArchiveSession(childId, { defaultWorktreeDisposition: 'remove' })
+                        }
+                        onDeliveryCompleted={() => {
+                          props.conversationHistory.retryRead()
+                          props.sessionWorkspace.retry()
+                        }}
+                        onNotice={props.onNotice}
+                      />
+                    </Suspense>
+                  ) : undefined
+                }
+                changesResetKey={
+                  props.workspaceChangesPanel
+                    ? `${props.workspaceChangesPanel.sessionId}:${props.workspaceChangesPanel.changeSetId}:${props.workspaceChangesPanel.path}`
+                    : uncommittedChangesOpen
+                      ? 'uncommitted'
+                      : undefined
+                }
+                fileResetKey={
+                  props.skillDocumentPanel
+                    ? `skill:${props.skillDocumentPanel.sessionId}:${props.skillDocumentPanel.skill.id}:${props.skillDocumentPanel.activeFile ?? 'SKILL.md'}`
+                    : props.richPreviewPanel
+                      ? `rich:${richPreviewPayloadKey(props.richPreviewPanel)}`
+                      : props.projectFilePanel
+                        ? `file:${props.projectFileSessionId ?? sessionId}:${props.projectFilePanel.target.path}`
+                        : undefined
+                }
+                changesStageKey={changesStageKey}
+                fileStageKey={fileStageKey}
+              />
+            ) : undefined
+          }
+          workspace={
+            <WorkspaceContentWithTerminals
+              props={props}
+              selectedSession={selectedSession}
+              creatingProject={creatingProject}
+              activeProject={activeProject}
+              isChangesActive={isInspectorOpen && effectiveActiveTab === 'changes'}
+              onRegisterShowCurrentPlan={registerShowCurrentPlan}
+              onRegisterCanAttachTerminal={registerCanAttachTerminal}
+              onRegisterSpecialistInteractions={handleRegisterSpecialistInteractions}
+              sharedRenderWorkspaceChanges={sharedRenderWorkspaceChanges}
+              onRequestRestoreCheckpoint={handleRequestRestoreCheckpoint}
+              onUndoWorkspaceChanges={handleUndoWorkspaceChangesWithRefresh}
+              onUndoWorkspaceFile={handleUndoWorkspaceFileWithRefresh}
+              terminalProjects={terminalProjects}
+              activeTerminalProjectId={activeTerminalProjectId}
+              terminalReadOnly={remoteTerminalReadOnly}
+              remoteTerminalScopeKey={remoteActive ? remoteTerminalScopeKey : undefined}
+              onRemoteTerminalPermissionDenied={
+                remoteActive ? handleRemoteTerminalPermissionDenied : undefined
+              }
+              workspaceTerminals={workspaceTerminals}
+              projectScripts={projectScripts}
+              onRunProjectScript={
+                scriptsScopedProjectId ? (script) => void handleRunProjectScript(script) : undefined
+              }
+              onOpenManageScripts={
+                localScopedProjectId
+                  ? (projectId) => setManageScriptsProjectId(projectId)
                   : undefined
               }
-              changesPanel={changesPanelNode}
-              filePanel={filePanelNode}
-              settingsPanel={settingsPanelNode}
-              specialistResetKey={activeSpecialistRun?.id}
-              specialistPanel={specialistPanelNode}
-              worktreeResetKey={activeLinkedAction?.id}
-              worktreePanel={
-                activeLinkedAction ? (
-                  <Suspense fallback={LAZY_INSPECTOR_FALLBACK}>
-                    <LinkedWorktreeDetailPanel
-                      key={activeLinkedAction.id}
-                      action={activeLinkedAction}
-                      recoveryGeneration={props.recoveryGeneration ?? 0}
-                      remoteConnected={remoteConnected}
-                      onRemoteConnectionBlocked={props.onRemoteConnectionBlocked}
-                      onClose={() => setInspectedLinkedAction(undefined)}
-                      onOpenSession={props.onOpenSession}
-                      onArchiveSession={(childId) =>
-                        props.onArchiveSession(childId, { defaultWorktreeDisposition: 'remove' })
-                      }
-                      onDeliveryCompleted={() => {
-                        props.conversationHistory.retryRead()
-                        props.sessionWorkspace.retry()
-                      }}
-                      onNotice={props.onNotice}
-                    />
-                  </Suspense>
-                ) : undefined
+              onFixTerminalError={
+                canEditConversationComposer
+                  ? (terminal, scriptRun) => void handleFixTerminalError(terminal, scriptRun)
+                  : undefined
               }
-              changesResetKey={
-                props.workspaceChangesPanel
-                  ? `${props.workspaceChangesPanel.sessionId}:${props.workspaceChangesPanel.changeSetId}:${props.workspaceChangesPanel.path}`
-                  : uncommittedChangesOpen
-                    ? 'uncommitted'
-                    : undefined
-              }
-              fileResetKey={
-                props.skillDocumentPanel
-                  ? `skill:${props.skillDocumentPanel.sessionId}:${props.skillDocumentPanel.skill.id}:${props.skillDocumentPanel.activeFile ?? 'SKILL.md'}`
-                  : props.richPreviewPanel
-                    ? `rich:${richPreviewPayloadKey(props.richPreviewPanel)}`
-                    : props.projectFilePanel
-                      ? `file:${props.projectFileSessionId ?? sessionId}:${props.projectFilePanel.target.path}`
-                      : undefined
-              }
-              changesStageKey={changesStageKey}
-              fileStageKey={fileStageKey}
+              fixingErrorTerminalId={fixingErrorTerminalId}
+              terminalHostContainerRef={terminalHostContainerRef}
+              restoreFocusAfterTerminalCollapse={restoreFocusAfterTerminalCollapse}
+              planPane={planPaneValue}
+              selectedSpecialistRunId={activeSpecialistRun?.id}
+              onSelectSpecialistRun={handleSelectSpecialistRun}
+              selectedLinkedActionId={activeLinkedAction?.id}
+              onInspectLinkedWorktree={handleInspectLinkedWorktree}
+              worktreeDelivery={activeWorktreeSession ? worktreeDelivery : undefined}
+              onArchiveAndCleanWorktree={handleArchiveAndCleanWorktree}
             />
-          ) : undefined
-        }
-        workspace={
-          <WorkspaceContentWithTerminals
-            props={props}
-            selectedSession={selectedSession}
-            creatingProject={creatingProject}
-            activeProject={activeProject}
-            isChangesActive={isInspectorOpen && effectiveActiveTab === 'changes'}
-            onRegisterShowCurrentPlan={registerShowCurrentPlan}
-            onRegisterCanAttachTerminal={registerCanAttachTerminal}
-            onRegisterSpecialistInteractions={handleRegisterSpecialistInteractions}
-            sharedRenderWorkspaceChanges={sharedRenderWorkspaceChanges}
-            onRequestRestoreCheckpoint={handleRequestRestoreCheckpoint}
-            onUndoWorkspaceChanges={handleUndoWorkspaceChangesWithRefresh}
-            onUndoWorkspaceFile={handleUndoWorkspaceFileWithRefresh}
-            terminalProjects={terminalProjects}
-            activeTerminalProjectId={activeTerminalProjectId}
-            terminalReadOnly={remoteTerminalReadOnly}
-            remoteTerminalScopeKey={remoteActive ? remoteTerminalScopeKey : undefined}
-            onRemoteTerminalPermissionDenied={
-              remoteActive ? handleRemoteTerminalPermissionDenied : undefined
-            }
-            workspaceTerminals={workspaceTerminals}
-            projectScripts={projectScripts}
-            onRunProjectScript={
-              scriptsScopedProjectId ? (script) => void handleRunProjectScript(script) : undefined
-            }
-            onOpenManageScripts={
-              localScopedProjectId ? (projectId) => setManageScriptsProjectId(projectId) : undefined
-            }
-            onFixTerminalError={
-              canEditConversationComposer
-                ? (terminal, scriptRun) => void handleFixTerminalError(terminal, scriptRun)
-                : undefined
-            }
-            fixingErrorTerminalId={fixingErrorTerminalId}
-            terminalHostContainerRef={terminalHostContainerRef}
-            restoreFocusAfterTerminalCollapse={restoreFocusAfterTerminalCollapse}
-            planPane={planPaneValue}
-            selectedSpecialistRunId={activeSpecialistRun?.id}
-            onSelectSpecialistRun={handleSelectSpecialistRun}
-            selectedLinkedActionId={activeLinkedAction?.id}
-            onInspectLinkedWorktree={handleInspectLinkedWorktree}
-            worktreeDelivery={activeWorktreeSession ? worktreeDelivery : undefined}
-            onArchiveAndCleanWorktree={handleArchiveAndCleanWorktree}
-          />
-        }
-      />
-      {selectedSession && restoreRequest?.sessionId === selectedSession.id ? (
-        <Suspense fallback={LAZY_MODAL_FALLBACK}>
-          <CheckpointRestoreModal
-            key={`${props.remoteControl?.activeHostKey ?? 'local'}:${restoreRequest.sessionId}:${restoreRequest.checkpointId}`}
-            request={restoreRequest}
-            suspended={props.nativePresentationSuspended}
-            onClose={() => setRestoreRequest(undefined)}
-            onSwitchTarget={setRestoreRequest}
-            onForkStarted={props.onForkSessionStarted}
-            onForkCreated={props.onForkSessionCreated}
-            onRestored={() => {
-              setSessionDiffRefreshToken((value) => value + 1)
-              props.conversationHistory.retryRead()
-            }}
-          />
-        </Suspense>
-      ) : null}
-      {activeWorktreeSession && worktreeDelivery.modalMode ? (
-        <WorktreeDeliveryModal
-          key={`${props.remoteControl?.activeHostKey ?? 'local'}:${activeWorktreeSession.id}:${worktreeDelivery.modalMode}`}
-          sessionId={activeWorktreeSession.id}
-          mode={worktreeDelivery.modalMode}
-          status={worktreeDelivery.status}
-          loading={worktreeDelivery.loading}
-          inspectError={worktreeDelivery.error}
-          actionsVerified={worktreeDelivery.actionsVerified}
-          remoteConnected={remoteConnected}
-          suspended={props.nativePresentationSuspended}
-          onRemoteConnectionBlocked={props.onRemoteConnectionBlocked}
-          onClose={worktreeDelivery.closeModal}
-          onRefresh={() => worktreeDelivery.refresh({ force: true })}
-          onCompleted={(nextStatus) => {
-            worktreeDelivery.acceptStatus(nextStatus)
-            setSessionDiffRefreshToken((value) => value + 1)
-            props.sessionWorkspace.retry()
-          }}
-          onOpenTerminal={
-            remoteActive
-              ? undefined
-              : () => {
-                  const pid = selectedSession?.projectId
-                  if (!pid) return
-                  const targetMain =
-                    worktreeDelivery.status?.mergeBlockCode === 'main_dirty' ||
-                    worktreeDelivery.status?.mergeBlockCode === 'main_wrong_branch'
-                  void workspaceTerminals.openProjectTerminal(
-                    pid,
-                    targetMain ? undefined : { sessionId: activeWorktreeSession.id },
-                  )
-                }
           }
         />
-      ) : null}
-      {searchOpen && !props.nativePresentationSuspended && !props.settingsPage ? (
-        <WorkspaceSearchModal
-          key={props.remoteControl?.activeHostKey ?? 'local'}
-          open
-          projectId={activeProject?.id}
-          activeSessionId={selectedSession?.id}
-          sessions={visibleSessions}
-          onClose={() => setSearchOpen(false)}
-          onSelectHit={handleSelectSearchHit}
-        />
-      ) : null}
-      {manageScriptsOpen && activeProject ? (
-        <ProjectScriptsModal
-          key={activeProject.id}
-          open
-          suspended={props.nativePresentationSuspended}
-          controller={projectScripts}
-          onClose={() => setManageScriptsProjectId(undefined)}
-        />
-      ) : null}
+        {selectedSession && restoreRequest?.sessionId === selectedSession.id ? (
+          <Suspense fallback={LAZY_MODAL_FALLBACK}>
+            <CheckpointRestoreModal
+              key={`${props.remoteControl?.activeHostKey ?? 'local'}:${restoreRequest.sessionId}:${restoreRequest.checkpointId}`}
+              request={restoreRequest}
+              suspended={props.nativePresentationSuspended}
+              onClose={() => setRestoreRequest(undefined)}
+              onSwitchTarget={setRestoreRequest}
+              onForkStarted={props.onForkSessionStarted}
+              onForkCreated={props.onForkSessionCreated}
+              onRestored={() => {
+                setSessionDiffRefreshToken((value) => value + 1)
+                props.conversationHistory.retryRead()
+              }}
+            />
+          </Suspense>
+        ) : null}
+        {activeWorktreeSession && worktreeDelivery.modalMode ? (
+          <WorktreeDeliveryModal
+            key={`${props.remoteControl?.activeHostKey ?? 'local'}:${activeWorktreeSession.id}:${worktreeDelivery.modalMode}`}
+            sessionId={activeWorktreeSession.id}
+            mode={worktreeDelivery.modalMode}
+            status={worktreeDelivery.status}
+            loading={worktreeDelivery.loading}
+            inspectError={worktreeDelivery.error}
+            actionsVerified={worktreeDelivery.actionsVerified}
+            remoteConnected={remoteConnected}
+            suspended={props.nativePresentationSuspended}
+            onRemoteConnectionBlocked={props.onRemoteConnectionBlocked}
+            onClose={worktreeDelivery.closeModal}
+            onRefresh={() => worktreeDelivery.refresh({ force: true })}
+            onCompleted={(nextStatus) => {
+              worktreeDelivery.acceptStatus(nextStatus)
+              setSessionDiffRefreshToken((value) => value + 1)
+              props.sessionWorkspace.retry()
+            }}
+            onOpenTerminal={
+              remoteActive
+                ? undefined
+                : () => {
+                    const pid = selectedSession?.projectId
+                    if (!pid) return
+                    const targetMain =
+                      worktreeDelivery.status?.mergeBlockCode === 'main_dirty' ||
+                      worktreeDelivery.status?.mergeBlockCode === 'main_wrong_branch'
+                    void workspaceTerminals.openProjectTerminal(
+                      pid,
+                      targetMain ? undefined : { sessionId: activeWorktreeSession.id },
+                    )
+                  }
+            }
+          />
+        ) : null}
+        {searchOpen && !props.nativePresentationSuspended && !props.settingsPage ? (
+          <WorkspaceSearchModal
+            key={props.remoteControl?.activeHostKey ?? 'local'}
+            open
+            projectId={activeProject?.id}
+            activeSessionId={selectedSession?.id}
+            sessions={visibleSessions}
+            onClose={() => setSearchOpen(false)}
+            onSelectHit={handleSelectSearchHit}
+          />
+        ) : null}
+        {manageScriptsOpen && activeProject ? (
+          <ProjectScriptsModal
+            key={activeProject.id}
+            open
+            suspended={props.nativePresentationSuspended}
+            controller={projectScripts}
+            onClose={() => setManageScriptsProjectId(undefined)}
+          />
+        ) : null}
+      </div>
     </WorkspaceHostKeyProvider>
   )
 })

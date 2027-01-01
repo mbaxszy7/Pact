@@ -54,6 +54,7 @@ import type {
 } from './ProjectCodeViewer'
 import type { FileCommentSaveOutcome } from './ProjectFilePanel'
 
+import { useKeybinding } from '../../app/keybindings/KeybindingsProvider'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { ScrollArea } from '../ui/ScrollArea'
 import { OpenInSplitButton } from './OpenInSplitButton'
@@ -1054,53 +1055,76 @@ export function WholeSessionDiffView({
   }, [mode])
 
   useEffect(() => {
+    if (!drawerOpen) return undefined
     const handleKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape' && drawerOpen) {
+      if (event.key === 'Escape') {
         if (isDiffPanelShortcutBlocked(rootRef.current, event, { allowEditableTarget: true })) {
           return
         }
         event.preventDefault()
         setDrawerOpen(false)
-        return
-      }
-      const isAltOnly = event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey
-      const isPrev = isAltOnly && (event.code === 'BracketLeft' || event.key === '[')
-      const isNext = isAltOnly && (event.code === 'BracketRight' || event.key === ']')
-      const isPrevHunk =
-        mode === 'diff' &&
-        ((isAltOnly && event.key === 'ArrowUp') ||
-          (!event.altKey &&
-            !event.ctrlKey &&
-            !event.metaKey &&
-            event.shiftKey &&
-            event.key === 'F7'))
-      const isNextHunk =
-        mode === 'diff' &&
-        ((isAltOnly && event.key === 'ArrowDown') ||
-          (!event.altKey &&
-            !event.ctrlKey &&
-            !event.metaKey &&
-            !event.shiftKey &&
-            event.key === 'F7'))
-      if (!isPrev && !isNext && !isPrevHunk && !isNextHunk) return
-      if (isDiffPanelShortcutBlocked(rootRef.current, event)) return
-      if (isPrev && prevPath) {
-        event.preventDefault()
-        setSelectedPath(prevPath)
-      } else if (isNext && nextFilePath) {
-        event.preventDefault()
-        setSelectedPath(nextFilePath)
-      } else if (isPrevHunk) {
-        event.preventDefault()
-        diffViewerRef.current?.goToHunk(-1)
-      } else if (isNextHunk) {
-        event.preventDefault()
-        diffViewerRef.current?.goToHunk(1)
       }
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [drawerOpen, mode, prevPath, nextFilePath])
+  }, [drawerOpen])
+
+  useKeybinding(
+    'diff.previousFile',
+    ({ event }) => {
+      if (isDiffPanelShortcutBlocked(rootRef.current, event) || !prevPath) return false
+      setSelectedPath(prevPath)
+      return true
+    },
+    {
+      enabled: Boolean(prevPath),
+      priority: 15,
+      scopeRef: rootRef,
+      modalPolicy: 'search-exceptions',
+    },
+  )
+  useKeybinding(
+    'diff.nextFile',
+    ({ event }) => {
+      if (isDiffPanelShortcutBlocked(rootRef.current, event) || !nextFilePath) return false
+      setSelectedPath(nextFilePath)
+      return true
+    },
+    {
+      enabled: Boolean(nextFilePath),
+      priority: 15,
+      scopeRef: rootRef,
+      modalPolicy: 'search-exceptions',
+    },
+  )
+  useKeybinding(
+    'diff.previousHunk',
+    ({ event }) => {
+      if (isDiffPanelShortcutBlocked(rootRef.current, event) || mode !== 'diff') return false
+      diffViewerRef.current?.goToHunk(-1)
+      return true
+    },
+    {
+      enabled: mode === 'diff',
+      priority: 15,
+      scopeRef: rootRef,
+      modalPolicy: 'search-exceptions',
+    },
+  )
+  useKeybinding(
+    'diff.nextHunk',
+    ({ event }) => {
+      if (isDiffPanelShortcutBlocked(rootRef.current, event) || mode !== 'diff') return false
+      diffViewerRef.current?.goToHunk(1)
+      return true
+    },
+    {
+      enabled: mode === 'diff',
+      priority: 15,
+      scopeRef: rootRef,
+      modalPolicy: 'search-exceptions',
+    },
+  )
 
   const rawBeforeFile: ProjectFile | undefined =
     beforeRead.preview?.status === 'available' ? beforeRead.preview.file : undefined

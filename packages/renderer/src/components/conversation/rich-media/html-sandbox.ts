@@ -146,7 +146,7 @@ export function parseEmbedHeightMessage(
   return Math.max(HTML_SANDBOX_MIN_HEIGHT, Math.min(HTML_SANDBOX_MAX_HEIGHT, Math.ceil(height)))
 }
 
-export type HtmlSandboxShortcutAction = 'escape' | 'toggle-expand'
+export type HtmlSandboxShortcutAction = 'escape' | 'toggle-expand' | 'close-preview'
 
 export function parseSandboxShortcutMessage(
   event: Pick<MessageEvent, 'source' | 'data'>,
@@ -159,7 +159,9 @@ export function parseSandboxShortcutMessage(
   if (Reflect.get(data, 'type') !== 'pact-sandbox-shortcut') return undefined
   if (Reflect.get(data, 'token') !== expectedToken) return undefined
   const action: unknown = Reflect.get(data, 'action')
-  return action === 'escape' || action === 'toggle-expand' ? action : undefined
+  return action === 'escape' || action === 'toggle-expand' || action === 'close-preview'
+    ? action
+    : undefined
 }
 
 export function parseSandboxExternalLinkMessage(

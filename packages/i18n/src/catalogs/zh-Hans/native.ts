@@ -4,6 +4,8 @@ import type { NativeCatalog } from '../en/native.js'
 export const zhHansNativeCatalog: LocaleCatalog<NativeCatalog> = {
   // Application Menu
   'native.menu.check_for_updates': '检查更新…',
+  'native.menu.settings': '设置…',
+  'native.menu.close_window': '关闭窗口',
   'native.menu.undo': '撤销',
   'native.menu.redo': '重做',
   'native.menu.diagnostics': '诊断',

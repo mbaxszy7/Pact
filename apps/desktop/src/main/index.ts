@@ -4,8 +4,11 @@ import { randomUUID } from 'node:crypto'
 import { realpathSync } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 
-import type { RuntimeStartupFailure } from '@pact/contracts'
-
+import {
+  IPC_CHANNELS,
+  openSettingsRequestSchema,
+  type RuntimeStartupFailure,
+} from '@pact/contracts'
 import { createNativeTranslator } from '@pact/i18n/native'
 import {
   hasLogicalIpcFixtureNonce,
@@ -345,6 +348,16 @@ async function bootstrap(): Promise<void> {
     rendererTrust,
     (locale) => diagnostics!.createMenuItem(locale, localTelemetry?.createMenuItems(locale)),
     () => applicationUpdates?.openFromMenu(),
+    () => {
+      nativePresence?.show()
+      const focused = BrowserWindow.getFocusedWindow()
+      const windows = [...rendererTrust.trustedWindows()]
+      const target = windows.find((window) => window.webContents === focused?.webContents)
+      const request = openSettingsRequestSchema.parse({ page: 'appearance' })
+      for (const window of target ? [target] : windows) {
+        window.webContents.send(IPC_CHANNELS.appOpenSettings, request)
+      }
+    },
     localeSettings.getEffectiveLocale(),
   )
   unsubscribeLocaleShell = localeSettings.subscribe((snapshot) => {
@@ -369,7 +382,20 @@ async function bootstrap(): Promise<void> {
   )
 
   app.on('browser-window-created', (_, window) => {
-    optimizer.watchWindowShortcuts(window)
+    // The toolkit otherwise swallows Mod+- and, in packaged builds, even Mod+Shift+R.
+    if (!app.isPackaged) {
+      optimizer.watchWindowShortcuts(window, { zoom: true })
+      return
+    }
+    window.webContents.on('before-input-event', (event, input) => {
+      if (
+        input.type === 'keyDown' &&
+        input.code === 'KeyI' &&
+        ((input.alt && input.meta) || (input.control && input.shift))
+      ) {
+        event.preventDefault()
+      }
+    })
   })
 
   // Cold module loading precedes the ordinary RPC deadline. Never commit a
