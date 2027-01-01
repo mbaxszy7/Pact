@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import {
   MESSAGE_ANCHOR_TEXT_BASIS,
@@ -11,6 +11,12 @@ import {
 
 import type { CodeReviewWorkbenchProps } from './CodeReviewWorkbench'
 
+import { CodeIntelligenceWarmPool } from '../../app/code-intelligence-warm-pool'
+import {
+  hashWorkspaceChangeToken,
+  WarmExplorerTreeStore,
+  type WarmEvictionFilter,
+} from '../../app/code-review-warm-cache'
 import { WorkspaceHostKeyProvider } from '../../app/remote-host-scope'
 import {
   useCodeReviewWorkbench,
@@ -67,6 +73,8 @@ export function useCodeReviewEntry(input: {
   readonly activeHostKey?: string | undefined
   readonly isRemoteDisconnected?: boolean | undefined
   readonly recoveryGeneration?: number | undefined
+  readonly utilityRecovery?: number | undefined
+  readonly remoteReconnectGeneration?: number | undefined
   readonly platform: string | undefined
   readonly blocked: readonly unknown[]
   readonly presence: {
@@ -103,6 +111,8 @@ export function useCodeReviewEntry(input: {
   }
 }): {
   readonly open: boolean
+  readonly evictWarm: (filter: WarmEvictionFilter) => void
+  readonly evictHostHard: (hostKey: string) => void
   readonly shellProps: Omit<
     Parameters<typeof CodeReviewShell>[0],
     'children' | 'nativeAttention' | 'sessionReminderNotice' | 'quitConfirmation' | 'toastNotice'
@@ -114,6 +124,78 @@ export function useCodeReviewEntry(input: {
   const activeHostKey = input.activeHostKey ?? 'local'
   const isRemoteDisconnected = Boolean(input.isRemoteDisconnected)
   const recoveryGeneration = input.recoveryGeneration ?? 0
+  const utilityRecovery = input.utilityRecovery ?? 0
+  const remoteReconnectGeneration = input.remoteReconnectGeneration ?? 0
+  const [warmExplorerStore] = useState(() => new WarmExplorerTreeStore())
+  const [warmLeasePool] = useState(() => new CodeIntelligenceWarmPool())
+  const pendingDisposeRef = useRef(false)
+
+  // Keep activeHostKey synchronized with Main ActiveHostRouter's host-switch lease revocation contract.
+  useEffect(() => {
+    warmLeasePool.syncActiveHost(activeHostKey)
+  }, [activeHostKey, warmLeasePool])
+
+  const prevUtilityRecoveryRef = useRef(utilityRecovery)
+  useEffect(() => {
+    if (prevUtilityRecoveryRef.current !== utilityRecovery) {
+      prevUtilityRecoveryRef.current = utilityRecovery
+      // Generation-gated: preserve any foreground lease already attached by child useEffect for the new generation.
+      warmLeasePool.invalidateLocalUtility(recoveryGeneration)
+    }
+  }, [recoveryGeneration, utilityRecovery, warmLeasePool])
+
+  const prevRemoteReconnectRef = useRef<{ readonly hostKey: string; readonly gen: number }>({
+    hostKey: activeHostKey,
+    gen: remoteReconnectGeneration,
+  })
+  useEffect(() => {
+    const prev = prevRemoteReconnectRef.current
+    prevRemoteReconnectRef.current = { hostKey: activeHostKey, gen: remoteReconnectGeneration }
+    if (
+      activeHostKey !== 'local' &&
+      prev.hostKey === activeHostKey &&
+      prev.gen !== remoteReconnectGeneration
+    ) {
+      warmLeasePool.invalidateHostConnection(activeHostKey, recoveryGeneration)
+    }
+  }, [activeHostKey, recoveryGeneration, remoteReconnectGeneration, warmLeasePool])
+
+  useEffect(() => {
+    if (isRemoteDisconnected && activeHostKey !== 'local') {
+      warmLeasePool.invalidateHostConnection(activeHostKey)
+    }
+  }, [activeHostKey, isRemoteDisconnected, warmLeasePool])
+
+  // StrictMode-safe deferred cleanup (matches useConversation.ts): a synchronous StrictMode
+  // double-mount clears `pendingDisposeRef` before the microtask runs, preventing permanent disposal.
+  useEffect(() => {
+    pendingDisposeRef.current = false
+    const onVisibility = (): void => {
+      if (document.visibilityState === 'visible') {
+        const now = Date.now()
+        warmExplorerStore.pruneExpired(now)
+        warmLeasePool.pruneExpired(now)
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility)
+      pendingDisposeRef.current = true
+      queueMicrotask(() => {
+        if (!pendingDisposeRef.current) return
+        warmLeasePool.dispose()
+        warmExplorerStore.clear()
+      })
+    }
+  }, [warmExplorerStore, warmLeasePool])
+
+  const handleWorkspaceMutated = useCallback(
+    (physicalWorkspaceKey: string) => {
+      warmExplorerStore.markWorkspaceDirty(physicalWorkspaceKey)
+      warmLeasePool.invalidateBackgroundWorkspace(physicalWorkspaceKey)
+    },
+    [warmExplorerStore, warmLeasePool],
+  )
   const nativeQuitOpen = Boolean(input.presence.nativeQuitState)
   const canOpenWorkbench = Boolean(
     input.session &&
@@ -127,10 +209,10 @@ export function useCodeReviewEntry(input: {
   const canOpenCodeReview = canOpenWorkbench && !isRemoteDisconnected
   const { workspaceChangeToken, trailRunsSignature } = useMemo(() => {
     const snapshot = input.conversation.snapshot
-    const matchedRuns =
-      input.session && (!snapshot?.sessionId || snapshot.sessionId === input.session.id)
-        ? (snapshot?.runs ?? [])
-        : []
+    const hasMatchedSnapshot = Boolean(
+      input.session && snapshot && (!snapshot.sessionId || snapshot.sessionId === input.session.id),
+    )
+    const matchedRuns = hasMatchedSnapshot ? (snapshot?.runs ?? []) : []
     const runsSig = matchedRuns
       .filter((run) => Boolean(run.workspaceChanges))
       .map((run) => {
@@ -145,10 +227,18 @@ export function useCodeReviewEntry(input: {
       )
       .join('|')
     return {
-      workspaceChangeToken: `${input.session?.workspaceGeneration ?? 0}:${runsSig}`,
+      // Only emit a workspaceChangeToken when a session-matched snapshot is loaded so transient
+      // unloaded/mismatched snapshots during session switches never fabricate false mutations.
+      workspaceChangeToken: hasMatchedSnapshot
+        ? `${input.session?.workspaceGeneration ?? 0}:${runsSig}`
+        : undefined,
       trailRunsSignature: allRunsSig,
     }
   }, [input.conversation.snapshot, input.session])
+  const workspaceChangeDigest = useMemo(
+    () => hashWorkspaceChangeToken(workspaceChangeToken),
+    [workspaceChangeToken],
+  )
   const workbench = useCodeReviewWorkbench({
     activeHostKey,
     remoteDisconnected: isRemoteDisconnected,
@@ -159,13 +249,32 @@ export function useCodeReviewEntry(input: {
     projectId: project?.id,
     projectKind: project?.kind,
     worktreeId: input.session?.worktree?.id,
+    workspaceGeneration: input.session?.workspaceGeneration,
     workspaceChangeToken,
+    onWorkspaceMutated: handleWorkspaceMutated,
     enabled: canOpenWorkbench,
     draftComments: input.conversation.snapshot?.draftComments ?? [],
     commentsRevision: input.conversation.snapshot?.commentsRevision ?? 0,
     onNotice: input.notifications.showWarning,
     onToast: input.notifications.showToast,
   })
+  const evictWorkbenchWarmState = workbench.evictWarmState
+  const evictWarm = useCallback(
+    (filter: WarmEvictionFilter) => {
+      evictWorkbenchWarmState?.(filter)
+      warmExplorerStore.evict(filter)
+      warmLeasePool.evict(filter)
+    },
+    [evictWorkbenchWarmState, warmExplorerStore, warmLeasePool],
+  )
+  const evictHostHard = useCallback(
+    (hostKey: string) => {
+      evictWorkbenchWarmState?.({ hostKey })
+      warmExplorerStore.evict({ hostKey })
+      warmLeasePool.invalidateHostConnection(hostKey)
+    },
+    [evictWorkbenchWarmState, warmExplorerStore, warmLeasePool],
+  )
   const codeTrail = useCodeTrail({
     activeHostKey,
     sessionId: input.session?.id,
@@ -273,9 +382,14 @@ export function useCodeReviewEntry(input: {
   )
   return {
     open: workbench.open,
+    evictWarm,
+    evictHostHard,
     shellProps: {
       activeHostKey,
       recoveryGeneration,
+      workspaceChangeDigest,
+      warmExplorerStore,
+      warmLeasePool,
       entryValue,
       workbench: workbenchWithTrailClose,
       codeTrail: codeTrailWithLiveThreads,
@@ -298,6 +412,9 @@ export function useCodeReviewEntry(input: {
 export function CodeReviewShell(props: {
   readonly activeHostKey?: string | undefined
   readonly recoveryGeneration?: number | undefined
+  readonly workspaceChangeDigest?: string | undefined
+  readonly warmExplorerStore?: WarmExplorerTreeStore | undefined
+  readonly warmLeasePool?: CodeIntelligenceWarmPool | undefined
   readonly entryValue: CodeReviewEntryContextValue
   readonly workbench: CodeReviewWorkbenchState
   readonly codeTrail?: CodeTrailState | undefined
@@ -360,7 +477,10 @@ export function CodeReviewShell(props: {
                   projectName={props.project.name}
                   worktreeId={props.session.worktree?.id}
                   workspaceGeneration={props.session.workspaceGeneration}
+                  workspaceChangeDigest={props.workspaceChangeDigest}
                   recoveryGeneration={props.recoveryGeneration}
+                  warmExplorerStore={props.warmExplorerStore}
+                  warmLeasePool={props.warmLeasePool}
                   platform={props.platform}
                   draftComments={props.snapshot?.draftComments ?? []}
                   nativeInputBlocked={nativeInputBlocked}

@@ -18,6 +18,8 @@ import {
   type Project,
 } from '@pact/contracts'
 
+import type { CodeIntelligenceWarmPool } from '../../app/code-intelligence-warm-pool'
+import type { WarmExplorerTreeStore } from '../../app/code-review-warm-cache'
 import type { PreviewTab } from '../../app/preview-tabs'
 import type { CodeReviewWorkbenchState } from '../../app/useCodeReviewWorkbench'
 import type { CodeTrailDisplayThread, CodeTrailState } from '../../app/useCodeTrail'
@@ -73,7 +75,10 @@ export interface CodeReviewWorkbenchProps {
   readonly projectName: string
   readonly worktreeId?: string | undefined
   readonly workspaceGeneration?: number | undefined
+  readonly workspaceChangeDigest?: string | undefined
   readonly recoveryGeneration?: number | undefined
+  readonly warmExplorerStore?: WarmExplorerTreeStore | undefined
+  readonly warmLeasePool?: CodeIntelligenceWarmPool | undefined
   readonly platform?: string | undefined
   readonly draftComments: readonly AnchoredComment[]
   readonly nativeInputBlocked: boolean
@@ -115,7 +120,10 @@ export function CodeReviewWorkbench({
   projectName,
   worktreeId,
   workspaceGeneration,
+  workspaceChangeDigest,
   recoveryGeneration,
+  warmExplorerStore,
+  warmLeasePool,
   platform,
   draftComments,
   nativeInputBlocked,
@@ -926,6 +934,7 @@ export function CodeReviewWorkbench({
     lspModalOpen: lspModalState.open,
     feedbackOpen,
     dependencyLoadFailedMessage: t('code_review.dependency.load_failed'),
+    warmLeasePool,
   })
 
   const handleAcceptHunk = useCallback(
@@ -1477,10 +1486,16 @@ export function CodeReviewWorkbench({
   const isDesktopExplorerOpen = !isNarrowViewport && explorerOpen
   const explorerRailElement = (
     <CodeReviewExplorerRail
-      key={`${hostKey}:${sessionId}`}
+      key={`${hostKey}:${projectId}:${sessionId}:${worktreeId ?? ''}:${workspaceGeneration ?? 0}`}
+      hostKey={hostKey}
       sessionId={sessionId}
       leaseId={codeIntelligence.leaseId}
       projectId={projectId}
+      worktreeId={worktreeId}
+      workspaceGeneration={workspaceGeneration}
+      workspaceChangeDigest={workspaceChangeDigest}
+      recoveryGeneration={recoveryGeneration}
+      warmExplorerStore={warmExplorerStore}
       scopeRootLabel={projectName}
       changedFiles={workbench.changedFiles}
       totalChangedCount={totalChangedFiles}
@@ -1492,7 +1507,7 @@ export function CodeReviewWorkbench({
         (workbench.completeness === 'unavailable' ? workbench.unavailableReason : undefined)
       }
       changedLoading={workbench.changedLoading}
-      refreshNonce={workbench.refreshNonce}
+      refreshNonce={workbench.filesRefreshNonce ?? 0}
       reviewedFilePaths={workbench.reviewedFilePaths}
       activePath={activeDependencyTab ? undefined : activePath}
       commentCountByPath={commentCountByPath}

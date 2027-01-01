@@ -88,6 +88,7 @@ export class LanguageServerInstance {
   private directory?: string
   private endInput?: () => void
   private readonly temp: Promise<string>
+  hasOpenedDocument = false
   hasRespondedToQuery = false
   private observedOpen = false
   private initialOpenAt?: number
@@ -330,7 +331,6 @@ export class LanguageServerInstance {
           )
         }
         if (doc.writeTail === tail) this.documents.delete(uri)
-        this.lastUsed = Date.now()
       } catch {
         void this.close(undefined, 'transport_error').catch(() => undefined)
       } finally {
@@ -382,6 +382,8 @@ export class LanguageServerInstance {
           void this.close(undefined, 'transport_error').catch(() => undefined)
           throw error
         }
+        if (version === 1) this.hasOpenedDocument = true
+        this.lastUsed = Date.now()
         doc.version = version
         doc.hash = data.contentHash
         if (

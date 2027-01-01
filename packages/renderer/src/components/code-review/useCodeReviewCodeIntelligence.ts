@@ -5,6 +5,7 @@ import {
   useEffect,
   useMemo,
   useRef,
+  useSyncExternalStore,
   type Dispatch,
   type RefObject,
   type SetStateAction,
@@ -12,8 +13,13 @@ import {
 
 import type { CodeSourceKind } from '@pact/contracts'
 
+import type {
+  CodeIntelligenceWarmPool,
+  WarmLeasePublicSnapshot,
+} from '../../app/code-intelligence-warm-pool'
 import type { CodeReviewWorkbenchState } from '../../app/useCodeReviewWorkbench'
 
+import { warmOwnerKey } from '../../app/code-review-warm-cache'
 import { useCodeIntelligence, type SyncedCodeDocument } from '../../app/useCodeIntelligence'
 import { projectFileLanguage } from '../project-file/project-file-language'
 import {
@@ -65,6 +71,19 @@ export interface UseCodeReviewCodeIntelligenceOptions {
   readonly lspModalOpen: boolean
   readonly feedbackOpen: boolean
   readonly dependencyLoadFailedMessage: string
+  readonly warmLeasePool?: CodeIntelligenceWarmPool | undefined
+}
+
+const NOOP_SUBSCRIBE = () => () => undefined
+const EMPTY_WARM_POOL_SNAPSHOT: WarmLeasePublicSnapshot = {
+  leaseId: undefined,
+  workspaceGeneration: undefined,
+  statuses: [],
+  customServers: [],
+  settingsRevision: 0,
+  loading: false,
+  reprobing: false,
+  toastDismissEpoch: 0,
 }
 
 export interface UseCodeReviewCodeIntelligenceResult {
@@ -116,6 +135,7 @@ export function useCodeReviewCodeIntelligence({
   lspModalOpen,
   feedbackOpen,
   dependencyLoadFailedMessage,
+  warmLeasePool,
 }: UseCodeReviewCodeIntelligenceOptions): UseCodeReviewCodeIntelligenceResult {
   const depNavNonceRef = useRef(0)
   const workspaceScopeKey = `${hostKey}:${sessionId}:${worktreeId ?? ''}:${workspaceGeneration ?? 0}`
@@ -173,17 +193,88 @@ export function useCodeReviewCodeIntelligence({
     fileLoading,
   ])
 
-  const codeIntelligence = useCodeIntelligence({
-    enabled: !offlineBlocked,
+  const workspaceIdentity = `${worktreeId ?? ''}:${workspaceGeneration ?? 0}`
+  const holdSync = Boolean(activeDependencyTab || fileLoading)
+  const warmLeaseKey = warmOwnerKey(hostKey, sessionId)
+
+  // Standalone fallback when mounted outside CodeReviewShell (e.g. direct unit tests).
+  const standaloneCodeIntelligence = useCodeIntelligence({
+    enabled: !warmLeasePool && !offlineBlocked,
     sessionId,
     projectId,
     activeHostKey: hostKey,
     remoteDisconnected: offlineBlocked,
-    workspaceIdentity: `${worktreeId ?? ''}:${workspaceGeneration ?? 0}`,
+    workspaceIdentity,
     recoveryGeneration,
     documents: syncedCodeDocuments,
-    holdSync: Boolean(activeDependencyTab || fileLoading),
+    holdSync,
   })
+
+  const warmPoolSnapshot = useSyncExternalStore(
+    warmLeasePool ? warmLeasePool.subscribe : NOOP_SUBSCRIBE,
+    () => (warmLeasePool ? warmLeasePool.getSnapshot(warmLeaseKey) : EMPTY_WARM_POOL_SNAPSHOT),
+  )
+
+  useEffect(() => {
+    if (!warmLeasePool || offlineBlocked) return undefined
+    const activeKey = warmLeasePool.activateForeground({
+      hostKey,
+      projectId,
+      sessionId,
+      worktreeId,
+      workspaceIdentity,
+      recoveryGeneration: recoveryGeneration ?? 0,
+    })
+    return () => {
+      warmLeasePool.deactivateToBackground(activeKey)
+    }
+  }, [
+    hostKey,
+    offlineBlocked,
+    projectId,
+    recoveryGeneration,
+    sessionId,
+    warmLeasePool,
+    workspaceIdentity,
+    worktreeId,
+  ])
+
+  useEffect(() => {
+    if (!warmLeasePool || offlineBlocked) return undefined
+    warmLeasePool.setForegroundSyncIntent(warmLeaseKey, syncedCodeDocuments, holdSync)
+    if (!warmPoolSnapshot.leaseId || holdSync) return undefined
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      if (cancelled) return
+      void warmLeasePool.syncForegroundDocuments(warmLeaseKey, syncedCodeDocuments)
+    }, 30)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [
+    holdSync,
+    offlineBlocked,
+    syncedCodeDocuments,
+    warmLeaseKey,
+    warmLeasePool,
+    warmPoolSnapshot.leaseId,
+  ])
+
+  const pooledCodeIntelligence = useMemo(
+    () =>
+      warmLeasePool
+        ? warmLeasePool.createController(
+            warmLeaseKey,
+            hostKey,
+            projectId,
+            sessionId,
+            warmPoolSnapshot,
+          )
+        : undefined,
+    [hostKey, projectId, sessionId, warmLeaseKey, warmLeasePool, warmPoolSnapshot],
+  )
+  const codeIntelligence = pooledCodeIntelligence ?? standaloneCodeIntelligence
 
   const recordCurrentNavigationOrigin = useCallback((): void => {
     const pos = cursorPositionRef.current

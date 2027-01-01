@@ -446,6 +446,7 @@ export interface RemoteControlFlow {
   readonly activeHost: RemoteActiveHostContext | undefined
   readonly isRemoteActive: boolean
   readonly reconnectGeneration: number
+  readonly reconnectGenerationByHost: Readonly<Record<string, number>>
   readonly loading: boolean
   readonly busy: boolean
   readonly loadError: string | undefined
@@ -1798,6 +1799,56 @@ export function useRemoteControl(options?: {
     }
   }
 
+  // Per-host remote reconnect generation (covers both active and standby host disconnects so
+  // reconnecting Remote B never invalidates Remote A, and a standby disconnect on A is caught).
+  const currentHostConnStates: Record<string, RemoteHostConnectionState> = {}
+  if (status) {
+    for (const host of status.addedHosts) {
+      if (host.connectionState) {
+        currentHostConnStates[`remote:${host.hostId}`] = host.connectionState
+      }
+    }
+    if (status.activeHost.kind === 'remote' && status.activeHost.connectionState) {
+      currentHostConnStates[activeHostKey] = status.activeHost.connectionState
+    }
+  }
+  const [prevHostConnStates, setPrevHostConnStates] = useState<
+    Readonly<Record<string, RemoteHostConnectionState>>
+  >({})
+  const [reconnectGenerationByHost, setReconnectGenerationByHost] = useState<
+    Readonly<Record<string, number>>
+  >({})
+  let hostStatesChanged =
+    Object.keys(prevHostConnStates).length !== Object.keys(currentHostConnStates).length
+  if (!hostStatesChanged) {
+    for (const [hk, nextState] of Object.entries(currentHostConnStates)) {
+      if (prevHostConnStates[hk] !== nextState) {
+        hostStatesChanged = true
+        break
+      }
+    }
+  }
+  if (hostStatesChanged) {
+    setPrevHostConnStates(currentHostConnStates)
+    let nextGens: Record<string, number> | undefined
+    for (const [hk, nextState] of Object.entries(currentHostConnStates)) {
+      const prevState = prevHostConnStates[hk]
+      if (prevState !== undefined && prevState !== 'connected' && nextState === 'connected') {
+        nextGens ??= { ...reconnectGenerationByHost }
+        nextGens[hk] = (nextGens[hk] ?? 0) + 1
+      }
+    }
+    for (const existingKey of Object.keys(reconnectGenerationByHost)) {
+      if (!(existingKey in currentHostConnStates)) {
+        nextGens ??= { ...reconnectGenerationByHost }
+        delete nextGens[existingKey]
+      }
+    }
+    if (nextGens) {
+      setReconnectGenerationByHost(nextGens)
+    }
+  }
+
   return {
     status,
     activeHostKey,
@@ -1806,6 +1857,7 @@ export function useRemoteControl(options?: {
     activeHost: status?.activeHost,
     isRemoteActive,
     reconnectGeneration,
+    reconnectGenerationByHost,
     loading,
     busy,
     loadError,

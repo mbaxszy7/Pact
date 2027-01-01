@@ -11,6 +11,8 @@ import { deadline, until } from './limits'
 import { descriptors, type Descriptor } from './server-descriptors'
 import { recordCodeDiagnostic, type Discovery, type ServerDiscovery } from './server-discovery'
 
+const MAX_POOL_SLOTS = 3
+
 interface Slot {
   server: LanguageServerInstance
   status: CodeServerStatus
@@ -49,7 +51,7 @@ export class ServerPool {
         if (probe || !canEvict(server)) continue
         const ttl = server.documents.size
           ? 900_000
-          : server.launch.engineKind === 'ts-legacy' && server.hasRespondedToQuery
+          : server.hasOpenedDocument || server.hasRespondedToQuery
             ? 600_000
             : 60_000
         if (now - server.lastUsed >= ttl)
@@ -217,7 +219,7 @@ export class ServerPool {
       return retry()
     }
     if (!found.launch || backingOff()) return undefined
-    if (this.slots.size >= 2) {
+    if (this.slots.size >= MAX_POOL_SLOTS) {
       const victim = this.servers
         .filter(canEvict)
         .toSorted(

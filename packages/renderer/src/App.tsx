@@ -478,16 +478,6 @@ function App(): React.JSX.Element {
     onSelectParentSession: (sessionId, projectId) =>
       selectParentSessionRef.current(sessionId, projectId),
   })
-  useLayoutEffect(() => {
-    handleHostHardInvalidatedRef.current = (hostKey, kind) => {
-      conversation.evictWarmScope?.(hostKey)
-      sideChatFlow.conversation.evictWarmScope?.(hostKey)
-      if (kind === 'remove' || kind === 'clear_relay') {
-        conversation.evictComposerScope?.(hostKey)
-        sideChatFlow.conversation.evictComposerScope?.(hostKey)
-      }
-    }
-  })
 
   const panels = useWorkspacePanels({
     selectedSessionId,
@@ -527,12 +517,20 @@ function App(): React.JSX.Element {
   const subscribedSideChatId = sideChatFlow.subscribedSideChatId
 
   const recoveryGeneration = utilityRecovery + remoteControl.reconnectGeneration
+  const activeHostRemoteReconnectGeneration = remoteControl.isRemoteActive
+    ? (remoteControl.reconnectGenerationByHost[remoteControl.activeHostKey] ?? 0)
+    : 0
+  const codeReviewRecoveryGeneration = remoteControl.isRemoteActive
+    ? activeHostRemoteReconnectGeneration
+    : utilityRecovery
 
   const codeReview = codeReviewUi.useCodeReviewEntry({
     activeHostKey: remoteControl.activeHostKey,
     isRemoteDisconnected:
       remoteControl.isRemoteActive && remoteControl.activeHost?.connectionState !== 'connected',
-    recoveryGeneration,
+    recoveryGeneration: codeReviewRecoveryGeneration,
+    utilityRecovery,
+    remoteReconnectGeneration: activeHostRemoteReconnectGeneration,
     session: selectedMainSession,
     projects: remoteControl.isRemoteActive
       ? matchingActiveRemoteCatalog?.projects
@@ -549,6 +547,17 @@ function App(): React.JSX.Element {
     conversation,
     panels,
     notifications,
+  })
+  useLayoutEffect(() => {
+    handleHostHardInvalidatedRef.current = (hostKey, kind) => {
+      conversation.evictWarmScope?.(hostKey)
+      sideChatFlow.conversation.evictWarmScope?.(hostKey)
+      codeReview.evictHostHard(hostKey)
+      if (kind === 'remove' || kind === 'clear_relay') {
+        conversation.evictComposerScope?.(hostKey)
+        sideChatFlow.conversation.evictComposerScope?.(hostKey)
+      }
+    }
   })
 
   const mainInterest = useActiveSessionInterest(
@@ -1120,6 +1129,7 @@ function App(): React.JSX.Element {
     hostKey = 'local',
   ): void => {
     const sameActiveHost = hostKey === remoteControl.activeHostKey
+    codeReview.evictWarm({ sessionId, hostKey })
     conversation.evictWarmWindows?.({ sessionId, scopeKey: hostKey })
     sideChatFlow.conversation.evictWarmWindows?.({ scopeKey: `${hostKey}:${sessionId}` })
     const wasSelected = sameActiveHost && selectedSessionIdRef.current === sessionId
@@ -1165,6 +1175,7 @@ function App(): React.JSX.Element {
     purgeSideChatCaches: sideChatFlow.purgeSideChatCaches,
     onSessionArchived: handleSessionRemovedFromWorkspace,
     onProjectArchived: (projectId, hostKey) => {
+      codeReview.evictWarm({ projectId, hostKey })
       conversation.evictWarmWindows?.({ projectId, scopeKey: hostKey })
       sideChatFlow.conversation.evictWarmWindows?.({ projectId, scopeKey: hostKey })
       if (hostKey === 'local') {

@@ -12,7 +12,7 @@ import {
   Search,
   X,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
 import {
   WORKSPACE_FILE_MENTION_MAX_RESULTS,
@@ -23,14 +23,28 @@ import {
   type WorkspaceTextSearchHit,
 } from '@pact/contracts'
 
+import {
+  warmExplorerCacheKey,
+  warmPhysicalWorkspaceKey,
+  type FrozenDirNodeState,
+  type WarmExplorerRailTab,
+  type WarmExplorerSnapshot,
+  type WarmExplorerTreeStore,
+} from '../../app/code-review-warm-cache'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { FILE_KIND_BADGE, splitFilePath } from '../project-file/workspace-changes-helpers'
 import { ScrollArea } from '../ui/ScrollArea'
 
 export interface CodeReviewExplorerRailProps {
+  readonly hostKey?: string | undefined
   readonly sessionId: string
   readonly leaseId?: string | undefined
   readonly projectId: string
+  readonly worktreeId?: string | undefined
+  readonly workspaceGeneration?: number | undefined
+  readonly workspaceChangeDigest?: string | undefined
+  readonly recoveryGeneration?: number | undefined
+  readonly warmExplorerStore?: WarmExplorerTreeStore | undefined
   readonly scopeRootLabel: string | undefined
   readonly changedFiles: readonly WorkspaceFileChange[]
   readonly totalChangedCount?: number | undefined
@@ -65,6 +79,177 @@ interface DirNodeState {
   readonly loading: boolean
   readonly nextCursor: string | null
   readonly error?: string | undefined
+  readonly loadedPages?: number | undefined
+  readonly stale?: boolean | undefined
+  readonly version?: number | undefined
+}
+
+interface FetchDirectoryPagesResult {
+  readonly entries: ProjectDirectoryEntry[] | undefined
+  readonly nextCursor: string | null
+  readonly scopeRootLabel: string | undefined
+  readonly loadedPages: number
+  readonly complete: boolean
+  readonly notFound: boolean
+  readonly error: string | undefined
+}
+
+async function fetchDirectoryPages(input: {
+  readonly sessionId: string
+  readonly relativePath: string
+  readonly includeIgnored: boolean
+  readonly targetPages: number
+  readonly isCancelled: () => boolean
+  readonly unavailableMessage: string
+}): Promise<FetchDirectoryPagesResult> {
+  const pagesWanted = Math.max(1, input.targetPages)
+  let cursor: string | undefined
+  let pageCount = 0
+  const collected: ProjectDirectoryEntry[] = []
+  const seenPaths = new Set<string>()
+  let lastCursor: string | null = null
+  let rootLabel: string | undefined
+  let failedError: string | undefined
+  let notFound = false
+
+  try {
+    while (pageCount < pagesWanted) {
+      if (input.isCancelled()) {
+        return {
+          entries: undefined,
+          nextCursor: null,
+          scopeRootLabel: undefined,
+          loadedPages: 1,
+          complete: false,
+          notFound: false,
+          error: undefined,
+        }
+      }
+      // oxlint-disable-next-line no-await-in-loop -- Deliberately serialized to respect Utility's bounded directory-worker concurrency cap.
+      const result = await window.pact.listProjectDirectory?.({
+        sessionId: input.sessionId,
+        relativePath: input.relativePath,
+        includeIgnored: input.includeIgnored,
+        ...(cursor ? { cursor } : {}),
+      })
+      if (!result) {
+        failedError = input.unavailableMessage
+        break
+      }
+      if (!result.ok) {
+        notFound = result.error.code === 'NOT_FOUND'
+        failedError = result.error.message
+        break
+      }
+      pageCount += 1
+      if (input.relativePath === '' && pageCount === 1) {
+        rootLabel = result.value.scopeRootLabel
+      }
+      for (const entry of result.value.entries) {
+        if (seenPaths.has(entry.relativePath)) continue
+        seenPaths.add(entry.relativePath)
+        collected.push(entry)
+      }
+      lastCursor = result.value.nextCursor
+      if (!lastCursor) break
+      cursor = lastCursor
+    }
+  } catch (error) {
+    failedError = error instanceof Error ? error.message : input.unavailableMessage
+  }
+
+  const complete =
+    !failedError && pageCount > 0 && (pageCount >= pagesWanted || lastCursor === null)
+  return {
+    entries: complete ? collected : undefined,
+    nextCursor: complete ? lastCursor : null,
+    scopeRootLabel: rootLabel,
+    loadedPages: Math.max(1, pageCount),
+    complete,
+    notFound,
+    error: failedError,
+  }
+}
+
+function parentDirectoryOf(relPath: string): string {
+  const idx = relPath.lastIndexOf('/')
+  return idx < 0 ? '' : relPath.slice(0, idx)
+}
+
+function directoryEntryEqual(a: ProjectDirectoryEntry, b: ProjectDirectoryEntry): boolean {
+  return (
+    a.relativePath === b.relativePath &&
+    a.name === b.name &&
+    a.kind === b.kind &&
+    a.ignored === b.ignored &&
+    a.size === b.size
+  )
+}
+
+function dirNodeContentEqual(a: DirNodeState | undefined, b: DirNodeState): boolean {
+  if (!a) return false
+  if (
+    a.loading !== b.loading ||
+    a.nextCursor !== b.nextCursor ||
+    a.error !== b.error ||
+    Boolean(a.stale) !== Boolean(b.stale) ||
+    (a.loadedPages ?? 1) !== (b.loadedPages ?? 1) ||
+    (a.version ?? 0) !== (b.version ?? 0) ||
+    a.entries.length !== b.entries.length
+  ) {
+    return false
+  }
+  for (let i = 0; i < a.entries.length; i += 1) {
+    if (!directoryEntryEqual(a.entries[i]!, b.entries[i]!)) return false
+  }
+  return true
+}
+
+function dirNodeMapsEqual(
+  a: ReadonlyMap<string, DirNodeState>,
+  b: ReadonlyMap<string, DirNodeState>,
+): boolean {
+  if (a.size !== b.size) return false
+  for (const [key, node] of a) {
+    const other = b.get(key)
+    if (!other || !dirNodeContentEqual(node, other)) return false
+  }
+  return true
+}
+
+function hydrateFrozenDirNodes(
+  frozen: ReadonlyMap<string, FrozenDirNodeState>,
+): Map<string, DirNodeState> {
+  const hydrated = new Map<string, DirNodeState>()
+  for (const [dir, node] of frozen) {
+    hydrated.set(dir, {
+      entries: node.entries,
+      loading: false,
+      nextCursor: node.nextCursor,
+      ...(node.error !== undefined ? { error: node.error } : {}),
+      loadedPages: node.loadedPages ?? Math.max(1, Math.ceil(node.entries.length / 500)),
+      ...(node.stale ? { stale: true } : {}),
+      version: 0,
+    })
+  }
+  return hydrated
+}
+
+function toFrozenDirNodes(
+  nodes: ReadonlyMap<string, DirNodeState>,
+): Map<string, FrozenDirNodeState> {
+  const frozen = new Map<string, FrozenDirNodeState>()
+  for (const [dir, node] of nodes) {
+    if (node.loading && node.entries.length === 0 && !node.error) continue
+    frozen.set(dir, {
+      entries: node.entries,
+      nextCursor: node.nextCursor,
+      ...(node.error !== undefined ? { error: node.error } : {}),
+      ...(node.loadedPages !== undefined ? { loadedPages: node.loadedPages } : {}),
+      ...(node.stale ? { stale: true } : {}),
+    })
+  }
+  return frozen
 }
 
 export interface HighlightedSearchPreview {
@@ -170,9 +355,15 @@ function compactDirectoryLabel(directory: string): string {
 }
 
 export function CodeReviewExplorerRail({
+  hostKey = 'local',
   sessionId,
   leaseId,
   projectId,
+  worktreeId,
+  workspaceGeneration,
+  workspaceChangeDigest = '',
+  recoveryGeneration = 0,
+  warmExplorerStore,
   scopeRootLabel,
   changedFiles,
   totalChangedCount,
@@ -194,14 +385,36 @@ export function CodeReviewExplorerRail({
   onRetryChanged,
 }: CodeReviewExplorerRailProps): React.JSX.Element {
   const { t } = useI18n()
-  const hasAnyChanged = Math.max(totalChangedCount ?? changedFiles.length, changedFiles.length) > 0
-  const [railTab, setRailTab] = useState<'changed' | 'files' | 'search'>(() =>
-    exploreOnly || (!changedLoading && !changedError && !hasAnyChanged) ? 'files' : 'changed',
+  const tRef = useRef(t)
+  useLayoutEffect(() => {
+    tRef.current = t
+  }, [t])
+  const explorerCacheKey = warmExplorerCacheKey(hostKey, projectId, sessionId, worktreeId)
+  const physicalWorkspaceKey = warmPhysicalWorkspaceKey(hostKey, projectId, worktreeId)
+  const [workspaceMutationTick, setWorkspaceMutationTick] = useState(0)
+  const [initialCached] = useState<WarmExplorerSnapshot | null>(
+    () =>
+      warmExplorerStore?.get(explorerCacheKey, {
+        identity: { hostKey, projectId, sessionId, worktreeId, workspaceGeneration },
+        workspaceChangeDigest,
+        recoveryGeneration,
+      }) ?? null,
   )
-  const [userChoseTab, setUserChoseTab] = useState(false)
+
+  const hasAnyChanged = Math.max(totalChangedCount ?? changedFiles.length, changedFiles.length) > 0
+  const [railTab, setRailTab] = useState<WarmExplorerRailTab>(() =>
+    initialCached
+      ? initialCached.railTab
+      : exploreOnly || (!changedLoading && !changedError && !hasAnyChanged)
+        ? 'files'
+        : 'changed',
+  )
+  const [userChoseTab, setUserChoseTab] = useState(() => initialCached?.userChoseTab ?? false)
   const [selectedSearchHitKey, setSelectedSearchHitKey] = useState<string | undefined>(undefined)
-  const [filesEverOpened, setFilesEverOpened] = useState(
-    () => exploreOnly || (!changedLoading && !changedError && !hasAnyChanged),
+  const [filesEverOpened, setFilesEverOpened] = useState(() =>
+    initialCached
+      ? initialCached.filesEverOpened
+      : exploreOnly || (!changedLoading && !changedError && !hasAnyChanged),
   )
   const [handledSearchFocusNonce, setHandledSearchFocusNonce] = useState(searchFocusNonce)
   if (searchFocusNonce > 0 && searchFocusNonce !== handledSearchFocusNonce) {
@@ -211,10 +424,16 @@ export function CodeReviewExplorerRail({
   }
   const autoFilesTab =
     !userChoseTab && !changedLoading && !changedError && !hasAnyChanged && railTab === 'changed'
-  const effectiveRailTab: 'changed' | 'files' | 'search' =
+  if (autoFilesTab) {
+    // Commit auto-selected Files tab into stable state so subsequent Diff refreshes (e.g. window focus)
+    // setting `changedLoading = true` never flash back to the Changed loading placeholder.
+    setRailTab('files')
+    setFilesEverOpened(true)
+  }
+  const effectiveRailTab: WarmExplorerRailTab =
     (exploreOnly && railTab === 'changed') || autoFilesTab ? 'files' : railTab
   const effectiveFilesEverOpened = filesEverOpened || effectiveRailTab === 'files'
-  const [filterQuery, setFilterQuery] = useState('')
+  const [filterQuery, setFilterQuery] = useState(() => initialCached?.filterQuery ?? '')
   const [textQuery, setTextQuery] = useState('')
   const [textCaseSensitive, setTextCaseSensitive] = useState(false)
   const [textWholeWord, setTextWholeWord] = useState(false)
@@ -316,35 +535,182 @@ export function CodeReviewExplorerRail({
     }
     return [...groups.entries()]
   }, [textSearchKey, textSearchState])
-  const [includeIgnored, setIncludeIgnored] = useState(false)
-  const [expandedDirs, setExpandedDirs] = useState<ReadonlySet<string>>(() => new Set(['']))
+  const [includeIgnored, setIncludeIgnored] = useState(() => initialCached?.includeIgnored ?? false)
+  const [expandedDirs, setExpandedDirs] = useState<ReadonlySet<string>>(() =>
+    initialCached ? new Set(initialCached.expandedDirs) : new Set(['']),
+  )
   const [revealedTreeKey, setRevealedTreeKey] = useState<string | undefined>(undefined)
-  const [dirNodes, setDirNodes] = useState<ReadonlyMap<string, DirNodeState>>(() => new Map())
+  const [dirNodes, setDirNodes] = useState<ReadonlyMap<string, DirNodeState>>(() =>
+    initialCached ? hydrateFrozenDirNodes(initialCached.dirNodes) : new Map(),
+  )
   const expandedDirsRef = useRef(expandedDirs)
+  const dirNodesRef = useRef(dirNodes)
   const activePathRef = useRef(activePath)
   const inFlightDirsRef = useRef(new Set<string>())
   const failedAutoRevealDirsRef = useRef(new Set<string>())
-  const [resolvedScopeLabel, setResolvedScopeLabel] = useState<string | undefined>(scopeRootLabel)
+  const [resolvedScopeLabel, setResolvedScopeLabel] = useState<string | undefined>(
+    () => initialCached?.resolvedScopeLabel ?? scopeRootLabel,
+  )
   const [searchState, setSearchState] = useState<
     { readonly key: string; readonly hits: readonly WorkspaceFileSearchHit[] } | undefined
   >(undefined)
   const searchSeqRef = useRef(0)
   const dirEpochRef = useRef(0)
-  const lastRefreshNonceRef = useRef(refreshNonce)
+  const effectiveRefreshNonce = refreshNonce + workspaceMutationTick
+  const lastRefreshNonceRef = useRef(effectiveRefreshNonce)
+  const lastIncludeIgnoredRef = useRef(includeIgnored)
+  const lastSessionIdRef = useRef(sessionId)
+  const dirtyRef = useRef(Boolean(initialCached?.dirty))
   const mountedRef = useRef(true)
   const listViewportRef = useRef<HTMLDivElement>(null)
-  const lastScrolledTargetRef = useRef<string | undefined>(undefined)
+  const scrollViewportRef = useRef<HTMLDivElement>(null)
+  const scrollTopRef = useRef(initialCached?.scrollTop ?? 0)
+  const lastScrolledTargetRef = useRef<string | undefined>(initialCached?.lastScrolledTarget)
 
-  useEffect(() => {
-    mountedRef.current = true
-    return () => {
-      mountedRef.current = false
+  const latestCachePayloadRef = useRef<{
+    readonly warmExplorerStore: WarmExplorerTreeStore | undefined
+    readonly hostKey: string
+    readonly projectId: string
+    readonly sessionId: string
+    readonly worktreeId: string | undefined
+    readonly workspaceGeneration: number | undefined
+    readonly workspaceChangeDigest: string
+    readonly recoveryGeneration: number
+    readonly dirNodes: ReadonlyMap<string, DirNodeState>
+    readonly expandedDirs: ReadonlySet<string>
+    readonly railTab: WarmExplorerRailTab
+    readonly userChoseTab: boolean
+    readonly filesEverOpened: boolean
+    readonly includeIgnored: boolean
+    readonly filterQuery: string
+    readonly resolvedScopeLabel: string | undefined
+    readonly activePath: string | undefined
+  }>({
+    warmExplorerStore,
+    hostKey,
+    projectId,
+    sessionId,
+    worktreeId,
+    workspaceGeneration,
+    workspaceChangeDigest,
+    recoveryGeneration,
+    dirNodes,
+    expandedDirs,
+    railTab: effectiveRailTab,
+    userChoseTab,
+    filesEverOpened: effectiveFilesEverOpened,
+    includeIgnored,
+    filterQuery,
+    resolvedScopeLabel,
+    activePath,
+  })
+  useLayoutEffect(() => {
+    latestCachePayloadRef.current = {
+      warmExplorerStore,
+      hostKey,
+      projectId,
+      sessionId,
+      worktreeId,
+      workspaceGeneration,
+      workspaceChangeDigest,
+      recoveryGeneration,
+      dirNodes,
+      expandedDirs,
+      railTab: effectiveRailTab,
+      userChoseTab,
+      filesEverOpened: effectiveFilesEverOpened,
+      includeIgnored,
+      filterQuery,
+      resolvedScopeLabel,
+      activePath,
+    }
+  }, [
+    activePath,
+    dirNodes,
+    effectiveFilesEverOpened,
+    effectiveRailTab,
+    expandedDirs,
+    filterQuery,
+    hostKey,
+    includeIgnored,
+    projectId,
+    recoveryGeneration,
+    resolvedScopeLabel,
+    sessionId,
+    userChoseTab,
+    warmExplorerStore,
+    workspaceChangeDigest,
+    workspaceGeneration,
+    worktreeId,
+  ])
+
+  useLayoutEffect(() => {
+    if (scrollTopRef.current > 0 && scrollViewportRef.current) {
+      scrollViewportRef.current.scrollTop = scrollTopRef.current
     }
   }, [])
 
   useEffect(() => {
+    mountedRef.current = true
+    const latestOnMount = latestCachePayloadRef.current
+    const writerToken = latestOnMount.warmExplorerStore?.registerActiveWriter({
+      hostKey: latestOnMount.hostKey,
+      projectId: latestOnMount.projectId,
+      sessionId: latestOnMount.sessionId,
+      worktreeId: latestOnMount.worktreeId,
+      workspaceGeneration: latestOnMount.workspaceGeneration,
+    })
+    const unsubscribeWorkspaceMutation =
+      latestOnMount.warmExplorerStore?.subscribeWorkspaceMutation(physicalWorkspaceKey, () => {
+        if (!mountedRef.current) return
+        dirtyRef.current = true
+        setWorkspaceMutationTick((tick) => tick + 1)
+      })
+    return () => {
+      mountedRef.current = false
+      unsubscribeWorkspaceMutation?.()
+      const latest = latestCachePayloadRef.current
+      if (!latest.warmExplorerStore) return
+      latest.warmExplorerStore.freeze(
+        {
+          identity: {
+            hostKey: latest.hostKey,
+            projectId: latest.projectId,
+            sessionId: latest.sessionId,
+            worktreeId: latest.worktreeId,
+            workspaceGeneration: latest.workspaceGeneration,
+          },
+          dirNodes: toFrozenDirNodes(latest.dirNodes),
+          expandedDirs: latest.expandedDirs,
+          railTab: latest.railTab,
+          userChoseTab: latest.userChoseTab,
+          filesEverOpened: latest.filesEverOpened,
+          includeIgnored: latest.includeIgnored,
+          filterQuery: latest.filterQuery,
+          resolvedScopeLabel: latest.resolvedScopeLabel,
+          scrollTop: scrollTopRef.current,
+          lastScrolledTarget: lastScrolledTargetRef.current,
+          workspaceChangeDigest: latest.workspaceChangeDigest,
+          validatedRecoveryGeneration: latest.recoveryGeneration,
+          dirty: dirtyRef.current,
+          activePath: latest.activePath,
+        },
+        undefined,
+        writerToken,
+      )
+      if (writerToken !== undefined) {
+        latest.warmExplorerStore.unregisterActiveWriter(writerToken)
+      }
+    }
+  }, [physicalWorkspaceKey])
+
+  useEffect(() => {
     expandedDirsRef.current = expandedDirs
   }, [expandedDirs])
+
+  useEffect(() => {
+    dirNodesRef.current = dirNodes
+  }, [dirNodes])
 
   useEffect(() => {
     activePathRef.current = activePath
@@ -355,88 +721,275 @@ export function CodeReviewExplorerRail({
   const loadDirectory = useCallback(
     async (relativePath: string, cursor?: string, append = false): Promise<void> => {
       const epoch = dirEpochRef.current
-      const flightKey = `${epoch}:${relativePath}:${cursor ?? ''}`
+      if (append) {
+        let activeCursor = cursor
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const flightKey = `${epoch}:${relativePath}:${activeCursor ?? 'append'}`
+          if (inFlightDirsRef.current.has(flightKey)) return
+          inFlightDirsRef.current.add(flightKey)
+          const startNode = dirNodesRef.current.get(relativePath)
+          const startVersion = startNode?.version ?? 0
+          let nextRetryCursor: string | undefined
+          setDirNodes((prev) => {
+            const current = prev.get(relativePath)
+            const nextNode: DirNodeState = {
+              entries: current?.entries ?? [],
+              loading: true,
+              nextCursor: current?.nextCursor ?? null,
+              ...(current?.loadedPages !== undefined ? { loadedPages: current.loadedPages } : {}),
+              ...(current?.stale ? { stale: true } : {}),
+              ...(current?.version !== undefined ? { version: current.version } : {}),
+            }
+            if (dirNodeContentEqual(current, nextNode)) return prev
+            const next = new Map(prev)
+            next.set(relativePath, nextNode)
+            return next
+          })
+          try {
+            // oxlint-disable-next-line no-await-in-loop -- Bounded 1-shot retry if SWR replaced prefix mid-append.
+            const result = await window.pact.listProjectDirectory?.({
+              sessionId,
+              relativePath,
+              includeIgnored,
+              ...(activeCursor ? { cursor: activeCursor } : {}),
+            })
+            if (epoch !== dirEpochRef.current) return
+            if (!result || !result.ok) {
+              const message =
+                result && !result.ok
+                  ? result.error.message
+                  : tRef.current('file.preview.unavailable')
+              setDirNodes((prev) => {
+                const current = prev.get(relativePath)
+                const nextNode: DirNodeState = {
+                  entries: current?.entries ?? [],
+                  loading: false,
+                  nextCursor: activeCursor ?? current?.nextCursor ?? null,
+                  error: message,
+                  ...(current?.loadedPages !== undefined
+                    ? { loadedPages: current.loadedPages }
+                    : {}),
+                  ...(current?.stale ? { stale: true } : {}),
+                  ...(current?.version !== undefined ? { version: current.version } : {}),
+                }
+                if (dirNodeContentEqual(current, nextNode)) return prev
+                const next = new Map(prev)
+                next.set(relativePath, nextNode)
+                return next
+              })
+              return
+            }
+            setResolvedScopeLabel(result.value.scopeRootLabel)
+            const latestBeforeAppend = dirNodesRef.current.get(relativePath)
+            if (
+              latestBeforeAppend &&
+              ((latestBeforeAppend.version ?? 0) !== startVersion ||
+                latestBeforeAppend.nextCursor !== (activeCursor ?? null))
+            ) {
+              if (latestBeforeAppend.nextCursor && attempt === 0) {
+                nextRetryCursor = latestBeforeAppend.nextCursor
+              }
+              setDirNodes((prev) => {
+                const current = prev.get(relativePath)
+                if (!current || !current.loading) return prev
+                const next = new Map(prev)
+                next.set(relativePath, { ...current, loading: false })
+                return next
+              })
+            } else {
+              setDirNodes((prev) => {
+                const current = prev.get(relativePath)
+                if (
+                  current &&
+                  ((current.version ?? 0) !== startVersion ||
+                    current.nextCursor !== (activeCursor ?? null))
+                ) {
+                  if (!current.loading) return prev
+                  const next = new Map(prev)
+                  next.set(relativePath, { ...current, loading: false })
+                  return next
+                }
+                const existing = current?.entries ?? []
+                const seen = new Set(existing.map((e) => e.relativePath))
+                const merged = [
+                  ...existing,
+                  ...result.value.entries.filter((entry) => !seen.has(entry.relativePath)),
+                ]
+                const nextNode: DirNodeState = {
+                  entries: merged,
+                  loading: false,
+                  nextCursor: result.value.nextCursor,
+                  loadedPages: (current?.loadedPages ?? 1) + 1,
+                  ...(current?.stale ? { stale: true } : {}),
+                  version: (current?.version ?? 0) + 1,
+                }
+                if (dirNodeContentEqual(current, nextNode)) return prev
+                const next = new Map(prev)
+                next.set(relativePath, nextNode)
+                return pruneCollapsedDirNodes(next, expandedDirsRef.current)
+              })
+              return
+            }
+          } catch (error) {
+            if (epoch !== dirEpochRef.current) return
+            const message =
+              error instanceof Error ? error.message : tRef.current('file.preview.unavailable')
+            setDirNodes((prev) => {
+              const current = prev.get(relativePath)
+              const nextNode: DirNodeState = {
+                entries: current?.entries ?? [],
+                loading: false,
+                nextCursor: activeCursor ?? current?.nextCursor ?? null,
+                error: message,
+                ...(current?.loadedPages !== undefined ? { loadedPages: current.loadedPages } : {}),
+                ...(current?.stale ? { stale: true } : {}),
+                ...(current?.version !== undefined ? { version: current.version } : {}),
+              }
+              if (dirNodeContentEqual(current, nextNode)) return prev
+              const next = new Map(prev)
+              next.set(relativePath, nextNode)
+              return next
+            })
+            return
+          } finally {
+            inFlightDirsRef.current.delete(flightKey)
+          }
+          if (!nextRetryCursor || epoch !== dirEpochRef.current || !mountedRef.current) return
+          activeCursor = nextRetryCursor
+        }
+        return
+      }
+
+      const flightKey = `${epoch}:${relativePath}:`
       if (inFlightDirsRef.current.has(flightKey)) return
       inFlightDirsRef.current.add(flightKey)
+      const startNode = dirNodesRef.current.get(relativePath)
+      const targetPages = Math.max(1, startNode?.loadedPages ?? 1)
+
       setDirNodes((prev) => {
         const current = prev.get(relativePath)
-        const next = new Map(prev)
-        next.set(relativePath, {
-          entries: append ? (current?.entries ?? []) : [],
+        // Stale-while-revalidate: preserve existing entries & stale flag while reloading.
+        const nextNode: DirNodeState = {
+          entries: current?.entries ?? [],
           loading: true,
           nextCursor: current?.nextCursor ?? null,
-        })
+          ...(current?.loadedPages !== undefined ? { loadedPages: current.loadedPages } : {}),
+          ...(current?.stale ? { stale: true } : {}),
+          ...(current?.version !== undefined ? { version: current.version } : {}),
+        }
+        if (dirNodeContentEqual(current, nextNode)) return prev
+        const next = new Map(prev)
+        next.set(relativePath, nextNode)
         return next
       })
+
       try {
-        const result = await window.pact.listProjectDirectory?.({
+        // Non-append (initial expand, Retry, or stale collapsed multi-page reopen): refresh full depth cleanly.
+        const fetched = await fetchDirectoryPages({
           sessionId,
           relativePath,
           includeIgnored,
-          ...(cursor ? { cursor } : {}),
+          targetPages,
+          isCancelled: () => epoch !== dirEpochRef.current || !mountedRef.current,
+          unavailableMessage: tRef.current('file.preview.unavailable'),
         })
-        if (epoch !== dirEpochRef.current) return
-        if (!result || !result.ok) {
-          const message =
-            result && !result.ok ? result.error.message : t('file.preview.unavailable')
+        if (epoch !== dirEpochRef.current || !mountedRef.current) return
+        if (!fetched.complete || !fetched.entries) {
+          const message = fetched.error ?? tRef.current('file.preview.unavailable')
           setDirNodes((prev) => {
             const current = prev.get(relativePath)
-            const next = new Map(prev)
-            next.set(relativePath, {
-              entries: append ? (current?.entries ?? []) : [],
+            const nextNode: DirNodeState = {
+              entries: current?.entries ?? [],
               loading: false,
-              nextCursor: append ? (cursor ?? current?.nextCursor ?? null) : null,
+              nextCursor: current?.nextCursor ?? null,
               error: message,
-            })
+              ...(current?.loadedPages !== undefined ? { loadedPages: current.loadedPages } : {}),
+              ...(current?.stale ? { stale: true } : {}),
+              ...(current?.version !== undefined ? { version: current.version } : {}),
+            }
+            if (dirNodeContentEqual(current, nextNode)) return prev
+            const next = new Map(prev)
+            next.set(relativePath, nextNode)
             return next
           })
           return
         }
-        setResolvedScopeLabel(result.value.scopeRootLabel)
+        if (relativePath === '' && fetched.scopeRootLabel !== undefined) {
+          setResolvedScopeLabel(fetched.scopeRootLabel)
+        }
         setDirNodes((prev) => {
-          const existing = append ? (prev.get(relativePath)?.entries ?? []) : []
-          const seen = new Set(existing.map((e) => e.relativePath))
-          const merged = [
-            ...existing,
-            ...result.value.entries.filter((entry) => !seen.has(entry.relativePath)),
-          ]
-          const next = new Map(prev)
-          next.set(relativePath, {
-            entries: merged,
+          const current = prev.get(relativePath)
+          const nextNode: DirNodeState = {
+            entries: fetched.entries!,
             loading: false,
-            nextCursor: result.value.nextCursor,
-          })
+            nextCursor: fetched.nextCursor,
+            loadedPages: fetched.loadedPages,
+            stale: false,
+            version: (current?.version ?? 0) + 1,
+          }
+          if (dirNodeContentEqual(current, nextNode)) return prev
+          const next = new Map(prev)
+          next.set(relativePath, nextNode)
           return pruneCollapsedDirNodes(next, expandedDirsRef.current)
         })
       } catch (error) {
         if (epoch !== dirEpochRef.current) return
-        const message = error instanceof Error ? error.message : t('file.preview.unavailable')
+        const message =
+          error instanceof Error ? error.message : tRef.current('file.preview.unavailable')
         setDirNodes((prev) => {
           const current = prev.get(relativePath)
-          const next = new Map(prev)
-          next.set(relativePath, {
-            entries: append ? (current?.entries ?? []) : [],
+          const nextNode: DirNodeState = {
+            entries: current?.entries ?? [],
             loading: false,
-            nextCursor: append ? (cursor ?? current?.nextCursor ?? null) : null,
+            nextCursor: current?.nextCursor ?? null,
             error: message,
-          })
+            ...(current?.loadedPages !== undefined ? { loadedPages: current.loadedPages } : {}),
+            ...(current?.stale ? { stale: true } : {}),
+            ...(current?.version !== undefined ? { version: current.version } : {}),
+          }
+          if (dirNodeContentEqual(current, nextNode)) return prev
+          const next = new Map(prev)
+          next.set(relativePath, nextNode)
           return next
         })
       } finally {
         inFlightDirsRef.current.delete(flightKey)
       }
     },
-    [includeIgnored, sessionId, t],
+    [includeIgnored, sessionId],
   )
 
-  // Lazy-load root directory ONLY after the user switches to the Files tab (zero wasted worker spawn on Changed open).
-  // Preserve user-expanded folders on background/manual refresh (prioritizing activePath ancestors) and merge without
-  // overwriting concurrently fetched folders.
+  // Lazy-load root directory ONLY after switching to the Files tab; skip completely when hydrated
+  // cleanly from the warm multi-session Explorer cache. Revalidate silently (stale-while-revalidate)
+  // without wiping existing entries, collapsing >24 expanded folders, or dropping loaded pages.
   useEffect(() => {
     if (!effectiveFilesEverOpened) return undefined
+    const isRefresh = lastRefreshNonceRef.current !== effectiveRefreshNonce
+    const includeIgnoredChanged = lastIncludeIgnoredRef.current !== includeIgnored
+    const sessionChanged = lastSessionIdRef.current !== sessionId
+    const needsDirtyRevalidate = dirtyRef.current
+    const hasHydratedRoot = dirNodesRef.current.has('')
+
+    lastRefreshNonceRef.current = effectiveRefreshNonce
+    lastIncludeIgnoredRef.current = includeIgnored
+    lastSessionIdRef.current = sessionId
+
+    if (
+      !isRefresh &&
+      !includeIgnoredChanged &&
+      !sessionChanged &&
+      !needsDirtyRevalidate &&
+      hasHydratedRoot
+    ) {
+      return undefined
+    }
+
     let cancelled = false
-    const isRefresh = lastRefreshNonceRef.current !== refreshNonce
-    lastRefreshNonceRef.current = refreshNonce
+    const isRevalidation = isRefresh || needsDirtyRevalidate
+    if (isRevalidation) {
+      // Mark dirty synchronously before awaiting so cancellation or transient errors preserve revalidation intent on freeze.
+      dirtyRef.current = true
+    }
     const epoch = ++dirEpochRef.current
     inFlightDirsRef.current.clear()
     failedAutoRevealDirsRef.current.clear()
@@ -449,102 +1002,199 @@ export function CodeReviewExplorerRail({
       ...expandedNonRoot.filter((dir) => !priorityAncestors.includes(dir)),
     ]
     const keptNonRoot = orderedNonRoot.slice(0, MAX_REFRESHED_EXPANDED_DIRS)
-    const overflowedExpanded = orderedNonRoot.slice(MAX_REFRESHED_EXPANDED_DIRS)
     const dirsToLoad = ['', ...keptNonRoot]
-    for (const dir of dirsToLoad) inFlightDirsRef.current.add(`${epoch}:${dir}:`)
+    const startNodeVersions = new Map<string, number>()
+    for (const dir of dirsToLoad) {
+      inFlightDirsRef.current.add(`${epoch}:${dir}:`)
+      startNodeVersions.set(dir, dirNodesRef.current.get(dir)?.version ?? 0)
+    }
     void (async () => {
       try {
         const results: Array<{
-          dir: string
-          result:
-            | Awaited<ReturnType<NonNullable<typeof window.pact.listProjectDirectory>>>
-            | undefined
-          error: string | undefined
+          readonly dir: string
+          readonly fetched: FetchDirectoryPagesResult
         }> = []
         // Serialize directory reads (1 at a time) to respect Utility's bounded directory-worker concurrency cap.
         for (const dir of dirsToLoad) {
           if (cancelled || epoch !== dirEpochRef.current) break
-          try {
-            // oxlint-disable-next-line no-await-in-loop -- Deliberately serialized to stay within Utility's directory-worker concurrency budget.
-            const result = await window.pact.listProjectDirectory?.({
-              sessionId,
-              relativePath: dir,
-              includeIgnored,
-            })
-            results.push({ dir, result, error: undefined })
-          } catch (error) {
-            results.push({
-              dir,
-              result: undefined,
-              error: error instanceof Error ? error.message : t('file.preview.unavailable'),
-            })
-          }
+          const targetPages =
+            isRevalidation && !includeIgnoredChanged
+              ? Math.max(1, dirNodesRef.current.get(dir)?.loadedPages ?? 1)
+              : 1
+          // oxlint-disable-next-line no-await-in-loop -- Deliberately serialized to respect Utility's bounded directory-worker concurrency cap.
+          const fetched = await fetchDirectoryPages({
+            sessionId,
+            relativePath: dir,
+            includeIgnored,
+            targetPages,
+            isCancelled: () => cancelled || epoch !== dirEpochRef.current,
+            unavailableMessage: tRef.current('file.preview.unavailable'),
+          })
+          results.push({ dir, fetched })
         }
         if (cancelled || epoch !== dirEpochRef.current) return
-        const missingExpanded = new Set<string>(isRefresh ? overflowedExpanded : [])
-        const refreshedEntries = new Map<string, DirNodeState>()
+
+        const succeededEntries = new Map<string, DirNodeState>()
         let nextScopeLabel: string | undefined
-        for (const item of results) {
-          if (item.result?.ok) {
-            if (item.dir === '') nextScopeLabel = item.result.value.scopeRootLabel
-            refreshedEntries.set(item.dir, {
-              entries: item.result.value.entries,
-              loading: false,
-              nextCursor: item.result.value.nextCursor,
-            })
-          } else {
-            const message =
-              item.result && !item.result.ok
-                ? item.result.error.message
-                : (item.error ?? t('file.preview.unavailable'))
-            if (item.dir !== '' && isRefresh) {
-              missingExpanded.add(item.dir)
-            } else {
-              refreshedEntries.set(item.dir, {
-                entries: [],
-                loading: false,
-                nextCursor: null,
-                error: message,
-              })
+        for (const { dir, fetched } of results) {
+          if (fetched.complete && fetched.entries) {
+            if (dir === '' && fetched.scopeRootLabel !== undefined) {
+              nextScopeLabel = fetched.scopeRootLabel
             }
+            succeededEntries.set(dir, {
+              entries: fetched.entries,
+              loading: false,
+              nextCursor: fetched.nextCursor,
+              loadedPages: fetched.loadedPages,
+              stale: false,
+            })
           }
         }
+
+        // First compute authoritative deleted roots (via explicit `NOT_FOUND` OR complete non-paginated
+        // parent listing lacking the child dir). Any descendant failure inside a confirmed deleted
+        // subtree is discarded before transient-error accounting so multi-level removals converge in 1 pass.
+        const isConfirmedRemovedByParent = (dirPath: string): boolean => {
+          const parent = parentDirectoryOf(dirPath)
+          const parentNode = succeededEntries.get(parent)
+          if (!parentNode || parentNode.error || parentNode.nextCursor !== null) return false
+          return !parentNode.entries.some(
+            (entry) => entry.kind === 'directory' && entry.relativePath === dirPath,
+          )
+        }
+        const confirmedDeletedRoots = new Set<string>()
+        for (const { dir, fetched } of results) {
+          if (succeededEntries.has(dir) || dir === '' || !isRevalidation) continue
+          if (fetched.notFound || isConfirmedRemovedByParent(dir)) {
+            confirmedDeletedRoots.add(dir)
+          }
+        }
+        const isInDeletedSubtree = (dirPath: string): boolean => {
+          if (!dirPath || confirmedDeletedRoots.size === 0) return false
+          for (const deletedRoot of confirmedDeletedRoots) {
+            if (dirPath === deletedRoot || dirPath.startsWith(`${deletedRoot}/`)) return true
+          }
+          return false
+        }
+
+        const missingExpanded = new Set<string>(confirmedDeletedRoots)
+        if (confirmedDeletedRoots.size > 0) {
+          for (const expanded of expandedDirsRef.current) {
+            if (isInDeletedSubtree(expanded)) missingExpanded.add(expanded)
+          }
+        }
+
+        const refreshedEntries = new Map<string, DirNodeState>()
+        for (const [dir, node] of succeededEntries) {
+          if (!isInDeletedSubtree(dir)) {
+            refreshedEntries.set(dir, node)
+          }
+        }
+
+        let anyTransientError = false
+        for (const { dir, fetched } of results) {
+          if (succeededEntries.has(dir) || isInDeletedSubtree(dir)) continue
+          anyTransientError = true
+          const prevNode = dirNodesRef.current.get(dir)
+          if (prevNode && prevNode.entries.length > 0) {
+            // Preserve existing multi-page prefix & stale flag intact on partial/transient failure.
+            refreshedEntries.set(dir, {
+              ...prevNode,
+              loading: false,
+              error: fetched.error ?? tRef.current('file.preview.unavailable'),
+            })
+          } else {
+            refreshedEntries.set(dir, {
+              entries: [],
+              loading: false,
+              nextCursor: null,
+              error: fetched.error ?? tRef.current('file.preview.unavailable'),
+              ...(prevNode?.stale ? { stale: true } : {}),
+              ...(prevNode?.version !== undefined ? { version: prevNode.version } : {}),
+            })
+          }
+        }
+
+        if (!anyTransientError) dirtyRef.current = false
         if (nextScopeLabel !== undefined) setResolvedScopeLabel(nextScopeLabel)
         if (missingExpanded.size > 0) {
           setExpandedDirs((prev) => {
+            let changed = false
             const next = new Set(prev)
-            for (const missing of missingExpanded) next.delete(missing)
-            return next
+            for (const missing of missingExpanded) {
+              if (next.delete(missing)) changed = true
+            }
+            return changed ? next : prev
           })
+        }
+        const concurrentAppendDirs: string[] = []
+        for (const dir of refreshedEntries.keys()) {
+          const current = dirNodesRef.current.get(dir)
+          if (current && (current.version ?? 0) !== (startNodeVersions.get(dir) ?? 0)) {
+            concurrentAppendDirs.push(dir)
+          }
         }
         setDirNodes((prev) => {
           const merged = new Map<string, DirNodeState>()
-          // Keep directories loaded concurrently in this same epoch (e.g. user expand or ancestor reveal),
-          // while pruning stale/missing dirs on refresh.
+          // Preserve unrefreshed cached directories (collapsed or >24 expanded), clearing any
+          // cancelled `loading: true` state and marking them stale on revalidation.
           for (const [dir, node] of prev) {
-            if (
-              !missingExpanded.has(dir) &&
-              (dir === '' || expandedDirsRef.current.has(dir)) &&
-              !refreshedEntries.has(dir)
-            ) {
-              merged.set(dir, node)
+            if (isInDeletedSubtree(dir) || missingExpanded.has(dir) || refreshedEntries.has(dir)) {
+              continue
             }
+            const nextStale = isRevalidation ? true : node.stale
+            merged.set(
+              dir,
+              node.loading || Boolean(node.stale) !== Boolean(nextStale)
+                ? { ...node, loading: false, ...(nextStale ? { stale: true } : {}) }
+                : node,
+            )
           }
           for (const [dir, node] of refreshedEntries) {
-            merged.set(dir, node)
+            const existing = prev.get(dir)
+            // If Load More committed while SWR was in flight, preserve the user's deeper page
+            // count and mark stale so a single unified follow-up refresh reconciles the full prefix.
+            if (existing && (existing.version ?? 0) !== (startNodeVersions.get(dir) ?? 0)) {
+              merged.set(dir, { ...existing, stale: true })
+              continue
+            }
+            const nextWithVersion: DirNodeState = {
+              ...node,
+              version: (existing?.version ?? 0) + (node.error ? 0 : 1),
+            }
+            merged.set(
+              dir,
+              dirNodeContentEqual(existing, nextWithVersion) && existing
+                ? existing
+                : nextWithVersion,
+            )
           }
-          return pruneCollapsedDirNodes(merged, expandedDirsRef.current)
+          const pruned = pruneCollapsedDirNodes(merged, expandedDirsRef.current)
+          return dirNodeMapsEqual(prev, pruned) ? prev : pruned
         })
+        for (const dir of concurrentAppendDirs) {
+          if (cancelled || epoch !== dirEpochRef.current) break
+          inFlightDirsRef.current.delete(`${epoch}:${dir}:`)
+          // oxlint-disable-next-line no-await-in-loop -- Reconcile depth sequentially after concurrent Load More.
+          await loadDirectory(dir)
+        }
       } catch (error) {
         if (cancelled || epoch !== dirEpochRef.current) return
         setDirNodes((prev) => {
-          const next = new Map(prev)
-          next.set('', {
-            entries: [],
+          const existing = prev.get('')
+          const nextRoot: DirNodeState = {
+            entries: existing?.entries ?? [],
             loading: false,
-            nextCursor: null,
-            error: error instanceof Error ? error.message : t('file.preview.unavailable'),
-          })
+            nextCursor: existing?.nextCursor ?? null,
+            error:
+              error instanceof Error ? error.message : tRef.current('file.preview.unavailable'),
+            ...(existing?.loadedPages !== undefined ? { loadedPages: existing.loadedPages } : {}),
+            ...(existing?.stale ? { stale: true } : {}),
+            ...(existing?.version !== undefined ? { version: existing.version } : {}),
+          }
+          if (dirNodeContentEqual(existing, nextRoot)) return prev
+          const next = new Map(prev)
+          next.set('', nextRoot)
           return next
         })
       } finally {
@@ -554,7 +1204,7 @@ export function CodeReviewExplorerRail({
     return () => {
       cancelled = true
     }
-  }, [effectiveFilesEverOpened, includeIgnored, refreshNonce, sessionId, t])
+  }, [effectiveFilesEverOpened, effectiveRefreshNonce, includeIgnored, loadDirectory, sessionId])
 
   // Debounced filename filter via searchWorkspaceFiles when on Files tab.
   const trimmedFilter = filterQuery.trim().slice(0, WORKSPACE_SEARCH_QUERY_MAX_CHARS)
@@ -641,17 +1291,37 @@ export function CodeReviewExplorerRail({
     }
     return ordered.slice(0, MAX_REFRESHED_EXPANDED_DIRS)
   }, [activePath, activeTreeRevealKey, trailStepNumbersByPath])
-  const missingAncestorsList = autoRevealDirs.filter(
-    (dir) => expandedDirs.has(dir) && !dirNodes.has(dir),
-  )
+  const missingAncestorsList = useMemo(() => {
+    if (!effectiveFilesEverOpened || trimmedFilter) return [] as string[]
+    const missing: string[] = []
+    const seen = new Set<string>()
+    for (const dir of autoRevealDirs) {
+      if (expandedDirs.has(dir) && !dirNodes.has(dir) && !seen.has(dir)) {
+        seen.add(dir)
+        missing.push(dir)
+      }
+    }
+    // Also lazily refill any expanded directories whose entries were trimmed by cross-session byte
+    // budgets or marked stale past the 24-dir batch refresh cap.
+    for (const dir of expandedDirs) {
+      if (!dir || seen.has(dir)) continue
+      const existing = dirNodes.get(dir)
+      if (existing && !existing.stale) continue
+      seen.add(dir)
+      missing.push(dir)
+      if (missing.length >= MAX_REFRESHED_EXPANDED_DIRS) break
+    }
+    return missing
+  }, [autoRevealDirs, dirNodes, effectiveFilesEverOpened, expandedDirs, trimmedFilter])
   const missingAncestorsFetchKey =
     missingAncestorsList.length > 0
-      ? `${sessionId}\0${includeIgnored ? '1' : '0'}\0${missingAncestorsList.join('\0')}`
+      ? `${sessionId}\0${includeIgnored ? '1' : '0'}\0${effectiveRefreshNonce}\0${missingAncestorsList.join('\0')}`
       : ''
   useEffect(() => {
     if (!missingAncestorsFetchKey) return undefined
     const epoch = dirEpochRef.current
-    const [fetchSessionId, fetchIgnoredFlag, ...missing] = missingAncestorsFetchKey.split('\0')
+    const [fetchSessionId, fetchIgnoredFlag, _refreshKey, ...missing] =
+      missingAncestorsFetchKey.split('\0')
     if (!fetchSessionId) return undefined
     const fetchIncludeIgnored = fetchIgnoredFlag === '1'
     const toFetch = missing.filter(
@@ -665,42 +1335,46 @@ export function CodeReviewExplorerRail({
     void (async () => {
       try {
         const results: Array<{
-          dir: string
-          result:
-            | Awaited<ReturnType<NonNullable<typeof window.pact.listProjectDirectory>>>
-            | undefined
+          readonly dir: string
+          readonly fetched: FetchDirectoryPagesResult
         }> = []
-        // Serialize ancestor fetches (1 at a time) so deep paths never exceed Utility's directory-worker cap.
+        // Serialize ancestor & overflow catch-up fetches (1 at a time) preserving existing loadedPages.
         for (const dir of toFetch) {
           if (!mountedRef.current || epoch !== dirEpochRef.current) break
-          try {
-            // oxlint-disable-next-line no-await-in-loop -- Deliberately serialized to stay within Utility's directory-worker concurrency budget.
-            const result = await window.pact.listProjectDirectory?.({
-              sessionId: fetchSessionId,
-              relativePath: dir,
-              includeIgnored: fetchIncludeIgnored,
-            })
-            results.push({ dir, result })
-          } catch {
-            results.push({ dir, result: undefined })
-          }
+          const targetPages = Math.max(1, dirNodesRef.current.get(dir)?.loadedPages ?? 1)
+          // oxlint-disable-next-line no-await-in-loop -- Deliberately serialized to stay within Utility's directory-worker concurrency budget.
+          const fetched = await fetchDirectoryPages({
+            sessionId: fetchSessionId,
+            relativePath: dir,
+            includeIgnored: fetchIncludeIgnored,
+            targetPages,
+            isCancelled: () => !mountedRef.current || epoch !== dirEpochRef.current,
+            unavailableMessage: tRef.current('file.preview.unavailable'),
+          })
+          results.push({ dir, fetched })
         }
         if (!mountedRef.current || epoch !== dirEpochRef.current) return
-        for (const { dir, result } of results) {
-          if (result && !result.ok && result.error.code !== 'WORKSPACE_BUSY') {
+        for (const { dir, fetched } of results) {
+          if (!fetched.complete) {
             failedAutoRevealDirsRef.current.add(`${epoch}:${dir}`)
           }
         }
         setDirNodes((prev) => {
           let changed = false
           const next = new Map(prev)
-          for (const { dir, result } of results) {
-            if (!result?.ok) continue
-            next.set(dir, {
-              entries: result.value.entries,
+          for (const { dir, fetched } of results) {
+            if (!fetched.complete || !fetched.entries) continue
+            const existing = prev.get(dir)
+            const nextNode: DirNodeState = {
+              entries: fetched.entries,
               loading: false,
-              nextCursor: result.value.nextCursor,
-            })
+              nextCursor: fetched.nextCursor,
+              loadedPages: fetched.loadedPages,
+              stale: false,
+              version: (existing?.version ?? 0) + 1,
+            }
+            if (dirNodeContentEqual(existing, nextNode)) continue
+            next.set(dir, nextNode)
             changed = true
           }
           return changed ? pruneCollapsedDirNodes(next, expandedDirsRef.current) : prev
@@ -778,7 +1452,10 @@ export function CodeReviewExplorerRail({
       return next
     })
     const existing = dirNodes.get(relPath)
-    if (willExpand && (!existing || (existing.error && existing.entries.length === 0))) {
+    if (
+      willExpand &&
+      (!existing || existing.stale || (existing.error && existing.entries.length === 0))
+    ) {
       void loadDirectory(relPath)
     }
   }
@@ -1128,7 +1805,6 @@ export function CodeReviewExplorerRail({
                   lastScrolledTargetRef.current = undefined
                   setIncludeIgnored((prev) => !prev)
                   setDirNodes(new Map())
-                  setExpandedDirs(new Set(['']))
                 }}
               >
                 {includeIgnored ? (
@@ -1142,7 +1818,14 @@ export function CodeReviewExplorerRail({
         )}
       </div>
 
-      <ScrollArea className="min-h-0 flex-1" viewportClassName="px-2 pb-2">
+      <ScrollArea
+        className="min-h-0 flex-1"
+        viewportClassName="px-2 pb-2"
+        viewportRef={scrollViewportRef}
+        onScroll={(event) => {
+          scrollTopRef.current = event.currentTarget.scrollTop
+        }}
+      >
         <div ref={listViewportRef}>
           {effectiveRailTab === 'search' ? (
             !trimmedTextQuery ? (

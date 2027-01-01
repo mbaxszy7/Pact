@@ -125,6 +125,15 @@ async function setupWorkspace() {
 const localCaller = { ownerKey: 'local', connectionId: 'main-1', remoteRestricted: false }
 const remoteCaller = { ownerKey: 'remote', connectionId: 'rem-1', remoteRestricted: true }
 
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
 describe('CodeIntelligenceService', () => {
   it('runs real bundled tsc@7.0.2 for hover, definition, references, symbols, external .d.ts grants, and Diff snapshot gating', async () => {
     const { dir, session, service, mainContent, helperContent, dtsContent } = await setupWorkspace()
@@ -2239,5 +2248,296 @@ process.stdin.on('data', (chunk) => {
     )
     expect(r4.synced).toEqual(['src/a.sync'])
     expect(Date.now() - startedAt).toBeLessThan(2000)
+  }, 15000)
+
+  it('R02/R03/R04: supports 3 concurrent ServerPool slots before LRU eviction and prioritizes most-recently-synced lease on replay', async () => {
+    const { dir, service, session } = await setupWorkspace()
+    const toolDir = await realpath(await mkdtemp(join(tmpdir(), 'pact-ci-3slot-')))
+    cleanups.push(() => rm(toolDir, { recursive: true, force: true }))
+
+    const makePidServer = async (name: string) => {
+      const pidFile = join(toolDir, `${name}.pid`)
+      const openLogFile = join(toolDir, `${name}.opens.log`)
+      const script = join(toolDir, `${name}.mjs`)
+      await writeFile(
+        script,
+        `
+import { appendFileSync, writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(pidFile)}, String(process.pid), 'utf8');
+let buf = Buffer.alloc(0);
+function send(msg) {
+  const json = JSON.stringify(msg);
+  process.stdout.write('Content-Length: ' + Buffer.byteLength(json) + '\\r\\n\\r\\n' + json);
+}
+process.stdin.on('data', (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  for (;;) {
+    const idx = buf.indexOf('\\r\\n\\r\\n');
+    if (idx < 0) break;
+    const m = /Content-Length:\\s*(\\d+)/i.exec(buf.subarray(0, idx).toString('utf8'));
+    if (!m) break;
+    const len = Number(m[1]);
+    if (buf.length < idx + 4 + len) break;
+    const msg = JSON.parse(buf.subarray(idx + 4, idx + 4 + len).toString('utf8'));
+    buf = buf.subarray(idx + 4 + len);
+    if (msg.method === 'initialize') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { capabilities: { textDocumentSync: 1, hoverProvider: true } } });
+    } else if (msg.method === 'textDocument/didOpen') {
+      appendFileSync(${JSON.stringify(openLogFile)}, String(process.pid) + ':' + String(msg.params?.textDocument?.uri ?? '') + '\\n', 'utf8');
+    } else if (msg.method === 'shutdown') {
+      send({ jsonrpc: '2.0', id: msg.id, result: null });
+    } else if (msg.method === 'exit') {
+      process.exit(0);
+    }
+  }
+});
+`,
+      )
+      return { pidFile, openLogFile, script }
+    }
+
+    const s1 = await makePidServer('slot1')
+    const s2 = await makePidServer('slot2')
+    const s3 = await makePidServer('slot3')
+    const s4 = await makePidServer('slot4')
+
+    const servers = [
+      { id: 'slot-1', ext: '.s1', script: s1.script },
+      { id: 'slot-2', ext: '.s2', script: s2.script },
+      { id: 'slot-3', ext: '.s3', script: s3.script },
+      { id: 'slot-4', ext: '.s4', script: s4.script },
+    ]
+    let rev = 0
+    for (const item of servers) {
+      // oxlint-disable-next-line no-await-in-loop -- Sequential settings revision chain.
+      await writeFile(join(dir, `src/f${item.ext}`), `val = "${item.id}"\n`)
+      // oxlint-disable-next-line no-await-in-loop -- Sequential settings revision chain.
+      const res = await service.configureCodeIntelligenceServer(
+        {
+          action: 'upsert_custom_server',
+          expectedRevision: rev,
+          sessionId: session.id,
+          server: {
+            id: item.id,
+            displayName: item.id,
+            languageIds: [item.id],
+            fileExtensions: [item.ext],
+            executablePath: item.script,
+            nodeExecutablePath: process.execPath,
+            args: [],
+            enabled: true,
+            scope: 'project',
+            projectId: 'proj-ci',
+            trustedWorkspace: true,
+          },
+        },
+        localCaller,
+      )
+      rev = res!.revision
+    }
+    await writeFile(join(dir, 'src/newer.s2'), 'val = "newer"\n')
+
+    const lease1 = await service.attachCodeIntelligence({ sessionId: session.id }, localCaller)
+    const lease2 = await service.attachCodeIntelligence({ sessionId: session.id }, localCaller)
+
+    // Sync 3 distinct servers -> ALL 3 must remain alive simultaneously (3-slot ServerPool)!
+    await service.syncCodeIntelligenceDocuments(
+      {
+        sessionId: session.id,
+        leaseId: lease1.leaseId,
+        documents: [
+          {
+            relativePath: 'src/f.s1',
+            expectedContentHash: sha256('val = "slot-1"\n'),
+            sourceKind: 'file',
+          },
+          {
+            relativePath: 'src/f.s2',
+            expectedContentHash: sha256('val = "slot-2"\n'),
+            sourceKind: 'file',
+          },
+          {
+            relativePath: 'src/f.s3',
+            expectedContentHash: sha256('val = "slot-3"\n'),
+            sourceKind: 'file',
+          },
+        ],
+      },
+      localCaller,
+    )
+    const pid1 = Number((await readFile(s1.pidFile, 'utf8')).trim())
+    const pid2 = Number((await readFile(s2.pidFile, 'utf8')).trim())
+    const pid3 = Number((await readFile(s3.pidFile, 'utf8')).trim())
+    expect(isPidAlive(pid1)).toBe(true)
+    expect(isPidAlive(pid2)).toBe(true)
+    expect(isPidAlive(pid3)).toBe(true)
+
+    // Sync lease2 later on slot-2 (`lastSyncedAt` newer than lease1) so replay prioritizes lease2!
+    await new Promise((r) => setTimeout(r, 20))
+    await service.syncCodeIntelligenceDocuments(
+      {
+        sessionId: session.id,
+        leaseId: lease2.leaseId,
+        documents: [
+          {
+            relativePath: 'src/newer.s2',
+            expectedContentHash: sha256('val = "newer"\n'),
+            sourceKind: 'file',
+          },
+        ],
+      },
+      localCaller,
+    )
+
+    // Restart slot-2 via reprobe -> replay on the NEW PID must open lease2's `src/newer.s2` BEFORE lease1's `src/f.s2`!
+    await service.reprobeCodeIntelligenceServer(
+      { sessionId: session.id, serverId: 'slot-2', restart: true },
+      localCaller,
+    )
+    const restartedPid2 = Number((await readFile(s2.pidFile, 'utf8')).trim())
+    expect(restartedPid2).not.toBe(pid2)
+    let replayedLines: string[] = []
+    await vi.waitFor(async () => {
+      replayedLines = (await readFile(s2.openLogFile, 'utf8'))
+        .trim()
+        .split('\n')
+        .filter((line) => line.startsWith(`${restartedPid2}:`))
+      expect(replayedLines.length).toBeGreaterThanOrEqual(2)
+    })
+    expect(replayedLines[0]).toContain('src/newer.s2')
+    expect(replayedLines[1]).toContain('src/f.s2')
+
+    // Starting a 4th server evicts oldest LRU server (`slot-1`), keeping 3 active slots (`slot-2`, `slot-3`, `slot-4`)
+    await service.syncCodeIntelligenceDocuments(
+      {
+        sessionId: session.id,
+        leaseId: lease2.leaseId,
+        documents: [
+          {
+            relativePath: 'src/newer.s2',
+            expectedContentHash: sha256('val = "newer"\n'),
+            sourceKind: 'file',
+          },
+          {
+            relativePath: 'src/f.s4',
+            expectedContentHash: sha256('val = "slot-4"\n'),
+            sourceKind: 'file',
+          },
+        ],
+      },
+      localCaller,
+    )
+    const pid4 = Number((await readFile(s4.pidFile, 'utf8')).trim())
+    expect(isPidAlive(pid4)).toBe(true)
+    await vi.waitFor(() => expect(isPidAlive(pid1)).toBe(false), { timeout: 5000 })
+    expect(isPidAlive(pid3)).toBe(true)
+  }, 20000)
+
+  it('R02/R10: retains zero-doc warm server for 10m via hasOpenedDocument (even without hover) and never extends lastUsed on didClose', async () => {
+    const { dir, service, session } = await setupWorkspace()
+    const toolDir = await realpath(await mkdtemp(join(tmpdir(), 'pact-ci-ttl-')))
+    cleanups.push(() => rm(toolDir, { recursive: true, force: true }))
+
+    const pidFile = join(toolDir, 'ttl.pid')
+    const script = join(toolDir, 'ttl-lsp.mjs')
+    await writeFile(
+      script,
+      `
+import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(pidFile)}, String(process.pid), 'utf8');
+let buf = Buffer.alloc(0);
+function send(msg) {
+  const json = JSON.stringify(msg);
+  process.stdout.write('Content-Length: ' + Buffer.byteLength(json) + '\\r\\n\\r\\n' + json);
+}
+process.stdin.on('data', (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  for (;;) {
+    const idx = buf.indexOf('\\r\\n\\r\\n');
+    if (idx < 0) break;
+    const m = /Content-Length:\\s*(\\d+)/i.exec(buf.subarray(0, idx).toString('utf8'));
+    if (!m) break;
+    const len = Number(m[1]);
+    if (buf.length < idx + 4 + len) break;
+    const msg = JSON.parse(buf.subarray(idx + 4, idx + 4 + len).toString('utf8'));
+    buf = buf.subarray(idx + 4 + len);
+    if (msg.method === 'initialize') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { capabilities: { textDocumentSync: 1, hoverProvider: true } } });
+    } else if (msg.method === 'shutdown') {
+      send({ jsonrpc: '2.0', id: msg.id, result: null });
+    } else if (msg.method === 'exit') {
+      process.exit(0);
+    }
+  }
+});
+`,
+    )
+    await writeFile(join(dir, 'src/doc.ttl'), 'hello = 1\n')
+    await service.configureCodeIntelligenceServer(
+      {
+        action: 'upsert_custom_server',
+        expectedRevision: 0,
+        sessionId: session.id,
+        server: {
+          id: 'ttl-custom',
+          displayName: 'TTL Custom',
+          languageIds: ['ttl'],
+          fileExtensions: ['.ttl'],
+          executablePath: script,
+          nodeExecutablePath: process.execPath,
+          args: [],
+          enabled: true,
+          scope: 'project',
+          projectId: 'proj-ci',
+          trustedWorkspace: true,
+        },
+      },
+      localCaller,
+    )
+
+    const lease = await service.attachCodeIntelligence({ sessionId: session.id }, localCaller)
+    await service.syncCodeIntelligenceDocuments(
+      {
+        sessionId: session.id,
+        leaseId: lease.leaseId,
+        documents: [
+          {
+            relativePath: 'src/doc.ttl',
+            expectedContentHash: sha256('hello = 1\n'),
+            sourceKind: 'file',
+          },
+        ],
+      },
+      localCaller,
+    )
+
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Inspect internal ServerPool state in white-box TTL test.
+    const internalPool = Reflect.get(service, 'pool') as {
+      servers: Array<{
+        hasOpenedDocument: boolean
+        hasRespondedToQuery: boolean
+        lastUsed: number
+        documents: Map<string, unknown>
+      }>
+    }
+    const instance = internalPool.servers[0]!
+    expect(instance.hasOpenedDocument).toBe(true)
+    expect(instance.hasRespondedToQuery).toBe(false)
+
+    // Backdate lastUsed by 90s BEFORE releasing the lease (`didClose`).
+    // didClose must NOT refresh lastUsed, AND the 10m warm TTL (600s) must keep the process alive past 60s!
+    const backdated90s = Date.now() - 90_000
+    instance.lastUsed = backdated90s
+    await service.releaseCodeIntelligence({ leaseId: lease.leaseId }, localCaller)
+    expect(instance.documents.size).toBe(0)
+    expect(instance.lastUsed).toBe(backdated90s)
+
+    // Wait >1.2s so ServerPool's 1s idle sweep runs at least once -> server MUST remain alive at 90s idle!
+    await new Promise((r) => setTimeout(r, 1_250))
+    expect(internalPool.servers).toContain(instance)
+
+    // Backdate past 600s (10m) -> ServerPool's 1s idle sweep MUST now evict the zero-doc server!
+    instance.lastUsed = Date.now() - 605_000
+    await vi.waitFor(() => expect(internalPool.servers).toHaveLength(0), { timeout: 4000 })
   }, 15000)
 })

@@ -57,6 +57,7 @@ interface Lease extends Caller {
   scope: WorkspaceScope
   cancel: AbortController
   desiredDocuments?: SyncCodeIntelligenceDocumentsInput['documents']
+  lastSyncedOrder?: number
   syncActive?: boolean
   pendingSync?: PromiseWithResolvers<boolean>
   latestHover?: AbortController
@@ -111,6 +112,7 @@ function historical(kind: string | undefined) {
 export class CodeIntelligenceService {
   private readonly pendingOwners = new Map<AbortController, Caller>()
   private readonly leases = new Map<string, Lease>()
+  private syncOrder = 0
   private readonly operations = new Map<string, AbortController>()
   private readonly grants = new ExternalTargetGrants()
   private readonly discovery: ServerDiscovery
@@ -230,9 +232,13 @@ export class CodeIntelligenceService {
     lease?.cancel.signal.throwIfAborted()
     return scope
   }
+  private leasesByLastSync(scope: WorkspaceScope) {
+    return [...this.leases.values()]
+      .filter((lease) => lease.scope.workspaceGeneration === scope.workspaceGeneration)
+      .toSorted((a, b) => (b.lastSyncedOrder ?? 0) - (a.lastSyncedOrder ?? 0))
+  }
   private activeTsPath(scope: WorkspaceScope) {
-    for (const lease of this.leases.values()) {
-      if (lease.scope.workspaceGeneration !== scope.workspaceGeneration) continue
+    for (const lease of this.leasesByLastSync(scope)) {
       for (const doc of lease.desiredDocuments ?? []) {
         if (!historical(doc.sourceKind) && /\.(?:[cm]?[jt]s|[jt]sx)$/iu.test(doc.relativePath))
           return doc.relativePath
@@ -404,12 +410,10 @@ export class CodeIntelligenceService {
             }
           : undefined
       for (const d of restart) {
-        const lease = [...this.leases.values()].find(
-          (l) =>
-            l.scope.workspaceGeneration === scope.workspaceGeneration &&
-            l.desiredDocuments?.some(
-              (doc) => !historical(doc.sourceKind) && languageFor(d, doc.relativePath),
-            ),
+        const lease = this.leasesByLastSync(scope).find((l) =>
+          l.desiredDocuments?.some(
+            (doc) => !historical(doc.sourceKind) && languageFor(d, doc.relativePath),
+          ),
         )
         if (lease)
           // oxlint-disable-next-line no-await-in-loop -- Restore only previously active servers within the physical slot limit.
@@ -517,8 +521,7 @@ export class CodeIntelligenceService {
   }
 
   private async replay(server: LanguageServerInstance, d: Descriptor, signal: AbortSignal) {
-    for (const lease of this.leases.values()) {
-      if (lease.scope.workspaceGeneration !== server.scope.workspaceGeneration) continue
+    for (const lease of this.leasesByLastSync(server.scope)) {
       for (const doc of lease.desiredDocuments ?? []) {
         signal.throwIfAborted()
         if (!languageFor(d, doc.relativePath) || lease.cancel.signal.aborted) continue
@@ -552,6 +555,7 @@ export class CodeIntelligenceService {
           // Publish only admitted snapshots. Only the latest waiter can become the next writer.
           const docs = input.documents
           lease.desiredDocuments = docs
+          if (docs.length) lease.lastSyncedOrder = ++this.syncOrder
           while (lease.syncActive) {
             lease.pendingSync?.resolve(false)
             const gate = Promise.withResolvers<boolean>()

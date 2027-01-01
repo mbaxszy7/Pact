@@ -151,10 +151,19 @@ export function dispatchUtilityRpcRequest(
     if (localOnly && 'remoteRestricted' in request && request.remoteRestricted)
       return { ok: false, error: { code: 'PERMISSION_DENIED', message: 'Local operation only.' } }
     if (!ctx.codeIntelligence) throw new Error('Code intelligence unavailable')
-    const value = await work(ctx.codeIntelligence)
-    if (value === null)
-      return { ok: false, error: { code: 'CONFLICT', message: 'Settings changed.' } }
-    return { ok: true, value }
+    try {
+      const value = await work(ctx.codeIntelligence)
+      if (value === null)
+        return { ok: false, error: { code: 'CONFLICT', message: 'Settings changed.' } }
+      return { ok: true, value }
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        (error.message === 'Invalid lease' || error.message === 'Workspace changed')
+      )
+        return { ok: false, error: { code: 'CONFLICT', message: error.message } }
+      throw error
+    }
   }
 
   const replyWithCallback = <TType extends ResultUtilityResponse['type']>(

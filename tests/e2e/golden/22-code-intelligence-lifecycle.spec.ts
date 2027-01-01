@@ -1086,3 +1086,274 @@ process.stdin.on('data', (chunk) => {
     await fixture.dispose()
   }
 })
+
+test('Multi-project warm LRU retains LSP PID, tabs, and Files tree across Back-to-Chat & project switches with 0 directory RPCs on focus/scope/re-entry', async () => {
+  const fixture = await createRuntimeFixture({ mode: 'ui' })
+  let app: ElectronApplication | undefined
+
+  try {
+    const projectAlpha = await fixture.createProjectDirectory('warm-alpha-go')
+    const projectBeta = await fixture.createProjectDirectory('warm-beta-ts')
+    const binRoot = await fixture.createProjectDirectory('warm-bins')
+
+    await mkdir(join(projectAlpha, 'src/feature'), { recursive: true })
+    await writeFile(
+      join(projectAlpha, 'src/feature/main.go'),
+      ['package feature', '', 'func Run() int {', '  return ComputeScore(7)', '}', ''].join('\n'),
+      'utf8',
+    )
+    await writeFile(
+      join(projectAlpha, 'src/feature/helper.go'),
+      ['package feature', '', 'func ComputeScore(v int) int { return v * 2 }', ''].join('\n'),
+      'utf8',
+    )
+    git(projectAlpha, ['init', '-b', 'main', '--quiet'])
+    git(projectAlpha, ['add', '.'])
+    git(projectAlpha, ['commit', '--quiet', '-m', 'seed alpha'])
+
+    await mkdir(join(projectBeta, 'src'), { recursive: true })
+    await writeFile(
+      join(projectBeta, 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { target: 'ES2022', module: 'ESNext', strict: true } }),
+      'utf8',
+    )
+    await writeFile(
+      join(projectBeta, 'src/beta.ts'),
+      ['export function computeBeta(n: number): number {', '  return n + 1', '}', ''].join('\n'),
+      'utf8',
+    )
+    git(projectBeta, ['init', '-b', 'main', '--quiet'])
+    git(projectBeta, ['add', '.'])
+    git(projectBeta, ['commit', '--quiet', '-m', 'seed beta'])
+
+    const canonicalAlpha = await realpath(projectAlpha)
+    const canonicalBeta = await realpath(projectBeta)
+    const canonicalBins = await realpath(binRoot)
+
+    const alphaStartsFile = join(canonicalBins, 'alpha-lsp-starts.log')
+    const alphaLspImpl = join(canonicalBins, 'alpha-gopls.mjs')
+    const alphaLspExec = join(canonicalBins, 'alpha-gopls')
+    await writeFile(
+      alphaLspImpl,
+      `
+import { appendFileSync } from 'node:fs';
+appendFileSync(${JSON.stringify(alphaStartsFile)}, String(process.pid) + '\\n', 'utf8');
+let buf = Buffer.alloc(0);
+function send(msg) {
+  const json = JSON.stringify(msg);
+  process.stdout.write('Content-Length: ' + Buffer.byteLength(json) + '\\r\\n\\r\\n' + json);
+}
+process.stdin.on('data', (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  for (;;) {
+    const idx = buf.indexOf('\\r\\n\\r\\n');
+    if (idx < 0) break;
+    const m = /Content-Length:\\s*(\\d+)/i.exec(buf.subarray(0, idx).toString('utf8'));
+    if (!m) break;
+    const len = Number(m[1]);
+    if (buf.length < idx + 4 + len) break;
+    const msg = JSON.parse(buf.subarray(idx + 4, idx + 4 + len).toString('utf8'));
+    buf = buf.subarray(idx + 4 + len);
+    if (msg.method === 'initialize') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { capabilities: { textDocumentSync: 1, hoverProvider: true } } });
+    } else if (msg.method === 'textDocument/hover') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { contents: { kind: 'markdown', value: '\`\`\`go\\nfunc ComputeScore(v int) int\\n\`\`\`' } } });
+    } else if (msg.method === 'shutdown') {
+      send({ jsonrpc: '2.0', id: msg.id, result: null });
+    } else if (msg.method === 'exit') {
+      process.exit(0);
+    }
+  }
+});
+`,
+      'utf8',
+    )
+    await writeFile(
+      alphaLspExec,
+      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(alphaLspImpl)} "$@"\n`,
+      'utf8',
+    )
+    await chmod(alphaLspExec, 0o755)
+
+    const database = await PactDatabase.open({
+      filePath: fixture.databaseFile,
+      migrationsFolder,
+    })
+    const alphaProjectId = randomUUID()
+    const betaProjectId = randomUUID()
+    const alphaSessionId = randomUUID()
+    const betaSessionId = randomUUID()
+    const createdAt = new Date().toISOString()
+    try {
+      database.projectCatalogRepository.add({
+        id: alphaProjectId,
+        name: 'warm-alpha',
+        directoryPath: canonicalAlpha,
+        kind: 'git',
+        createdAt,
+      })
+      database.projectCatalogRepository.add({
+        id: betaProjectId,
+        name: 'warm-beta',
+        directoryPath: canonicalBeta,
+        kind: 'git',
+        createdAt,
+      })
+      database.sessionRepository.create(
+        { id: alphaSessionId, projectId: alphaProjectId, title: 'Alpha Warm Session', createdAt },
+        {
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('claude')],
+        },
+      )
+      database.sessionRepository.create(
+        { id: betaSessionId, projectId: betaProjectId, title: 'Beta Warm Session', createdAt },
+        {
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('claude')],
+        },
+      )
+    } finally {
+      database.close()
+    }
+
+    app = await fixture.launch()
+    const page = await app.firstWindow()
+    await page.setViewportSize({ width: 1440, height: 900 })
+
+    // 1. Open Alpha Session -> configure Go LSP -> expand src/feature -> open main.go (NO hover yet!)
+    await page.getByRole('button', { name: 'Alpha Warm Session', exact: true }).click()
+    await page.locator('[data-pact-session-header-code-lens]').click()
+    await expect(page.locator('[data-pact-code-review-workbench]')).toBeVisible()
+
+    const configured = await page.evaluate(
+      async ({ sid, execPath }) => {
+        const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+        const st = await bridge.getCodeIntelligenceStatus({ sessionId: sid })
+        if (!st.ok) return false
+        const cfg = await bridge.configureCodeIntelligenceServer({
+          action: 'set_builtin_override',
+          expectedRevision: st.value.settingsRevision,
+          serverId: 'go',
+          executablePath: execPath,
+          enabled: true,
+        })
+        return cfg.ok
+      },
+      { sid: alphaSessionId, execPath: alphaLspExec },
+    )
+    expect(configured).toBe(true)
+
+    await page.locator('[data-pact-cr-tree-item="src"]').click()
+    await page.locator('[data-pact-cr-tree-item="src/feature"]').click()
+    await page.locator('[data-pact-cr-tree-item="src/feature/main.go"]').click()
+    await expect(page.locator('[data-pact-cr-active-path]')).toHaveText('src/feature/main.go')
+    await expect(page.locator('[data-pact-code-status-language]')).toHaveAttribute(
+      'data-pact-code-status-phase',
+      'ready',
+      { timeout: 15_000 },
+    )
+
+    const initialPids = (await readFile(alphaStartsFile, 'utf8')).trim().split('\n').filter(Boolean)
+    expect(initialPids).toHaveLength(1)
+    const alphaPid = Number(initialPids[0])
+    expect(isPidAlive(alphaPid)).toBe(true)
+
+    // 2. Back to Chat -> assert workbench DOM unmounts cleanly (count 0 = R01)
+    await page.locator('[data-pact-cr-back-to-chat]').click()
+    await expect(page.locator('[data-pact-code-review-workbench]')).toHaveCount(0)
+
+    // 3. Switch to DIFFERENT project (Beta Warm Session), open Code Lens & open src/beta.ts -> warms TS in slot 2
+    await page.getByRole('button', { name: 'Beta Warm Session', exact: true }).click()
+    await page.locator('[data-pact-session-header-code-lens]').click()
+    await expect(page.locator('[data-pact-code-review-workbench]')).toBeVisible()
+    await page.locator('[data-pact-cr-tree-item="src"]').click()
+    await page.locator('[data-pact-cr-tree-item="src/beta.ts"]').click()
+    await expect(page.locator('[data-pact-cr-active-path]')).toHaveText('src/beta.ts')
+    await expect(page.locator('[data-pact-code-status-language]')).toHaveAttribute(
+      'data-pact-code-status-phase',
+      'ready',
+      { timeout: 15_000 },
+    )
+    await page.locator('[data-pact-cr-back-to-chat]').click()
+    await expect(page.locator('[data-pact-code-review-workbench]')).toHaveCount(0)
+
+    // 4. Instrument listProjectDirectory counter BEFORE returning to Alpha Warm Session!
+    await page.evaluate(() => {
+      const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+      const orig = bridge.listProjectDirectory?.bind(bridge)
+      Reflect.set(globalThis, '__e2eDirCalls', 0)
+      if (!orig) return
+      Reflect.set(bridge, 'listProjectDirectory', (input: Parameters<typeof orig>[0]) => {
+        Reflect.set(
+          globalThis,
+          '__e2eDirCalls',
+          Number(Reflect.get(globalThis, '__e2eDirCalls') ?? 0) + 1,
+        )
+        return orig(input)
+      })
+    })
+
+    // 5. Return to Alpha Warm Session -> open Code Lens -> L1 tabs + L2 Files tree + L3 warm Go LSP restore instantaneously!
+    await page.getByRole('button', { name: 'Alpha Warm Session', exact: true }).click()
+    await page.locator('[data-pact-session-header-code-lens]').click()
+    await expect(page.locator('[data-pact-code-review-workbench]')).toBeVisible()
+    await expect(page.locator('[data-pact-cr-active-path]')).toHaveText('src/feature/main.go')
+    await expect(page.locator('[data-pact-cr-tree-item="src/feature/helper.go"]')).toBeVisible()
+    await expect(page.locator('[data-pact-code-status-language]')).toHaveAttribute(
+      'data-pact-code-status-phase',
+      'ready',
+      { timeout: 5_000 },
+    )
+
+    // Verify Alpha's Go LSP PID NEVER restarted across Back-to-Chat + switching to Beta project!
+    const pidsAfterSwitch = (await readFile(alphaStartsFile, 'utf8'))
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+    expect(pidsAfterSwitch).toEqual([String(alphaPid)])
+    expect(isPidAlive(alphaPid)).toBe(true)
+
+    // 6. Trigger window focus twice (>1.6s apart) + Back-to-Chat & re-enter -> 0 listProjectDirectory RPCs!
+    await page.waitForTimeout(1600)
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await page.waitForTimeout(250)
+    await page.locator('[data-pact-cr-back-to-chat]').click()
+    await expect(page.locator('[data-pact-code-review-workbench]')).toHaveCount(0)
+    await page.locator('[data-pact-session-header-code-lens]').click()
+    await expect(page.locator('[data-pact-cr-tree-item="src/feature/helper.go"]')).toBeVisible()
+    await page.waitForTimeout(250)
+
+    const dirCallsAfterFocusAndReentry = await page.evaluate(() =>
+      Number(Reflect.get(globalThis, '__e2eDirCalls') ?? -1),
+    )
+    expect(dirCallsAfterFocusAndReentry).toBe(0)
+
+    // 7. Hover on ComputeScore works immediately via the retained warm Go LSP PID!
+    const callToken = page
+      .locator('.monaco-editor .view-lines span', { hasText: 'ComputeScore' })
+      .first()
+    await expect(callToken).toBeVisible({ timeout: 10_000 })
+    await callToken.hover()
+    await expect(page.locator('.monaco-hover:not(.hidden)').first()).toContainText(
+      'func ComputeScore(v int) int',
+      { timeout: 10_000 },
+    )
+
+    // 8. Create a brand-new file on disk & click explicit Refresh -> silent SWR reveals it without collapsing src/feature!
+    await writeFile(
+      join(canonicalAlpha, 'src/feature/created-on-disk.go'),
+      'package feature\nfunc NewItem() {}\n',
+      'utf8',
+    )
+    await page.locator('[data-pact-cr-view-options-btn]').click()
+    await page.locator('[data-pact-cr-refresh]').click()
+    await expect(
+      page.locator('[data-pact-cr-tree-item="src/feature/created-on-disk.go"]'),
+    ).toBeVisible({ timeout: 10_000 })
+    await expect(page.locator('[data-pact-cr-tree-item="src/feature/helper.go"]')).toBeVisible()
+  } finally {
+    if (app) await quitPact(app)
+    await fixture.dispose()
+  }
+})

@@ -7,11 +7,9 @@ import {
   type ConversationMessageRoute,
   type ConversationPatch,
   type Project,
-  type ProjectFile,
   type RpcResult,
   type SessionDiffPage,
   type WorkingTreeDiffPage,
-  type WorkspaceChangeFilePreview,
   type WorkspaceFileChange,
   type WorkspaceHunkOverlapComment,
   type WorkspaceHunkRejectInput,
@@ -21,6 +19,12 @@ import {
 import type { OpenCodeReviewOptions } from '../components/code-review/CodeReviewEntryContext'
 
 import { useI18n } from '../i18n/LocaleProvider'
+import {
+  WarmWorkbenchViewStore,
+  warmPhysicalWorkspaceKey,
+  type WarmEvictionFilter,
+  type WarmWorkspaceIdentity,
+} from './code-review-warm-cache'
 
 export type CodeReviewScope = 'session' | 'uncommitted'
 export type CodeReviewDiffCompleteness = 'complete' | 'truncated' | 'unavailable'
@@ -120,6 +124,8 @@ export interface CodeReviewWorkbenchState {
   readonly canGoBack: boolean
   readonly canGoForward: boolean
   readonly refreshNonce: number
+  readonly filesRefreshNonce?: number | undefined
+  readonly evictWarmState?: ((filter: WarmEvictionFilter) => void) | undefined
   readonly rejecting: boolean
   readonly sendingFeedback: boolean
   readonly remoteDisconnected?: boolean | undefined
@@ -173,7 +179,9 @@ export interface UseCodeReviewWorkbenchOptions {
   readonly projectId: string | undefined
   readonly projectKind?: Project['kind'] | undefined
   readonly worktreeId?: string | undefined
+  readonly workspaceGeneration?: number | undefined
   readonly workspaceChangeToken?: string | undefined
+  readonly onWorkspaceMutated?: ((physicalWorkspaceKey: string) => void) | undefined
   readonly enabled: boolean
   readonly draftComments: readonly AnchoredComment[]
   readonly commentsRevision: number
@@ -294,9 +302,12 @@ export function useCodeReviewWorkbench({
   onCacheConversationPatch,
   onRefreshConversation,
   sessionId,
+  projectId,
   projectKind,
   worktreeId,
+  workspaceGeneration,
   workspaceChangeToken,
+  onWorkspaceMutated,
   enabled,
   draftComments,
   commentsRevision,
@@ -306,7 +317,11 @@ export function useCodeReviewWorkbench({
   const { t } = useI18n()
   const hostKey = activeHostKey ?? 'local'
   const currentOwnerKey = sessionId ? `${hostKey}:${sessionId}` : undefined
+  const currentViewOwnerKey = sessionId
+    ? `${hostKey}:${projectId ?? ''}:${sessionId}:${worktreeId ?? ''}:${workspaceGeneration ?? 0}`
+    : undefined
   const [openOwnerKey, setOpenOwnerKey] = useState<string | undefined>(undefined)
+  const suspendedReturnOwnerRef = useRef<string | undefined>(undefined)
   const [scope, setScopeState] = useState<CodeReviewScope>('session')
   const [scopeKey, setScopeKey] = useState<string | undefined>(undefined)
   const [noBaselineFallback, setNoBaselineFallback] = useState(false)
@@ -366,6 +381,13 @@ export function useCodeReviewWorkbench({
     historyStateRef.current = historyState
   }, [historyState])
   const [refreshNonce, setRefreshNonce] = useState(0)
+  const [filesRefreshNonce, setFilesRefreshNonce] = useState(0)
+  const [warmViewStore] = useState(() => new WarmWorkbenchViewStore())
+  const [trackedWorkspaceToken, setTrackedWorkspaceToken] = useState<{
+    readonly tokensByOwner: Readonly<Record<string, string>>
+    readonly diffBumps: number
+    readonly filesBumps: number
+  }>({ tokensByOwner: {}, diffBumps: 0, filesBumps: 0 })
   const [rejecting, setRejecting] = useState(false)
   const [sendingFeedback, setSendingFeedback] = useState(false)
   const [trackedOwnerKey, setTrackedOwnerKey] = useState(currentOwnerKey)
@@ -406,11 +428,44 @@ export function useCodeReviewWorkbench({
   )
 
   const navNonceRef = useRef(0)
+  const activationEpochRef = useRef(0)
   const loadEpochRef = useRef(0)
   const pagingEpochRef = useRef(0)
   const draftCountsEpochRef = useRef(0)
   const rejectOpIdRef = useRef(0)
   const feedbackOpIdRef = useRef(0)
+  const warmExpiryTimerRef = useRef<number | undefined>(undefined)
+  const liveSessionSnapshotRef = useRef<
+    | {
+        readonly identity: WarmWorkspaceIdentity
+        readonly scope: CodeReviewScope
+        readonly noBaselineFallback: boolean
+        readonly openTabs: readonly {
+          readonly path: string
+          readonly pinned: boolean
+          readonly transient?: boolean | undefined
+        }[]
+        readonly activePath?: string | undefined
+        readonly activeLocation?:
+          | {
+              lineStart: number
+              column?: number | undefined
+              endColumn?: number | undefined
+              nonce: number
+            }
+          | undefined
+        readonly history: {
+          readonly entries: readonly CodeReviewNavigationEntry[]
+          readonly index: number
+        }
+      }
+    | undefined
+  >(undefined)
+  const lastWorkspaceTokenByOwnerRef = useRef<Map<string, string>>(new Map())
+  const onWorkspaceMutatedRef = useRef(onWorkspaceMutated)
+  useLayoutEffect(() => {
+    onWorkspaceMutatedRef.current = onWorkspaceMutated
+  }, [onWorkspaceMutated])
   const commentsRevisionRef = useRef(commentsRevision)
   useEffect(() => {
     commentsRevisionRef.current = commentsRevision
@@ -430,7 +485,6 @@ export function useCodeReviewWorkbench({
   const pendingInitialPathRef = useRef<
     { path?: string | undefined; line?: number | undefined } | undefined
   >(undefined)
-  const lastWorkspaceTokenRef = useRef<{ ownerKey: string; token: string } | undefined>(undefined)
   const lastFocusRefreshAtRef = useRef(0)
   const hostKeyRef = useRef(hostKey)
   const sessionIdRef = useRef(sessionId)
@@ -451,9 +505,29 @@ export function useCodeReviewWorkbench({
     sendingFeedbackRef.current = sendingFeedback
   }, [sendingFeedback])
 
-  const open = Boolean(enabled && currentOwnerKey && openOwnerKey === currentOwnerKey)
+  const open = Boolean(enabled && currentViewOwnerKey && openOwnerKey === currentViewOwnerKey)
+  if (enabled && currentOwnerKey && workspaceChangeToken !== undefined) {
+    const prevTokenForOwner = trackedWorkspaceToken.tokensByOwner[currentOwnerKey]
+    if (prevTokenForOwner !== workspaceChangeToken) {
+      const shouldBump = prevTokenForOwner !== undefined && open && !effectivelyDisconnected
+      setTrackedWorkspaceToken((prev) => {
+        const nextTokens: Record<string, string> = {}
+        const entries = Object.entries(prev.tokensByOwner).filter(([k]) => k !== currentOwnerKey)
+        const trimmed = entries.length >= 16 ? entries.slice(entries.length - 15) : entries
+        for (const [k, v] of trimmed) nextTokens[k] = v
+        nextTokens[currentOwnerKey] = workspaceChangeToken
+        return {
+          tokensByOwner: nextTokens,
+          diffBumps: shouldBump ? prev.diffBumps + 1 : prev.diffBumps,
+          filesBumps: shouldBump ? prev.filesBumps + 1 : prev.filesBumps,
+        }
+      })
+    }
+  }
   const isDirectoryProject = projectKind === 'directory'
-  const effectiveRefreshNonce = refreshNonce + recoveryGeneration
+  const effectiveRefreshNonce = refreshNonce + trackedWorkspaceToken.diffBumps + recoveryGeneration
+  const effectiveFilesRefreshNonce =
+    filesRefreshNonce + trackedWorkspaceToken.filesBumps + recoveryGeneration
   const workspaceIdentity = `${hostKey}:${sessionId ?? ''}:${worktreeId ?? ''}`
   const loadKey = `${workspaceIdentity}:${scope}:${effectiveRefreshNonce}`
   const changedLoading = Boolean(
@@ -485,6 +559,148 @@ export function useCodeReviewWorkbench({
     !changedLoading &&
     !changedError,
   )
+
+  const scheduleWarmExpirySweep = useCallback(() => {
+    const arm = (): void => {
+      if (warmExpiryTimerRef.current !== undefined) {
+        window.clearTimeout(warmExpiryTimerRef.current)
+        warmExpiryTimerRef.current = undefined
+      }
+      const earliest = warmViewStore.nearestExpiry()
+      if (earliest === undefined) return
+      const delay = Math.max(0, earliest - Date.now())
+      warmExpiryTimerRef.current = window.setTimeout(() => {
+        warmExpiryTimerRef.current = undefined
+        warmViewStore.pruneExpired(Date.now())
+        arm()
+      }, delay)
+    }
+    arm()
+  }, [warmViewStore])
+
+  const freezeActiveSnapshot = useCallback(() => {
+    const snap = liveSessionSnapshotRef.current
+    if (!snap) return
+    liveSessionSnapshotRef.current = undefined
+    warmViewStore.set(snap)
+    scheduleWarmExpirySweep()
+  }, [scheduleWarmExpirySweep, warmViewStore])
+
+  const evictWarmState = useCallback(
+    (filter: WarmEvictionFilter) => {
+      warmViewStore.evict(filter)
+      const live = liveSessionSnapshotRef.current
+      if (live) {
+        const matches =
+          (filter.hostKey === undefined || live.identity.hostKey === filter.hostKey) &&
+          (filter.projectId === undefined || live.identity.projectId === filter.projectId) &&
+          (filter.sessionId === undefined || live.identity.sessionId === filter.sessionId) &&
+          (filter.worktreeId === undefined ||
+            (live.identity.worktreeId ?? '') === filter.worktreeId)
+        if (
+          matches &&
+          (filter.hostKey !== undefined ||
+            filter.projectId !== undefined ||
+            filter.sessionId !== undefined ||
+            filter.worktreeId !== undefined)
+        ) {
+          liveSessionSnapshotRef.current = undefined
+        }
+      }
+      if (
+        suspendedReturnOwnerRef.current &&
+        (filter.hostKey === undefined ||
+          suspendedReturnOwnerRef.current.startsWith(`${filter.hostKey}:`)) &&
+        (filter.sessionId === undefined ||
+          suspendedReturnOwnerRef.current.includes(`:${filter.sessionId}:`))
+      ) {
+        suspendedReturnOwnerRef.current = undefined
+      }
+      scheduleWarmExpirySweep()
+    },
+    [scheduleWarmExpirySweep, warmViewStore],
+  )
+
+  useEffect(() => {
+    const onVisibility = (): void => {
+      if (document.visibilityState === 'visible') {
+        warmViewStore.pruneExpired(Date.now())
+        scheduleWarmExpirySweep()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility)
+      if (warmExpiryTimerRef.current !== undefined) {
+        window.clearTimeout(warmExpiryTimerRef.current)
+        warmExpiryTimerRef.current = undefined
+      }
+    }
+  }, [scheduleWarmExpirySweep, warmViewStore])
+
+  useLayoutEffect(() => {
+    if (open && currentViewOwnerKey && sessionId && projectId) {
+      liveSessionSnapshotRef.current = {
+        identity: {
+          hostKey,
+          projectId,
+          sessionId,
+          worktreeId,
+          workspaceGeneration,
+        },
+        scope,
+        noBaselineFallback,
+        openTabs,
+        activePath,
+        activeLocation,
+        history: historyState,
+      }
+      return
+    }
+    if (liveSessionSnapshotRef.current) {
+      freezeActiveSnapshot()
+    }
+  }, [
+    activeLocation,
+    activePath,
+    currentViewOwnerKey,
+    freezeActiveSnapshot,
+    historyState,
+    hostKey,
+    noBaselineFallback,
+    open,
+    openTabs,
+    projectId,
+    scope,
+    sessionId,
+    workspaceGeneration,
+    worktreeId,
+  ])
+
+  const clearActiveViewProjection = useCallback(() => {
+    setOpenOwnerKey(undefined)
+    setOpenTabs([])
+    setActivePath(undefined)
+    setActiveLocation(undefined)
+    const emptyHistory = { entries: [], index: -1 }
+    historyStateRef.current = emptyHistory
+    setHistoryState(emptyHistory)
+  }, [])
+
+  const prevTrackedOwnerRef = useRef(currentViewOwnerKey)
+  useLayoutEffect(() => {
+    if (prevTrackedOwnerRef.current !== currentViewOwnerKey) {
+      prevTrackedOwnerRef.current = currentViewOwnerKey
+      activationEpochRef.current += 1
+      suspendedReturnOwnerRef.current = undefined
+      if (liveSessionSnapshotRef.current) {
+        freezeActiveSnapshot()
+      }
+      // Clear active view state immediately when leaving an owner (native session nav or worktree
+      // generation switch) so returning later always runs through L1 identity/TTL/dependency filtering.
+      clearActiveViewProjection()
+    }
+  }, [clearActiveViewProjection, currentViewOwnerKey, freezeActiveSnapshot])
 
   useLayoutEffect(() => {
     activeIdentityRef.current = `${workspaceIdentity}:${scope}:${scopeKey ?? ''}`
@@ -615,9 +831,12 @@ export function useCodeReviewWorkbench({
 
   const openWorkbench = useCallback(
     (options?: OpenCodeReviewOptions) => {
-      if (!enabled || !currentOwnerKey) return
-      if (effectivelyDisconnected && openOwnerKey !== currentOwnerKey) return
-      if (openOwnerKey !== currentOwnerKey) {
+      if (!enabled || !currentOwnerKey || !currentViewOwnerKey) return
+      if (effectivelyDisconnected && openOwnerKey !== currentViewOwnerKey) return
+      suspendedReturnOwnerRef.current = undefined
+      if (openOwnerKey !== currentViewOwnerKey) {
+        freezeActiveSnapshot()
+        activationEpochRef.current += 1
         loadEpochRef.current += 1
         pagingEpochRef.current += 1
         rejectOpIdRef.current += 1
@@ -633,16 +852,60 @@ export function useCodeReviewWorkbench({
         setPagingState({ key: '', nextPath: null, snapshotId: undefined })
         setLoadMoreState({ key: '', loading: false })
         setDecisions([])
-        setOpenTabs([])
-        setActivePath(undefined)
-        setActiveLocation(undefined)
-        setHistoryState({ entries: [], index: -1 })
         setPendingOverlapReject(undefined)
         setScopeKey(undefined)
         setNoBaselineFallback(false)
         fallbackRefreshNonceRef.current = null
-        setScopeState(options?.initialScope ?? 'session')
         setLoadedState({ key: '' })
+
+        const warmSnapshot =
+          sessionId && projectId
+            ? warmViewStore.get(currentOwnerKey, {
+                hostKey,
+                projectId,
+                sessionId,
+                worktreeId,
+                workspaceGeneration,
+              })
+            : undefined
+        if (warmSnapshot) {
+          let maxNonce = navNonceRef.current
+          for (const entry of warmSnapshot.history.entries) {
+            if (entry.nonce > maxNonce) maxNonce = entry.nonce
+          }
+          if (warmSnapshot.activeLocation && warmSnapshot.activeLocation.nonce > maxNonce) {
+            maxNonce = warmSnapshot.activeLocation.nonce
+          }
+          navNonceRef.current = maxNonce + 1
+          setOpenTabs(warmSnapshot.openTabs)
+          setActivePath(warmSnapshot.activePath)
+          setActiveLocation(warmSnapshot.activeLocation)
+          const restoredHistory = {
+            entries: warmSnapshot.history.entries,
+            index: warmSnapshot.history.index,
+          }
+          historyStateRef.current = restoredHistory
+          setHistoryState(restoredHistory)
+          const nextScope = options?.initialScope ?? warmSnapshot.scope
+          setScopeState(nextScope)
+          if (
+            !options?.initialScope &&
+            warmSnapshot.noBaselineFallback &&
+            nextScope === 'uncommitted'
+          ) {
+            setNoBaselineFallback(true)
+            fallbackRefreshNonceRef.current = effectiveRefreshNonce
+          }
+        } else {
+          setOpenTabs([])
+          setActivePath(undefined)
+          setActiveLocation(undefined)
+          const emptyHistory = { entries: [], index: -1 }
+          historyStateRef.current = emptyHistory
+          setHistoryState(emptyHistory)
+          setScopeState(options?.initialScope ?? 'session')
+        }
+        scheduleWarmExpirySweep()
       } else if (
         !effectivelyDisconnected &&
         options?.initialScope &&
@@ -661,7 +924,7 @@ export function useCodeReviewWorkbench({
         options?.initialPath !== undefined
           ? { path: options.initialPath, line: options.initialLine }
           : undefined
-      setOpenOwnerKey(currentOwnerKey)
+      setOpenOwnerKey(currentViewOwnerKey)
       if (!effectivelyDisconnected) {
         setRefreshNonce((n) => n + 1)
       }
@@ -673,10 +936,63 @@ export function useCodeReviewWorkbench({
         })
       }
     },
-    [currentOwnerKey, effectivelyDisconnected, enabled, openFile, openOwnerKey, scope],
+    [
+      currentOwnerKey,
+      currentViewOwnerKey,
+      effectiveRefreshNonce,
+      effectivelyDisconnected,
+      enabled,
+      freezeActiveSnapshot,
+      hostKey,
+      openFile,
+      openOwnerKey,
+      projectId,
+      scheduleWarmExpirySweep,
+      scope,
+      sessionId,
+      warmViewStore,
+      workspaceGeneration,
+      worktreeId,
+    ],
   )
 
+  // Temporarily disabling the workbench (e.g. native attention or quit confirmation modal) freezes
+  // and clears active state so expired 120s dependency targetIds cannot remain resident, while
+  // preserving return intent so dismissing the modal re-opens through L1 validation.
+  const prevEnabledRef = useRef(enabled)
+  useEffect(() => {
+    const wasEnabled = prevEnabledRef.current
+    prevEnabledRef.current = enabled
+    if (wasEnabled && !enabled && openOwnerKey && openOwnerKey === currentViewOwnerKey) {
+      suspendedReturnOwnerRef.current = openOwnerKey
+      freezeActiveSnapshot()
+      clearActiveViewProjection()
+      return
+    }
+    if (
+      !wasEnabled &&
+      enabled &&
+      !effectivelyDisconnected &&
+      suspendedReturnOwnerRef.current &&
+      suspendedReturnOwnerRef.current === currentViewOwnerKey
+    ) {
+      suspendedReturnOwnerRef.current = undefined
+      openWorkbench()
+    }
+  }, [
+    clearActiveViewProjection,
+    currentViewOwnerKey,
+    effectivelyDisconnected,
+    enabled,
+    freezeActiveSnapshot,
+    openOwnerKey,
+    openWorkbench,
+  ])
+
   const closeWorkbench = useCallback(() => {
+    suspendedReturnOwnerRef.current = undefined
+    freezeActiveSnapshot()
+    activationEpochRef.current += 1
     loadEpochRef.current += 1
     pagingEpochRef.current += 1
     navNonceRef.current += 1
@@ -684,9 +1000,9 @@ export function useCodeReviewWorkbench({
     feedbackOpIdRef.current += 1
     setRejecting(false)
     setSendingFeedback(false)
-    setOpenOwnerKey(undefined)
     setPendingOverlapReject(undefined)
-  }, [])
+    clearActiveViewProjection()
+  }, [clearActiveViewProjection, freezeActiveSnapshot])
 
   const setScope = useCallback(
     (nextScope: CodeReviewScope) => {
@@ -716,32 +1032,39 @@ export function useCodeReviewWorkbench({
 
   const refresh = useCallback(() => {
     if (effectivelyDisconnected) return
+    if (projectId) {
+      // Also mark physical workspace dirty so an unmounted narrow Explorer drawer refreshes on reopen.
+      onWorkspaceMutatedRef.current?.(warmPhysicalWorkspaceKey(hostKey, projectId, worktreeId))
+    }
     setRefreshNonce((n) => n + 1)
-  }, [effectivelyDisconnected])
+    setFilesRefreshNonce((n) => n + 1)
+  }, [effectivelyDisconnected, hostKey, projectId, worktreeId])
 
   // Derive visibility from the active owner so stale overlap modals vanish synchronously on host/session switch.
   const visiblePendingOverlapReject =
-    pendingOverlapReject && currentOwnerKey && openOwnerKey === currentOwnerKey
+    pendingOverlapReject && currentViewOwnerKey && openOwnerKey === currentViewOwnerKey
       ? pendingOverlapReject
       : undefined
 
-  // Auto-refresh quietly when Pact internal session mutations (Agent runs, Undo, Checkpoint restore, Worktree) settle.
+  // Continuously notify external warm caches (L2 Explorer & L3 background overlays) whenever a
+  // workspace mutates — even while Code Lens is closed — without calling setState inside an effect.
   useEffect(() => {
-    if (!open || !enabled || !currentOwnerKey || workspaceChangeToken === undefined) {
-      lastWorkspaceTokenRef.current = undefined
+    if (!enabled || !currentOwnerKey || workspaceChangeToken === undefined) {
       return
     }
-    const prev = lastWorkspaceTokenRef.current
-    lastWorkspaceTokenRef.current = { ownerKey: currentOwnerKey, token: workspaceChangeToken }
-    if (
-      !effectivelyDisconnected &&
-      prev &&
-      prev.ownerKey === currentOwnerKey &&
-      prev.token !== workspaceChangeToken
-    ) {
-      setRefreshNonce((n) => n + 1)
+    const tokens = lastWorkspaceTokenByOwnerRef.current
+    const prev = tokens.get(currentOwnerKey)
+    tokens.delete(currentOwnerKey)
+    tokens.set(currentOwnerKey, workspaceChangeToken)
+    while (tokens.size > 16) {
+      const oldest = tokens.keys().next().value
+      if (oldest === undefined) break
+      tokens.delete(oldest)
     }
-  }, [currentOwnerKey, effectivelyDisconnected, enabled, open, workspaceChangeToken])
+    if (prev !== undefined && prev !== workspaceChangeToken && projectId) {
+      onWorkspaceMutatedRef.current?.(warmPhysicalWorkspaceKey(hostKey, projectId, worktreeId))
+    }
+  }, [currentOwnerKey, enabled, hostKey, projectId, workspaceChangeToken, worktreeId])
 
   // Auto-refresh quietly on window focus / visibility restore (1.5s throttle, zero polling / zero fs.watch)
   // so edits made in external editors, terminals, or Git immediately appear when returning to Pact.
@@ -777,12 +1100,14 @@ export function useCodeReviewWorkbench({
       return undefined
     }
     const epoch = ++loadEpochRef.current
+    const startActivationEpoch = activationEpochRef.current
     const currentLoadKey = loadKey
     const startOwnerKey = currentOwnerKey
     const startHostKey = hostKey
     const requestedLookup = pendingInitialPathRef.current?.path ?? activePathRef.current
     const isCurrentLoad = () =>
       epoch === loadEpochRef.current &&
+      activationEpochRef.current === startActivationEpoch &&
       ownerKeyRef.current === startOwnerKey &&
       hostKeyRef.current === startHostKey
 
@@ -1716,6 +2041,8 @@ export function useCodeReviewWorkbench({
     }
     if (!currentOwnerKey || !window.pact.rejectWorkspaceHunk || rejecting) return false
     const startHostKey = hostKey
+    const startProjectId = projectId
+    const startWorktreeId = worktreeId
     const startOwnerKey = currentOwnerKey
     const identityAtStart = activeIdentityRef.current
     const epochAtStart = loadEpochRef.current
@@ -1724,6 +2051,16 @@ export function useCodeReviewWorkbench({
     setRejecting(true)
     try {
       const res = await window.pact.rejectWorkspaceHunk(request)
+      // Broadcast committed or uncertain disk mutation BEFORE UI-epoch guards so exiting Code Lens
+      // while reject is in flight never drops L2/L3 physical-workspace invalidation.
+      if (
+        startProjectId &&
+        ((res.ok && res.value.status === 'applied') || (!res.ok && res.error.code === 'UNCERTAIN'))
+      ) {
+        onWorkspaceMutatedRef.current?.(
+          warmPhysicalWorkspaceKey(startHostKey, startProjectId, startWorktreeId),
+        )
+      }
       if (hostKeyRef.current !== startHostKey || ownerKeyRef.current !== startOwnerKey) {
         return false
       }
@@ -1734,6 +2071,7 @@ export function useCodeReviewWorkbench({
           )
           if (!remoteDisconnectedRef.current) {
             setRefreshNonce((n) => n + 1)
+            setFilesRefreshNonce((n) => n + 1)
             onRefreshConversation?.()
           }
           onNotice(res.error.message)
@@ -1773,6 +2111,7 @@ export function useCodeReviewWorkbench({
         })
       }
       setRefreshNonce((n) => n + 1)
+      setFilesRefreshNonce((n) => n + 1)
       return true
     } finally {
       if (rejectOpIdRef.current === opId) setRejecting(false)
@@ -1875,6 +2214,8 @@ export function useCodeReviewWorkbench({
     canGoBack: historyState.index > 0,
     canGoForward: historyState.index >= 0 && historyState.index < historyState.entries.length - 1,
     refreshNonce: effectiveRefreshNonce,
+    filesRefreshNonce: effectiveFilesRefreshNonce,
+    evictWarmState,
     rejecting,
     sendingFeedback,
     remoteDisconnected: effectivelyDisconnected,
@@ -1900,368 +2241,4 @@ export function useCodeReviewWorkbench({
   }
 }
 
-import { readProjectFileShared } from './project-file-read-scheduler'
-const inFlightDiffSideReads = new Map<
-  string,
-  Promise<RpcResult<WorkspaceChangeFilePreview> | undefined>
->()
-
-export function readDiffSideCoalesced(
-  key: string,
-  loader: () => Promise<RpcResult<WorkspaceChangeFilePreview> | undefined> | undefined,
-): Promise<RpcResult<WorkspaceChangeFilePreview> | undefined> {
-  const existing = inFlightDiffSideReads.get(key)
-  if (existing) return existing
-  const promise = Promise.resolve(loader()).finally(() => {
-    if (inFlightDiffSideReads.get(key) === promise) inFlightDiffSideReads.delete(key)
-  })
-  inFlightDiffSideReads.set(key, promise)
-  return promise
-}
-
-export function makeEmptySidePreview(
-  sessionId: string,
-  path: string,
-  side: 'before' | 'after',
-): WorkspaceChangeFilePreview {
-  return {
-    status: 'available',
-    changeSetId: sessionId,
-    side,
-    file: {
-      sessionId,
-      relativePath: path,
-      anchorPath: path,
-      content: '',
-      contentHash: EMPTY_SHA256,
-      lineCount: 0,
-      updatedAt: new Date().toISOString(),
-    },
-    patchCount: 0,
-  }
-}
-
-const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
-
-export function readProjectFileSerialized(
-  hostKey: string,
-  sessionId: string,
-  path: string,
-  isCancelled: () => boolean,
-  onRegisterRelease: (release: () => void) => void,
-): Promise<RpcResult<ProjectFile> | undefined> {
-  return readProjectFileShared({
-    hostKey,
-    sessionId,
-    path,
-    priority: 'foreground',
-    isCancelled,
-    onRegisterRelease,
-  })
-}
-
-export const MAX_PREVIEW_CACHE_ENTRIES = 16
-export const MAX_PREVIEW_CACHE_BYTES = 8 * 1024 * 1024
-export const MAX_SINGLE_PREVIEW_CACHE_BYTES = 2 * 1024 * 1024
-
-export interface CachedFilePreviewRecord {
-  readonly mode: 'diff' | 'file'
-  readonly path: string
-  readonly changeKind: WorkspaceFileChange['kind'] | ''
-  readonly beforePreview?: WorkspaceChangeFilePreview | undefined
-  readonly afterPreview?: WorkspaceChangeFilePreview | undefined
-  readonly fullFile?: ProjectFile | undefined
-  readonly byteLength: number
-}
-
-export interface BoundedPreviewCache {
-  readonly scopeKey: string
-  readonly entries: ReadonlyMap<string, CachedFilePreviewRecord>
-  readonly totalBytes: number
-}
-
-export const EMPTY_PREVIEW_CACHE: BoundedPreviewCache = {
-  scopeKey: '',
-  entries: new Map(),
-  totalBytes: 0,
-}
-
-export function buildPreviewCacheEntryKey(
-  mode: 'diff' | 'file',
-  path: string,
-  changeKind: WorkspaceFileChange['kind'] | '',
-): string {
-  return `${mode}\0${path}\0${mode === 'diff' ? changeKind : ''}`
-}
-
-export function measurePreviewRecordBytes(input: {
-  readonly beforePreview?: WorkspaceChangeFilePreview | undefined
-  readonly afterPreview?: WorkspaceChangeFilePreview | undefined
-  readonly fullFile?: ProjectFile | undefined
-}): number {
-  const beforeLen =
-    input.beforePreview?.status === 'available' ? input.beforePreview.file.content.length : 0
-  const afterLen =
-    input.afterPreview?.status === 'available' ? input.afterPreview.file.content.length : 0
-  const fullLen = input.fullFile ? input.fullFile.content.length : 0
-  return (beforeLen + afterLen + fullLen) * 2
-}
-
-function previewRecordHashesMatch(
-  left: CachedFilePreviewRecord,
-  right: CachedFilePreviewRecord,
-): boolean {
-  const leftBefore =
-    left.beforePreview?.status === 'available' ? left.beforePreview.file.contentHash : ''
-  const rightBefore =
-    right.beforePreview?.status === 'available' ? right.beforePreview.file.contentHash : ''
-  const leftAfter =
-    left.afterPreview?.status === 'available' ? left.afterPreview.file.contentHash : ''
-  const rightAfter =
-    right.afterPreview?.status === 'available' ? right.afterPreview.file.contentHash : ''
-  const leftFull = left.fullFile?.contentHash ?? ''
-  const rightFull = right.fullFile?.contentHash ?? ''
-  return leftBefore === rightBefore && leftAfter === rightAfter && leftFull === rightFull
-}
-
-export function lookupPreviewCache(
-  cache: BoundedPreviewCache,
-  scopeKey: string,
-  mode: 'diff' | 'file',
-  path: string,
-  changeKind: WorkspaceFileChange['kind'] | '',
-): CachedFilePreviewRecord | undefined {
-  if (!path || cache.scopeKey !== scopeKey || cache.entries.size === 0) return undefined
-  const direct = cache.entries.get(buildPreviewCacheEntryKey(mode, path, changeKind))
-  if (direct) return direct
-  if (mode === 'file') {
-    for (const candidate of cache.entries.values()) {
-      if (
-        candidate.mode === 'diff' &&
-        candidate.path === path &&
-        candidate.changeKind !== 'deleted' &&
-        candidate.afterPreview?.status === 'available' &&
-        !candidate.afterPreview.file.binaryFallback
-      ) {
-        return {
-          mode: 'file',
-          path,
-          changeKind: '',
-          fullFile: candidate.afterPreview.file,
-          byteLength: candidate.afterPreview.file.content.length * 2,
-        }
-      }
-    }
-  }
-  return undefined
-}
-
-export function upsertPreviewCache(
-  cache: BoundedPreviewCache,
-  scopeKey: string,
-  record: CachedFilePreviewRecord,
-): BoundedPreviewCache {
-  if (record.fullFile?.binaryFallback) return cache
-  if (
-    record.mode === 'diff' &&
-    (record.beforePreview?.status !== 'available' ||
-      record.afterPreview?.status !== 'available' ||
-      record.beforePreview.file.binaryFallback ||
-      record.afterPreview.file.binaryFallback)
-  ) {
-    return cache
-  }
-  if (record.mode === 'file' && !record.fullFile) return cache
-  if (record.byteLength > MAX_SINGLE_PREVIEW_CACHE_BYTES) return cache
-
-  const entryKey = buildPreviewCacheEntryKey(record.mode, record.path, record.changeKind)
-  if (cache.scopeKey === scopeKey) {
-    const existing = cache.entries.get(entryKey)
-    if (existing && previewRecordHashesMatch(existing, record)) {
-      return cache
-    }
-  }
-
-  const nextEntries =
-    cache.scopeKey === scopeKey
-      ? new Map<string, CachedFilePreviewRecord>(cache.entries)
-      : new Map<string, CachedFilePreviewRecord>()
-  let nextBytes = cache.scopeKey === scopeKey ? cache.totalBytes : 0
-
-  const previous = nextEntries.get(entryKey)
-  if (previous) {
-    nextEntries.delete(entryKey)
-    nextBytes = Math.max(0, nextBytes - previous.byteLength)
-  }
-  nextEntries.set(entryKey, record)
-  nextBytes += record.byteLength
-
-  while (nextEntries.size > MAX_PREVIEW_CACHE_ENTRIES || nextBytes > MAX_PREVIEW_CACHE_BYTES) {
-    const oldestKey = nextEntries.keys().next().value
-    if (oldestKey === undefined || oldestKey === entryKey) break
-    const evicted = nextEntries.get(oldestKey)
-    nextEntries.delete(oldestKey)
-    if (evicted) nextBytes = Math.max(0, nextBytes - evicted.byteLength)
-  }
-
-  return {
-    scopeKey,
-    entries: nextEntries,
-    totalBytes: nextBytes,
-  }
-}
-
-/**
- * Low-priority background file prefetcher that shares `activeFileRead` without ever cancelling
- * an active foreground read for another file. Foreground `readProjectFileSerialized` callers can
- * coalesce onto an in-flight prefetch of the same file or preempt a prefetch of a different file.
- */
-export function prefetchProjectFileIfIdle(
-  hostKey: string,
-  sessionId: string,
-  path: string,
-  isCancelled: () => boolean,
-  onRegisterRelease: (release: () => void) => void,
-): Promise<RpcResult<ProjectFile> | undefined> {
-  return readProjectFileShared({
-    hostKey,
-    sessionId,
-    path,
-    priority: 'background',
-    isCancelled,
-    onRegisterRelease,
-  })
-}
-
-export async function readDiffPreviewSides(input: {
-  readonly hostKey: string
-  readonly sessionId: string
-  readonly scope: CodeReviewScope
-  readonly path: string
-  readonly changeKind: WorkspaceFileChange['kind']
-  readonly refreshNonce: number
-  readonly fileRetryNonce: number
-}): Promise<
-  readonly [
-    RpcResult<WorkspaceChangeFilePreview> | undefined,
-    RpcResult<WorkspaceChangeFilePreview> | undefined,
-  ]
-> {
-  const { hostKey, sessionId, scope, path, changeKind, refreshNonce, fileRetryNonce } = input
-  const readSide = (side: 'before' | 'after') => {
-    if (side === 'before' && changeKind === 'added') {
-      return Promise.resolve({
-        ok: true as const,
-        value: makeEmptySidePreview(sessionId, path, 'before'),
-      })
-    }
-    if (side === 'after' && changeKind === 'deleted') {
-      return Promise.resolve({
-        ok: true as const,
-        value: makeEmptySidePreview(sessionId, path, 'after'),
-      })
-    }
-    const sideKey = `${hostKey}:${sessionId}:${scope}:${path}:${side}:${refreshNonce}:${fileRetryNonce}`
-    return readDiffSideCoalesced(sideKey, () =>
-      scope === 'uncommitted'
-        ? window.pact.readWorkingTreeDiffFile?.({ sessionId, path, side })
-        : window.pact.readSessionDiffFile?.({
-            sessionId,
-            path,
-            side,
-            target: 'working_tree',
-          }),
-    )
-  }
-  return Promise.all([readSide('before'), readSide('after')])
-}
-
-export async function prefetchCodeTrailStepPreview(input: {
-  readonly hostKey: string
-  readonly sessionId: string
-  readonly scope: CodeReviewScope
-  readonly refreshNonce: number
-  readonly fileRetryNonce: number
-  readonly cacheScopeKey: string
-  readonly stepPath: string
-  readonly stepViewMode: 'diff' | 'file'
-  readonly trailMode: 'changes' | 'explore'
-  readonly changedFile: WorkspaceFileChange | undefined
-  readonly getCache: () => BoundedPreviewCache
-  readonly isCancelled: () => boolean
-  readonly onRegisterRelease: (release: () => void) => void
-  readonly onResolved: (record: CachedFilePreviewRecord) => void
-}): Promise<void> {
-  const {
-    hostKey,
-    sessionId,
-    scope,
-    refreshNonce,
-    fileRetryNonce,
-    cacheScopeKey,
-    stepPath,
-    stepViewMode,
-    trailMode,
-    changedFile,
-    getCache,
-    isCancelled,
-    onRegisterRelease,
-    onResolved,
-  } = input
-  const candidateMode: 'diff' | 'file' = changedFile ? stepViewMode : 'file'
-  const candidateKind = changedFile?.kind ?? ''
-  if (lookupPreviewCache(getCache(), cacheScopeKey, candidateMode, stepPath, candidateKind)) {
-    return
-  }
-  if (candidateMode === 'diff' && changedFile) {
-    const [beforeRes, afterRes] = await readDiffPreviewSides({
-      hostKey,
-      sessionId,
-      scope,
-      path: stepPath,
-      changeKind: changedFile.kind,
-      refreshNonce,
-      fileRetryNonce,
-    })
-    if (isCancelled()) return
-    if (
-      beforeRes?.ok &&
-      afterRes?.ok &&
-      beforeRes.value.status === 'available' &&
-      afterRes.value.status === 'available'
-    ) {
-      onResolved({
-        mode: 'diff',
-        path: stepPath,
-        changeKind: changedFile.kind,
-        beforePreview: beforeRes.value,
-        afterPreview: afterRes.value,
-        byteLength: measurePreviewRecordBytes({
-          beforePreview: beforeRes.value,
-          afterPreview: afterRes.value,
-        }),
-      })
-    }
-    return
-  }
-  if (stepViewMode === 'diff' && trailMode === 'changes' && !changedFile) {
-    return
-  }
-  const fileRes = await prefetchProjectFileIfIdle(
-    hostKey,
-    sessionId,
-    stepPath,
-    isCancelled,
-    onRegisterRelease,
-  )
-  if (isCancelled()) return
-  if (fileRes?.ok && !fileRes.value.binaryFallback) {
-    onResolved({
-      mode: 'file',
-      path: stepPath,
-      changeKind: '',
-      fullFile: fileRes.value,
-      byteLength: measurePreviewRecordBytes({ fullFile: fileRes.value }),
-    })
-  }
-}
+export * from './code-review-preview-cache'
