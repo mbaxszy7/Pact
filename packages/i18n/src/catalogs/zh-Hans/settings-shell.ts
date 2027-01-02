@@ -140,6 +140,10 @@ export const zhHansSettingsShellCatalog: LocaleCatalog<SettingsShellCatalog> = {
   'session_settings.can_edit_hint': '可修改仓库代码。',
   'session_settings.lead_readonly_hint':
     '主 Agent 将不会直接编辑文件。如需委派修改代码，请添加一个「可编辑文件」角色。',
+  'session_settings.agy_readonly_auto_row_notice':
+    'Auto 下保持只读：常见只读检查命令可自动运行，其余命令仍需确认。',
+  'session_settings.agy_readonly_auto_detail_notice':
+    'Antigravity 无法同时开启只读保护与原生 Auto：此角色保持只读，仅自动运行常见只读检查命令，其余命令仍需确认。如需使用原生 Auto 审批，可改用 Codex 或 Claude。',
   'session_settings.lead_instructions_label': '指令（Markdown）',
   'session_settings.lead_instructions_placeholder': '可选，支持 Markdown 标题、列表与代码块…',
   'session_settings.lead_instructions_write_tab': '编辑',

@@ -1,4 +1,4 @@
-import { Info, Lock } from 'lucide-react'
+import { Info, Lock, TriangleAlert } from 'lucide-react'
 import { useEffect, useState } from 'react'
 
 import {
@@ -19,6 +19,7 @@ import {
   type DefaultRole,
   type RoleCapability,
   type RuntimeAgentId,
+  type SessionPermissionMode,
   type SessionSettingsEditorState,
   type UniversalSkill,
   type UniversalSkillRef,
@@ -40,6 +41,7 @@ export interface RoleEditorFormProps {
   role: DefaultRole | null
   allActiveRoles: readonly DefaultRole[]
   defaultAgentId: RuntimeAgentId
+  permissionMode?: SessionPermissionMode | undefined
   modelCatalogs: SessionSettingsEditorState['modelCatalogs']
   agentAvailability?: AgentPairAvailability | undefined
   availableSkills?: readonly UniversalSkill[] | undefined
@@ -108,6 +110,7 @@ export function RoleEditorForm({
   role,
   allActiveRoles,
   defaultAgentId,
+  permissionMode,
   modelCatalogs,
   agentAvailability,
   availableSkills = EMPTY_SKILLS,
@@ -517,6 +520,22 @@ export function RoleEditorForm({
           {(catalog.detailCode ? tKey(catalog.detailCode, catalog.detailParams) : undefined) ??
             catalog.detail}
         </p>
+      ) : null}
+
+      {permissionMode === 'auto' &&
+      agentId === 'agy' &&
+      (isBuiltin || capability === 'read_only') ? (
+        <div
+          data-pact-agy-readonly-auto-editor-notice
+          className="flex items-start gap-2 rounded-control border border-status-warning/25 bg-status-warning-muted px-2.5 py-2 text-caption leading-relaxed text-status-warning-foreground"
+        >
+          <TriangleAlert
+            aria-hidden="true"
+            className="mt-0.5 size-3.5 shrink-0"
+            strokeWidth={1.75}
+          />
+          <span>{t('session_settings.agy_readonly_auto_detail_notice')}</span>
+        </div>
       ) : null}
 
       <label className="block min-w-0 text-caption font-medium text-secondary">

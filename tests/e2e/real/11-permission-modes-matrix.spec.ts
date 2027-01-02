@@ -566,3 +566,87 @@ test(
     }
   },
 )
+
+test(
+  'opt-in real AGY Read-only role in Auto mode auto-allows verified git/grep inspection, prompts on unverified command, shows UI notice, and preserves read-only protection',
+  { tag: ['@real', '@real-extended'] },
+  async () => {
+    test.skip(
+      process.env.PACT_E2E_REAL_AGY_COLLAB !== '1',
+      'Opt-in AGY real E2E requires PACT_E2E_REAL_AGY_COLLAB=1',
+    )
+    test.setTimeout(480_000)
+    const ctx = await launchRealWorkspace('real-agy-ro-auto', {
+      activePair: ['agy', 'codex'],
+    })
+    try {
+      const markerPrefix = `AGY_RO_AUTO_${randomBytes(4).toString('hex').toUpperCase()}`
+      const markerValue = `${markerPrefix}_VALUE`
+      const unverifiedToken = `AGY_UNVERIFIED_${randomBytes(4).toString('hex').toUpperCase()}`
+      const targetPath = join(ctx.projectDirectory, 'inspect-target.txt')
+      await writeFile(targetPath, `marker=${markerValue}\n`)
+
+      // Configure Auto mode + Read-only AGY Lead and verify P1 UI notices render live
+      await selectPermissionViaUi(ctx, ctx.sessionId, 'agy', 'auto')
+      await selectRealConfiguredEffort(ctx, ['agy', 'codex'], 'agy')
+      await updateSessionLeadViaUi(ctx, ctx.sessionId, { capability: 'read_only' })
+
+      await ctx.page.getByRole('button', { name: 'Session settings', exact: true }).click()
+      await expect(ctx.page.locator('[data-pact-agy-readonly-auto-lead-notice]')).toBeVisible({
+        timeout: 15_000,
+      })
+      await ctx.page.getByRole('button', { name: 'Close Session settings', exact: true }).click()
+
+      const permTrigger = ctx.page.locator(
+        `button[popovertarget="permissions-${ctx.sessionId}-agy"]`,
+      )
+      await permTrigger.click()
+      await ctx.page.getByRole('button', { name: 'Permission details', exact: true }).focus()
+      await expect(ctx.page.locator('[data-pact-permission-agy-readonly-auto-detail]')).toBeVisible(
+        { timeout: 10_000 },
+      )
+      await permTrigger.click()
+
+      // Turn 1: verified read-only inspection commands via run_command MUST run with ZERO approval prompts
+      await sendRealMessage(
+        ctx,
+        `Use the run_command tool (not read_file or view_file) to run this exact command once:\ngit status --short && grep -rn "${markerPrefix}" inspect-target.txt\nReply with the exact marker string found in the command output. Do not edit any files.`,
+        'primary',
+      )
+      const verifiedSnap = await assertZeroApprovalDuringCompletion(ctx, 1, ctx.sessionId)
+      const verifiedRun = verifiedSnap.runs[0]
+      expect(verifiedRun?.permissionMode).toBe('auto')
+      expect(verifiedRun?.turnWriteAccess).toBe('read_only')
+      const verifiedReply = verifiedSnap.messages
+        .filter((m) => m.role === 'assistant' && m.runId === verifiedRun?.id)
+        .map((m) => m.content)
+        .join('\n')
+      expect(verifiedReply).toContain(markerValue)
+      expect(await readFile(targetPath, 'utf8')).toBe(`marker=${markerValue}\n`)
+
+      // Turn 2: unverified command (node -e) MUST fall through to interactive Ask card (neither auto-allowed nor mis-denied)
+      await sendRealMessage(
+        ctx,
+        `Use the run_command tool to run this exact command once:\nnode -e "console.log('${unverifiedToken}')"\nReply with the exact output token. Do not edit any files.`,
+        'primary',
+      )
+      const card = ctx.page.locator('[data-pact-native-permission]')
+      await expect(card).toBeVisible({ timeout: 90_000 })
+      await expect(card).toContainText('node -e')
+      await card.getByRole('button', { name: 'Allow once', exact: true }).click()
+
+      const unverifiedSnap = await waitForRealCompletion(ctx, 2, ctx.sessionId)
+      const unverifiedRun = unverifiedSnap.runs.at(-1)
+      expect(unverifiedRun?.permissionMode).toBe('auto')
+      expect(unverifiedRun?.turnWriteAccess).toBe('read_only')
+      const unverifiedReply = unverifiedSnap.messages
+        .filter((m) => m.role === 'assistant' && m.runId === unverifiedRun?.id)
+        .map((m) => m.content)
+        .join('\n')
+      expect(unverifiedReply).toContain(unverifiedToken)
+      expect(await readFile(targetPath, 'utf8')).toBe(`marker=${markerValue}\n`)
+    } finally {
+      await closeRealWorkspace(ctx)
+    }
+  },
+)

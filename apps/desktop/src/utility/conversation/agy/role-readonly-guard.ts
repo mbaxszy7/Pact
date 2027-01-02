@@ -372,7 +372,7 @@ export function classifyAgyFileOperation(input: {
   return { isMoveOrRename, isFileEditTool }
 }
 
-function hasAgyDiffContent(item: Record<string, unknown>): boolean {
+export function hasAgyDiffContent(item: Record<string, unknown>): boolean {
   if (!Array.isArray(item.content)) return false
   for (const entry of item.content) {
     if (isPlainObject(entry) && asString(entry.type)?.trim().toLowerCase() === 'diff') {
@@ -588,7 +588,7 @@ export function accumulateAgyToolSecurityFacts(
   state.observedEvidenceBytes = computeObservedEvidenceBytes(state)
 }
 
-function isRelativeInsideRoot(root: string, target: string): boolean {
+export function isRelativeInsideRoot(root: string, target: string): boolean {
   const rel = relative(root, target)
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
 }
@@ -598,7 +598,10 @@ function isMissingPathErr(error: unknown): boolean {
   return code === 'ENOENT' || code === 'ENOTDIR'
 }
 
-function canonicalizeTargetPathFailClosed(rawTarget: string, cwd: string): string | undefined {
+export function canonicalizeTargetPathFailClosed(
+  rawTarget: string,
+  cwd: string,
+): string | undefined {
   const abs = isAbsolute(rawTarget) ? rawTarget : resolvePath(cwd, rawTarget)
   try {
     return realpathSync(abs)

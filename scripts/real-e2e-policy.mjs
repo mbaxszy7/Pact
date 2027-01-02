@@ -145,6 +145,14 @@ export const realCases = [
     scenario: 'permissions',
   },
   {
+    path: 'tests/e2e/real/11-permission-modes-matrix.spec.ts',
+    title:
+      'opt-in real AGY Read-only role in Auto mode auto-allows verified git/grep inspection, prompts on unverified command, shows UI notice, and preserves read-only protection',
+    tier: 'extended',
+    optIn: 'PACT_E2E_REAL_AGY_COLLAB',
+    scenario: 'permissions',
+  },
+  {
     path: 'tests/e2e/real/agy-collaboration.spec.ts',
     title:
       'opt-in real Primary agy authors multi-round Brain Plans v1 and v2 while Secondary codex reviews plans, implements after cold restart, and agy reviews code',

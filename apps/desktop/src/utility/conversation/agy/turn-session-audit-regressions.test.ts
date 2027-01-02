@@ -6890,4 +6890,692 @@ describe('Final Astra Audit Antigravity regressions (B-F1..B-F12)', () => {
       await rm(tmpRoot, { recursive: true, force: true })
     }
   })
+
+  it('auto-allows verified workspace read-only run_command in non-frozen roleReadOnly + Auto while keeping unverified, warned, write, strict-frozen, and Ask/Native commands protected (R01-R05, R07, R10, R11, R17)', async () => {
+    const tmpRoot = await mkdtemp(join(tmpdir(), 'pact-agy-ro-auto-'))
+    tempDirs.push(tmpRoot)
+    const cwd = join(tmpRoot, 'repo')
+    const appDataDir = join(tmpRoot, 'app-data')
+    await mkdir(join(cwd, 'src'), { recursive: true })
+    await mkdir(appDataDir, { recursive: true })
+    await writeFile(join(cwd, 'src', 'a.ts'), 'export const value = 1\n')
+    await writeFile(join(tmpRoot, 'outside.txt'), 'secret\n')
+
+    const runScenario = async (params: {
+      readonly permissionMode: 'auto' | 'ask' | 'native'
+      readonly strictFrozenReadOnly?: boolean
+      readonly requests: Array<{
+        readonly rpcId: number
+        readonly toolCall: Record<string, unknown>
+        readonly options?: Array<Record<string, unknown>>
+      }>
+    }) => {
+      const harness = createAcpHarness()
+      const sid = `sid-${randomUUID()}`
+      const seenSetModes: string[] = []
+      const replies = new Map<number, unknown>()
+      const interactivePrompts: Array<{
+        title?: string
+        detail?: string
+        optionIds: string[]
+      }> = []
+      const spawnArgv: string[][] = []
+
+      harness.onClientFrame((frame) => {
+        if (frame.method === 'initialize') {
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: { protocolVersion: 1, agentInfo: { name: 'agy', version: '1.6.7' } },
+          })
+        } else if (frame.method === 'session/new') {
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: {
+              sessionId: sid,
+              modes: { currentModeId: 'default', availableModes: ['default', 'auto', 'plan'] },
+              configOptions: defaultConfigOptions(),
+            },
+          })
+        } else if (frame.method === 'session/set_mode') {
+          seenSetModes.push((frame.params as { modeId?: string } | undefined)?.modeId ?? '')
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: { currentModeId: 'plan', configOptions: defaultConfigOptions() },
+          })
+        } else if (frame.method === 'session/set_config_option') {
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: { configOptions: defaultConfigOptions() },
+          })
+        } else if (frame.method === 'session/prompt') {
+          void (async () => {
+            for (const req of params.requests) {
+              const rpcDone = new Promise<void>((resolveReply) => {
+                const check = setInterval(() => {
+                  const found = harness.responses.find((r) => r.id === req.rpcId)
+                  if (found) {
+                    clearInterval(check)
+                    replies.set(req.rpcId, found.result)
+                    resolveReply()
+                  }
+                }, 5)
+              })
+              harness.sendToClient({
+                jsonrpc: '2.0',
+                id: req.rpcId,
+                method: 'session/request_permission',
+                params: {
+                  sessionId: sid,
+                  toolCall: req.toolCall,
+                  options: req.options ?? [
+                    { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+                    { optionId: 'reject_once', name: 'Decline', kind: 'reject_once' },
+                  ],
+                },
+              })
+              await rpcDone
+            }
+            harness.sendToClient({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  content: { type: 'text', text: 'Done.' },
+                },
+              },
+            })
+            harness.sendToClient({
+              jsonrpc: '2.0',
+              id: frame.id,
+              result: { stopReason: 'end_turn' },
+            })
+          })()
+        }
+      })
+
+      const adapter = new AgyAgentAdapter({
+        appDataDir,
+        processFactory: (_command, args) => {
+          spawnArgv.push([...args])
+          return harness.child
+        },
+      })
+      try {
+        await collectEvents(
+          adapter.run(
+            makeRunInput(cwd, {
+              permissionMode: params.permissionMode,
+              roleCapability: 'read_only',
+              turnWriteAccess: 'read_only',
+              ...(params.strictFrozenReadOnly ? { strictFrozenReadOnly: true } : {}),
+              host: {
+                interactions: {
+                  requestPermission: async (req) => {
+                    const actionIds = (req.actions ?? []).map((action) => action.id)
+                    interactivePrompts.push({
+                      title: req.title,
+                      detail: req.detail,
+                      optionIds: actionIds,
+                    })
+                    return (
+                      req.actions?.find((action) => action.kind === 'allow')?.id ??
+                      req.actions?.find((action) => action.kind !== 'cancel')?.id ??
+                      'agy-cancel'
+                    )
+                  },
+                },
+              },
+            }),
+            new AbortController().signal,
+          ),
+        )
+      } finally {
+        await adapter.dispose()
+      }
+      return { seenSetModes, replies, interactivePrompts, spawnArgv }
+    }
+
+    // 1. Non-frozen roleReadOnly + Auto:
+    //    - stays in standard pool + plan mode (R01)
+    //    - verified git/grep commands auto-allow with 0 prompts (R03)
+    //    - unverified command, redirection, outside path, and agy.security.warning fall through to interactive Ask (R04-R07, R17)
+    //    - workspace file edit is denied immediately with 0 prompts (R01, R02)
+    const autoResult = await runScenario({
+      permissionMode: 'auto',
+      requests: [
+        {
+          rpcId: 101,
+          toolCall: {
+            toolCallId: 'tc-auto-git',
+            name: 'run_command',
+            kind: 'execute',
+            status: 'pending',
+            args: {
+              CommandLine: 'git status --short && git diff src/a.ts',
+              WaitMsBeforeAsync: 5000,
+              toolSummary: 'Check git status and diff',
+            },
+            rawInput: {
+              CommandLine: 'git status --short && git diff src/a.ts',
+              WaitMsBeforeAsync: 5000,
+              toolSummary: 'Check git status and diff',
+            },
+          },
+        },
+        {
+          rpcId: 102,
+          toolCall: {
+            toolCallId: 'tc-auto-grep',
+            name: 'run_command',
+            kind: 'execute',
+            status: 'pending',
+            args: {
+              CommandLine: 'grep -rn "value\\|other" src/',
+              WaitMsBeforeAsync: 5000,
+            },
+            rawInput: {
+              CommandLine: 'grep -rn "value\\|other" src/',
+              WaitMsBeforeAsync: 5000,
+            },
+          },
+        },
+        {
+          rpcId: 103,
+          toolCall: {
+            toolCallId: 'tc-auto-unverified',
+            name: 'run_command',
+            kind: 'execute',
+            status: 'pending',
+            args: { CommandLine: 'pnpm test' },
+            rawInput: { CommandLine: 'pnpm test' },
+          },
+        },
+        {
+          rpcId: 104,
+          toolCall: {
+            toolCallId: 'tc-auto-redir',
+            name: 'run_command',
+            kind: 'execute',
+            status: 'pending',
+            args: { CommandLine: 'git diff > out.txt' },
+            rawInput: { CommandLine: 'git diff > out.txt' },
+          },
+        },
+        {
+          rpcId: 105,
+          toolCall: {
+            toolCallId: 'tc-auto-outside',
+            name: 'run_command',
+            kind: 'execute',
+            status: 'pending',
+            args: { CommandLine: 'cat ../outside.txt' },
+            rawInput: { CommandLine: 'cat ../outside.txt' },
+          },
+        },
+        {
+          rpcId: 106,
+          toolCall: {
+            toolCallId: 'tc-auto-warned',
+            name: 'run_command',
+            kind: 'execute',
+            status: 'pending',
+            args: { CommandLine: 'git status' },
+            rawInput: { CommandLine: 'git status' },
+          },
+          options: [
+            {
+              optionId: 'allow_once',
+              name: 'Allow once',
+              kind: 'allow_once',
+              _meta: { 'agy.security.warning': 'Unexpected shell warning' },
+            },
+            { optionId: 'reject_once', name: 'Decline', kind: 'reject_once' },
+          ],
+        },
+        {
+          rpcId: 108,
+          toolCall: {
+            toolCallId: 'tc-auto-missing-allow-once',
+            name: 'run_command',
+            kind: 'execute',
+            status: 'pending',
+            args: { CommandLine: 'git status' },
+            rawInput: { CommandLine: 'git status' },
+          },
+          options: [
+            { optionId: 'allow_always', name: 'Allow always', kind: 'allow_always' },
+            { optionId: 'reject_once', name: 'Decline', kind: 'reject_once' },
+          ],
+        },
+        {
+          rpcId: 107,
+          toolCall: {
+            toolCallId: 'tc-auto-write',
+            name: 'write_to_file',
+            kind: 'edit',
+            status: 'pending',
+            args: { TargetFile: join(cwd, 'src', 'a.ts'), CodeContent: 'hacked' },
+            rawInput: { TargetFile: join(cwd, 'src', 'a.ts'), CodeContent: 'hacked' },
+          },
+        },
+      ],
+    })
+    expect(autoResult.seenSetModes).toEqual(['plan'])
+    expect(autoResult.spawnArgv.flat()).not.toContain('--dangerously-skip-permissions')
+    expect(autoResult.replies.get(101)).toEqual({
+      outcome: { outcome: 'selected', optionId: 'allow_once' },
+    })
+    expect(autoResult.replies.get(102)).toEqual({
+      outcome: { outcome: 'selected', optionId: 'allow_once' },
+    })
+    expect(autoResult.replies.get(103)).toEqual({
+      outcome: { outcome: 'selected', optionId: 'allow_once' },
+    })
+    expect(autoResult.replies.get(104)).toEqual({
+      outcome: { outcome: 'selected', optionId: 'allow_once' },
+    })
+    expect(autoResult.replies.get(105)).toEqual({
+      outcome: { outcome: 'selected', optionId: 'allow_once' },
+    })
+    expect(autoResult.replies.get(106)).toEqual({
+      outcome: { outcome: 'selected', optionId: 'allow_once' },
+    })
+    expect(autoResult.replies.get(108)).toEqual({
+      outcome: { outcome: 'selected', optionId: 'reject_once' },
+    })
+    expect(autoResult.replies.get(107)).toEqual({
+      outcome: { outcome: 'selected', optionId: 'reject_once' },
+    })
+    // Exactly 5 interactive prompts: 103 (pnpm test), 104 (redirection), 105 (outside path),
+    // 106 (security warning), and 108 (verified git status lacking allow_once -> defaultToNo card).
+    // Zero prompts for 101/102 (verified read-only commands) and zero prompts for 107 (hard-denied write).
+    expect(autoResult.interactivePrompts).toHaveLength(5)
+    expect(autoResult.interactivePrompts.at(-1)?.optionIds).not.toContain('agy-allow-once')
+
+    // 2. Strict frozen read-only (/plan, /review) in Auto MUST deny even verified `git status` (R10).
+    const frozenResult = await runScenario({
+      permissionMode: 'auto',
+      strictFrozenReadOnly: true,
+      requests: [
+        {
+          rpcId: 201,
+          toolCall: {
+            toolCallId: 'tc-frozen-git',
+            name: 'run_command',
+            kind: 'execute',
+            status: 'pending',
+            args: { CommandLine: 'git status' },
+            rawInput: { CommandLine: 'git status' },
+          },
+        },
+      ],
+    })
+    expect(frozenResult.replies.get(201)).toEqual({
+      outcome: { outcome: 'selected', optionId: 'reject_once' },
+    })
+    expect(frozenResult.interactivePrompts).toHaveLength(0)
+
+    // 3. Ask and Native modes MUST NOT auto-allow even verified `git status` (R11).
+    for (const mode of ['ask', 'native'] as const) {
+      const nonAuto = await runScenario({
+        permissionMode: mode,
+        requests: [
+          {
+            rpcId: 301,
+            toolCall: {
+              toolCallId: `tc-${mode}-git`,
+              name: 'run_command',
+              kind: 'execute',
+              status: 'pending',
+              args: { CommandLine: 'git status' },
+              rawInput: { CommandLine: 'git status' },
+            },
+          },
+        ],
+      })
+      expect(nonAuto.interactivePrompts).toHaveLength(1)
+      expect(nonAuto.replies.get(301)).toEqual({
+        outcome: { outcome: 'selected', optionId: 'allow_once' },
+      })
+    }
+
+    // 4. Frame-order parity for content: null vs content: [] vs omitted content across
+    //    both permission-before-tool_call and tool_call-before-permission orders.
+    for (const order of ['perm_first', 'tool_first'] as const) {
+      const harness = createAcpHarness()
+      const sid = `sid-order-${order}-${randomUUID()}`
+      const replies = new Map<number, unknown>()
+      const prompts: Array<{ detail: string; actionIds: string[] }> = []
+      const cases = [
+        { rpcId: 401, toolCallId: `tc-${order}-omitted`, extra: {} },
+        { rpcId: 402, toolCallId: `tc-${order}-empty`, extra: { content: [] } },
+        { rpcId: 403, toolCallId: `tc-${order}-null`, extra: { content: null } },
+      ]
+      harness.onClientFrame((frame) => {
+        if (frame.method === 'initialize') {
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: { protocolVersion: 1, agentInfo: { name: 'agy', version: '1.6.7' } },
+          })
+        } else if (frame.method === 'session/new') {
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: {
+              sessionId: sid,
+              modes: { currentModeId: 'default', availableModes: ['default', 'auto', 'plan'] },
+              configOptions: defaultConfigOptions(),
+            },
+          })
+        } else if (
+          frame.method === 'session/set_mode' ||
+          frame.method === 'session/set_config_option'
+        ) {
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: { currentModeId: 'plan', configOptions: defaultConfigOptions() },
+          })
+        } else if (frame.method === 'session/prompt') {
+          void (async () => {
+            for (const c of cases) {
+              const toolCall = {
+                toolCallId: c.toolCallId,
+                name: 'run_command',
+                kind: 'execute',
+                status: 'pending',
+                args: { CommandLine: 'git status' },
+                rawInput: { CommandLine: 'git status' },
+                ...c.extra,
+              }
+              if (order === 'tool_first') {
+                harness.sendToClient({
+                  jsonrpc: '2.0',
+                  method: 'session/update',
+                  params: {
+                    sessionId: sid,
+                    update: { sessionUpdate: 'tool_call', ...toolCall },
+                  },
+                })
+                await new Promise((r) => setTimeout(r, 15))
+              }
+              const rpcDone = new Promise<void>((resolveReply) => {
+                const check = setInterval(() => {
+                  const found = harness.responses.find((r) => r.id === c.rpcId)
+                  if (found) {
+                    clearInterval(check)
+                    replies.set(c.rpcId, found.result)
+                    resolveReply()
+                  }
+                }, 5)
+              })
+              harness.sendToClient({
+                jsonrpc: '2.0',
+                id: c.rpcId,
+                method: 'session/request_permission',
+                params: {
+                  sessionId: sid,
+                  toolCall,
+                  options: [
+                    { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+                    { optionId: 'reject_once', name: 'Decline', kind: 'reject_once' },
+                  ],
+                },
+              })
+              await rpcDone
+            }
+            harness.sendToClient({
+              jsonrpc: '2.0',
+              id: frame.id,
+              result: { stopReason: 'end_turn' },
+            })
+          })()
+        }
+      })
+      const adapter = new AgyAgentAdapter({ appDataDir, processFactory: () => harness.child })
+      try {
+        await collectEvents(
+          adapter.run(
+            makeRunInput(cwd, {
+              permissionMode: 'auto',
+              roleCapability: 'read_only',
+              turnWriteAccess: 'read_only',
+              host: {
+                interactions: {
+                  requestPermission: async (req) => {
+                    prompts.push({
+                      detail: req.detail ?? req.title,
+                      actionIds: (req.actions ?? []).map((action) => action.id),
+                    })
+                    return (
+                      req.actions?.find((action) => action.kind === 'allow')?.id ??
+                      req.actions?.find((action) => action.kind !== 'cancel')?.id ??
+                      'agy-cancel'
+                    )
+                  },
+                },
+              },
+            }),
+            new AbortController().signal,
+          ),
+        )
+      } finally {
+        await adapter.dispose()
+      }
+      // Omitted content (401) and empty content: [] (402) auto-allow with 0 prompts in BOTH orders;
+      // content: null (403) falls back identically to the interactive defaultToNo card (1 prompt) in BOTH orders!
+      expect(replies.get(401)).toEqual({ outcome: { outcome: 'selected', optionId: 'allow_once' } })
+      expect(replies.get(402)).toEqual({ outcome: { outcome: 'selected', optionId: 'allow_once' } })
+      expect(replies.get(403)).toEqual({
+        outcome: { outcome: 'selected', optionId: 'reject_once' },
+      })
+      expect(prompts).toHaveLength(1)
+      expect(prompts[0]?.actionIds).not.toContain('agy-allow-once')
+    }
+
+    // 5. During session/load history replay (before activeRun exists), a permission request for a
+    //    replayed historical toolCallId MUST be denied with 0 approval cards, while a genuine fresh
+    //    initialization permission request (different ID) remains interactive.
+    {
+      const harness = createAcpHarness()
+      const sid = `sid-load-replay-${randomUUID()}`
+      const replies = new Map<number, unknown>()
+      const loadPrompts: string[] = []
+      harness.onClientFrame((frame) => {
+        if (frame.method === 'initialize') {
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: { protocolVersion: 1, agentInfo: { name: 'agy', version: '1.6.7' } },
+          })
+        } else if (frame.method === 'session/load') {
+          void (async () => {
+            // Replay a historical tool_call during session/load
+            harness.sendToClient({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: 'tool_call',
+                  toolCallId: 'tc-replayed-hist',
+                  name: 'run_command',
+                  kind: 'execute',
+                  status: 'completed',
+                },
+              },
+            })
+            await new Promise((r) => setTimeout(r, 15))
+            const waitForReply = (rpcId: number) =>
+              new Promise<void>((resolveReply) => {
+                const check = setInterval(() => {
+                  const found = harness.responses.find((r) => r.id === rpcId)
+                  if (found) {
+                    clearInterval(check)
+                    replies.set(rpcId, found.result)
+                    resolveReply()
+                  }
+                }, 5)
+              })
+            // 1) Stale permission requests for replayed historical toolCallId (both unverified and verified git status)
+            const histDone = waitForReply(501)
+            harness.sendToClient({
+              jsonrpc: '2.0',
+              id: 501,
+              method: 'session/request_permission',
+              params: {
+                sessionId: sid,
+                toolCall: {
+                  toolCallId: 'tc-replayed-hist',
+                  name: 'run_command',
+                  kind: 'execute',
+                  status: 'pending',
+                  args: { CommandLine: 'pnpm test' },
+                  rawInput: { CommandLine: 'pnpm test' },
+                },
+                options: [
+                  { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+                  { optionId: 'reject_once', name: 'Decline', kind: 'reject_once' },
+                ],
+              },
+            })
+            await histDone
+            const histGitDone = waitForReply(504)
+            harness.sendToClient({
+              jsonrpc: '2.0',
+              id: 504,
+              method: 'session/request_permission',
+              params: {
+                sessionId: sid,
+                toolCall: {
+                  toolCallId: 'tc-replayed-hist',
+                  name: 'run_command',
+                  kind: 'execute',
+                  status: 'pending',
+                  args: { CommandLine: 'git status' },
+                  rawInput: { CommandLine: 'git status' },
+                },
+                options: [
+                  { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+                  { optionId: 'reject_once', name: 'Decline', kind: 'reject_once' },
+                ],
+              },
+            })
+            await histGitDone
+            // 2) Fresh initialization permission requests (different IDs — both unverified and verified git status) remain interactive!
+            const freshDone = waitForReply(502)
+            harness.sendToClient({
+              jsonrpc: '2.0',
+              id: 502,
+              method: 'session/request_permission',
+              params: {
+                sessionId: sid,
+                toolCall: {
+                  toolCallId: 'tc-fresh-init',
+                  name: 'run_command',
+                  kind: 'execute',
+                  status: 'pending',
+                  args: { CommandLine: 'pnpm --version' },
+                  rawInput: { CommandLine: 'pnpm --version' },
+                },
+                options: [
+                  { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+                  { optionId: 'reject_once', name: 'Decline', kind: 'reject_once' },
+                ],
+              },
+            })
+            await freshDone
+            const freshGitDone = waitForReply(503)
+            harness.sendToClient({
+              jsonrpc: '2.0',
+              id: 503,
+              method: 'session/request_permission',
+              params: {
+                sessionId: sid,
+                toolCall: {
+                  toolCallId: 'tc-fresh-init-git',
+                  name: 'run_command',
+                  kind: 'execute',
+                  status: 'pending',
+                  args: { CommandLine: 'git status' },
+                  rawInput: { CommandLine: 'git status' },
+                },
+                options: [
+                  { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+                  { optionId: 'reject_once', name: 'Decline', kind: 'reject_once' },
+                ],
+              },
+            })
+            await freshGitDone
+            harness.sendToClient({
+              jsonrpc: '2.0',
+              id: frame.id,
+              result: {
+                sessionId: sid,
+                modes: { currentModeId: 'plan', availableModes: ['default', 'auto', 'plan'] },
+                configOptions: defaultConfigOptions(),
+              },
+            })
+          })()
+        } else if (
+          frame.method === 'session/set_mode' ||
+          frame.method === 'session/set_config_option'
+        ) {
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: { currentModeId: 'plan', configOptions: defaultConfigOptions() },
+          })
+        } else if (frame.method === 'session/prompt') {
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: { stopReason: 'end_turn' },
+          })
+        }
+      })
+      const adapter = new AgyAgentAdapter({ appDataDir, processFactory: () => harness.child })
+      try {
+        await collectEvents(
+          adapter.run(
+            makeRunInput(cwd, {
+              nativeSessionId: sid,
+              permissionMode: 'auto',
+              roleCapability: 'read_only',
+              turnWriteAccess: 'read_only',
+              host: {
+                interactions: {
+                  requestPermission: async (req) => {
+                    loadPrompts.push(req.detail ?? req.title)
+                    return 'agy-allow-once'
+                  },
+                },
+              },
+            }),
+            new AbortController().signal,
+          ),
+        )
+      } finally {
+        await adapter.dispose()
+      }
+      expect(replies.get(501)).toEqual({
+        outcome: { outcome: 'selected', optionId: 'reject_once' },
+      })
+      expect(replies.get(504)).toEqual({
+        outcome: { outcome: 'selected', optionId: 'reject_once' },
+      })
+      expect(replies.get(502)).toEqual({ outcome: { outcome: 'selected', optionId: 'allow_once' } })
+      expect(replies.get(503)).toEqual({ outcome: { outcome: 'selected', optionId: 'allow_once' } })
+      expect(loadPrompts).toHaveLength(2)
+      expect(loadPrompts[0]).toContain('pnpm --version')
+      expect(loadPrompts[1]).toContain('git status')
+    }
+  })
 })

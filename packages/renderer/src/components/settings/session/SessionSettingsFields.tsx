@@ -1,4 +1,4 @@
-import { Maximize2, Plus, X } from 'lucide-react'
+import { Maximize2, Plus, TriangleAlert, X } from 'lucide-react'
 import { useEffect, useEffectEvent, useRef, useState } from 'react'
 
 import type { I18nRuntime } from '@pact/i18n'
@@ -19,6 +19,7 @@ import {
   type RpcResult,
   type RuntimeAgentId,
   type RuntimePreparation,
+  type SessionPermissionMode,
   type SessionSettingsEditorState,
   type UniversalSkill,
   type UniversalSkillRef,
@@ -461,6 +462,7 @@ interface SessionSettingsFieldsProps<T extends DefaultSessionSettings = DefaultS
   idPrefix: string
   scope?: 'app' | 'session' | undefined
   settings: T
+  permissionMode?: SessionPermissionMode | undefined
   modelCatalogs: SessionSettingsEditorState['modelCatalogs']
   agentAvailability?: AgentPairAvailability | undefined
   skillOwner?:
@@ -601,6 +603,7 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
   idPrefix,
   scope,
   settings,
+  permissionMode,
   modelCatalogs,
   agentAvailability,
   skillOwner,
@@ -632,6 +635,16 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
   const formatEffort = (effort: string | null): string =>
     effort ? formatEffortLabel(effort) : t('common.default')
   const effectiveScope = scope ?? (compact ? 'session' : 'app')
+  const leadPermissionMode =
+    'permissionMode' in settings.lead &&
+    (settings.lead.permissionMode === 'native' ||
+      settings.lead.permissionMode === 'ask' ||
+      settings.lead.permissionMode === 'auto' ||
+      settings.lead.permissionMode === 'full')
+      ? settings.lead.permissionMode
+      : undefined
+  const effectivePermissionMode: SessionPermissionMode | undefined =
+    permissionMode ?? settings.permissionMode ?? leadPermissionMode
   const [internalEditingRole, setInternalEditingRole] = useState<EditingRoleTarget>(null)
   const [internalLeadInstructionsMode, setInternalLeadInstructionsMode] =
     useState<LeadInstructionsViewMode>('write')
@@ -874,6 +887,7 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
           role={editingExistingRole}
           allActiveRoles={activeRoles}
           defaultAgentId={settings.lead.agentId}
+          permissionMode={effectivePermissionMode}
           modelCatalogs={modelCatalogs}
           agentAvailability={agentAvailability}
           availableSkills={availableSkills}
@@ -1135,6 +1149,21 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
               {t('session_settings.lead_readonly_hint')}
             </p>
           ) : null}
+          {effectivePermissionMode === 'auto' &&
+          settings.lead.agentId === 'agy' &&
+          leadCapability === 'read_only' ? (
+            <p
+              data-pact-agy-readonly-auto-lead-notice
+              className="mt-1 flex items-start gap-2 rounded-control border border-status-warning/25 bg-status-warning-muted px-3 py-2 text-caption leading-relaxed text-status-warning-foreground"
+            >
+              <TriangleAlert
+                aria-hidden="true"
+                className="mt-0.5 size-3.5 shrink-0"
+                strokeWidth={1.75}
+              />
+              <span>{t('session_settings.agy_readonly_auto_detail_notice')}</span>
+            </p>
+          ) : null}
         </fieldset>
 
         {lockedReadOnly && !hasLeadInstructions ? null : (
@@ -1325,6 +1354,7 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
             role={editingExistingRole}
             allActiveRoles={activeRoles}
             defaultAgentId={settings.lead.agentId}
+            permissionMode={effectivePermissionMode}
             modelCatalogs={modelCatalogs}
             agentAvailability={agentAvailability}
             availableSkills={availableSkills}
@@ -1408,6 +1438,21 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
                         <span className="font-mono">{role.writeScope.join(', ')}</span>
                       ) : null}
                     </div>
+                    {effectivePermissionMode === 'auto' &&
+                    role.agentId === 'agy' &&
+                    role.capability === 'read_only' ? (
+                      <p
+                        data-pact-agy-readonly-auto-notice={role.slug}
+                        className="mt-1.5 flex items-start gap-1.5 rounded-control border border-status-warning/25 bg-status-warning-muted px-2.5 py-1.5 text-[11.5px] leading-snug text-status-warning-foreground"
+                      >
+                        <TriangleAlert
+                          aria-hidden="true"
+                          className="mt-0.5 size-3 shrink-0"
+                          strokeWidth={1.85}
+                        />
+                        <span>{t('session_settings.agy_readonly_auto_row_notice')}</span>
+                      </p>
+                    ) : null}
                   </div>
 
                   <div className="flex shrink-0 items-center gap-1">

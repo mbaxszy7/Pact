@@ -142,6 +142,10 @@ export const enSettingsShellCatalog = {
   'session_settings.can_edit_hint': 'Can edit repository files.',
   'session_settings.lead_readonly_hint':
     'Lead won’t edit files directly. Add a role with file edit access to let Lead delegate code changes.',
+  'session_settings.agy_readonly_auto_row_notice':
+    'Read-only in Auto: verified inspection commands may run automatically; others still ask.',
+  'session_settings.agy_readonly_auto_detail_notice':
+    'Antigravity cannot combine read-only protection with native Auto. This role stays read-only: verified inspection commands may run automatically, while other commands still ask. Use Codex or Claude for native Auto approval.',
   'session_settings.lead_instructions_label': 'Instructions (Markdown)',
   'session_settings.lead_instructions_placeholder':
     'Optional Markdown instructions (headings, lists, code)…',

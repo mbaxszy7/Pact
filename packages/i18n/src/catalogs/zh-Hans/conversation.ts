@@ -722,6 +722,8 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.permission.all_readonly_notice': '所有角色均为只读',
   'conversation.permission.all_readonly_detail':
     '所有角色均为只读。切换权限不会启用直接文件编辑工具。',
+  'conversation.permission.agy_readonly_auto_detail':
+    '自动模式下，Antigravity 只读角色保持只读：常见只读检查命令可自动运行，其余命令仍需确认。',
   'conversation.permission.readonly_disclaimer':
     '只读角色不能使用直接文件编辑工具。命令、Skills 和外部工具仍按所选权限运行，可能产生文件更改。',
   'conversation.permission.current_task': '当前任务：{mode}。',

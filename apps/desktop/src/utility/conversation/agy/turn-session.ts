@@ -379,9 +379,7 @@ export class AgyTurnSession {
       mcpServer,
       tools,
       approvedBrainPlanCalls: collaboration.approvedBrainPlanCalls,
-      onBrainPlanWriteApproved: (toolCallId) => {
-        collaboration.onBrainPlanWriteApproved(toolCallId)
-      },
+      onBrainPlanWriteApproved: (toolCallId) => collaboration.onBrainPlanWriteApproved(toolCallId),
       readOnlyStage: strictFrozenReadOnly,
       roleReadOnly,
       planModeStage,
@@ -396,9 +394,11 @@ export class AgyTurnSession {
       isRootTerminal: () => rootTerminal,
       isReplayingHistory: () => replayingHistory,
       isHistoricalPrePromptToolCall: (tcId) =>
-        Boolean(activeRun?.resumedExistingSession && prePromptReplay.has(tcId)),
+        Boolean(activeRun?.resumedExistingSession || input.nativeSessionId) &&
+        prePromptReplay.has(tcId),
       isPrePromptReplayIncomplete: () =>
-        Boolean(activeRun?.resumedExistingSession && prePromptReplay.isIncomplete),
+        Boolean(activeRun?.resumedExistingSession || input.nativeSessionId) &&
+        prePromptReplay.isIncomplete,
       getPromptCutoffSeq: () => promptCutoffSeq,
       arePermissionFramesCurrent: isPermissionFramesCurrent,
       waitForPermissionFramesCurrent,

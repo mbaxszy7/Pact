@@ -729,3 +729,85 @@ it('uses viewport-safe flip-block anchor positioning and max-height clamping on 
   expect(card?.className).toContain('overflow-y-auto')
   expect(infoButton.parentElement?.parentElement?.className).toContain('shrink-0')
 })
+
+it('shows Antigravity read-only Auto detail inside existing Info tooltip only in Auto mode with an AGY read-only role and adds zero extra composer buttons (R18)', () => {
+  const base = session()
+  base.settings.lead = { agentId: 'claude', model: null, effort: null, permissionMode: 'auto' }
+  base.settings.roles = [defaultBuiltInSessionAdvisorRole('agy', { model: null })]
+
+  const { rerender } = render(
+    <PermissionMenu
+      session={base}
+      onSave={vi.fn<MenuProps['onSave']>().mockResolvedValue(true)}
+      onNotice={vi.fn<MenuProps['onNotice']>()}
+    />,
+  )
+
+  // Zero extra buttons beside the single permission trigger outside the popover.
+  expect(
+    screen.getAllByRole('button', { name: /^Session permissions for the next task:/u }),
+  ).toHaveLength(1)
+
+  const autoPanel = openMenu()
+  const agyDetail = autoPanel.querySelector('[data-pact-permission-agy-readonly-auto-detail]')
+  expect(agyDetail?.textContent).toContain(
+    'Antigravity read-only roles stay read-only in Auto: verified inspection commands may run automatically; other commands still ask.',
+  )
+
+  // Switching to Ask hides the AGY Auto tooltip line.
+  const askSession: CollaborationSession = {
+    ...base,
+    settings: {
+      ...base.settings,
+      lead: { ...base.settings.lead, permissionMode: 'ask' },
+    },
+  }
+  rerender(
+    <PermissionMenu
+      session={askSession}
+      onSave={vi.fn<MenuProps['onSave']>().mockResolvedValue(true)}
+      onNotice={vi.fn<MenuProps['onNotice']>()}
+    />,
+  )
+  expect(openMenu().querySelector('[data-pact-permission-agy-readonly-auto-detail]')).toBeNull()
+
+  // Switching the read-only role from AGY to Codex also hides it even in Auto mode.
+  const codexSession: CollaborationSession = {
+    ...base,
+    settings: {
+      ...base.settings,
+      roles: [defaultBuiltInSessionAdvisorRole('codex', { model: null })],
+    },
+  }
+  rerender(
+    <PermissionMenu
+      session={codexSession}
+      onSave={vi.fn<MenuProps['onSave']>().mockResolvedValue(true)}
+      onNotice={vi.fn<MenuProps['onNotice']>()}
+    />,
+  )
+  expect(openMenu().querySelector('[data-pact-permission-agy-readonly-auto-detail]')).toBeNull()
+
+  // A read-only AGY Lead in Auto mode shows it even when custom roles are non-AGY.
+  const agyReadOnlyLeadSession: CollaborationSession = {
+    ...codexSession,
+    settings: {
+      ...codexSession.settings,
+      lead: {
+        agentId: 'agy',
+        model: null,
+        effort: null,
+        capability: 'read_only',
+        permissionMode: 'auto',
+      },
+    },
+  }
+  rerender(
+    <PermissionMenu
+      session={agyReadOnlyLeadSession}
+      onSave={vi.fn<MenuProps['onSave']>().mockResolvedValue(true)}
+      onNotice={vi.fn<MenuProps['onNotice']>()}
+    />,
+  )
+  expect(openMenu().querySelector('[data-pact-permission-agy-readonly-auto-detail]')).not.toBeNull()
+})

@@ -158,7 +158,7 @@ export interface RuntimeFixtureOptions {
   claude?: ProbeState
   codex?: ProbeState
   agy?: ProbeState
-  agyConversation?: 'complete'
+  agyConversation?: 'complete' | 'readonly_auto_commands'
   claudeConversation?:
     | 'complete'
     | 'failure_once'
@@ -245,6 +245,15 @@ export interface RuntimeFixture {
     resumes?: string[]
     metadataReads?: number
     stoppedTasks?: string[]
+  }>
+  readAgyFacts(): Promise<{
+    setModes: string[]
+    permissionReplies: Array<{
+      id: number
+      toolCallId: string
+      optionId: string | null
+      outcome: string | null
+    }>
   }>
 }
 
@@ -406,13 +415,15 @@ async function writeAgyCli(
   const versionText = state === 'unsupported_version' ? '1.6.3' : '1.6.4'
   const versionExit = state === 'startup_failed' ? 2 : 0
   const scriptSource = `import { randomUUID } from 'node:crypto'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { DatabaseSync } from 'node:sqlite'
 
 const state = ${JSON.stringify(state)}
 const conversation = ${JSON.stringify(conversation ?? null)}
+const agyStatePath = ${JSON.stringify(join(directory, 'agy-acp-state.json'))}
+const isConversation = conversation === 'complete' || conversation === 'readonly_auto_commands'
 const args = process.argv.slice(2)
 
 if (args[0] === '--version') {
@@ -441,8 +452,14 @@ if (args[0] === 'acp') {
     process.exit(1)
   }
   const send = (frame) => process.stdout.write(JSON.stringify(frame) + '\\n')
+  const agyFacts = { setModes: [], permissionReplies: [] }
+  const flushAgyFacts = () => {
+    if (conversation === 'readonly_auto_commands') {
+      writeFileSync(agyStatePath, JSON.stringify(agyFacts, null, 2))
+    }
+  }
   const seedTrajectoryDb = (sid, stepCount) => {
-    if (conversation !== 'complete') return
+    if (!isConversation) return
     const roots = [
       process.env.HOME ? join(process.env.HOME, '.gemini', 'antigravity-cli') : null,
       process.env.ANTIGRAVITY_GEMINI_DIR
@@ -491,10 +508,12 @@ if (args[0] === 'acp') {
       currentModelId: 'gemini-4-carbon-high',
       availableModels: [{ modelId: 'gemini-4-carbon-high', name: 'Gemini 4 Carbon (High)' }],
     },
-    configOptions: conversation === 'complete' ? sessionConfigOptions : [],
+    configOptions: isConversation ? sessionConfigOptions : [],
   })
   let turnCount = 0
   let activeSessionId = 'agy-fixture-probe-session'
+  let activeCwd = process.cwd()
+  const pendingPermissionReplies = new Map()
   const rl = createInterface({ input: process.stdin })
   rl.on('line', (line) => {
     const trimmed = line.trim()
@@ -503,6 +522,12 @@ if (args[0] === 'acp') {
     try {
       req = JSON.parse(trimmed)
     } catch {
+      return
+    }
+    if (req.method === undefined && req.id !== undefined && pendingPermissionReplies.has(req.id)) {
+      const resolveWaiter = pendingPermissionReplies.get(req.id)
+      pendingPermissionReplies.delete(req.id)
+      resolveWaiter(req.result)
       return
     }
     if (req.method === 'initialize') {
@@ -522,8 +547,11 @@ if (args[0] === 'acp') {
         })
         return
       }
-      const sid = conversation === 'complete' ? 'agy-fixture-session-' + randomUUID() : 'agy-fixture-probe-session'
+      const sid = isConversation ? 'agy-fixture-session-' + randomUUID() : 'agy-fixture-probe-session'
       activeSessionId = sid
+      if (typeof req.params?.cwd === 'string' && req.params.cwd.length > 0) {
+        activeCwd = req.params.cwd
+      }
       seedTrajectoryDb(sid, 1)
       send({
         jsonrpc: '2.0',
@@ -532,9 +560,12 @@ if (args[0] === 'acp') {
       })
       return
     }
-    if (req.method === 'session/load' && conversation === 'complete') {
+    if (req.method === 'session/load' && isConversation) {
       const sid = req.params?.sessionId || activeSessionId
       activeSessionId = sid
+      if (typeof req.params?.cwd === 'string' && req.params.cwd.length > 0) {
+        activeCwd = req.params.cwd
+      }
       seedTrajectoryDb(sid, 2)
       setTimeout(() => {
         send({
@@ -546,16 +577,101 @@ if (args[0] === 'acp') {
       return
     }
     if (
-      conversation === 'complete' &&
+      isConversation &&
       (req.method === 'session/set_mode' ||
         req.method === 'session/set_model' ||
         req.method === 'session/set_config_option')
     ) {
+      if (req.method === 'session/set_mode' && typeof req.params?.modeId === 'string') {
+        agyFacts.setModes.push(req.params.modeId)
+        flushAgyFacts()
+      }
       send({
         jsonrpc: '2.0',
         id: req.id,
         result: { configOptions: sessionConfigOptions },
       })
+      return
+    }
+    if (req.method === 'session/prompt' && conversation === 'readonly_auto_commands') {
+      turnCount += 1
+      const sid = req.params?.sessionId || activeSessionId
+      void (async () => {
+        const askPermission = async (id, toolCall) => {
+          const reply = await new Promise((resolveReply) => {
+            pendingPermissionReplies.set(id, resolveReply)
+            send({
+              jsonrpc: '2.0',
+              id,
+              method: 'session/request_permission',
+              params: {
+                sessionId: sid,
+                toolCall,
+                options: [
+                  { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+                  { optionId: 'reject_once', name: 'Decline', kind: 'reject_once' },
+                ],
+              },
+            })
+          })
+          const out = reply?.outcome ?? {}
+          agyFacts.permissionReplies.push({
+            id,
+            toolCallId: toolCall.toolCallId,
+            optionId: typeof out.optionId === 'string' ? out.optionId : null,
+            outcome: typeof out.outcome === 'string' ? out.outcome : null,
+          })
+          flushAgyFacts()
+        }
+        await askPermission(1, {
+          toolCallId: 'tc-e2e-ro-verified',
+          name: 'run_command',
+          kind: 'execute',
+          status: 'pending',
+          args: {
+            CommandLine: 'git status --short && grep -rn "alpha\\\\|beta" README.md',
+            WaitMsBeforeAsync: 5000,
+            toolSummary: 'Inspect workspace',
+          },
+          rawInput: {
+            CommandLine: 'git status --short && grep -rn "alpha\\\\|beta" README.md',
+            WaitMsBeforeAsync: 5000,
+            toolSummary: 'Inspect workspace',
+          },
+        })
+        await askPermission(2, {
+          toolCallId: 'tc-e2e-ro-unverified',
+          name: 'run_command',
+          kind: 'execute',
+          status: 'pending',
+          args: { CommandLine: 'pnpm test', WaitMsBeforeAsync: 5000 },
+          rawInput: { CommandLine: 'pnpm test', WaitMsBeforeAsync: 5000 },
+        })
+        await askPermission(3, {
+          toolCallId: 'tc-e2e-ro-write',
+          name: 'write_to_file',
+          kind: 'edit',
+          status: 'pending',
+          args: { TargetFile: join(activeCwd, 'README.md'), CodeContent: 'blocked' },
+          rawInput: { TargetFile: join(activeCwd, 'README.md'), CodeContent: 'blocked' },
+        })
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: 'Read-only auto command sequence finished.' },
+            },
+          },
+        })
+        send({
+          jsonrpc: '2.0',
+          id: req.id,
+          result: { stopReason: 'end_turn' },
+        })
+      })()
       return
     }
     if (req.method === 'session/prompt' && conversation === 'complete') {
@@ -1478,6 +1594,11 @@ export async function createRuntimeFixture(
           if (mode === 'real')
             throw new Error('Synthetic protocol counters are not real CLI evidence')
           return JSON.parse(await readFile(join(directory, 'claude-sdk-state.json'), 'utf8'))
+        },
+        readAgyFacts: async () => {
+          if (mode === 'real')
+            throw new Error('Synthetic protocol counters are not real CLI evidence')
+          return JSON.parse(await readFile(join(directory, 'agy-acp-state.json'), 'utf8'))
         },
       }
     } catch (error) {

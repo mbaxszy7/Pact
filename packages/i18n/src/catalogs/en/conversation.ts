@@ -809,6 +809,8 @@ export const enConversationCatalog = {
   'conversation.permission.all_readonly_notice': 'All roles are read-only',
   'conversation.permission.all_readonly_detail':
     'All roles are read-only. Changing permissions does not enable direct file-editing tools.',
+  'conversation.permission.agy_readonly_auto_detail':
+    'Antigravity read-only roles stay read-only in Auto: verified inspection commands may run automatically; other commands still ask.',
   'conversation.permission.readonly_disclaimer':
     'Read-only roles cannot use direct file-editing tools. Commands, Skills, and external tools may still change files under the selected permissions.',
   'conversation.permission.current_task': 'Current task: {mode}.',

@@ -900,6 +900,7 @@ export function SessionSettingsPanel({
               idPrefix={`session-${editorState.session.id}`}
               scope="session"
               settings={settings}
+              permissionMode={savedLeadPermissionMode}
               modelCatalogs={mergedCatalogs}
               agentAvailability={agentAvailability}
               skillOwner={{ sessionId: editorState.session.id, targetHostKey: hostKey }}

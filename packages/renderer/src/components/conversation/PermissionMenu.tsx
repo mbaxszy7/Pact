@@ -112,6 +112,11 @@ export function PermissionMenu({
   const hasReadOnlyRole =
     session.settings.lead.capability === 'read_only' ||
     session.settings.roles.some((role) => !role.retiredAt && role.capability === 'read_only')
+  const hasAgyReadOnlyRole =
+    (session.settings.lead.agentId === 'agy' && session.settings.lead.capability === 'read_only') ||
+    session.settings.roles.some(
+      (role) => !role.retiredAt && role.agentId === 'agy' && role.capability === 'read_only',
+    )
   const fallbackMode: SessionPermissionMode = agent === 'codex' ? 'native' : 'ask'
   const selected: SessionPermissionMode =
     agent === session.settings.lead.agentId
@@ -302,6 +307,14 @@ export function PermissionMenu({
                       className="block border-t border-border pt-1.5 text-status-info-foreground"
                     >
                       {t('conversation.permission.all_readonly_detail')}
+                    </span>
+                  ) : null}
+                  {selected === 'auto' && hasAgyReadOnlyRole ? (
+                    <span
+                      data-pact-permission-agy-readonly-auto-detail
+                      className="block border-t border-border pt-1.5 text-status-warning-foreground"
+                    >
+                      {t('conversation.permission.agy_readonly_auto_detail')}
                     </span>
                   ) : null}
                   {hasReadOnlyRole ? (

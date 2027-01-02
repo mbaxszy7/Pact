@@ -41,10 +41,11 @@ import {
   compareArgsFingerprints,
   validTaskPermission,
   estimateStagedOutcomePayloadBytes,
+  validateAgyFrame,
 } from './agy/frame-validator.js'
 import {
   createAgyAutoAllowRootFence,
-  runAgyRoleReadOnlyFullAutoAllow,
+  runAgyGuardedAutoAllow,
   wrapAgyAutoAllowSyncForResumedExecution,
 } from './agy/interactive-permission-wait.js'
 import { McpCallCorrelator } from './agy/mcp-correlator.js'
@@ -54,6 +55,7 @@ import {
   buildAgyTurnSystemAppend,
   prepareAgyTurnPromptBlocks,
 } from './agy/permission-and-elicitation.js'
+import { createAgyReadOnlyCommandGrant } from './agy/readonly-command.js'
 import { AGY_MCP_MAX_CORRELATION_BYTES } from './agy/types.js'
 import { ClaudeAgentAdapter } from './claude-agent-adapter.js'
 import {
@@ -7885,9 +7887,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         readonly rpcId: number
         readonly toolCallId: string
         readonly onWait: (
-          state: NonNullable<
-            Parameters<typeof runAgyRoleReadOnlyFullAutoAllow>[0]['trackedToolState']
-          >,
+          state: NonNullable<Parameters<typeof runAgyGuardedAutoAllow>[0]['trackedToolState']>,
         ) => boolean
         readonly mcpBoundary?: {
           isRootActive: () => boolean
@@ -7899,7 +7899,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       }) => {
         const replies: Array<{ id: string | number; payload: object }> = []
         const fakeConnection: Pick<
-          Parameters<typeof runAgyRoleReadOnlyFullAutoAllow>[0]['connection'],
+          Parameters<typeof runAgyGuardedAutoAllow>[0]['connection'],
           'isOpen' | 'respond'
         > = {
           isOpen: true,
@@ -7916,20 +7916,19 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         }
         const localTools = new Map<
           string,
-          NonNullable<Parameters<typeof runAgyRoleReadOnlyFullAutoAllow>[0]['trackedToolState']>
+          NonNullable<Parameters<typeof runAgyGuardedAutoAllow>[0]['trackedToolState']>
         >()
-        const state: NonNullable<
-          Parameters<typeof runAgyRoleReadOnlyFullAutoAllow>[0]['trackedToolState']
-        > = {
-          toolCallId: scenario.toolCallId,
-          name: 'tool',
-          title: 'Tool',
-          status: 'pending',
-          reservedBytes: 0,
-          startedEmitted: false,
-          completedEmitted: false,
-          pendingPermissionCount: 1,
-        }
+        const state: NonNullable<Parameters<typeof runAgyGuardedAutoAllow>[0]['trackedToolState']> =
+          {
+            toolCallId: scenario.toolCallId,
+            name: 'tool',
+            title: 'Tool',
+            status: 'pending',
+            reservedBytes: 0,
+            startedEmitted: false,
+            completedEmitted: false,
+            pendingPermissionCount: 1,
+          }
         localTools.set(scenario.toolCallId, state)
         let framesCurrent = false
         let activeCount = 0
@@ -7950,7 +7949,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
               tokenStepIdx: undefined,
             })
           : () => true
-        await runAgyRoleReadOnlyFullAutoAllow({
+        await runAgyGuardedAutoAllow({
           connection: fakeConnection,
           rpcId: scenario.rpcId,
           cwd,
@@ -8095,10 +8094,10 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
           const execReplies: Array<{ id: string | number; payload: object }> = []
           const execTools = new Map<
             string,
-            NonNullable<Parameters<typeof runAgyRoleReadOnlyFullAutoAllow>[0]['trackedToolState']>
+            NonNullable<Parameters<typeof runAgyGuardedAutoAllow>[0]['trackedToolState']>
           >()
           const execState: NonNullable<
-            Parameters<typeof runAgyRoleReadOnlyFullAutoAllow>[0]['trackedToolState']
+            Parameters<typeof runAgyGuardedAutoAllow>[0]['trackedToolState']
           > = {
             toolCallId: `tc-resumed-${mode}`,
             explicitToolName: 'run_command',
@@ -8130,7 +8129,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
             waitForRootExecutionBinding: bindSpy,
             onExecutionOwnershipConfirmed: confirmedSpy,
           })
-          await runAgyRoleReadOnlyFullAutoAllow({
+          await runAgyGuardedAutoAllow({
             connection: {
               isOpen: true,
               respond: async (
@@ -8173,6 +8172,141 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
           ])
         }),
       )
+
+      // (h) Guarded auto-allow with readOnlyCommandGrant re-checks tracked argsDigest and
+      //     ownership fence after lagging frames drain, failing closed on late IsDaemon/args drift (R12-R14).
+      {
+        const cmdAppDataDir = await makeTempDir('pact-agy-cmd-grant-app-')
+        const targetFile = join(cwd, 'notes.txt')
+        await writeFile(targetFile, 'ok\n')
+        const baseArgs = { CommandLine: 'cat notes.txt', WaitMsBeforeAsync: 5000 }
+        const toolCall = {
+          toolCallId: 'tc-ro-cmd-drift',
+          name: 'run_command',
+          kind: 'execute',
+          status: 'pending',
+          args: baseArgs,
+          rawInput: baseArgs,
+        }
+        const validated = validateAgyFrame(
+          {
+            kind: 'server_request',
+            seq: 1,
+            rpcId: 9400,
+            method: 'session/request_permission',
+            message: {
+              jsonrpc: '2.0',
+              id: 9400,
+              method: 'session/request_permission',
+              params: { sessionId: 'sid-cmd', toolCall },
+            },
+          },
+          'sid-cmd',
+          undefined,
+          undefined,
+        )
+        const grant = createAgyReadOnlyCommandGrant({
+          exactToolName: 'run_command',
+          toolCall,
+          validated,
+          argsEvidence: validated.argsEvidence,
+          cwd,
+          appDataDirs: [cmdAppDataDir],
+          platform: 'darwin',
+        })
+        expect(grant).toBeDefined()
+
+        await Promise.all(
+          (
+            [
+              'clean',
+              'late_empty_locations',
+              'late_nonempty_locations',
+              'late_is_daemon',
+              'fence_lost',
+            ] as const
+          ).map(async (variant, idx) => {
+            const rpcId = 9401 + idx
+            const cmdReplies: Array<{ id: string | number; payload: object }> = []
+            const cmdTools = new Map<
+              string,
+              NonNullable<Parameters<typeof runAgyGuardedAutoAllow>[0]['trackedToolState']>
+            >()
+            const cmdState: NonNullable<
+              Parameters<typeof runAgyGuardedAutoAllow>[0]['trackedToolState']
+            > = {
+              toolCallId: `tc-ro-cmd-${variant}`,
+              explicitToolName: 'run_command',
+              observedKind: 'execute',
+              name: 'run_command',
+              title: 'run_command',
+              status: 'pending',
+              reservedBytes: 0,
+              startedEmitted: false,
+              completedEmitted: false,
+              pendingPermissionCount: 1,
+              observedArgsFingerprint: buildCompactArgsFingerprint(baseArgs, true),
+            }
+            cmdTools.set(cmdState.toolCallId, cmdState)
+            let synced = false
+            let fenceOpen = true
+            await runAgyGuardedAutoAllow({
+              connection: {
+                isOpen: true,
+                respond: async (
+                  id: string | number,
+                  payload: object,
+                  opts?: { canDispatch?: (() => boolean) | undefined },
+                ) => {
+                  if (opts?.canDispatch && !opts.canDispatch()) throw new Error('blocked')
+                  cmdReplies.push({ id, payload })
+                },
+              },
+              rpcId,
+              cwd,
+              roleReadOnly: true,
+              allowOnceOptionId: 'allow_once',
+              rejectOnceOptionId: 'reject_once',
+              validTcId: cmdState.toolCallId,
+              trackedToolState: cmdState,
+              tools: cmdTools,
+              signal: new AbortController().signal,
+              adjustActiveCount: () => {},
+              interactionControllers: new Set(),
+              isFenceCurrent: () => fenceOpen,
+              arePermissionFramesCurrent: () => synced,
+              waitForPermissionFramesCurrent: async () => {
+                synced = true
+                if (variant === 'late_empty_locations') {
+                  cmdState.locations = []
+                } else if (variant === 'late_nonempty_locations') {
+                  cmdState.locations = [{ path: targetFile }]
+                } else if (variant === 'late_is_daemon') {
+                  cmdState.observedArgsFingerprint = buildCompactArgsFingerprint(
+                    { ...baseArgs, IsDaemon: true },
+                    true,
+                  )
+                } else if (variant === 'fence_lost') {
+                  fenceOpen = false
+                }
+                return true
+              },
+              readOnlyCommandGrant: { grant: grant!, appDataDirs: [cmdAppDataDir] },
+            })
+            expect(cmdReplies).toEqual([
+              {
+                id: rpcId,
+                payload:
+                  variant === 'clean' || variant === 'late_empty_locations'
+                    ? { outcome: { outcome: 'selected', optionId: 'allow_once' } }
+                    : variant === 'late_is_daemon' || variant === 'late_nonempty_locations'
+                      ? { outcome: { outcome: 'selected', optionId: 'reject_once' } }
+                      : { outcome: { outcome: 'cancelled' } },
+              },
+            ])
+          }),
+        )
+      }
     } finally {
       await agyAdapter.dispose()
       await pool.dispose()

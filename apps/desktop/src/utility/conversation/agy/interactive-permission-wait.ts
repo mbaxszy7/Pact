@@ -7,6 +7,7 @@ import type { buildAgyPermissionCard } from './permission-and-elicitation'
 
 import { NativeFrameWriteError } from '../native-frame-writer'
 import { NativePermissionWait } from '../native-permission-wait'
+import { isAgyReadOnlyCommandGrantCurrent, type AgyReadOnlyCommandGrant } from './readonly-command'
 import {
   computeFullAgyToolStateBytes,
   isAgyToolStateDisallowedStrictLocalRead,
@@ -253,12 +254,18 @@ function createDenyPermissionResponder(
   }
 }
 
+interface ReadOnlyCommandCheck {
+  readonly grant: AgyReadOnlyCommandGrant
+  readonly appDataDirs: readonly string[]
+}
+
 async function dispatchGuardedAgyPermissionReply(params: {
   readonly connection: Pick<AgyAcpConnection, 'isOpen' | 'respond'>
   readonly rpcId: string | number
   readonly cwd: string
   readonly roleReadOnly: boolean
   readonly checkRoleReadOnlyGuard: boolean
+  readonly readOnlyCommandGrant?: ReadOnlyCommandCheck | undefined
   readonly strictLocalReadAppDataDirs?: readonly string[] | undefined
   readonly requireCwdInterior?: boolean | undefined
   readonly allowedExactReadFiles?: readonly string[] | undefined
@@ -281,6 +288,7 @@ async function dispatchGuardedAgyPermissionReply(params: {
     roleReadOnly,
     checkRoleReadOnlyGuard,
     strictLocalReadAppDataDirs,
+    readOnlyCommandGrant,
     mappedResponse,
     denyPermission,
     trackedToolState,
@@ -317,6 +325,17 @@ async function dispatchGuardedAgyPermissionReply(params: {
         ))
     )
       return true
+    if (
+      readOnlyCommandGrant &&
+      (!trackedToolState ||
+        !isAgyReadOnlyCommandGrantCurrent({
+          grant: readOnlyCommandGrant.grant,
+          trackedToolState,
+          cwd,
+          appDataDirs: readOnlyCommandGrant.appDataDirs,
+        }))
+    )
+      return true
     if (!roleReadOnly) return false
     if (trackedToolState) {
       return isAgyToolStateDisallowedWorkspaceWrite(trackedToolState, cwd, { allowPendingIdentity })
@@ -326,7 +345,7 @@ async function dispatchGuardedAgyPermissionReply(params: {
   const isFramesLaggingNow = (): boolean =>
     Boolean(
       checkRoleReadOnlyGuard &&
-      (roleReadOnly || strictLocalReadGuard) &&
+      (roleReadOnly || strictLocalReadGuard || readOnlyCommandGrant !== undefined) &&
       arePermissionFramesCurrent &&
       !arePermissionFramesCurrent(),
     )
@@ -489,11 +508,12 @@ async function runWithinPermissionScope(
   }
 }
 
-export async function runAgyRoleReadOnlyFullAutoAllow(
+export async function runAgyGuardedAutoAllow(
   wait: Omit<AgyGuardedPermissionBaseContext, 'validTcId' | 'trackedToolState'> & {
     readonly validTcId: string
     readonly trackedToolState: AgyToolState
     readonly allowOnceOptionId: string
+    readonly readOnlyCommandGrant?: ReadOnlyCommandCheck | undefined
     readonly strictLocalReadAppDataDirs?: readonly string[] | undefined
     readonly requireCwdInterior?: boolean | undefined
     readonly allowedExactReadFiles?: readonly string[] | undefined
@@ -507,6 +527,7 @@ export async function runAgyRoleReadOnlyFullAutoAllow(
       cwd: wait.cwd,
       roleReadOnly: wait.roleReadOnly,
       checkRoleReadOnlyGuard: true,
+      readOnlyCommandGrant: wait.readOnlyCommandGrant,
       requireCwdInterior: wait.requireCwdInterior,
       allowedExactReadFiles: wait.allowedExactReadFiles,
       requireExactReadFile: wait.requireExactReadFile,

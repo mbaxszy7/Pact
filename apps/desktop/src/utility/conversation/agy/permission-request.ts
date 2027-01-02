@@ -14,13 +14,14 @@ import {
   hasValidArtifactMetadata,
   isVerifiedDirectBrainPlanWriteTarget,
   mergePlainArgsRecords,
+  recheckValidatedFrameAgainstRootBoundary,
   resolveValidatedAgyToolIdentity,
 } from './frame-validator'
 import {
   createAgyAutoAllowRootFence,
   pinAgyPermissionToolState,
   runAgyInteractivePermissionWait,
-  runAgyRoleReadOnlyFullAutoAllow,
+  runAgyGuardedAutoAllow,
   wrapAgyAutoAllowSyncForResumedExecution,
 } from './interactive-permission-wait'
 import { isSameVerifiedToolIdentity, type AgyRunMcpServer } from './peer-mcp-server'
@@ -29,6 +30,7 @@ import {
   findAllowOnceOptionId,
   findRejectOnceOptionId,
 } from './permission-and-elicitation'
+import { createAgyReadOnlyCommandGrant, hasAgySecurityWarningOption } from './readonly-command'
 import {
   accumulateExistingAgyPermissionToolState,
   isAgyRoleReadOnlyDisallowedWorkspaceWrite,
@@ -595,9 +597,27 @@ export async function handleAgyPermissionRequest(
     return
   }
 
-  // 4. Non-frozen `roleReadOnly + Full access` auto-allow (requires active root turn, validTcId,
-  // dynamic root-boundary re-check & Layer-2 repo-write re-check after lagging-frame sync), OR
-  // interactive user approval (`native`, `ask`, or `auto` classifier escalation).
+  // 4. A command that cannot be proved safe stays on the interactive path. Once
+  // admitted, it shares the root, frame-sync and pre-write fences of other automatic replies.
+  const allowOnceOptionId = findAllowOnceOptionId(params.options)
+  const commandGrant =
+    !readOnlyStage &&
+    roleReadOnly &&
+    permissionMode === 'auto' &&
+    process.platform !== 'win32' &&
+    validTcId !== undefined &&
+    Boolean(allowOnceOptionId) &&
+    !hasAgySecurityWarningOption(params.options)
+      ? createAgyReadOnlyCommandGrant({
+          exactToolName,
+          toolCall: params.toolCall,
+          validated,
+          argsEvidence: effectivePermArgsEvidence,
+          cwd,
+          appDataDirs: runtime.appDataDirs,
+          existingTool: existingTracked,
+        })
+      : undefined
   const frameStepIdx = validated.stepIdx
   const isAutoAllowFenceCurrent = createAgyAutoAllowRootFence({
     isFenceCurrent,
@@ -619,6 +639,7 @@ export async function handleAgyPermissionRequest(
         : undefined,
   })
   let resolvedDispatch:
+    | undefined
     | { readonly kind: 'auto_allow'; readonly allowOnceOptionId: string }
     | {
         readonly kind: 'interactive'
@@ -629,17 +650,29 @@ export async function handleAgyPermissionRequest(
       }
   const autoAllowLocalRead =
     autoAllowStrictLocalRead || autoAllowCwdRead || autoAllowAutoExactSkillRead
-  if (autoAllowRoleReadOnlyFull || autoAllowLocalRead) {
-    const allowOnceOptionId = findAllowOnceOptionId(params.options)
+  const requiresAutoAllow = autoAllowRoleReadOnlyFull || autoAllowLocalRead
+  if (requiresAutoAllow || commandGrant) {
+    if (!requiresAutoAllow && !isFenceCurrent()) {
+      if (connection.isOpen) {
+        await connection
+          .respond(rpcId, { outcome: { outcome: 'cancelled' } })
+          .catch(() => undefined)
+      }
+      return
+    }
+    const rootReady = activeRun && isAutoAllowFenceCurrent()
+    // Only a command awaiting an active root may fall back to Ask. A stale
+    // trajectory or step remains disqualifying even before the root is active.
     if (
-      !activeRun ||
+      (!rootReady &&
+        (requiresAutoAllow ||
+          activeRun?.foreignTurnActiveUntilRootBound ||
+          recheckValidatedFrameAgainstRootBoundary(
+            validated,
+            mcpServer.pinnedTrajectory,
+            mcpServer.minStepIdx,
+          ).rootEvidenceContradicted)) ||
       validTcId === undefined ||
-      !isAutoAllowFenceCurrent() ||
-      isHistoricalToolCall?.(
-        validTcId,
-        { executionId: validatedExecutionId, stepIdx: frameStepIdx },
-        { deferUnboundExecution: true },
-      ) ||
       !validated.isAttributableToCurrentSession ||
       getActiveCount() >= NATIVE_PERMISSION_REQUESTS ||
       !allowOnceOptionId
@@ -647,8 +680,21 @@ export async function handleAgyPermissionRequest(
       await denyPermission()
       return
     }
-    resolvedDispatch = { kind: 'auto_allow', allowOnceOptionId }
-  } else {
+    if (rootReady) resolvedDispatch = { kind: 'auto_allow', allowOnceOptionId }
+  }
+  // A replayed ID cannot authorize either an automatic reply or an interactive card.
+  if (
+    validTcId !== undefined &&
+    isHistoricalToolCall?.(
+      validTcId,
+      { executionId: validatedExecutionId, stepIdx: frameStepIdx },
+      { deferUnboundExecution: true },
+    )
+  ) {
+    await denyPermission()
+    return
+  }
+  if (!resolvedDispatch) {
     const requestPermission = input.host?.interactions?.requestPermission
     if (!requestPermission || getActiveCount() >= NATIVE_PERMISSION_REQUESTS) {
       await denyPermission()
@@ -710,7 +756,7 @@ export async function handleAgyPermissionRequest(
     resizeToolStateBytes,
   }
   if (resolvedDispatch.kind === 'auto_allow' && validTcId !== undefined && trackedToolState) {
-    return runAgyRoleReadOnlyFullAutoAllow({
+    return runAgyGuardedAutoAllow({
       ...sharedWait,
       ...wrapAgyAutoAllowSyncForResumedExecution({
         activeRun,
@@ -725,6 +771,9 @@ export async function handleAgyPermissionRequest(
       trackedToolState,
       isFenceCurrent: isAutoAllowFenceCurrent,
       allowOnceOptionId: resolvedDispatch.allowOnceOptionId,
+      readOnlyCommandGrant: commandGrant
+        ? { grant: commandGrant, appDataDirs: runtime.appDataDirs }
+        : undefined,
       ...(autoAllowLocalRead
         ? {
             strictLocalReadAppDataDirs: runtime.appDataDirs,

@@ -20,7 +20,9 @@ import {
   type SessionSettings,
   type SessionSettingsEditorState,
 } from '@pact/contracts'
+import { preloadLocaleCatalog } from '@pact/i18n/renderer'
 
+import { LocaleProvider } from '../../../i18n/LocaleProvider'
 import { CurrentPlanPanel } from '../../conversation/CurrentPlanPanel'
 import { PermissionMenu } from '../../conversation/PermissionMenu'
 import { SpeedMenu } from '../../conversation/SpeedMenu'
@@ -2033,5 +2035,170 @@ describe('Module 1 settings: Lead + Chief Advisor, 3-CLI catalog loading, and An
     expect(
       screen.getByRole<HTMLSelectElement>('combobox', { name: 'Lead Agent CLI' }).disabled,
     ).toBe(true)
+  })
+
+  it('shows localized Antigravity read-only Auto notices in SessionSettingsFields, RoleEditorForm, and SessionSettingsPanel only under Auto + agy + read_only (R18)', async () => {
+    const catalogs = {
+      claude: makeCatalog('claude'),
+      codex: makeCatalog('codex'),
+      agy: makeCatalog('agy'),
+    }
+    const base: DefaultSessionSettings = {
+      lead: { agentId: 'claude', model: null, effort: null, speed: 'native' },
+      permissionMode: 'auto',
+      roles: [
+        defaultBuiltInAdvisorRole('agy'),
+        {
+          id: crypto.randomUUID(),
+          slug: 'coder',
+          isBuiltin: false,
+          displayName: 'Coder',
+          specialty: 'Implements changes',
+          capability: 'write',
+          writeScope: null,
+          agentId: 'agy',
+          model: null,
+          effort: null,
+          speed: 'native',
+          instructions: '',
+          position: 1,
+        },
+        {
+          id: crypto.randomUUID(),
+          slug: 'codex-rev',
+          isBuiltin: false,
+          displayName: 'Codex Reviewer',
+          specialty: 'Reviews code',
+          capability: 'read_only',
+          writeScope: null,
+          agentId: 'codex',
+          model: null,
+          effort: null,
+          speed: 'native',
+          instructions: '',
+          position: 2,
+        },
+      ],
+    }
+
+    function Harness({ initial }: { readonly initial: DefaultSessionSettings }) {
+      const [settings, setSettings] = useState<DefaultSessionSettings>(initial)
+      return (
+        <SessionSettingsFields
+          idPrefix="agy-ro-auto"
+          settings={settings}
+          modelCatalogs={catalogs}
+          disabled={false}
+          onChange={setSettings}
+        />
+      )
+    }
+
+    const { container, rerender } = render(<Harness initial={base} />)
+    // Shown on read-only AGY @advisor, NOT on writable AGY @coder, NOT on read-only Codex @codex-rev.
+    expect(
+      container.querySelector('[data-pact-agy-readonly-auto-notice="advisor"]')?.textContent,
+    ).toContain(
+      'Read-only in Auto: verified inspection commands may run automatically; others still ask.',
+    )
+    expect(container.querySelector('[data-pact-agy-readonly-auto-notice="coder"]')).toBeNull()
+    expect(container.querySelector('[data-pact-agy-readonly-auto-notice="codex-rev"]')).toBeNull()
+    expect(container.querySelector('[data-pact-agy-readonly-auto-lead-notice]')).toBeNull()
+
+    // Editing @advisor shows detailed editor notice, and switching CLI away from Antigravity hides it live.
+    const advisorRow = container
+      .querySelector('[data-pact-agy-readonly-auto-notice="advisor"]')!
+      .closest('li')!
+    fireEvent.click(within(advisorRow).getByRole('button', { name: 'Edit' }))
+    expect(
+      container.querySelector('[data-pact-agy-readonly-auto-editor-notice]')?.textContent,
+    ).toContain('Antigravity cannot combine read-only protection with native Auto.')
+    fireEvent.change(screen.getByRole('combobox', { name: 'Role Agent CLI' }), {
+      target: { value: 'codex' },
+    })
+    expect(container.querySelector('[data-pact-agy-readonly-auto-editor-notice]')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+
+    // Editing non-builtin writable AGY @coder toggles the editor notice live when switching capability.
+    const coderRow = screen.getByText('@coder').closest('li')!
+    fireEvent.click(within(coderRow).getByRole('button', { name: 'Edit' }))
+    expect(container.querySelector('[data-pact-agy-readonly-auto-editor-notice]')).toBeNull()
+    fireEvent.click(screen.getAllByRole('button', { name: 'Read-only' }).at(-1)!)
+    expect(container.querySelector('[data-pact-agy-readonly-auto-editor-notice]')).not.toBeNull()
+    fireEvent.click(screen.getAllByRole('button', { name: 'Can edit files' }).at(-1)!)
+    expect(container.querySelector('[data-pact-agy-readonly-auto-editor-notice]')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+
+    // Switching permissionMode to ask hides the row notice.
+    rerender(
+      <SessionSettingsFields
+        idPrefix="agy-ro-ask"
+        settings={{ ...base, permissionMode: 'ask' }}
+        modelCatalogs={catalogs}
+        disabled={false}
+        onChange={vi.fn<(settings: DefaultSessionSettings) => void>()}
+      />,
+    )
+    expect(container.querySelector('[data-pact-agy-readonly-auto-notice="advisor"]')).toBeNull()
+
+    // Read-only AGY Lead in Auto mode shows the Lead detail notice.
+    rerender(
+      <SessionSettingsFields
+        idPrefix="agy-lead-ro"
+        settings={{
+          ...base,
+          lead: { ...base.lead, agentId: 'agy', capability: 'read_only' },
+        }}
+        modelCatalogs={catalogs}
+        disabled={false}
+        onChange={vi.fn<(settings: DefaultSessionSettings) => void>()}
+      />,
+    )
+    expect(
+      container.querySelector('[data-pact-agy-readonly-auto-lead-notice]')?.textContent,
+    ).toContain('Antigravity cannot combine read-only protection with native Auto.')
+
+    // SessionSettingsPanel propagates liveLeadPermissionMode AND renders localized zh-Hans copy.
+    cleanup()
+    await preloadLocaleCatalog('zh-Hans')
+    vi.stubGlobal('pact', { initialLocale: 'zh-Hans' })
+    const now = '2026-11-19T06:00:00.000Z'
+    const panelSession: CollaborationSession = {
+      id: crypto.randomUUID(),
+      projectId: crypto.randomUUID(),
+      title: 'Live Auto',
+      titleSource: 'local',
+      status: 'idle',
+      activity: { state: 'idle' },
+      hasUnread: false,
+      settings: {
+        lead: { agentId: 'claude', model: null, effort: null, permissionMode: 'ask' },
+        roles: [defaultBuiltInSessionAdvisorRole('agy')],
+      },
+      settingsRevision: 1,
+      createdAt: now,
+      updatedAt: now,
+    }
+    const panel = render(
+      <LocaleProvider>
+        <SessionSettingsPanel
+          editorState={{
+            session: panelSession,
+            leadSwitchBlockReason: null,
+            modelCatalogs: catalogs,
+          }}
+          runtimePreparation={makePreparation({ claude: 'ready', codex: 'ready', agy: 'ready' })}
+          liveLeadPermissionMode="auto"
+          loading={false}
+          saving={false}
+          onClose={vi.fn<() => void>()}
+          onRetry={vi.fn<() => void>()}
+          onSave={vi.fn<(settings: DefaultSessionSettings) => void>()}
+        />
+      </LocaleProvider>,
+    )
+    expect(
+      panel.container.querySelector('[data-pact-agy-readonly-auto-notice="advisor"]')?.textContent,
+    ).toContain('Auto 下保持只读：常见只读检查命令可自动运行，其余命令仍需确认。')
   })
 })
