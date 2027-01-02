@@ -268,7 +268,9 @@ describe('Codex snapshot analysis', () => {
       expect.objectContaining({ snapshotId: 'queued', errorCode: 'cancelled' }),
     )
     expect(spawnMock).toHaveBeenCalledTimes(1)
-    expect(spawnMock.mock.calls[0]![2].env).toEqual({ PATH: 'keep' })
+    expect(spawnMock.mock.calls[0]![2].env).toEqual({
+      PATH: '/verified:keep:/opt/homebrew/bin:/usr/local/bin',
+    })
     expect(analyzer.protectedSnapshotIds()).toEqual(new Set(['active']))
     expect(analyzer.start(input)).toEqual({ started: false, reason: 'busy' })
     analyzer.dispose()
@@ -637,6 +639,152 @@ describe('LocalTelemetryAnalyzer', () => {
     })
     expect(unsafeWin.ok).toBe(false)
   })
+
+  it('prepends executable directory to PATH while preserving Windows Path casing and env sanitization', () => {
+    const macEnv = buildAnalyzerSpawnEnv(
+      {
+        PATH: '/usr/bin:/bin:/usr/local/bin:/Users/alice/.nvm/versions/node/v24.18.1/bin/',
+        ELECTRON_RUN_AS_NODE: '1',
+        CODEX_EXEC_SERVER_URL: 'http://127.0.0.1:9999',
+        KEEP_ME: 'ok',
+      },
+      'codex',
+      {
+        executablePath: '/Users/alice/.nvm/versions/node/v24.18.1/bin/codex',
+        platform: 'darwin',
+      },
+    )
+    expect(macEnv.ELECTRON_RUN_AS_NODE).toBeUndefined()
+    expect(macEnv.CODEX_EXEC_SERVER_URL).toBeUndefined()
+    expect(macEnv.KEEP_ME).toBe('ok')
+    expect(macEnv.PATH?.split(':')).toEqual([
+      '/Users/alice/.nvm/versions/node/v24.18.1/bin',
+      '/usr/bin',
+      '/bin',
+      '/usr/local/bin',
+      '/opt/homebrew/bin',
+    ])
+
+    const winEnv = buildAnalyzerSpawnEnv(
+      {
+        Path: 'C:\\Windows\\System32;C:\\Users\\alice\\AppData\\Roaming\\npm\\',
+        PATH: 'C:\\Stale\\Duplicate',
+        ELECTRON_RUN_AS_NODE: '1',
+      },
+      'codex',
+      {
+        executablePath: 'C:\\Users\\alice\\AppData\\Roaming\\npm\\codex.cmd',
+        platform: 'win32',
+      },
+    )
+    expect(winEnv.ELECTRON_RUN_AS_NODE).toBeUndefined()
+    expect(winEnv.PATH).toBeUndefined()
+    expect(winEnv.Path?.split(';')).toEqual([
+      'C:\\Users\\alice\\AppData\\Roaming\\npm',
+      'C:\\Windows\\System32',
+    ])
+
+    const ignoredRelative = buildAnalyzerSpawnEnv({ PATH: '/usr/bin:/bin' }, 'codex', {
+      executablePath: 'relative/codex',
+      platform: 'darwin',
+    })
+    expect(ignoredRelative.PATH).toBe('/usr/bin:/bin')
+  })
+
+  it.skipIf(process.platform === 'win32')(
+    'runs a #!/usr/bin/env shebang CLI co-located with its interpreter under minimal GUI PATH',
+    async () => {
+      const root = makeTempDir('pact-telemetry-shebang')
+      const binDir = join(root, 'nvm-bin')
+      const repoDir = join(root, 'repo')
+      const snapshotDir = join(root, 'snapshot')
+      const logsDir = join(root, 'logs')
+      mkdirSync(binDir, { recursive: true })
+      mkdirSync(repoDir, { recursive: true })
+      mkdirSync(snapshotDir, { recursive: true })
+      mkdirSync(logsDir, { recursive: true })
+
+      // Use a unique interpreter name that cannot exist in /usr/bin:/bin on macOS or Linux CI,
+      // proving env resolves it solely via the prepended executable directory.
+      const interpName = 'pact-test-node-interp'
+      symlinkSync(process.execPath, join(binDir, interpName))
+      const fakeCodexPath = join(binDir, 'codex')
+      writeFileSync(
+        fakeCodexPath,
+        [
+          `#!/usr/bin/env ${interpName}`,
+          'process.stdin.resume();',
+          'process.stdin.on("end", () => {',
+          '  console.log(JSON.stringify({ type: "thread.started", thread_id: "t1" }));',
+          '  console.log(JSON.stringify({ type: "turn.started" }));',
+          '  console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", phase: "final_answer", text: "Root cause verified via co-located interpreter." } }));',
+          '  console.log(JSON.stringify({ type: "turn.completed" }));',
+          '});',
+          '',
+        ].join('\n'),
+        { mode: 0o755 },
+      )
+      chmodSync(fakeCodexPath, 0o755)
+
+      const events: LocalTelemetryAnalysisEvent[] = []
+      const analyzer = new LocalTelemetryAnalyzer({
+        resolveAnalysisExecutable: async () => ({ ok: true, executablePath: fakeCodexPath }),
+        onEvent: (event) => {
+          events.push(localTelemetryAnalysisEventSchema.parse(event))
+        },
+        env: { PATH: '/usr/bin:/bin' },
+      })
+
+      try {
+        const result = analyzer.start({
+          snapshotId: 'snap-shebang-path',
+          snapshotDir,
+          repoDir,
+          logsDir,
+          capturedAt: new Date().toISOString(),
+          appVersion: '0.4.0',
+          platform: process.platform,
+          arch: process.arch,
+          sessionId: null,
+          category: 'stability',
+          note: 'Verify minimal macOS GUI PATH resolves co-located node',
+          screenshotFiles: [],
+          sessionStateIncluded: false,
+          analysis: {
+            enabled: true,
+            repoDir,
+            agent: 'codex',
+            model: 'gpt-6.2-sol',
+            effort: 'high',
+            timeoutSec: 30,
+          },
+        })
+        expect(result).toEqual({ started: true, queued: false })
+        await vi.waitFor(
+          () => {
+            expect(
+              events.some(
+                (event) =>
+                  event.status === 'completed' ||
+                  event.status === 'failed' ||
+                  event.status === 'timeout',
+              ),
+            ).toBe(true)
+          },
+          { timeout: 10_000 },
+        )
+      } finally {
+        analyzer.dispose()
+      }
+
+      const terminal = events.at(-1)
+      expect(terminal?.status).toBe('completed')
+      expect(existsSync(join(snapshotDir, 'analysis.md'))).toBe(true)
+      expect(readFileSync(join(snapshotDir, 'analysis.md'), 'utf8')).toContain(
+        'Root cause verified via co-located interpreter.',
+      )
+    },
+  )
 
   it('strictly parses stream-json/NDJSON outputs, preserves conversationId, and separates external vs local errors', () => {
     expect(

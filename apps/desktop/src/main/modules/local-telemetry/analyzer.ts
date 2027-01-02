@@ -3,7 +3,7 @@ import type { Readable, Writable } from 'node:stream'
 import { spawn, type SpawnOptions } from 'node:child_process'
 import { lstatSync, realpathSync } from 'node:fs'
 import { rename, rm, writeFile } from 'node:fs/promises'
-import { join, win32 as win32Path } from 'node:path'
+import { join, posix as posixPath, win32 as win32Path } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 
 import {
@@ -239,9 +239,52 @@ export function resolveAnalysisSpawnSpec(
   }
 }
 
+const DARWIN_FALLBACK_PATH_DIRS = ['/opt/homebrew/bin', '/usr/local/bin'] as const
+const MAX_ANALYZER_PATH_ENTRIES = 128
+
+export interface BuildAnalyzerSpawnEnvOptions {
+  readonly executablePath?: string | undefined
+  readonly platform?: NodeJS.Platform | undefined
+}
+
+function findEnvKeyCaseInsensitive(env: NodeJS.ProcessEnv, targetKey: string): string | undefined {
+  const lowerTarget = targetKey.toLowerCase()
+  for (const key of Object.keys(env)) {
+    if (key.toLowerCase() === lowerTarget) return key
+  }
+  return undefined
+}
+
+function normalizePathEntryKey(entry: string, platform: NodeJS.Platform): string {
+  if (platform === 'win32') {
+    const normalized = win32Path.normalize(entry).toLowerCase()
+    return /^[a-z]:\\$/u.test(normalized) ? normalized : normalized.replace(/\\+$/u, '')
+  }
+  const normalized = posixPath.normalize(entry)
+  return normalized === '/' ? normalized : normalized.replace(/\/+$/u, '')
+}
+
+function resolveExecutableDirectory(
+  executablePath: string | undefined,
+  platform: NodeJS.Platform,
+): string | undefined {
+  const trimmed = executablePath?.trim()
+  if (!trimmed || /\p{Cc}/u.test(trimmed)) return undefined
+  if (platform === 'win32') {
+    const normalized = win32Path.normalize(trimmed)
+    if (!WINDOWS_DRIVE_ABSOLUTE_PATH.test(normalized)) return undefined
+    const dir = win32Path.dirname(normalized)
+    return dir && WINDOWS_DRIVE_ABSOLUTE_PATH.test(dir) ? dir : undefined
+  }
+  if (!posixPath.isAbsolute(trimmed)) return undefined
+  const dir = posixPath.dirname(trimmed)
+  return dir && posixPath.isAbsolute(dir) ? dir : undefined
+}
+
 export function buildAnalyzerSpawnEnv(
   overrideEnv?: NodeJS.ProcessEnv,
   agent: ResolvedLocalTelemetryAnalysisConfig['agent'] = 'agy',
+  options?: BuildAnalyzerSpawnEnvOptions,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...(overrideEnv ?? process.env) }
   delete env.ELECTRON_RUN_AS_NODE
@@ -250,6 +293,34 @@ export function buildAnalyzerSpawnEnv(
     for (const key of Object.keys(env)) {
       if (/^CODEX_EXEC_SERVER_/iu.test(key)) delete env[key]
     }
+  }
+  const platform = options?.platform ?? process.platform
+  const executableDir = resolveExecutableDirectory(options?.executablePath, platform)
+  if (executableDir) {
+    const pathKey =
+      platform === 'win32' ? (findEnvKeyCaseInsensitive(env, 'PATH') ?? 'PATH') : 'PATH'
+    const delimiter = platform === 'win32' ? ';' : ':'
+    const existingRaw = env[pathKey] ?? ''
+    const existingEntries = existingRaw
+      .split(delimiter)
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.length > 0 && !/\p{Cc}/u.test(entry))
+    const fallbackEntries = platform === 'darwin' ? DARWIN_FALLBACK_PATH_DIRS : []
+    const merged: string[] = []
+    const seen = new Set<string>()
+    for (const entry of [executableDir, ...existingEntries, ...fallbackEntries]) {
+      if (merged.length >= MAX_ANALYZER_PATH_ENTRIES) break
+      const key = normalizePathEntryKey(entry, platform)
+      if (seen.has(key)) continue
+      seen.add(key)
+      merged.push(entry)
+    }
+    if (platform === 'win32') {
+      for (const key of Object.keys(env)) {
+        if (key !== pathKey && key.toLowerCase() === 'path') delete env[key]
+      }
+    }
+    env[pathKey] = merged.join(delimiter)
   }
   return env
 }
@@ -1113,7 +1184,10 @@ export class LocalTelemetryAnalyzer {
         return
       }
     }
-    const env = buildAnalyzerSpawnEnv(baseEnv, input.analysis.agent)
+    const env = buildAnalyzerSpawnEnv(baseEnv, input.analysis.agent, {
+      executablePath: executable,
+      platform,
+    })
     let finalOutcome: AttemptRunOutcome
     try {
       finalOutcome = await this.runSingleAttempt({
