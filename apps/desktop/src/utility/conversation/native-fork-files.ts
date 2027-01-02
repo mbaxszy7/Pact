@@ -11,6 +11,7 @@ import type {
 } from '@pact/agent-runtime'
 
 import {
+  AGY_STORAGE_MAX_OPERATION_DEADLINE_MS,
   agyCompletedPactPublishPlanCallsSchema,
   agyNativeForkCutMetadataSchema,
   collaborationRetainedPlanSchema,
@@ -42,6 +43,7 @@ import {
 } from './agy-native-storage'
 import {
   AgyStorageRunner,
+  type AgyStorageHandle,
   type AgyStorageStartCallbacks,
   type AgyStorageTransport,
 } from './agy-storage-runner'
@@ -509,6 +511,33 @@ function agyMutationKeyForRequest(
   return undefined
 }
 
+// Bound only the caller's wait. The runner still owns the physical operation until cleanup.
+async function waitForBoundedPhysical(
+  physical: Promise<void>,
+  deadlineAt: number,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (signal.aborted || Date.now() >= deadlineAt) return false
+  const limit = Promise.withResolvers<boolean>()
+  const onAbort = () => limit.resolve(false)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const armDeadline = (): void => {
+    const remaining = deadlineAt - Date.now()
+    if (remaining <= 0) return limit.resolve(false)
+    timer = setTimeout(armDeadline, remaining)
+    timer.unref?.()
+  }
+  try {
+    signal.addEventListener('abort', onAbort, { once: true })
+    armDeadline()
+    const settled = await Promise.race([physical.then(() => true), limit.promise])
+    return settled && !signal.aborted && Date.now() < deadlineAt
+  } finally {
+    clearTimeout(timer)
+    signal.removeEventListener('abort', onAbort)
+  }
+}
+
 interface ActiveNativeForkOperation {
   cancel: () => void
   readonly completion: Promise<void>
@@ -887,7 +916,12 @@ export class NativeForkFiles {
   }
 
   async readAgyTrajectoryIdentity(
-    input: { cwd: string; storageRoot?: string; nativeSessionId: string },
+    input: {
+      cwd: string
+      storageRoot?: string
+      nativeSessionId: string
+      deadlineAt?: number | undefined
+    },
     signal: AbortSignal,
   ): Promise<AgyTrajectoryIdentityWorkerResult> {
     return this.runAgy(
@@ -899,7 +933,7 @@ export class NativeForkFiles {
       },
       signal,
       (value) => validateAgyTrajectoryIdentityWorkerResult(value, input.nativeSessionId),
-      { timeoutMs: 3_000 },
+      { deadlineAt: input.deadlineAt },
     )
   }
 
@@ -1044,6 +1078,7 @@ export class NativeForkFiles {
     validate: (value: AgyStorageResultByAction[K]) => T,
     options?: {
       readonly timeoutMs?: number
+      readonly deadlineAt?: number | undefined
       readonly callbacks?: AgyStorageStartCallbacks
     },
   ): Promise<T> {
@@ -1068,22 +1103,41 @@ export class NativeForkFiles {
       }
       this.activeAgyMutationKeys.add(mutationKey)
     }
-    const timeoutMs = options?.timeoutMs ?? 10_000
-    let physical: Promise<void> | undefined
+    const maxDeadlineAt = Date.now() + (options?.timeoutMs ?? AGY_STORAGE_MAX_OPERATION_DEADLINE_MS)
+    const effectiveDeadlineAt =
+      options?.deadlineAt !== undefined
+        ? Math.min(options.deadlineAt, maxDeadlineAt)
+        : maxDeadlineAt
+    const isIdentityRead = request.action === 'read-agy-trajectory-identity'
+    let handle: AgyStorageHandle<AgyStorageResultByAction[K]> | undefined
     try {
-      const handle = this.agyRunner.start(
+      handle = this.agyRunner.start(
         request,
-        { signal, deadlineAt: Date.now() + timeoutMs },
+        { signal, deadlineAt: effectiveDeadlineAt },
         options?.callbacks,
       )
-      physical = handle.physical
-      const value = await handle.result
-      return validate(value)
+      const validated = validate(await handle.result)
+      if (isIdentityRead) {
+        const settled = await waitForBoundedPhysical(handle.physical, effectiveDeadlineAt, signal)
+        signal.throwIfAborted()
+        if (!settled || Date.now() >= effectiveDeadlineAt) {
+          handle.cancel('timeout')
+          throw new AgentExecutionError(
+            'runtime_incompatible',
+            'Native Fork file operation exceeded its deadline; possible writes remain unconfirmed.',
+            false,
+          )
+        }
+      }
+      return validated
+    } catch (error) {
+      if (isIdentityRead && handle && !signal.aborted && Date.now() < effectiveDeadlineAt) {
+        await waitForBoundedPhysical(handle.physical, effectiveDeadlineAt, signal)
+      }
+      throw error
     } finally {
       try {
-        if (physical) {
-          await physical
-        }
+        if (!isIdentityRead && handle) await handle.physical
       } finally {
         if (mutationKey !== undefined) {
           this.activeAgyMutationKeys.delete(mutationKey)

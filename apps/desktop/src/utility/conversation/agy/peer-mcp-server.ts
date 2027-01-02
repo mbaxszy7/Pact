@@ -143,9 +143,9 @@ export interface AgyMcpServerConfig {
   getExecutionId?: () => string | undefined
   getRootStepIdx: () => number | undefined
   hasZeroTurnStepBoundary: () => boolean
-  tryLoadHostTrajectoryId?: () => Promise<
-    { readonly trajectoryId: string; readonly stepCount: number } | undefined
-  >
+  tryLoadHostTrajectoryId?: (
+    remainingMs?: number,
+  ) => Promise<{ readonly trajectoryId: string; readonly stepCount: number } | undefined>
   bindingGeneration: number
   isRootCurrent: () => boolean
   isSourceCurrent: () => boolean
@@ -1048,10 +1048,40 @@ export class AgyRunMcpServer {
     return tools
   }
 
+  private async loadHostIdentityWithinDeadline(deadlineAt: number, requestSignal?: AbortSignal) {
+    if (!this.config.tryLoadHostTrajectoryId || requestSignal?.aborted || Date.now() >= deadlineAt)
+      return undefined
+    const limit = Promise.withResolvers<undefined>()
+    const onAbort = () => limit.resolve(undefined)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const armDeadline = (): void => {
+      const remaining = deadlineAt - Date.now()
+      if (remaining <= 0) return limit.resolve(undefined)
+      timer = setTimeout(armDeadline, remaining)
+      timer.unref?.()
+    }
+    try {
+      requestSignal?.addEventListener('abort', onAbort, { once: true })
+      armDeadline()
+      const lookup = Promise.resolve()
+        .then(() => {
+          const remainingMs = deadlineAt - Date.now()
+          if (remainingMs <= 0 || requestSignal?.aborted) return undefined
+          return this.config.tryLoadHostTrajectoryId?.(remainingMs)
+        })
+        .catch(() => undefined)
+      return await Promise.race([lookup, limit.promise])
+    } finally {
+      clearTimeout(timer)
+      requestSignal?.removeEventListener('abort', onAbort)
+    }
+  }
+
   private async verifyFourTupleRoot(
     toolName: string,
     rawArgs: unknown,
     meta: unknown,
+    requestSignal?: AbortSignal,
   ): Promise<
     | {
         ok: true
@@ -1148,11 +1178,12 @@ export class AgyRunMcpServer {
         hasProvenBoundary &&
         this.correlator.canLazyPinStorageDb
       ) {
-        const hostIdentity = await this.config.tryLoadHostTrajectoryId?.()
+        const hostIdentity = await this.loadHostIdentityWithinDeadline(deadlineAt, requestSignal)
         if (this.correlator.isClosed || this.correlator.isRevoked || !isCurrent()) {
           return { ok: false, error: 'This Pact tool capability belongs to a retired root turn.' }
         }
-        if (hostIdentity) {
+        if (requestSignal?.aborted) return { ok: false, error: 'This MCP tool call was cancelled.' }
+        if (hostIdentity && Date.now() < deadlineAt) {
           this.correlator.pinHostTrajectoryId(hostIdentity.trajectoryId, undefined)
         }
       }
@@ -1228,7 +1259,12 @@ export class AgyRunMcpServer {
     if (requestSignal?.aborted) {
       return this.toolError('This MCP tool call was cancelled.')
     }
-    const auth = await this.verifyFourTupleRoot(toolName, rawArgs, Reflect.get(params, '_meta'))
+    const auth = await this.verifyFourTupleRoot(
+      toolName,
+      rawArgs,
+      Reflect.get(params, '_meta'),
+      requestSignal,
+    )
     if (!auth.ok) {
       if (facts) reportSourceFailure(facts, this.config.runId, 'agy', started)
       return this.toolError(auth.error)

@@ -3488,6 +3488,9 @@ it('runs concurrent isolated-PID Antigravity Fork and identity reads without blo
     const forked = await forkPromise
     expect(forked.nativeSessionId).toBe(candidateSid)
     expect(countAgySteps(candidateFixture.dbPath)).toBe(2)
+    // filesB retains its 1 clean idle reusable identity worker until filesB.dispose().
+    expect(getNodeAgyStorageChildStatsForTesting().live).toBe(1)
+    await filesB.dispose()
     expect(getNodeAgyStorageChildStatsForTesting().live).toBe(0)
 
     // Rejecting onCandidate MUST prevent atomic publish (candidate DB stays at 0 steps) and reap child PID.
@@ -4916,5 +4919,227 @@ it('agy-storage-child retries transient WAL-index churn on inspect/read while sy
     }
   } finally {
     await retryFiles.dispose()
+  }
+})
+
+it('reuses one OS PID across concurrent/sequential identity reads across storage roots, sees fresh WAL steps, retires irreversibly on VIRTUAL fallback or invalid DB, and reaps cleanly on dispose', async () => {
+  const cwd = await realpath(directory)
+  const rootA = join(directory, `agy-reuse-a-${randomUUID()}`)
+  const rootB = join(directory, `agy-reuse-b-${randomUUID()}`)
+  const sidA1 = randomUUID()
+  const sidA2 = randomUUID()
+  const sidB1 = randomUUID()
+  const fixtureA1 = await createAgyWorkerShellFixture(rootA, sidA1)
+  const fixtureA2 = await createAgyWorkerShellFixture(rootA, sidA2)
+  const fixtureB1 = await createAgyWorkerShellFixture(rootB, sidB1)
+
+  const memBefore = nativeWorkingMemoryDiagnostics().chargedBytes ?? 0
+  const runnerTraffic = new LogicalIpcWorkerTraffic(['utility-native-fork'], randomUUID())
+  const runner = new AgyStorageRunner({ ipcTraffic: runnerTraffic })
+  try {
+    const statsBefore = getNodeAgyStorageChildStatsForTesting()
+
+    // 1. 3-way concurrent cold calls across distinct storage roots share EXACTLY 1 OS PID!
+    const [h1, h2, h3] = [
+      runner.start(
+        { action: 'read-agy-trajectory-identity', cwd, storageRoot: rootA, nativeSessionId: sidA1 },
+        { signal: new AbortController().signal, deadlineAt: Date.now() + 10_000 },
+      ),
+      runner.start(
+        { action: 'read-agy-trajectory-identity', cwd, storageRoot: rootA, nativeSessionId: sidA2 },
+        { signal: new AbortController().signal, deadlineAt: Date.now() + 10_000 },
+      ),
+      runner.start(
+        { action: 'read-agy-trajectory-identity', cwd, storageRoot: rootB, nativeSessionId: sidB1 },
+        { signal: new AbortController().signal, deadlineAt: Date.now() + 10_000 },
+      ),
+    ]
+    const [r1, r2, r3] = await Promise.all([h1.result, h2.result, h3.result])
+    await Promise.all([h1.physical, h2.physical, h3.physical])
+
+    expect(r1).toEqual({
+      nativeSessionId: sidA1,
+      status: 'ok',
+      trajectoryId: fixtureA1.trajectoryId,
+      stepCount: 0,
+    })
+    expect(r2).toEqual({
+      nativeSessionId: sidA2,
+      status: 'ok',
+      trajectoryId: fixtureA2.trajectoryId,
+      stepCount: 0,
+    })
+    expect(r3).toEqual({
+      nativeSessionId: sidB1,
+      status: 'ok',
+      trajectoryId: fixtureB1.trajectoryId,
+      stepCount: 0,
+    })
+
+    const statsAfterConcurrent = getNodeAgyStorageChildStatsForTesting()
+    expect(statsAfterConcurrent.started).toBe(statsBefore.started + 1)
+    expect(statsAfterConcurrent.live).toBe(1)
+    const warmPid = statsAfterConcurrent.lastPid
+    expect(warmPid).toBeDefined()
+    expect(warmPid).not.toBe(process.pid)
+    // Clean idle worker holds ZERO active NativeWorkingMemory and reports runner.active === false.
+    expect(runner.active).toBe(false)
+    expect(nativeWorkingMemoryDiagnostics().chargedBytes).toBe(memBefore)
+
+    // 2. Freshness: live WAL step append is immediately observed on the SAME reused PID (no caching).
+    const writer = new Database(fixtureA1.dbPath)
+    try {
+      writer.pragma('journal_mode = WAL')
+      writer.pragma('wal_autocheckpoint = 0')
+      const meta = encodeCortexStepMetadata({
+        createdAtSeconds: 1_710_000_700n,
+        source: 1,
+        executionId: 'exec-hot-1',
+        trajectoryId: fixtureA1.trajectoryId,
+        stepIndex: 0,
+        cascadeId: sidA1,
+        stepId: 'step-hot-0',
+      })
+      const payload = encodeAgyUserInputStep({ metadata: meta, text: 'hot step' })
+      writer
+        .prepare(
+          'INSERT INTO "steps" ("idx", "step_type", "status", "has_subtrajectory", "metadata", "step_payload", "step_format") VALUES (0, ?, ?, 0, ?, ?, 0)',
+        )
+        .run(CORTEX_STEP_TYPE_USER_INPUT, CORTEX_STEP_STATUS_DONE, meta, payload)
+
+      const hotHandle = runner.start(
+        { action: 'read-agy-trajectory-identity', cwd, storageRoot: rootA, nativeSessionId: sidA1 },
+        { signal: new AbortController().signal, deadlineAt: Date.now() + 10_000 },
+      )
+      await expect(hotHandle.result).resolves.toEqual({
+        nativeSessionId: sidA1,
+        status: 'ok',
+        trajectoryId: fixtureA1.trajectoryId,
+        stepCount: 1,
+      })
+      await hotHandle.physical
+      expect(getNodeAgyStorageChildStatsForTesting().started).toBe(statsBefore.started + 1)
+      expect(getNodeAgyStorageChildStatsForTesting().lastPid).toBe(warmPid)
+      expect(getNodeAgyStorageChildStatsForTesting().live).toBe(1)
+    } finally {
+      writer.close()
+    }
+
+    // 3. VIRTUAL generated column triggers materializePrivateSnapshot fallback -> returns ok,
+    //    yet IRREVERSIBLY retires the worker PID!
+    const virtualSid = randomUUID()
+    const virtualTraj = randomUUID()
+    const virtualDbPath = join(rootA, 'conversations', `${virtualSid}.db`)
+    const virtualDb = new Database(virtualDbPath)
+    try {
+      virtualDb.exec(`
+        CREATE TABLE "trajectory_meta" (
+          "v_tag" TEXT GENERATED ALWAYS AS ('v') VIRTUAL,
+          "trajectory_id" TEXT PRIMARY KEY,
+          "cascade_id" TEXT NOT NULL
+        );
+        CREATE TABLE "steps" ("idx" INTEGER PRIMARY KEY, "step_type" INTEGER NOT NULL);
+      `)
+      virtualDb
+        .prepare('INSERT INTO "trajectory_meta" ("trajectory_id", "cascade_id") VALUES (?, ?)')
+        .run(virtualTraj, virtualSid)
+      virtualDb.prepare('INSERT INTO "steps" ("idx", "step_type") VALUES (2, 14)').run()
+    } finally {
+      virtualDb.close()
+    }
+
+    const fallbackHandle = runner.start(
+      {
+        action: 'read-agy-trajectory-identity',
+        cwd,
+        storageRoot: rootA,
+        nativeSessionId: virtualSid,
+      },
+      { signal: new AbortController().signal, deadlineAt: Date.now() + 10_000 },
+    )
+    await expect(fallbackHandle.result).resolves.toEqual({
+      nativeSessionId: virtualSid,
+      status: 'ok',
+      trajectoryId: virtualTraj,
+      stepCount: 3,
+    })
+    await fallbackHandle.physical
+    expect(getNodeAgyStorageChildStatsForTesting().live).toBe(0)
+    expect(nativeWorkingMemoryDiagnostics().chargedBytes).toBe(memBefore)
+
+    // 4. Subsequent clean read spawns a FRESH worker PID, then invalid DB retires THAT worker too!
+    const respawnHandle = runner.start(
+      { action: 'read-agy-trajectory-identity', cwd, storageRoot: rootB, nativeSessionId: sidB1 },
+      { signal: new AbortController().signal, deadlineAt: Date.now() + 10_000 },
+    )
+    await expect(respawnHandle.result).resolves.toEqual({
+      nativeSessionId: sidB1,
+      status: 'ok',
+      trajectoryId: fixtureB1.trajectoryId,
+      stepCount: 0,
+    })
+    await respawnHandle.physical
+    const statsAfterRespawn = getNodeAgyStorageChildStatsForTesting()
+    expect(statsAfterRespawn.started).toBe(statsBefore.started + 2)
+    const respawnPid = statsAfterRespawn.lastPid
+    expect(respawnPid).not.toBe(warmPid)
+    expect(statsAfterRespawn.live).toBe(1)
+
+    // 5. Invalid DB (missing `steps` table) on the warm worker retires it irreversibly!
+    const invalidSid = randomUUID()
+    const invalidDb = new Database(join(rootA, 'conversations', `${invalidSid}.db`))
+    try {
+      invalidDb.exec(
+        'CREATE TABLE "trajectory_meta" ("trajectory_id" TEXT PRIMARY KEY, "cascade_id" TEXT NOT NULL);',
+      )
+      invalidDb
+        .prepare('INSERT INTO "trajectory_meta" ("trajectory_id", "cascade_id") VALUES (?, ?)')
+        .run(randomUUID(), invalidSid)
+    } finally {
+      invalidDb.close()
+    }
+    const invalidHandle = runner.start(
+      {
+        action: 'read-agy-trajectory-identity',
+        cwd,
+        storageRoot: rootA,
+        nativeSessionId: invalidSid,
+      },
+      { signal: new AbortController().signal, deadlineAt: Date.now() + 10_000 },
+    )
+    await expect(invalidHandle.result).resolves.toEqual({
+      nativeSessionId: invalidSid,
+      status: 'invalid',
+    })
+    await invalidHandle.physical
+    expect(getNodeAgyStorageChildStatsForTesting().live).toBe(0)
+    expect(nativeWorkingMemoryDiagnostics().chargedBytes).toBe(memBefore)
+
+    // 6. Next clean read spawns a 3rd distinct PID, and runner.dispose() reaps it cleanly.
+    const thirdHandle = runner.start(
+      { action: 'read-agy-trajectory-identity', cwd, storageRoot: rootB, nativeSessionId: sidB1 },
+      { signal: new AbortController().signal, deadlineAt: Date.now() + 10_000 },
+    )
+    await expect(thirdHandle.result).resolves.toEqual({
+      nativeSessionId: sidB1,
+      status: 'ok',
+      trajectoryId: fixtureB1.trajectoryId,
+      stepCount: 0,
+    })
+    await thirdHandle.physical
+    const statsAfterThird = getNodeAgyStorageChildStatsForTesting()
+    expect(statsAfterThird.started).toBe(statsBefore.started + 3)
+    expect(statsAfterThird.lastPid).not.toBe(respawnPid)
+    expect(statsAfterThird.live).toBe(1)
+
+    await runner.dispose()
+    expect(getNodeAgyStorageChildStatsForTesting().live).toBe(0)
+    expect(nativeWorkingMemoryDiagnostics().chargedBytes).toBe(memBefore)
+    const trafficSnap = runnerTraffic.snapshots()[0]
+    expect(trafficSnap?.complete).toBe(true)
+    expect(trafficSnap?.startedTransports).toBe(3)
+    expect(trafficSnap?.settledTransports).toBe(3)
+  } finally {
+    await runner.dispose()
   }
 })

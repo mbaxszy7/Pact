@@ -8237,33 +8237,38 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
     const baseTransport = new NodeChildProcessAgyStorageTransport()
     const gatedTransport: AgyStorageTransport = {
       generation: baseTransport.generation,
-      async open(req) {
+      open: (req) => baseTransport.open(req),
+      openIdentityRequest: (req) => {
         workerSpawnedCount += 1
-        const session = await baseTransport.open(req)
+        const lease = baseTransport.openIdentityRequest(req)
         const isFirst = workerSpawnedCount === 1
         if (isFirst) {
-          childPid = session.pid
-          void session.exited.finally(() => {
+          childPid = lease.pid
+          void lease.workerExited.finally(() => {
             workerExited = true
           })
         }
         if (!isFirst) {
-          return session
+          return lease
         }
         return {
-          ...session,
-          port: {
-            onMessage: (listener) => session.port.onMessage(listener),
-            close: () => session.port.close(),
+          ...lease,
+          opened: lease.opened.then((port) => ({
+            onMessage: (listener) => port.onMessage(listener),
+            close: () => port.close(),
             postMessage: (msg) => {
-              childEnteredBarrier = true
-              void barrierGate.then(() => {
-                childResumedBarrier = true
-                session.port.postMessage(msg)
-                return undefined
-              })
+              if (Reflect.get(msg, 'type') === 'request') {
+                childEnteredBarrier = true
+                void barrierGate.then(() => {
+                  childResumedBarrier = true
+                  port.postMessage(msg)
+                  return undefined
+                })
+                return
+              }
+              port.postMessage(msg)
             },
-          },
+          })),
         }
       },
       dispose: () => baseTransport.dispose(),
@@ -8354,11 +8359,15 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
 
       const run1Events = await run1Promise
       expect(childResumedBarrier).toBe(true)
-      await waitUntilCondition(() => workerExited && activeWorkerReservations === 0)
+      // Clean idle reusable identity worker releases its 128 MiB Utility reservation immediately while staying warm until dispose!
+      await waitUntilCondition(() => activeWorkerReservations === 0)
+      expect(workerExited).toBe(false)
       expect(check5ChunkErrors.every((e) => e === undefined)).toBe(true)
       expect(check5SrcError).toBeUndefined()
       expect(run1Events.at(-1)).toMatchObject({ type: 'turn.completed', outcome: 'completed' })
       expect(publishedLargePlans).toEqual([largeChunkText.repeat(45)])
+      await adapter1.dispose()
+      await waitUntilCondition(() => workerExited)
     } finally {
       releaseBarrier()
       configureDefaultAgyStorageTransport(undefined)

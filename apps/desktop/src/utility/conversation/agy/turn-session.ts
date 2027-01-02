@@ -73,7 +73,9 @@ import { AgyPermissionFrameSync, AgyPrePromptIngressDrainer } from './turn-ingre
 import {
   AGY_CONTROL_DRAIN_HANDOFF_MS,
   AGY_MAX_TOOL_STATE_BYTES,
+  AGY_MCP_CORRELATION_WAIT_MS,
   AGY_PHYSICAL_SETTLEMENT_GRACE_MS,
+  AGY_PRE_PROMPT_IDENTITY_DEADLINE_MS,
   AGY_SESSION_METADATA_UPDATES,
   asString,
   awaitPhysicalCompletionBounded,
@@ -87,11 +89,8 @@ import {
 } from './types'
 
 /**
- * Explicit TurnSession FSM for a single Antigravity ACP Turn execution.
- *
- * Drives RunLifecycleKernel across PreLease -> BootstrappingSession ->
- * ReadyToDispatch -> DispatchedStreaming -> TerminalObserved | AbortRequested ->
- * DrainingEffects -> Settled, while preserving Antigravity invariants A1-A5.
+ * Drives one Antigravity ACP turn through RunLifecycleKernel, from lease acquisition
+ * and bootstrap through dispatch, streaming and effects settlement (A1-A5).
  */
 export class AgyTurnSession {
   readonly kernel: RunLifecycleKernel
@@ -266,13 +265,14 @@ export class AgyTurnSession {
       }
     }
 
-    const loadHostTrajectoryIdentity = (loadSignal: AbortSignal) =>
+    const loadHostTrajectoryIdentity = (loadSignal: AbortSignal, deadlineAt?: number) =>
       this.runtime.bootstrap.loadHostTrajectoryIdentity({
         resolvedSessionId,
         cwd: lease?.canonicalCwd ?? input.cwd,
         observationSignal: observation.signal,
         callerSignal: signal,
         loadSignal,
+        deadlineAt,
       })
 
     const mcpServer = new AgyRunMcpServer({
@@ -289,13 +289,15 @@ export class AgyTurnSession {
       getExecutionId: () => activeRun?.providerExecutionId,
       getRootStepIdx: () => activeRun?.rootStepIdx,
       hasZeroTurnStepBoundary: () => createdFreshSession,
-      tryLoadHostTrajectoryId: async () => {
+      tryLoadHostTrajectoryId: async (remainingMs = AGY_MCP_CORRELATION_WAIT_MS) => {
+        const budgetMs = Math.max(0, Math.min(AGY_MCP_CORRELATION_WAIT_MS, remainingMs))
+        if (budgetMs <= 0) return undefined
         const res = await loadHostTrajectoryIdentity(
-          AbortSignal.any([observation.signal, AbortSignal.timeout(500)]),
-        ).catch(() => ({ status: 'transient_churn' as const }))
-        return res.status === 'ok'
-          ? { trajectoryId: res.trajectoryId, stepCount: res.stepCount }
-          : undefined
+          AbortSignal.any([signal, observation.signal, AbortSignal.timeout(budgetMs)]),
+          Date.now() + budgetMs,
+        ).catch(() => undefined)
+        if (res?.status !== 'ok') return undefined
+        return { trajectoryId: res.trajectoryId, stepCount: res.stepCount }
       },
       bindingGeneration: input.bindingGeneration ?? 1,
       isRootCurrent: () =>
@@ -1323,12 +1325,15 @@ export class AgyTurnSession {
       this.runtime.activeRuns.set(input.runId, activeRun)
 
       if (mcpServer.hasTools) {
+        const deadlineAt = Date.now() + AGY_PRE_PROMPT_IDENTITY_DEADLINE_MS
+        const timeout = AbortSignal.timeout(AGY_PRE_PROMPT_IDENTITY_DEADLINE_MS)
         const hostTrajectory = await this.runtime.bootstrap.loadHostTrajectoryIdentityBeforePrompt({
           resolvedSessionId,
           cwd: lease.canonicalCwd,
           observationSignal: observation.signal,
           callerSignal: signal,
-          loadSignal: AbortSignal.any([runSignal, observation.signal, AbortSignal.timeout(2_500)]),
+          deadlineAt,
+          loadSignal: AbortSignal.any([runSignal, observation.signal, timeout]),
         })
         this.runtime.bootstrap.applyPrePromptHostTrajectory({
           hostTrajectory,

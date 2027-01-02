@@ -1974,6 +1974,7 @@ function readFastIdentityFromCommittedImage(
  * `-wal` or `-shm` sidefiles in `conversations/`, and NEVER opening `new Database(sourcePath)`.
  */
 export function readAgyTrajectoryIdentityDetailed(input: {
+  readonly onMaterializeFallback?: () => void
   readonly appDataDir: string
   readonly nativeSessionId: string
   readonly signal?: AbortSignal
@@ -2029,6 +2030,7 @@ export function readAgyTrajectoryIdentityDetailed(input: {
           if (fast.kind === 'ok' || fast.kind === 'invalid') {
             return fast
           }
+          input.onMaterializeFallback?.()
           const snapshot = image.materializePrivateSnapshot({
             maxSnapshotBytes: MAX_FALLBACK_SNAPSHOT_TOTAL_BYTES,
             snapshotParentTempDir: resolveSnapshotParentTempDir(),

@@ -7,6 +7,14 @@ import { isAbsolute, join, resolve } from 'node:path'
 import type { AgentNativeForkWitness } from '@pact/agent-runtime'
 
 import {
+  AGY_STORAGE_MAX_OPERATION_DEADLINE_MS,
+  AGY_STORAGE_IDENTITY_IDLE_TTL_MS,
+  agyStorageReleaseResponseSchema,
+  agyStorageReleaseRequestSchema,
+  agyStorageRetireRequestSchema,
+  agyStorageWorkerClosedEventSchema,
+  type AgyStorageWorkerClosedEvent,
+  type AgyStorageWorkerKey,
   agyStorageCancelRequestSchema,
   agyStorageChildToUtilityMessageSchema,
   agyStorageClosedEventSchema,
@@ -35,10 +43,9 @@ import {
 } from '@pact/shared/logical-ipc-traffic'
 
 import { AgentExecutionError } from './agent-execution-error'
+import { AgyIdentityQueue, type IdentityLease, type IdentityOpen } from './agy-identity-queue'
 import { NativeWorkingMemory, NATIVE_OWNER_WORKING_BYTES } from './native-working-memory'
 
-const MAX_IDENTITY_DEADLINE_MS = 3_000
-const MAX_OPERATION_DEADLINE_MS = 10_000
 const KILL_GRACE_MS = 2_000
 const POST_RESULT_EXIT_GRACE_MS = 2_000
 const POST_EXIT_PORT_DRAIN_MS = 50
@@ -76,10 +83,10 @@ export interface AgyStorageControl {
 export interface AgyStorageHandle<T> {
   readonly result: Promise<T>
   readonly physical: Promise<void>
-  cancel(): void
+  cancel(reason?: AgyStorageCancelReason): void
 }
 
-interface AgyStorageJobPort {
+export interface AgyStorageJobPort {
   onMessage(listener: (message: unknown) => void): void
   postMessage(message: object): void
   close(): void
@@ -95,6 +102,7 @@ export interface AgyStorageOpenedSession {
 export interface AgyStorageTransport {
   readonly generation: string
   open(request: AgyStorageOpenRequest): Promise<AgyStorageOpenedSession>
+  openIdentityRequest?(request: IdentityOpen): IdentityLease
   dispose?(): void
 }
 
@@ -183,12 +191,6 @@ function resolveStorageRootForCleanup(storageRoot?: string): string | undefined 
   const home = process.env['HOME']?.trim() || process.env['USERPROFILE']?.trim() || homedir()
   const fallback = resolve(join(home, '.gemini', 'antigravity-cli'))
   return isAbsolute(fallback) ? fallback : undefined
-}
-
-function maxDeadlineForAction(action: AgyStorageAction): number {
-  return action === 'read-agy-trajectory-identity'
-    ? MAX_IDENTITY_DEADLINE_MS
-    : MAX_OPERATION_DEADLINE_MS
 }
 
 class UnknownStateOpenError extends Error {
@@ -357,6 +359,109 @@ function wrapElectronMessagePort(port: ElectronMessagePortLike): AgyStorageJobPo
  * Main brokers child startup and transfers one dedicated `MessagePort` per storage job.
  */
 export class ElectronParentPortAgyStorageTransport implements AgyStorageTransport {
+  private identity:
+    | {
+        key: AgyStorageWorkerKey
+        exit: PromiseWithResolvers<AgyStorageWorkerClosedEvent | undefined>
+        warm: boolean
+        retiring: boolean
+        current:
+          | {
+              jobKey: AgyStorageJobKey
+              opened: PromiseWithResolvers<AgyStorageJobPort>
+              release?: PromiseWithResolvers<boolean>
+              pending: boolean
+            }
+          | undefined
+      }
+    | undefined
+
+  openIdentityRequest(request: IdentityOpen): IdentityLease {
+    const { workerKey, jobKey } = request
+    const parsed = agyStorageOpenRequestSchema.parse(request)
+    if (
+      this.disposed ||
+      !parsed.workerKey ||
+      workerKey.generation !== this.generation ||
+      this.identity?.current ||
+      this.identity?.retiring ||
+      (this.identity && this.identity.key.workerId !== workerKey.workerId)
+    ) {
+      throw new Error('Antigravity identity worker is unavailable.')
+    }
+    const worker = this.identity ?? {
+      key: workerKey,
+      exit: Promise.withResolvers<AgyStorageWorkerClosedEvent | undefined>(),
+      retiring: false,
+      warm: false,
+      current: undefined,
+    }
+    const opened = Promise.withResolvers<AgyStorageJobPort>()
+    const current = { jobKey, opened, pending: true }
+    const warm = Boolean(this.identity)
+    this.identity = worker
+    worker.current = current
+    try {
+      this.parentPort.postMessage({ ...parsed, ...(warm ? { reuseOnly: true } : {}) })
+    } catch (error) {
+      worker.current = undefined
+      if (!warm) {
+        this.identity = undefined
+        worker.exit.resolve(undefined)
+      }
+      throw error
+    }
+    return {
+      get stopping() {
+        return worker.retiring
+      },
+      opened: opened.promise,
+      workerExited: worker.exit.promise,
+      cancel: (reason) => {
+        if (this.identity === worker && worker.current === current) this.sendCancel(jobKey, reason)
+      },
+      retire: (reason) => {
+        if (this.identity === worker && (!worker.current || worker.current === current))
+          this.retireIdentity(reason)
+      },
+      release: () => {
+        const active = this.identity?.current
+        if (!active || active !== current || active.pending || active.release || worker.retiring)
+          return Promise.resolve(false)
+        const release = Promise.withResolvers<boolean>()
+        active.release = release
+        try {
+          this.parentPort.postMessage(
+            agyStorageReleaseRequestSchema.parse({
+              type: 'agy-storage.release.request',
+              workerKey,
+              jobKey,
+            }),
+          )
+        } catch {
+          release.resolve(false)
+        }
+        return release.promise
+      },
+    }
+  }
+
+  private retireIdentity(reason: AgyStorageCancelReason): void {
+    const worker = this.identity
+    if (!worker || worker.retiring) return
+    worker.retiring = true
+    try {
+      this.parentPort.postMessage(
+        agyStorageRetireRequestSchema.parse({
+          type: 'agy-storage.retire.request',
+          workerKey: worker.key,
+          reason,
+        }),
+      )
+    } catch {
+      // Retain the exit waiter. A failed post cannot establish physical exit.
+    }
+  }
   readonly generation = randomUUID()
   private readonly pendingOpens = new Map<string, PendingParentPortOpen>()
   private readonly activeExits = new Map<
@@ -376,6 +481,8 @@ export class ElectronParentPortAgyStorageTransport implements AgyStorageTranspor
       return Promise.reject(new Error('Antigravity storage transport is disposed.'))
     }
     const parsed = agyStorageOpenRequestSchema.parse(request)
+    if (parsed.workerKey || parsed.action === 'read-agy-trajectory-identity')
+      return Promise.reject(new Error('Reusable identity requests require an exclusive lease.'))
     const id = formatJobKeyId(parsed.jobKey)
     if (this.pendingOpens.has(id) || this.activeExits.has(id)) {
       return Promise.reject(new Error('Duplicate Antigravity storage job key.'))
@@ -411,10 +518,100 @@ export class ElectronParentPortAgyStorageTransport implements AgyStorageTranspor
       return false
     }
 
+    const worker = this.identity
+    const identityJob = worker?.current
+    if (data.type === 'agy-storage.worker.closed.event') {
+      const parsed = agyStorageWorkerClosedEventSchema.safeParse(data)
+      if (
+        parsed.success &&
+        worker &&
+        parsed.data.workerKey.generation === this.generation &&
+        parsed.data.workerKey.workerId === worker.key.workerId &&
+        (!parsed.data.jobKey || (identityJob && sameJobKey(parsed.data.jobKey, identityJob.jobKey)))
+      ) {
+        worker.retiring = true
+        this.identity = undefined
+        identityJob?.opened.reject(
+          parsed.data.jobKey
+            ? new Error('Antigravity identity worker exited during startup.')
+            : Object.assign(new Error('Antigravity identity worker exited while idle.'), {
+                code: 'WORKER_EXITED',
+              }),
+        )
+        identityJob?.release?.resolve(false)
+        worker.exit.resolve(parsed.data)
+      }
+      return true
+    }
+    if (data.type === 'agy-storage.release.response') {
+      const parsed = agyStorageReleaseResponseSchema.safeParse(data)
+      if (
+        parsed.success &&
+        worker &&
+        identityJob?.release &&
+        sameJobKey(parsed.data.jobKey, identityJob.jobKey) &&
+        parsed.data.workerKey.generation === this.generation &&
+        parsed.data.workerKey.workerId === worker.key.workerId
+      ) {
+        const ok = parsed.data.ok && !worker.retiring
+        if (ok) worker.current = undefined
+        identityJob.release.resolve(ok)
+      }
+      return true
+    }
+
     if (data.type === 'agy-storage.open.response') {
       const parsed = agyStorageOpenResponseSchema.safeParse(data)
       if (!parsed.success) return true
       const id = formatJobKeyId(parsed.data.jobKey)
+      if (worker && identityJob && sameJobKey(identityJob.jobKey, parsed.data.jobKey)) {
+        if (
+          !identityJob.pending ||
+          (!parsed.data.ok &&
+            parsed.data.workerKey &&
+            (parsed.data.workerKey.workerId !== worker.key.workerId ||
+              parsed.data.workerKey.generation !== worker.key.generation))
+        ) {
+          ports?.[0]?.close()
+          return true
+        }
+        identityJob.pending = false
+        if (!parsed.data.ok) {
+          identityJob.opened.reject(
+            Object.assign(new Error(parsed.data.message), {
+              code: parsed.data.code,
+              admitted: Boolean(parsed.data.workerKey),
+            }),
+          )
+          if (!parsed.data.workerKey && !worker.warm) {
+            this.identity = undefined
+            worker.exit.resolve(undefined)
+          } else this.retireIdentity('protocol_error')
+        } else {
+          const port = ports?.[0]
+          if (port && !worker.retiring) {
+            try {
+              identityJob.opened.resolve(wrapElectronMessagePort(port))
+              worker.warm = true
+              return true
+            } catch {
+              // Main admitted the job even if the transferred port could not start.
+            }
+          }
+          identityJob.opened.reject(
+            Object.assign(new Error('Antigravity identity worker port unavailable.'), {
+              code: 'PORT_UNAVAILABLE',
+            }),
+          )
+          this.retireIdentity('protocol_error')
+          try {
+            port?.close()
+          } catch {
+            /* A broken port cannot confirm worker exit. */
+          }
+        }
+        return true
+      }
       const pending = this.pendingOpens.get(id)
       if (!pending) {
         const active = this.activeExits.get(id)
@@ -505,6 +702,8 @@ export class ElectronParentPortAgyStorageTransport implements AgyStorageTranspor
 
   dispose(): void {
     this.disposed = true
+    this.retireIdentity('disposed')
+    this.identity?.current?.opened.reject(new Error('Antigravity identity transport is closing.'))
     for (const [id, pending] of this.pendingOpens) {
       this.pendingOpens.delete(id)
       // Retain exit waiter until Main sends either closed.event or pre-spawn open.response ok:false.
@@ -594,11 +793,179 @@ function resolveDefaultNodeChildScriptPath(): string {
 
 /**
  * Isolated OS child-process transport using Node `child_process.fork` for Vitest and
- * non-Electron native-harness execution. Each job runs in its own real OS PID.
+ * non-Electron native-harness execution. Only identity requests may share a PID.
  */
 export class NodeChildProcessAgyStorageTransport implements AgyStorageTransport {
   readonly generation = randomUUID()
   private readonly activeChildren = new Set<ChildProcess>()
+  private identity:
+    | {
+        key: AgyStorageWorkerKey
+        child: ChildProcess
+        current: AgyStorageJobKey | undefined
+        timer: ReturnType<typeof setTimeout> | undefined
+        stopping: boolean
+        exit: PromiseWithResolvers<AgyStorageWorkerClosedEvent | undefined>
+        retire: (reason?: AgyStorageCancelReason) => void
+      }
+    | undefined
+
+  private startIdentityWorker(key: AgyStorageWorkerKey) {
+    const child = fork(this.scriptPathProvider?.() ?? resolveDefaultNodeChildScriptPath(), [], {
+      execArgv: [],
+      env: buildSanitizedNodeChildEnv(),
+      stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+    })
+    child.stderr?.resume()
+    nodeChildStats.live++
+    nodeChildStats.started++
+    nodeChildStats.lastPid = child.pid
+    let reason: AgyStorageCancelReason | undefined
+    const worker: NonNullable<NodeChildProcessAgyStorageTransport['identity']> = {
+      child,
+      key,
+      current: undefined,
+      stopping: false,
+      timer: undefined,
+      exit: Promise.withResolvers<AgyStorageWorkerClosedEvent | undefined>(),
+      retire: (cause) => {
+        if (this.identity !== worker || worker.stopping) return
+        reason = cause
+        worker.stopping = true
+        clearTimeout(worker.timer)
+        worker.timer = setTimeout(() => {
+          if (this.identity !== worker) return
+          try {
+            child.kill('SIGKILL')
+          } catch {
+            /* Wait for confirmed exit. */
+          }
+        }, KILL_GRACE_MS)
+        worker.timer.unref()
+        try {
+          child.kill('SIGTERM')
+        } catch {
+          /* Retain slot through escalation. */
+        }
+      },
+    }
+    this.identity = worker
+    const exited = (exitCode: number | null, signal: NodeJS.Signals | null): void => {
+      if (this.identity !== worker) return
+      worker.stopping = true
+      clearTimeout(worker.timer)
+      this.identity = undefined
+      nodeChildStats.live--
+      worker.exit.resolve(
+        agyStorageWorkerClosedEventSchema.parse({
+          type: 'agy-storage.worker.closed.event',
+          workerKey: key,
+          ...(worker.current ? { jobKey: worker.current } : {}),
+          exitCode,
+          signal,
+          timedOut: reason === 'timeout',
+          cancelled: reason !== undefined && reason !== 'timeout',
+        }),
+      )
+    }
+    child.once('exit', exited)
+    child.on('error', () => {
+      if (child.pid === undefined) exited(null, null)
+      else worker.retire('protocol_error')
+    })
+    child.once('spawn', () => {
+      nodeChildStats.lastPid = child.pid
+      if (worker.stopping) {
+        try {
+          child.kill('SIGTERM')
+        } catch {
+          /* Retain the existing exit waiter. */
+        }
+      }
+    })
+    return worker
+  }
+
+  openIdentityRequest(request: IdentityOpen): IdentityLease {
+    const parsed = agyStorageOpenRequestSchema.parse(request)
+    const { workerKey, jobKey } = request
+    if (
+      this.disposed ||
+      !parsed.workerKey ||
+      workerKey.generation !== this.generation ||
+      this.identity?.stopping ||
+      this.identity?.current ||
+      (this.identity && this.identity.key.workerId !== workerKey.workerId)
+    ) {
+      throw new Error('Antigravity identity worker is unavailable.')
+    }
+    const remaining = Math.min(
+      AGY_STORAGE_MAX_OPERATION_DEADLINE_MS,
+      request.deadlineAt - Date.now(),
+    )
+    if (remaining <= 0) throw createTimeoutError()
+    const worker = this.identity ?? this.startIdentityWorker(workerKey)
+    const { child } = worker
+    clearTimeout(worker.timer)
+    worker.current = jobKey
+    worker.timer = setTimeout(() => worker.retire('timeout'), remaining)
+    worker.timer.unref()
+    const listeners = new Set<(message: unknown) => void>()
+    const ownsLease = () =>
+      this.identity === worker && worker.current === jobKey && !worker.stopping
+    const port: AgyStorageJobPort = {
+      onMessage(listener) {
+        listeners.add(listener)
+        child.on('message', listener)
+      },
+      postMessage(message) {
+        if (!ownsLease() || !child.connected) throw new Error('Antigravity identity IPC is closed.')
+        child.send(message)
+      },
+      close() {
+        for (const listener of listeners) child.off('message', listener)
+        listeners.clear()
+      },
+    }
+    try {
+      child.send(
+        agyStorageInitMessageSchema.parse({
+          type: 'init',
+          workerKey,
+          reusable: true,
+          jobKey,
+          action: request.action,
+          deadlineAt: request.deadlineAt,
+        }),
+      )
+    } catch {
+      worker.retire('protocol_error')
+    }
+    return {
+      get stopping() {
+        return worker.stopping
+      },
+      opened: Promise.resolve(port),
+      workerExited: worker.exit.promise,
+      ...(child.pid !== undefined ? { pid: child.pid } : {}),
+      cancel: (reason) => {
+        if (ownsLease()) worker.retire(reason)
+      },
+      retire: (reason) => {
+        if (!worker.current || ownsLease()) worker.retire(reason)
+      },
+      release: () => {
+        if (!ownsLease() || !child.connected || Date.now() >= request.deadlineAt)
+          return Promise.resolve(false)
+        clearTimeout(worker.timer)
+        port.close()
+        worker.current = undefined
+        worker.timer = setTimeout(() => worker.retire(), AGY_STORAGE_IDENTITY_IDLE_TTL_MS)
+        worker.timer.unref()
+        return Promise.resolve(true)
+      },
+    }
+  }
   private disposed = false
 
   constructor(private readonly scriptPathProvider?: () => string) {}
@@ -608,7 +975,12 @@ export class NodeChildProcessAgyStorageTransport implements AgyStorageTransport 
       return Promise.reject(new Error('Antigravity storage transport is disposed.'))
     }
     const parsed = agyStorageOpenRequestSchema.parse(request)
-    const remainingMs = parsed.deadlineAt - Date.now()
+    if (parsed.workerKey || parsed.action === 'read-agy-trajectory-identity')
+      return Promise.reject(new Error('Reusable identity requests require an exclusive lease.'))
+    const remainingMs = Math.min(
+      AGY_STORAGE_MAX_OPERATION_DEADLINE_MS,
+      parsed.deadlineAt - Date.now(),
+    )
     if (remainingMs <= 0) {
       return Promise.reject(
         Object.assign(new Error('Antigravity storage request deadline already expired.'), {
@@ -792,6 +1164,7 @@ export class NodeChildProcessAgyStorageTransport implements AgyStorageTransport 
 
   dispose(): void {
     this.disposed = true
+    this.identity?.retire('disposed')
     for (const child of this.activeChildren) {
       try {
         child.kill('SIGKILL')
@@ -824,25 +1197,30 @@ interface TrackedActiveJob {
 }
 
 /**
- * Utility-side runner for isolated single-operation Antigravity storage jobs.
+ * Utility-side runner for exclusive identity leases and isolated single-operation jobs.
  *
  * Reserves 128 MiB (`NATIVE_OWNER_WORKING_BYTES`) working memory, installs exit/cancel/cleanup/
  * `physical` settlement BEFORE notifying physical operation observers (so observer throws still
  * cancel and reap the child PID), enforces `deadlineAt`, and settles `physical` + releases memory
- * reservation ONLY after confirmed physical child exit, in-flight callbacks, and staging cleanup.
+ * reservation after clean identity release or confirmed child exit and callback/staging cleanup.
  */
 export class AgyStorageRunner {
   private readonly activeJobs = new Set<TrackedActiveJob>()
   private readonly physicalObservers = new Set<
     (signal: AbortSignal, physical: Promise<void>) => void
   >()
+  private readonly identities = new AgyIdentityQueue(
+    createAbortError,
+    createTimeoutError,
+    (signal, physical) => this.notifyPhysicalObservers(signal, physical),
+  )
   private readonly fallbackNodeTransport = new NodeChildProcessAgyStorageTransport()
   private disposed = false
 
   constructor(private readonly options: AgyStorageRunnerOptions = {}) {}
 
   get active(): boolean {
-    return this.activeJobs.size > 0
+    return this.activeJobs.size > 0 || this.identities.active
   }
 
   addPhysicalOperationObserver(
@@ -876,16 +1254,28 @@ export class AgyStorageRunner {
         cancel: () => undefined,
       }
     }
-    if (this.disposed || control.signal.aborted) {
+    if (this.disposed) {
       return {
         result: Promise.reject(createAbortError()),
         physical: Promise.resolve(),
         cancel: () => undefined,
       }
     }
+    const signalAbortError = (): unknown =>
+      parsedRequest.data.action === 'read-agy-trajectory-identity' &&
+      control.signal.reason !== undefined
+        ? control.signal.reason
+        : createAbortError()
+    if (control.signal.aborted) {
+      return {
+        result: Promise.reject(signalAbortError()),
+        physical: Promise.resolve(),
+        cancel: () => undefined,
+      }
+    }
     const now = Date.now()
     const initialRemainingMs = Math.min(
-      maxDeadlineForAction(parsedRequest.data.action),
+      AGY_STORAGE_MAX_OPERATION_DEADLINE_MS,
       control.deadlineAt - now,
     )
     if (initialRemainingMs <= 0) {
@@ -916,6 +1306,18 @@ export class AgyStorageRunner {
       (parsedRequest.data.awaitCandidateCommit === true || Boolean(callbacks?.onCandidate))
 
     const transport = this.resolveTransport()
+    if (
+      parsedRequest.data.action === 'read-agy-trajectory-identity' &&
+      transport.openIdentityRequest
+    ) {
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- The validated request discriminant selects the identity result.
+      return this.identities.start(
+        parsedRequest.data,
+        { signal: control.signal, deadlineAt: effectiveDeadlineAt },
+        transport,
+        this.options.ipcTraffic?.collector('utility-native-fork'),
+      ) as AgyStorageHandle<AgyStorageResultByAction[K]>
+    }
     const jobKey: AgyStorageJobKey = {
       version: 1,
       generation: transport.generation,
@@ -1128,7 +1530,7 @@ export class AgyStorageRunner {
     }
 
     const onSignalAbort = (): void => {
-      cancelJob('aborted', createAbortError())
+      cancelJob('aborted', signalAbortError())
     }
 
     const trackedJob: TrackedActiveJob = {
@@ -1249,6 +1651,10 @@ export class AgyStorageRunner {
       }
 
       const msg = parsed.data
+      if (msg.type === 'ready') {
+        cancelJob('protocol_error', new Error('Unexpected reusable worker acknowledgement.'))
+        return
+      }
       if (msg.type === 'candidate') {
         const typedInput: AgyStorageRequestPayload = effectiveInput
         if (
@@ -1535,7 +1941,7 @@ export class AgyStorageRunner {
     return {
       result: resultDeferred.promise,
       physical: physicalDeferred.promise,
-      cancel: () => cancelJob('aborted', createAbortError()),
+      cancel: (reason = 'aborted') => cancelJob(reason),
     }
   }
 
@@ -1545,8 +1951,10 @@ export class AgyStorageRunner {
     for (const job of current) {
       job.cancel('disposed')
     }
-    if (current.length === 0) return
-    const allSettled = Promise.all(current.map((job) => job.physical)).then(() => true)
+    const allSettled = Promise.all([
+      this.identities.dispose(),
+      ...current.map((job) => job.physical),
+    ]).then(() => true)
     if (deadlineAt === undefined) {
       await allSettled
       return

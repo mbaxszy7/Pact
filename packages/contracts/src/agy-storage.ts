@@ -19,6 +19,10 @@ export const AGY_STORAGE_HISTORY_BYTES = NATIVE_FORK_BYTES
 export const AGY_STORAGE_MAX_RECORDS = NATIVE_FORK_RECORDS
 export const AGY_STORAGE_WITNESS_BYTES = NATIVE_FORK_WITNESS_BYTES
 export const AGY_STORAGE_MAX_PB_BYTES = 64 * 1024 * 1024
+export const AGY_STORAGE_MAX_OPERATION_DEADLINE_MS = 10_000
+export const AGY_STORAGE_IDENTITY_IDLE_TTL_MS = 5 * 60 * 1000
+export const AGY_STORAGE_IDENTITY_MAX_QUEUE_ITEMS = 16
+export const AGY_STORAGE_IDENTITY_MAX_QUEUE_BYTES = 1024 * 1024
 export const AGY_STORAGE_MAX_WORKING_BYTES = 128 * 1024 * 1024
 export const AGY_STORAGE_MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 export const AGY_STORAGE_MAX_REBUILD_CHUNKS = 4_096
@@ -202,6 +206,13 @@ export const agyStorageJobKeySchema = z.strictObject({
 })
 export type AgyStorageJobKey = z.infer<typeof agyStorageJobKeySchema>
 
+export const agyStorageWorkerKeySchema = z.strictObject({
+  version: z.literal(1),
+  generation: z.uuid(),
+  workerId: z.uuid(),
+})
+export type AgyStorageWorkerKey = z.infer<typeof agyStorageWorkerKeySchema>
+
 export const agyRebuildInitializationWitnessSchema = z.strictObject({
   kind: z.literal('agy_rebuild_v1'),
   nativeSessionId: nativeId,
@@ -235,13 +246,21 @@ export const agyStorageCancelReasonSchema = z.enum([
 ])
 export type AgyStorageCancelReason = z.infer<typeof agyStorageCancelReasonSchema>
 
-export const agyStorageOpenRequestSchema = z.strictObject({
-  type: z.literal('agy-storage.open.request'),
-  jobKey: agyStorageJobKeySchema,
-  action: agyStorageActionSchema,
-  deadlineAt: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
-  workingBytes: z.number().int().positive().max(AGY_STORAGE_MAX_WORKING_BYTES),
-})
+export const agyStorageOpenRequestSchema = z
+  .strictObject({
+    type: z.literal('agy-storage.open.request'),
+    jobKey: agyStorageJobKeySchema,
+    action: agyStorageActionSchema,
+    deadlineAt: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+    workingBytes: z.number().int().positive().max(AGY_STORAGE_MAX_WORKING_BYTES),
+    workerKey: agyStorageWorkerKeySchema.optional(),
+    reuseOnly: z.literal(true).optional(),
+  })
+  .refine(({ workerKey, action, jobKey, reuseOnly }) =>
+    workerKey === undefined
+      ? !reuseOnly
+      : action === 'read-agy-trajectory-identity' && workerKey.generation === jobKey.generation,
+  )
 export type AgyStorageOpenRequest = z.infer<typeof agyStorageOpenRequestSchema>
 
 export const agyStorageOpenOkResponseSchema = z.strictObject({
@@ -255,6 +274,8 @@ export const agyStorageOpenErrorResponseSchema = z.strictObject({
   ok: z.literal(false),
   jobKey: agyStorageJobKeySchema,
   code: agyStorageOpenErrorCodeSchema,
+  // A startup error can precede physical exit. Absence means admission was rejected.
+  workerKey: agyStorageWorkerKeySchema.optional(),
   message: z.string().min(1).max(1024),
 })
 
@@ -281,12 +302,54 @@ export const agyStorageClosedEventSchema = z.strictObject({
 })
 export type AgyStorageClosedEvent = z.infer<typeof agyStorageClosedEventSchema>
 
-export const agyStorageInitMessageSchema = z.strictObject({
-  type: z.literal('init'),
+export const agyStorageReleaseRequestSchema = z.strictObject({
+  type: z.literal('agy-storage.release.request'),
+  workerKey: agyStorageWorkerKeySchema,
   jobKey: agyStorageJobKeySchema,
-  action: agyStorageActionSchema,
-  deadlineAt: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
 })
+export type AgyStorageReleaseRequest = z.infer<typeof agyStorageReleaseRequestSchema>
+export const agyStorageReleaseResponseSchema = z.strictObject({
+  type: z.literal('agy-storage.release.response'),
+  workerKey: agyStorageWorkerKeySchema,
+  jobKey: agyStorageJobKeySchema,
+  ok: z.boolean(),
+  reason: z.string().min(1).max(256).optional(),
+})
+export type AgyStorageReleaseResponse = z.infer<typeof agyStorageReleaseResponseSchema>
+export const agyStorageRetireRequestSchema = z.strictObject({
+  type: z.literal('agy-storage.retire.request'),
+  workerKey: agyStorageWorkerKeySchema,
+  reason: agyStorageCancelReasonSchema,
+})
+export type AgyStorageRetireRequest = z.infer<typeof agyStorageRetireRequestSchema>
+export const agyStorageWorkerClosedEventSchema = agyStorageClosedEventSchema.extend({
+  type: z.literal('agy-storage.worker.closed.event'),
+  workerKey: agyStorageWorkerKeySchema,
+  jobKey: agyStorageJobKeySchema.optional(),
+})
+export type AgyStorageWorkerClosedEvent = z.infer<typeof agyStorageWorkerClosedEventSchema>
+
+// Sent on the dedicated job port after the child actually consumed result_ack.
+export const agyStoragePortReadyMessageSchema = z.strictObject({
+  type: z.literal('ready'),
+  workerKey: agyStorageWorkerKeySchema,
+  jobKey: agyStorageJobKeySchema,
+})
+
+export const agyStorageInitMessageSchema = z
+  .strictObject({
+    type: z.literal('init'),
+    jobKey: agyStorageJobKeySchema,
+    action: agyStorageActionSchema,
+    deadlineAt: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+    workerKey: agyStorageWorkerKeySchema.optional(),
+    reusable: z.boolean().optional(),
+  })
+  .refine(({ reusable, action, workerKey, jobKey }) =>
+    reusable === true
+      ? action === 'read-agy-trajectory-identity' && workerKey?.generation === jobKey.generation
+      : workerKey === undefined,
+  )
 export type AgyStorageInitMessage = z.infer<typeof agyStorageInitMessageSchema>
 
 export const agyStorageControlMessageSchema = z.union([
@@ -295,6 +358,10 @@ export const agyStorageControlMessageSchema = z.union([
   agyStorageOpenErrorResponseSchema,
   agyStorageCancelRequestSchema,
   agyStorageClosedEventSchema,
+  agyStorageReleaseRequestSchema,
+  agyStorageReleaseResponseSchema,
+  agyStorageRetireRequestSchema,
+  agyStorageWorkerClosedEventSchema,
 ])
 export type AgyStorageControlMessage = z.infer<typeof agyStorageControlMessageSchema>
 
@@ -608,6 +675,7 @@ export const agyStoragePortResultMessageSchema = z
       jobKey: agyStorageJobKeySchema,
       action: z.literal('read-agy-trajectory-identity'),
       result: agyTrajectoryIdentityResultSchema,
+      reusable: z.boolean().optional(),
     }),
     z.strictObject({
       type: z.literal('result'),
@@ -712,6 +780,7 @@ export const agyStorageUtilityToChildMessageSchema = z.union([
 export type AgyStorageUtilityToChildMessage = z.infer<typeof agyStorageUtilityToChildMessageSchema>
 
 export const agyStorageChildToUtilityMessageSchema = z.union([
+  agyStoragePortReadyMessageSchema,
   agyStoragePortResultMessageSchema,
   agyStoragePortErrorMessageSchema,
   agyStoragePortCandidateMessageSchema,
@@ -719,6 +788,7 @@ export const agyStorageChildToUtilityMessageSchema = z.union([
 export type AgyStorageChildToUtilityMessage = z.infer<typeof agyStorageChildToUtilityMessageSchema>
 
 export const agyStoragePortMessageSchema = z.union([
+  agyStoragePortReadyMessageSchema,
   agyStoragePortRequestMessageSchema,
   agyStoragePortResultMessageSchema,
   agyStoragePortErrorMessageSchema,

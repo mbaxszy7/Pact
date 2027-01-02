@@ -3,8 +3,12 @@ import { describe, expect, it } from 'vitest'
 import {
   AGY_STORAGE_ACTIONS,
   AGY_STORAGE_HISTORY_BYTES,
+  AGY_STORAGE_IDENTITY_IDLE_TTL_MS,
+  AGY_STORAGE_IDENTITY_MAX_QUEUE_BYTES,
+  AGY_STORAGE_IDENTITY_MAX_QUEUE_ITEMS,
   AGY_STORAGE_MAX_ERROR_BYTES,
   AGY_STORAGE_MAX_MESSAGE_BYTES,
+  AGY_STORAGE_MAX_OPERATION_DEADLINE_MS,
   AGY_STORAGE_MAX_RECORDS,
   AGY_STORAGE_MAX_WORKING_BYTES,
   AGY_STORAGE_TEXT_BYTES,
@@ -21,11 +25,17 @@ import {
   agyStoragePortCandidateMessageSchema,
   agyStoragePortErrorMessageSchema,
   agyStoragePortMessageSchema,
+  agyStoragePortReadyMessageSchema,
   agyStoragePortRequestMessageSchema,
   agyStoragePortResultAckMessageSchema,
   agyStoragePortResultMessageSchema,
+  agyStorageReleaseRequestSchema,
+  agyStorageReleaseResponseSchema,
   agyStorageResultSchemaByAction,
+  agyStorageRetireRequestSchema,
   agyStorageUtilityToChildMessageSchema,
+  agyStorageWorkerClosedEventSchema,
+  agyStorageWorkerKeySchema,
   serializedByteLengthWithinLimit,
 } from './agy-storage.js'
 
@@ -711,6 +721,172 @@ describe('Antigravity isolated storage wire contracts', () => {
         { huge: 'a'.repeat(AGY_STORAGE_MAX_MESSAGE_BYTES) },
         AGY_STORAGE_MAX_MESSAGE_BYTES,
       ),
+    ).toBe(false)
+  })
+
+  it('validates reusable identity worker contracts and rejects workerKey/reuseOnly/reusable misuse on non-identity actions', () => {
+    expect(AGY_STORAGE_MAX_OPERATION_DEADLINE_MS).toBe(10_000)
+    expect(AGY_STORAGE_IDENTITY_IDLE_TTL_MS).toBe(300_000)
+    expect(AGY_STORAGE_IDENTITY_MAX_QUEUE_ITEMS).toBe(16)
+    expect(AGY_STORAGE_IDENTITY_MAX_QUEUE_BYTES).toBe(1024 * 1024)
+
+    const generation = uuid()
+    const key = { version: 1 as const, generation, requestId: uuid() }
+    const workerKey = { version: 1 as const, generation, workerId: uuid() }
+    const otherGenWorkerKey = { version: 1 as const, generation: uuid(), workerId: uuid() }
+
+    expect(agyStorageWorkerKeySchema.parse(workerKey)).toEqual(workerKey)
+    expect(agyStorageWorkerKeySchema.safeParse({ ...workerKey, extra: true }).success).toBe(false)
+    expect(agyStorageWorkerKeySchema.safeParse({ ...workerKey, workerId: 'bad' }).success).toBe(
+      false,
+    )
+
+    // Open request with workerKey + optional reuseOnly is valid ONLY for read-agy-trajectory-identity with matching generation.
+    const coldIdentityOpen = {
+      type: 'agy-storage.open.request' as const,
+      jobKey: key,
+      workerKey,
+      action: 'read-agy-trajectory-identity' as const,
+      deadlineAt: Date.now() + 10_000,
+      workingBytes: AGY_STORAGE_MAX_WORKING_BYTES,
+    }
+    const warmIdentityOpen = { ...coldIdentityOpen, reuseOnly: true as const }
+    expect(agyStorageOpenRequestSchema.parse(coldIdentityOpen)).toEqual(coldIdentityOpen)
+    expect(agyStorageOpenRequestSchema.parse(warmIdentityOpen)).toEqual(warmIdentityOpen)
+    expect(agyStorageControlMessageSchema.parse(warmIdentityOpen)).toEqual(warmIdentityOpen)
+
+    expect(
+      agyStorageOpenRequestSchema.safeParse({
+        type: 'agy-storage.open.request',
+        jobKey: key,
+        action: 'read-agy-trajectory-identity',
+        deadlineAt: Date.now() + 10_000,
+        workingBytes: AGY_STORAGE_MAX_WORKING_BYTES,
+        reuseOnly: true,
+      }).success,
+    ).toBe(false)
+    expect(
+      agyStorageOpenRequestSchema.safeParse({
+        ...coldIdentityOpen,
+        workerKey: otherGenWorkerKey,
+      }).success,
+    ).toBe(false)
+    for (const nonIdentity of AGY_STORAGE_ACTIONS.filter(
+      (action) => action !== 'read-agy-trajectory-identity',
+    )) {
+      expect(
+        agyStorageOpenRequestSchema.safeParse({
+          ...coldIdentityOpen,
+          action: nonIdentity,
+        }).success,
+      ).toBe(false)
+    }
+
+    // Open error response may optionally carry workerKey for post-fork startup failures.
+    const startupErr = {
+      type: 'agy-storage.open.response' as const,
+      ok: false as const,
+      jobKey: key,
+      workerKey,
+      code: 'TIMEOUT' as const,
+      message: 'Worker timed out before startup.',
+    }
+    expect(agyStorageOpenResponseSchema.parse(startupErr)).toEqual(startupErr)
+    expect(agyStorageControlMessageSchema.parse(startupErr)).toEqual(startupErr)
+
+    // Release, retire, and worker.closed control packets.
+    const releaseReq = {
+      type: 'agy-storage.release.request' as const,
+      workerKey,
+      jobKey: key,
+    }
+    const releaseRes = {
+      type: 'agy-storage.release.response' as const,
+      workerKey,
+      jobKey: key,
+      ok: true,
+    }
+    const retireReq = {
+      type: 'agy-storage.retire.request' as const,
+      workerKey,
+      reason: 'disposed' as const,
+    }
+    const idleClosed = {
+      type: 'agy-storage.worker.closed.event' as const,
+      workerKey,
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      cancelled: false,
+    }
+    const activeClosed = { ...idleClosed, jobKey: key, cancelled: true }
+    expect(agyStorageReleaseRequestSchema.parse(releaseReq)).toEqual(releaseReq)
+    expect(agyStorageReleaseResponseSchema.parse(releaseRes)).toEqual(releaseRes)
+    expect(agyStorageRetireRequestSchema.parse(retireReq)).toEqual(retireReq)
+    expect(agyStorageWorkerClosedEventSchema.parse(idleClosed)).toEqual(idleClosed)
+    expect(agyStorageWorkerClosedEventSchema.parse(activeClosed)).toEqual(activeClosed)
+    for (const msg of [releaseReq, releaseRes, retireReq, idleClosed, activeClosed]) {
+      expect(agyStorageControlMessageSchema.parse(msg)).toEqual(msg)
+    }
+
+    // Dedicated-port ready ack.
+    const readyMsg = {
+      type: 'ready' as const,
+      workerKey,
+      jobKey: key,
+    }
+    expect(agyStoragePortReadyMessageSchema.parse(readyMsg)).toEqual(readyMsg)
+    expect(agyStorageChildToUtilityMessageSchema.parse(readyMsg)).toEqual(readyMsg)
+    expect(agyStoragePortMessageSchema.parse(readyMsg)).toEqual(readyMsg)
+
+    // Init message reusable + workerKey refinements.
+    const reusableInit = {
+      type: 'init' as const,
+      jobKey: key,
+      workerKey,
+      reusable: true,
+      action: 'read-agy-trajectory-identity' as const,
+      deadlineAt: Date.now() + 10_000,
+    }
+    expect(agyStorageInitMessageSchema.parse(reusableInit)).toEqual(reusableInit)
+    expect(
+      agyStorageInitMessageSchema.safeParse({ ...reusableInit, action: 'exists' }).success,
+    ).toBe(false)
+    expect(
+      agyStorageInitMessageSchema.safeParse({ ...reusableInit, workerKey: undefined }).success,
+    ).toBe(false)
+    expect(
+      agyStorageInitMessageSchema.safeParse({ ...reusableInit, workerKey: otherGenWorkerKey })
+        .success,
+    ).toBe(false)
+    expect(
+      agyStorageInitMessageSchema.safeParse({ ...reusableInit, reusable: false }).success,
+    ).toBe(false)
+
+    // Port result reusable boolean is allowed ONLY on read-agy-trajectory-identity.
+    const sessionId = uuid()
+    expect(
+      agyStoragePortResultMessageSchema.parse({
+        type: 'result',
+        jobKey: key,
+        action: 'read-agy-trajectory-identity',
+        reusable: true,
+        result: {
+          nativeSessionId: sessionId,
+          status: 'ok',
+          trajectoryId: 'traj-1',
+          stepCount: 2,
+        },
+      }),
+    ).toMatchObject({ reusable: true })
+    expect(
+      agyStoragePortResultMessageSchema.safeParse({
+        type: 'result',
+        jobKey: key,
+        action: 'exists',
+        reusable: true,
+        result: { nativeSessionId: sessionId, exists: true },
+      }).success,
     ).toBe(false)
   })
 })

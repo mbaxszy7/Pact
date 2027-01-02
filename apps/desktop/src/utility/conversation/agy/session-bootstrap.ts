@@ -56,6 +56,15 @@ import {
   type SessionModeState,
 } from './types'
 
+interface HostTrajectoryIdentityParams {
+  resolvedSessionId: string | undefined
+  cwd: string
+  observationSignal: AbortSignal
+  callerSignal: AbortSignal
+  loadSignal: AbortSignal
+  deadlineAt?: number | undefined
+}
+
 /**
  * Deep session bootstrapper for Antigravity ACP sessions: zero-turn shell allocation,
  * session/load replay draining, mode/model/effort configuration & confirmation,
@@ -64,23 +73,71 @@ import {
 export class AgySessionBootstrapper {
   constructor(private readonly runtime: AgyAdapterRuntime) {}
 
-  async loadHostTrajectoryIdentity(params: {
-    resolvedSessionId: string | undefined
-    cwd: string
-    observationSignal: AbortSignal
-    callerSignal: AbortSignal
-    loadSignal: AbortSignal
-  }): Promise<AgyTrajectoryIdentityClientResult> {
-    const { resolvedSessionId, cwd, observationSignal, callerSignal, loadSignal } = params
+  private rethrowCallerAbort(
+    error: unknown,
+    { callerSignal, loadSignal }: HostTrajectoryIdentityParams,
+  ): void {
+    if (!callerSignal.aborted) return
+    if (
+      error === callerSignal.reason ||
+      error === loadSignal.reason ||
+      (error instanceof Error && error.name === 'AbortError')
+    )
+      callerSignal.throwIfAborted()
+    throw error
+  }
+
+  async loadHostTrajectoryIdentity(
+    params: HostTrajectoryIdentityParams,
+  ): Promise<AgyTrajectoryIdentityClientResult> {
+    const { resolvedSessionId, cwd, observationSignal, callerSignal, loadSignal, deadlineAt } =
+      params
     if (!resolvedSessionId) return { status: 'missing' }
+    const timeout = {
+      status: 'timeout',
+      reason: 'Antigravity trajectory identity inspection exceeded its deadline.',
+    } as const
+    const expired = () =>
+      loadSignal.aborted || (deadlineAt !== undefined && Date.now() >= deadlineAt)
+    const input = {
+      cwd,
+      nativeSessionId: resolvedSessionId,
+      ...(deadlineAt !== undefined ? { deadlineAt } : {}),
+    }
     let bestNonOk: Exclude<AgyTrajectoryIdentityClientResult, { status: 'ok' }> | undefined
     for (const appDataDir of this.runtime.appDataDirs) {
       if (this.runtime.disposed || observationSignal.aborted) {
         throw new AgentExecutionError('agent_process_crash', 'Antigravity is shutting down.', false)
       }
-      loadSignal.throwIfAborted()
-      let identity: AgyTrajectoryIdentityClientResult | undefined
-      for (let busyAttempt = 0; busyAttempt < 4; busyAttempt += 1) {
+      callerSignal.throwIfAborted()
+      if (expired()) return timeout
+      let resolvedIdentity: AgyTrajectoryIdentityClientResult
+      try {
+        if (this.runtime.options.storageClient?.readTrajectoryIdentity) {
+          // oxlint-disable-next-line no-await-in-loop -- Only absence permits consulting the next root.
+          resolvedIdentity = await this.runtime.options.storageClient.readTrajectoryIdentity(
+            { ...input, appDataDir },
+            loadSignal,
+          )
+        } else {
+          // oxlint-disable-next-line no-await-in-loop -- Preserve root precedence for the standalone adapter.
+          const workerRes = await this.runtime
+            .getOwnedForkFiles()
+            .readAgyTrajectoryIdentity({ ...input, storageRoot: appDataDir }, loadSignal)
+          resolvedIdentity =
+            workerRes.status === 'ok'
+              ? {
+                  status: 'ok',
+                  trajectoryId: workerRes.trajectoryId,
+                  stepCount: workerRes.stepCount,
+                }
+              : {
+                  status: workerRes.status,
+                  ...(workerRes.reason !== undefined ? { reason: workerRes.reason } : {}),
+                }
+        }
+      } catch (error) {
+        this.rethrowCallerAbort(error, params)
         if (this.runtime.disposed || observationSignal.aborted) {
           throw new AgentExecutionError(
             'agent_process_crash',
@@ -88,68 +145,14 @@ export class AgySessionBootstrapper {
             false,
           )
         }
-        try {
-          if (this.runtime.options.storageClient?.readTrajectoryIdentity) {
-            // oxlint-disable-next-line no-await-in-loop -- Bounded short retry when shared fork worker is momentarily busy.
-            identity = await this.runtime.options.storageClient.readTrajectoryIdentity(
-              { appDataDir, cwd, nativeSessionId: resolvedSessionId },
-              loadSignal,
-            )
-          } else {
-            // oxlint-disable-next-line no-await-in-loop -- Bounded short retry when standalone adapter fork worker is momentarily busy.
-            const workerRes = await this.runtime
-              .getOwnedForkFiles()
-              .readAgyTrajectoryIdentity(
-                { cwd, storageRoot: appDataDir, nativeSessionId: resolvedSessionId },
-                loadSignal,
-              )
-            identity =
-              workerRes.status === 'ok'
-                ? {
-                    status: 'ok',
-                    trajectoryId: workerRes.trajectoryId,
-                    stepCount: workerRes.stepCount,
-                  }
-                : {
-                    status: workerRes.status,
-                    ...(workerRes.reason !== undefined ? { reason: workerRes.reason } : {}),
-                  }
-          }
-          break
-        } catch (error) {
-          if (callerSignal.aborted) throw error
-          if (this.runtime.disposed || observationSignal.aborted) {
-            throw new AgentExecutionError(
-              'agent_process_crash',
-              'Antigravity is shutting down.',
-              false,
-            )
-          }
-          if (loadSignal.aborted) {
-            return {
-              status: 'timeout',
-              reason: 'Antigravity trajectory identity inspection exceeded its deadline.',
-            }
-          }
-          if (
-            busyAttempt < 3 &&
-            error instanceof Error &&
-            error.message.includes('already active')
-          ) {
-            // oxlint-disable-next-line no-await-in-loop -- Bounded 15ms retry for active storage worker.
-            await delayAbortable(15, loadSignal)
-            continue
-          }
-          identity = classifyIdentityWorkerError(error)
-          break
-        }
+        return expired() ? timeout : classifyIdentityWorkerError(error)
       }
-      const resolvedIdentity: AgyTrajectoryIdentityClientResult = identity ?? {
-        status: 'timeout',
-        reason: 'Antigravity trajectory identity worker remained busy.',
+      callerSignal.throwIfAborted()
+      if (this.runtime.disposed || observationSignal.aborted) {
+        throw new AgentExecutionError('agent_process_crash', 'Antigravity is shutting down.', false)
       }
-      if (resolvedIdentity.status === 'ok') return resolvedIdentity
-      if (resolvedIdentity.status === 'invalid' || resolvedIdentity.status === 'budget_exceeded') {
+      if (expired()) return timeout
+      if (resolvedIdentity.status !== 'missing' && resolvedIdentity.status !== 'no_storage_root') {
         return resolvedIdentity
       }
       if (
@@ -162,32 +165,27 @@ export class AgySessionBootstrapper {
     return bestNonOk ?? { status: 'no_storage_root' }
   }
 
-  async loadHostTrajectoryIdentityBeforePrompt(params: {
-    resolvedSessionId: string | undefined
-    cwd: string
-    observationSignal: AbortSignal
-    callerSignal: AbortSignal
-    loadSignal: AbortSignal
-  }): Promise<AgyTrajectoryIdentityClientResult> {
-    const { observationSignal, callerSignal, loadSignal } = params
+  async loadHostTrajectoryIdentityBeforePrompt(
+    params: HostTrajectoryIdentityParams,
+  ): Promise<AgyTrajectoryIdentityClientResult> {
+    const { observationSignal, callerSignal, loadSignal, deadlineAt } = params
     const backoffMs = [25, 50, 100, 200]
-    let latest: AgyTrajectoryIdentityClientResult = { status: 'no_storage_root' }
-    for (let attempt = 0; attempt < 5; attempt += 1) {
-      if (callerSignal.aborted) callerSignal.throwIfAborted()
+    const timeout = {
+      status: 'timeout',
+      reason: 'Antigravity trajectory identity inspection exceeded its pre-prompt deadline.',
+    } as const
+    const expired = () =>
+      loadSignal.aborted || (deadlineAt !== undefined && Date.now() >= deadlineAt)
+    for (let attempt = 0; ; attempt += 1) {
+      callerSignal.throwIfAborted()
       if (this.runtime.disposed || observationSignal.aborted) {
         throw new AgentExecutionError('agent_process_crash', 'Antigravity is shutting down.', false)
       }
-      if (loadSignal.aborted) {
-        return {
-          status: 'timeout',
-          reason: 'Antigravity trajectory identity inspection exceeded its pre-prompt deadline.',
-        }
-      }
+      if (expired()) return timeout
       try {
-        // oxlint-disable-next-line no-await-in-loop -- Bounded backoff retry strictly for transient WAL churn before prompt.
-        latest = await this.loadHostTrajectoryIdentity(params)
-      } catch (error) {
-        if (callerSignal.aborted) throw error
+        // oxlint-disable-next-line no-await-in-loop -- Retry only transient WAL churn before prompt.
+        const latest = await this.loadHostTrajectoryIdentity(params)
+        callerSignal.throwIfAborted()
         if (this.runtime.disposed || observationSignal.aborted) {
           throw new AgentExecutionError(
             'agent_process_crash',
@@ -195,39 +193,25 @@ export class AgySessionBootstrapper {
             false,
           )
         }
-        if (loadSignal.aborted) {
-          return {
-            status: 'timeout',
-            reason: 'Antigravity trajectory identity inspection exceeded its pre-prompt deadline.',
-          }
+        if (expired()) return timeout
+        const wait = backoffMs[attempt]
+        if (latest.status !== 'transient_churn' || wait === undefined) return latest
+        const remaining = deadlineAt === undefined ? wait : deadlineAt - Date.now()
+        if (remaining <= 0) return timeout
+        // oxlint-disable-next-line no-await-in-loop -- The backoff shares the original prompt deadline.
+        await delayAbortable(Math.min(wait, remaining), loadSignal)
+      } catch (error) {
+        this.rethrowCallerAbort(error, params)
+        if (this.runtime.disposed || observationSignal.aborted) {
+          throw new AgentExecutionError(
+            'agent_process_crash',
+            'Antigravity is shutting down.',
+            false,
+          )
         }
-        return classifyIdentityWorkerError(error)
-      }
-      if (latest.status !== 'transient_churn') return latest
-      if (attempt < backoffMs.length) {
-        try {
-          // oxlint-disable-next-line no-await-in-loop -- Bounded backoff delay before retrying transient WAL churn.
-          await delayAbortable(backoffMs[attempt]!, loadSignal)
-        } catch (error) {
-          if (callerSignal.aborted) throw error
-          if (this.runtime.disposed || observationSignal.aborted) {
-            throw new AgentExecutionError(
-              'agent_process_crash',
-              'Antigravity is shutting down.',
-              false,
-            )
-          }
-          return loadSignal.aborted
-            ? {
-                status: 'timeout',
-                reason:
-                  'Antigravity trajectory identity inspection exceeded its pre-prompt deadline.',
-              }
-            : latest
-        }
+        return expired() ? timeout : classifyIdentityWorkerError(error)
       }
     }
-    return latest
   }
 
   applyPrePromptHostTrajectory(params: {

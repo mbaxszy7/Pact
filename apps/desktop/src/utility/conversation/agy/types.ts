@@ -39,6 +39,7 @@ import { AGY_TRAJECTORY_ID_PATTERN } from '../agy-native-storage'
 import { safeNativePermissionText } from '../native-permission-wait'
 
 export const AGY_PROBE_TIMEOUT_MS = 4_000
+export const AGY_PRE_PROMPT_IDENTITY_DEADLINE_MS = 8_000
 export const AGY_PROBE_MAX_BYTES = 16 * 1024
 export const AGY_MAX_TOOL_STATES = 64
 export const AGY_MAX_TOOL_STATE_BYTES = 8 * 1024 * 1024
@@ -161,6 +162,7 @@ export interface AgyNativeStorageClient {
       appDataDir: string
       cwd: string
       nativeSessionId: string
+      deadlineAt?: number | undefined
     },
     signal: AbortSignal,
   ): Promise<AgyTrajectoryIdentityClientResult>
@@ -789,14 +791,14 @@ export interface ValidatedAgyFrame {
 export function delayAbortable(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) {
     return Promise.reject(
-      signal.reason instanceof Error ? signal.reason : new Error('Operation was cancelled.'),
+      signal.reason !== undefined ? signal.reason : new Error('Operation was cancelled.'),
     )
   }
   return new Promise<void>((resolveWait, rejectWait) => {
     const onAbort = (): void => {
       clearTimeout(timer)
       rejectWait(
-        signal.reason instanceof Error ? signal.reason : new Error('Operation was cancelled.'),
+        signal.reason !== undefined ? signal.reason : new Error('Operation was cancelled.'),
       )
     }
     const timer = setTimeout(() => {

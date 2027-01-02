@@ -11,6 +11,8 @@ import {
   agyStoragePortCandidateMessageSchema,
   agyStoragePortErrorMessageSchema,
   agyStoragePortRequestMessageSchema,
+  agyStoragePortReadyMessageSchema,
+  type AgyStorageWorkerKey,
   agyStoragePortResultAckMessageSchema,
   agyStoragePortResultMessageSchema,
   nativeForkWitnessSchema,
@@ -33,6 +35,7 @@ import {
   withAgyTempStagingRoot,
   type AgyForkOperationResult,
 } from './conversation/agy-native-storage'
+import { getOpenAgySqliteViewCountForTesting } from './conversation/agy-sqlite-file'
 import { assertIdentityNotCancelledOrExpired } from './conversation/agy-sqlite-image'
 
 const INIT_TIMEOUT_MS = 10_000
@@ -156,21 +159,38 @@ function bindValidatedPrivateTempDir(tempStagingDir: string | undefined): void {
   process.env['PACT_AGY_PRIVATE_TEMP_DIR'] = candidate
 }
 
+interface IdentityWorker {
+  key: AgyStorageWorkerKey
+  tempDir?: string
+  active: boolean
+}
+
 async function executeAction(
   request: AgyStoragePortRequestMessage,
   port: ChildPort,
   signal: AbortSignal,
+  worker: IdentityWorker | undefined,
+  onMaterializeFallback: () => void,
 ): Promise<AgyStorageResultByAction[AgyStorageRequestPayload['action']]> {
   const { input, deadlineAt, jobKey } = request
   const measure = request.measure === true
 
-  bindValidatedPrivateTempDir(input.tempStagingDir)
+  if (worker) {
+    if (!input.tempStagingDir || (worker.tempDir && worker.tempDir !== input.tempStagingDir)) {
+      throw new Error('Invalid identity worker staging directory.')
+    }
+    if (!worker.tempDir) {
+      bindValidatedPrivateTempDir(input.tempStagingDir)
+      worker.tempDir = input.tempStagingDir
+    }
+  } else bindValidatedPrivateTempDir(input.tempStagingDir)
 
   return withAgyTempStagingRoot(input.tempStagingDir, async () => {
     if (input.action === 'read-agy-trajectory-identity') {
       const storageRoot = resolveStorageRoot(input.storageRoot)
       const identity = readAgyTrajectoryIdentityDetailed({
         appDataDir: storageRoot,
+        onMaterializeFallback,
         nativeSessionId: input.nativeSessionId,
         signal,
         deadlineAt,
@@ -328,28 +348,29 @@ async function sendTerminalAndAwaitAck(
   measure: boolean,
   signal: AbortSignal,
   timeoutMs: number,
-): Promise<void> {
+): Promise<boolean> {
   if (signal.aborted || timeoutMs <= 0) {
     await sendPortMessage(port, payload, measure)
-    return
+    return false
   }
   let cleanupAck: (() => void) | undefined
-  const ackPromise = new Promise<void>((resolve) => {
+  const ackPromise = new Promise<boolean>((resolve) => {
     let settled = false
-    const done = (): void => {
+    const done = (): void => finish(false)
+    const finish = (confirmed: boolean): void => {
       if (settled) return
       settled = true
       port.offMessage(onAck)
       signal.removeEventListener('abort', done)
       process.off('disconnect', done)
       clearTimeout(timer)
-      resolve()
+      resolve(confirmed)
     }
     cleanupAck = done
     const onAck = (raw: unknown): void => {
       const parsed = agyStoragePortResultAckMessageSchema.safeParse(raw)
       if (parsed.success && sameJobKey(parsed.data.jobKey, expectedJobKey)) {
-        done()
+        finish(true)
       }
     }
     const timer = setTimeout(done, timeoutMs)
@@ -364,10 +385,15 @@ async function sendTerminalAndAwaitAck(
     cleanupAck?.()
     throw error
   }
-  await ackPromise
+  return ackPromise
 }
 
-function runWithPort(init: AgyStorageInitMessage, port: ChildPort): void {
+function runWithPort(
+  init: AgyStorageInitMessage,
+  port: ChildPort,
+  detachInitListeners: () => void,
+  worker?: IdentityWorker,
+): void {
   const { jobKey: expectedJobKey, action: expectedAction, deadlineAt: expectedDeadlineAt } = init
   let handledRequest = false
   let finished = false
@@ -375,7 +401,7 @@ function runWithPort(init: AgyStorageInitMessage, port: ChildPort): void {
   let requestTimer: ReturnType<typeof setTimeout> | undefined
   let deadlineTimer: ReturnType<typeof setTimeout> | undefined
 
-  const finishAndExit = (exitCode: number): void => {
+  const cleanupRequest = (): void => {
     if (finished) return
     finished = true
     if (requestTimer !== undefined) {
@@ -387,6 +413,11 @@ function runWithPort(init: AgyStorageInitMessage, port: ChildPort): void {
       deadlineTimer = undefined
     }
     port.offMessage(onMessage)
+  }
+  const finishAndExit = (exitCode: number): void => {
+    if (finished) return
+    cleanupRequest()
+    if (worker) detachInitListeners()
     setImmediate(() => {
       port.close()
       process.exitCode = exitCode
@@ -458,9 +489,21 @@ function runWithPort(init: AgyStorageInitMessage, port: ChildPort): void {
       abortController.abort()
     }, remainingMs)
 
-    void executeAction(request, port, abortController.signal)
+    let materializedFallback = false
+    void executeAction(request, port, abortController.signal, worker, () => {
+      materializedFallback = true
+    })
       .then(async (result) => {
+        const reusable = Boolean(
+          worker &&
+          !materializedFallback &&
+          !abortController.signal.aborted &&
+          'status' in result &&
+          ['ok', 'missing', 'no_storage_root', 'transient_churn'].includes(result.status) &&
+          getOpenAgySqliteViewCountForTesting() === 0,
+        )
         const resultPacket = agyStoragePortResultMessageSchema.parse({
+          ...(worker ? { reusable } : {}),
           type: 'result',
           jobKey: expectedJobKey,
           action: request.input.action,
@@ -470,7 +513,7 @@ function runWithPort(init: AgyStorageInitMessage, port: ChildPort): void {
           RESULT_ACK_TIMEOUT_MS,
           Math.max(100, request.deadlineAt - Date.now()),
         )
-        await sendTerminalAndAwaitAck(
+        const confirmed = await sendTerminalAndAwaitAck(
           port,
           expectedJobKey,
           resultPacket,
@@ -478,7 +521,29 @@ function runWithPort(init: AgyStorageInitMessage, port: ChildPort): void {
           abortController.signal,
           ackWaitMs,
         )
-        finishAndExit(0)
+        if (
+          worker &&
+          reusable &&
+          confirmed &&
+          !abortController.signal.aborted &&
+          Date.now() < request.deadlineAt &&
+          getOpenAgySqliteViewCountForTesting() === 0
+        ) {
+          cleanupRequest()
+          worker.active = false
+          try {
+            await port.postMessage(
+              agyStoragePortReadyMessageSchema.parse({
+                type: 'ready',
+                workerKey: worker.key,
+                jobKey: expectedJobKey,
+              }),
+            )
+            port.close()
+          } catch {
+            process.exit(1)
+          }
+        } else finishAndExit(0)
         return undefined
       })
       .catch(async (error: unknown) => {
@@ -552,7 +617,7 @@ function wrapElectronMessagePort(port: Electron.MessagePortMain): ChildPort {
   }
 }
 
-function wrapNodeProcessIpc(): ChildPort {
+function wrapNodeProcessIpc(reusable: boolean): ChildPort {
   return {
     onMessage(listener) {
       process.on('message', listener)
@@ -574,7 +639,7 @@ function wrapNodeProcessIpc(): ChildPort {
     },
     close() {
       try {
-        if (process.connected) process.disconnect()
+        if (!reusable && process.connected) process.disconnect()
       } catch {
         /* Best-effort IPC disconnect. */
       }
@@ -584,66 +649,66 @@ function wrapNodeProcessIpc(): ChildPort {
 
 function bootstrap(): void {
   let initialized = false
-  const initWatchdog = setTimeout(() => {
-    if (!initialized) process.exit(1)
-  }, INIT_TIMEOUT_MS)
-
-  const acceptInit = (data: unknown, port: ChildPort): void => {
-    if (initialized) return
-    if (typeof data !== 'object' || data === null || Reflect.get(data, 'type') !== 'init') {
-      return
-    }
-    const parsedInit = agyStorageInitMessageSchema.safeParse(data)
-    if (!parsedInit.success) {
-      clearTimeout(initWatchdog)
-      port.close()
-      process.exit(1)
-      return
-    }
+  let worker: IdentityWorker | undefined
+  const initWatchdog = setTimeout(() => process.exit(1), INIT_TIMEOUT_MS)
+  const parentPort = process.parentPort
+  const onDisconnect = (): void => {
+    if (worker || !initialized) process.exit(worker ? 0 : 1)
+  }
+  const detachInitListeners = (): void => {
+    parentPort?.removeListener('message', onParentMessage)
+    process.off('message', onNodeInit)
+    process.off('disconnect', onDisconnect)
+  }
+  const acceptInit = (data: unknown, transferred?: Electron.MessagePortMain): void => {
+    const parsed = agyStorageInitMessageSchema.safeParse(data)
+    if (!parsed.success || worker?.active) process.exit(1)
     initialized = true
+    const init = parsed.data
     clearTimeout(initWatchdog)
-    runWithPort(parsedInit.data, port)
-  }
-
-  if (process.parentPort) {
-    const parentPort = process.parentPort
-    const onParentMessage = (event: Electron.MessageEvent): void => {
-      const transferredPort = event.ports?.[0]
-      if (!transferredPort) return
-      parentPort.removeListener('message', onParentMessage)
-      acceptInit(event.data, wrapElectronMessagePort(transferredPort))
-    }
-    parentPort.on('message', onParentMessage)
-    return
-  }
-
-  if (typeof process.send === 'function') {
-    const nodePort = wrapNodeProcessIpc()
-    const onNodeInit = (message: unknown): void => {
+    if (init.reusable && init.workerKey) {
+      worker ??= { key: init.workerKey, active: false }
       if (
-        typeof message !== 'object' ||
-        message === null ||
-        Reflect.get(message, 'type') !== 'init'
-      ) {
-        return
-      }
-      process.off('message', onNodeInit)
-      acceptInit(message, nodePort)
-    }
-    process.on('message', onNodeInit)
-    process.once('disconnect', () => {
-      if (!initialized) {
-        clearTimeout(initWatchdog)
+        worker.key.workerId !== init.workerKey.workerId ||
+        worker.key.generation !== init.workerKey.generation
+      )
         process.exit(1)
-      }
-    })
-    return
+      worker.active = true
+    } else {
+      if (worker) process.exit(1)
+      detachInitListeners()
+    }
+    runWithPort(
+      init,
+      transferred ? wrapElectronMessagePort(transferred) : wrapNodeProcessIpc(Boolean(worker)),
+      detachInitListeners,
+      worker,
+    )
   }
-
-  clearTimeout(initWatchdog)
-  throw new Error(
-    'Pact Antigravity storage child requires an Electron parentPort or Node IPC channel.',
-  )
+  const onParentMessage = (event: Electron.MessageEvent): void => {
+    if (event.ports?.length !== 1 || !event.ports[0]) process.exit(1)
+    acceptInit(event.data, event.ports[0])
+  }
+  const onNodeInit = (message: unknown): void => {
+    if (
+      typeof message === 'object' &&
+      message !== null &&
+      Reflect.get(message, 'type') === 'init'
+    ) {
+      acceptInit(message)
+    }
+  }
+  if (parentPort) {
+    parentPort.on('message', onParentMessage)
+  } else if (typeof process.send === 'function') {
+    process.on('message', onNodeInit)
+    process.once('disconnect', onDisconnect)
+  } else {
+    clearTimeout(initWatchdog)
+    throw new Error(
+      'Pact Antigravity storage child requires an Electron parentPort or Node IPC channel.',
+    )
+  }
 }
 
 bootstrap()

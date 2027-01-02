@@ -1,5 +1,6 @@
 import Database from 'better-sqlite3'
 import { createHash, randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { copyFile, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -9,9 +10,12 @@ import type { AgentNativeForkWitness, AgentRunInput } from '@pact/agent-runtime'
 
 import {
   PACT_MCP_SERVER_NAMES,
+  agyStoragePortRequestMessageSchema,
   buildBoundedNativePlanId,
   encodeBoundedOpenPlanCallKey,
   encodeBoundedOpenPlanProgressToken,
+  type AgyStorageWorkerClosedEvent,
+  type AgyStorageWorkerKey,
   type DefaultSessionSettings,
   type NormalizedAgentEvent,
   type RuntimeAgentId,
@@ -38,14 +42,24 @@ import {
   encodeStringField,
   encodeVarintField,
 } from './agy-native-storage.js'
-import { configureAgyStorageChildScriptForTesting } from './agy-storage-runner.js'
+import {
+  configureAgyStorageChildScriptForTesting,
+  configureDefaultAgyStorageTransport,
+  type AgyStorageJobPort,
+  type AgyStorageTransport,
+} from './agy-storage-runner.js'
 import {
   createAgyNativeStorageClient,
   resolveEffectiveAgyAppDataDir,
 } from './agy/native-storage-client.js'
+import { AgySessionBootstrapper } from './agy/session-bootstrap.js'
 import { Conversation } from './conversation.js'
 import { NativeForkFiles } from './native-fork-files.js'
 import { nativeWorkerFixture } from './native-workers-fixture.test-support.js'
+import {
+  NATIVE_OWNER_WORKING_BYTES,
+  nativeWorkingMemoryDiagnostics,
+} from './native-working-memory.js'
 
 const forkWorkerBundle = vi.hoisted(() => ({ path: '' }))
 vi.mock('node:worker_threads', async (original) => {
@@ -109,7 +123,11 @@ const harness = vi.hoisted(() => ({
     | ((agentId: RuntimeAgentId, input: AgentRunInput) => Promise<void> | void)
     | undefined,
   nextRunGenerator: undefined as
-    | ((agentId: RuntimeAgentId, input: AgentRunInput) => AsyncGenerator<NormalizedAgentEvent>)
+    | ((
+        agentId: RuntimeAgentId,
+        input: AgentRunInput,
+        signal: AbortSignal,
+      ) => AsyncGenerator<NormalizedAgentEvent>)
     | undefined,
   statusCheckHandler: undefined as
     | ((
@@ -180,7 +198,7 @@ function createMockAdapter(agentId: RuntimeAgentId) {
       if (harness.nextRunGenerator) {
         const gen = harness.nextRunGenerator
         harness.nextRunGenerator = undefined
-        yield* gen(agentId, input)
+        yield* gen(agentId, input, signal)
         return
       }
       if (harness.nextRunBehavior) {
@@ -377,7 +395,7 @@ async function createOrchestrationFixture(options: {
     await vi.waitFor(() => expect(flow.diagnostics().activeExecutions).toBe(0), { interval: 10 })
   }
 
-  return { db, flow, sessionId, projectId, readyMap, sendMessage, waitForIdle }
+  return { db, flow, preparation, sessionId, projectId, readyMap, sendMessage, waitForIdle }
 }
 
 describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
@@ -3157,5 +3175,120 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
       action: 'none',
       titleKey: 'conversation.notice.response_too_large',
     })
+  })
+
+  it('keeps durable interrupted/user_stopped and readiness intact when user Stop interrupts pre-prompt AGY identity inspection with delayed worker exit', async () => {
+    const f = await createOrchestrationFixture({
+      primaryAgentId: 'agy',
+      secondaryAgentId: 'codex',
+    })
+    const invalidateSpy = vi.spyOn(f.preparation, 'invalidateAgentReadiness')
+    const memBefore = nativeWorkingMemoryDiagnostics().chargedBytes ?? 0
+    const requestSent = Promise.withResolvers<void>()
+    let stagingDir: string | undefined
+    let currentExit: PromiseWithResolvers<AgyStorageWorkerClosedEvent | undefined> | undefined
+    let currentWorkerKey: AgyStorageWorkerKey | undefined
+    let promptDispatched = false
+
+    const transport: AgyStorageTransport = {
+      generation: randomUUID(),
+      open: () => Promise.reject(new Error('single-op open unused')),
+      openIdentityRequest: (req) => {
+        currentWorkerKey = req.workerKey
+        currentExit = Promise.withResolvers<AgyStorageWorkerClosedEvent | undefined>()
+        const port: AgyStorageJobPort = {
+          onMessage: () => undefined,
+          postMessage: (msg) => {
+            const parsed = agyStoragePortRequestMessageSchema.safeParse(msg)
+            if (parsed.success) {
+              stagingDir = parsed.data.input.tempStagingDir
+              requestSent.resolve()
+            }
+          },
+          close: () => undefined,
+        }
+        return {
+          opened: Promise.resolve(port),
+          workerExited: currentExit.promise,
+          release: () => Promise.resolve(true),
+          retire: () => undefined,
+          cancel: () => undefined,
+        }
+      },
+    }
+
+    configureDefaultAgyStorageTransport(transport)
+    const files = new NativeForkFiles()
+    try {
+      const storageClient = createAgyNativeStorageClient(files, '/tmp/agy-orch-stop')
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal runtime slice for AgySessionBootstrapper test.
+      const boot = new AgySessionBootstrapper({
+        appDataDirs: ['/tmp/agy-orch-stop'],
+        disposed: false,
+        options: { storageClient },
+      } as unknown as import('./agy/adapter-runtime.js').AgyAdapterRuntime)
+
+      harness.nextRunGenerator = async function* (_agentId, input, signal) {
+        const observation = new AbortController()
+        await boot.loadHostTrajectoryIdentityBeforePrompt({
+          resolvedSessionId: randomUUID(),
+          cwd: input.cwd,
+          observationSignal: observation.signal,
+          callerSignal: signal,
+          loadSignal: AbortSignal.any([signal, observation.signal, AbortSignal.timeout(8_000)]),
+          deadlineAt: Date.now() + 8_000,
+        })
+        promptDispatched = true
+        yield { agentId: 'agy', type: 'session.started', nativeSessionId: randomUUID() }
+      }
+
+      const sendRes = await f.sendMessage(f.sessionId, 'Stop during pre-prompt identity read', {
+        route: { type: 'agent', agentId: 'agy' },
+      })
+      expect(sendRes.ok).toBe(true)
+      await requestSent.promise
+
+      // User clicks Stop while identity worker is mid-read and workerExited is still withheld!
+      const stopRes = f.flow.stop({ sessionId: f.sessionId, scope: 'session' })
+      expect(stopRes.ok).toBe(true)
+
+      // Run MUST settle promptly (not blocked on withheld worker exit) with durable user_stopped!
+      await f.waitForIdle()
+      expect(promptDispatched).toBe(false)
+      expect(invalidateSpy).not.toHaveBeenCalled()
+
+      const run = harness.runs.at(-1)!
+      const savedRun = f.db.conversationRepository.findRun(run.input.runId)
+      expect(savedRun).toMatchObject({
+        status: 'interrupted',
+        failureKind: 'user_stopped',
+        dispatchPhase: 'not_sent',
+        nativeEffectsState: 'not_dispatched',
+      })
+
+      // Physical memory & staging dir remain retained until worker exit, then release the exact 128 MiB!
+      const chargedWhileHeld = nativeWorkingMemoryDiagnostics().chargedBytes ?? 0
+      expect(chargedWhileHeld).toBeGreaterThanOrEqual(memBefore + NATIVE_OWNER_WORKING_BYTES)
+      expect(stagingDir).toBeDefined()
+      expect(existsSync(stagingDir!)).toBe(true)
+
+      currentExit!.resolve({
+        type: 'agy-storage.worker.closed.event',
+        workerKey: currentWorkerKey!,
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        cancelled: true,
+      })
+      await files.dispose()
+      expect(nativeWorkingMemoryDiagnostics().chargedBytes).toBe(
+        chargedWhileHeld - NATIVE_OWNER_WORKING_BYTES,
+      )
+      expect(existsSync(stagingDir!)).toBe(false)
+    } finally {
+      configureDefaultAgyStorageTransport(undefined)
+      currentExit?.resolve(undefined)
+      await files.dispose()
+    }
   })
 })

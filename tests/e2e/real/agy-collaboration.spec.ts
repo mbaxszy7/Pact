@@ -26,6 +26,7 @@ import {
 } from '../provider-environment.js'
 import { ReadonlyFixtureDatabase } from '../readonly-fixture-database.js'
 import {
+  addRealSession,
   authMarker,
   closeRealWorkspace,
   ensureRealWritableRole,
@@ -34,6 +35,7 @@ import {
   resolveRealModelAndEffortTarget,
   restartRealWorkspace,
   selectRealAskPermission,
+  selectRealSession,
   sendRealMessage,
   type RealWorkspace,
 } from '../real-harness.js'
@@ -2713,6 +2715,206 @@ test(
       )
     } finally {
       await safelyCloseWorkspace(ctx, 'Real Case E tri-agent collaboration cleanup failed')
+    }
+  },
+)
+
+test(
+  'opt-in real concurrent agy sessions reuse one isolated identity worker across cold and live-WAL pre-prompt inspections without timeout',
+  { tag: ['@real', '@real-extended'] },
+  async ({ browserName: _browserName }, testInfo) => {
+    if (!isRealAgyCollaborationAuthorized(process.env)) {
+      test.skip(
+        true,
+        'Opt-in paid real Antigravity collaboration E2E requires PACT_E2E_REAL_AGY_COLLAB=1.',
+      )
+      return
+    }
+    test.setTimeout(360_000)
+    expect(testInfo.project.name).toBe('real')
+    expect(testInfo.project.use.trace).toBe('off')
+    expect(testInfo.project.use.screenshot).toBe('off')
+    expect(testInfo.project.use.video).toBe('off')
+
+    const ctx = await launchRealWorkspace('real-agy-concurrent-identity', {
+      activePair: ['agy', 'codex'],
+      strictInitialReadiness: true,
+    })
+
+    const sampleAgyStorageWorkerPids = async (): Promise<number[]> =>
+      ctx.app.evaluate(({ app: nativeApp }) =>
+        nativeApp
+          .getAppMetrics()
+          .filter(
+            (metric) =>
+              metric.name === 'Pact Antigravity Storage' ||
+              Reflect.get(metric, 'serviceName') === 'Pact Antigravity Storage',
+          )
+          .map((metric) => metric.pid),
+      )
+
+    const observedStoragePids = new Set<number>()
+    let maxConcurrentStorageWorkers = 0
+    const recordStorageWorkerSample = async (): Promise<number[]> => {
+      const pids = await sampleAgyStorageWorkerPids()
+      maxConcurrentStorageWorkers = Math.max(maxConcurrentStorageWorkers, pids.length)
+      for (const pid of pids) observedStoragePids.add(pid)
+      return pids
+    }
+
+    const readSessionFacts = (sessionId: string): CollaborationDbFacts =>
+      readCollaborationDbFacts({ ...ctx, sessionId })
+
+    try {
+      const session2 = await addRealSession(ctx, 'Concurrent AGY 2')
+      const session3 = await addRealSession(ctx, 'Concurrent AGY 3')
+      const sessionIds = [ctx.sessionId, session2, session3] as const
+
+      for (const sessionId of sessionIds) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Configure each real Session sequentially through the UI before the concurrent burst.
+        await selectRealSession(ctx, sessionId)
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Configure each real Session sequentially through the UI before the concurrent burst.
+        await configureRealPairSettingsAndPermissions({ ...ctx, sessionId }, ['agy', 'codex'])
+      }
+
+      // Lazy start: zero isolated Antigravity storage workers before the first AGY prompt.
+      expect(await sampleAgyStorageWorkerPids()).toEqual([])
+
+      const waitForConcurrentRound = async (
+        round: 1 | 2,
+        tokens: readonly [string, string, string],
+      ): Promise<Map<string, string>> => {
+        const revisions = await Promise.all(
+          sessionIds.map((sessionId) =>
+            ctx.page.evaluate(async (id) => {
+              const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+              const page = await bridge.getConversation({ scope: 'drafts', sessionId: id })
+              if (!page.ok || page.value.scope !== 'drafts') {
+                throw new Error('Drafts revision unavailable')
+              }
+              return page.value.commentsRevision
+            }, sessionId),
+          ),
+        )
+        const sendResults = await Promise.all(
+          sessionIds.map((sessionId, index) =>
+            ctx.page.evaluate(
+              ({ id, token, expectedCommentsRevision }) => {
+                const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+                return bridge.sendConversationMessage({
+                  sessionId: id,
+                  clientMessageId: crypto.randomUUID(),
+                  content: `Reply with the single token ${token} and do not edit any files or run commands.`,
+                  expectedCommentsRevision,
+                  commentIds: [],
+                })
+              },
+              {
+                id: sessionId,
+                token: tokens[index]!,
+                expectedCommentsRevision: revisions[index]!,
+              },
+            ),
+          ),
+        )
+        expect(
+          sendResults.map((result) =>
+            result.ok ? 'ok' : `${result.error.code}: ${result.error.message}`,
+          ),
+        ).toEqual(['ok', 'ok', 'ok'])
+
+        await expect
+          .poll(
+            async () => {
+              await recordStorageWorkerSample()
+              const statuses = sessionIds.map((sessionId) => {
+                const facts = readSessionFacts(sessionId)
+                const agyRuns = facts.snapshot.runs.filter((run) => run.agentId === 'agy')
+                const failed = agyRuns.find((run) => run.status === 'failed')
+                if (failed) {
+                  throw new Error(
+                    `Concurrent AGY round ${round} failed on session ${sessionId}: kind=${failed.failureKind ?? 'unknown'}`,
+                  )
+                }
+                const latest = agyRuns[round - 1]
+                return Boolean(
+                  agyRuns.length >= round &&
+                  latest &&
+                  latest.status === 'completed' &&
+                  latest.nativeOutcome === 'completed' &&
+                  latest.nativeEffectsState === 'settled',
+                )
+              })
+              return statuses.every(Boolean)
+            },
+            { timeout: 150_000, intervals: [200, 500, 1000] },
+          )
+          .toBe(true)
+
+        const nativeSidBySession = new Map<string, string>()
+        for (let index = 0; index < sessionIds.length; index += 1) {
+          const sessionId = sessionIds[index]!
+          const token = tokens[index]!
+          const facts = readSessionFacts(sessionId)
+          assertRunsHealthyAndNoClaude(facts)
+          const agyRuns = facts.snapshot.runs.filter((run) => run.agentId === 'agy')
+          expect(agyRuns).toHaveLength(round)
+          const roundRun = agyRuns[round - 1]!
+          const roundReply = facts.snapshot.messages.find(
+            (message) => message.role === 'assistant' && message.runId === roundRun.id,
+          )
+          expect(roundReply?.content).toContain(token)
+          const nativeSid = facts.snapshot.nativeContexts.find(
+            (context) => context.agentId === 'agy',
+          )?.nativeSessionId
+          expect(nativeSid).toBeTruthy()
+          nativeSidBySession.set(sessionId, nativeSid!)
+        }
+        return nativeSidBySession
+      }
+
+      // Round 1: Cold 3-way concurrent AGY burst lazily spawns exactly one reusable identity worker.
+      const round1Tokens = [
+        authMarker('AGY_CONC_R1_S1'),
+        authMarker('AGY_CONC_R1_S2'),
+        authMarker('AGY_CONC_R1_S3'),
+      ] as const
+      const round1NativeSids = await waitForConcurrentRound(1, round1Tokens)
+      expect(new Set(round1NativeSids.values()).size).toBe(3)
+      for (const nativeSid of round1NativeSids.values()) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Confirm each real session's trajectory DB landed before the warm live-WAL burst.
+        const copy = await waitForSynchronizedQuiescentTrajectoryCopy(
+          ctx.fixture.directory,
+          ctx.fixture.geminiHome,
+          nativeSid,
+          `case-f-r1-${nativeSid.slice(0, 8)}`,
+          15_000,
+        )
+        expect(copy.trajectory.stepCount).toBeGreaterThanOrEqual(2)
+      }
+
+      const pidsAfterRound1 = await recordStorageWorkerSample()
+      expect(pidsAfterRound1).toHaveLength(1)
+      const reusableWorkerPid = pidsAfterRound1[0]!
+      expect(maxConcurrentStorageWorkers).toBe(1)
+
+      // Round 2: Warm 3-way concurrent AGY burst against live WAL-backed trajectories reuses the same PID.
+      const round2Tokens = [
+        authMarker('AGY_CONC_R2_S1'),
+        authMarker('AGY_CONC_R2_S2'),
+        authMarker('AGY_CONC_R2_S3'),
+      ] as const
+      const round2NativeSids = await waitForConcurrentRound(2, round2Tokens)
+      for (const sessionId of sessionIds) {
+        expect(round2NativeSids.get(sessionId)).toBe(round1NativeSids.get(sessionId))
+      }
+
+      const pidsAfterRound2 = await recordStorageWorkerSample()
+      expect(pidsAfterRound2).toEqual([reusableWorkerPid])
+      expect(maxConcurrentStorageWorkers).toBe(1)
+      expect([...observedStoragePids]).toEqual([reusableWorkerPid])
+    } finally {
+      await safelyCloseWorkspace(ctx, 'Real Case F concurrent AGY identity cleanup failed')
     }
   },
 )

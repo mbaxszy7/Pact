@@ -276,21 +276,21 @@ raw exception or credentials. Debug logging does not backfill earlier events.
 
 ### Evidence and commands
 
-| Lane                   | Command                                                           | Prerequisites and evidence                                                                     |
-| ---------------------- | ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| Unit                   | `pnpm test`                                                       | Vitest; public, isolated fixtures, no paid models                                              |
-| Infrastructure         | `pnpm test:infra`                                                 | Node tests for publication, CI workflow policy, change routing, runners, and packaged harness  |
-| Golden Electron        | `pnpm test:e2e:golden`                                            | Core product E2E journeys in real Electron with fixture CLIs; zero provider credentials        |
-| Extended Electron      | `pnpm test:e2e:extended`                                          | Stress, perf budgets, native shell, notifications, and error-recovery Electron E2E; zero creds |
-| Full uncredentialed    | `pnpm test:e2e:uncredentialed`                                    | Both Golden and Extended Electron lanes in one build; zero provider credentials                |
-| Core real provider     | `pnpm test:e2e:real:core`                                         | The 4 `@real-core` physical-truth cases; actual installed CLIs and private configuration       |
-| Real provider          | `pnpm test:e2e:real`                                              | All 9 default real CLI cases (4 core + 5 extended); paid model requests                        |
-| AGY real collaboration | `PACT_E2E_REAL_AGY_COLLAB=1 pnpm test:e2e:real:agy-collaboration` | Opt-in 5 real Antigravity multi-agent collaboration cases; paid model requests                 |
-| Complete E2E           | `pnpm test:e2e`                                                   | All three Electron lanes (`golden`, `extended`, `real`); private config admitted before build  |
-| Codex execution        | `pnpm test:native:execution`                                      | macOS arm64, Codex 0.180.0; owned reexecution, inline-provider and historical-owner proofs     |
-| Native protocol        | `pnpm test:native`                                                | Actual CLI/SDK storage and protocol against isolated loopback providers; no paid models        |
-| Packaged smoke         | Manifest-based commands below                                     | Actual installation/extraction, private data, seed and cold verification                       |
-| Packaged visible core  | `node scripts/package-smoke.mjs --manifest MANIFEST --real-core`  | Trusted local real-provider configuration; manual actual business observations required        |
+| Lane                   | Command                                                           | Prerequisites and evidence                                                                      |
+| ---------------------- | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| Unit                   | `pnpm test`                                                       | Vitest; public, isolated fixtures, no paid models                                               |
+| Infrastructure         | `pnpm test:infra`                                                 | Node tests for publication, CI workflow policy, change routing, runners, and packaged harness   |
+| Golden Electron        | `pnpm test:e2e:golden`                                            | Core product E2E journeys in real Electron with fixture CLIs; zero provider credentials         |
+| Extended Electron      | `pnpm test:e2e:extended`                                          | Stress, perf budgets, native shell, notifications, and error-recovery Electron E2E; zero creds  |
+| Full uncredentialed    | `pnpm test:e2e:uncredentialed`                                    | Both Golden and Extended Electron lanes in one build; zero provider credentials                 |
+| Core real provider     | `pnpm test:e2e:real:core`                                         | The 4 `@real-core` physical-truth cases; actual installed CLIs and private configuration        |
+| Real provider          | `pnpm test:e2e:real`                                              | All 9 default real CLI cases (4 core + 5 extended); paid model requests                         |
+| AGY real collaboration | `PACT_E2E_REAL_AGY_COLLAB=1 pnpm test:e2e:real:agy-collaboration` | Opt-in 7 real Antigravity cases (permissions, collaboration, and concurrency); paid model calls |
+| Complete E2E           | `pnpm test:e2e`                                                   | All three Electron lanes (`golden`, `extended`, `real`); private config admitted before build   |
+| Codex execution        | `pnpm test:native:execution`                                      | macOS arm64, Codex 0.180.0; owned reexecution, inline-provider and historical-owner proofs      |
+| Native protocol        | `pnpm test:native`                                                | Actual CLI/SDK storage and protocol against isolated loopback providers; no paid models         |
+| Packaged smoke         | Manifest-based commands below                                     | Actual installation/extraction, private data, seed and cold verification                        |
+| Packaged visible core  | `node scripts/package-smoke.mjs --manifest MANIFEST --real-core`  | Trusted local real-provider configuration; manual actual business observations required         |
 
 Electron runners build the selected lane, use one Playwright worker, zero retries, and a two-hour
 total deadline with a five-minute build budget. Forward file names and `--grep` after `--`; do not
@@ -354,7 +354,7 @@ Electron E2E is organized into three explicit Playwright projects with zero retr
 2. **Extended (`tests/e2e/extended/*.spec.ts`)**: Credential-free real Electron stress, performance budget, native shell, notification, visibility, permission-lifetime, and error-recovery journeys. Available locally (`pnpm test:e2e:extended` or `pnpm test:e2e:uncredentialed`) and via manual `workflow_dispatch` (`mode=full_uncredentialed`).
 3. **Real (`tests/e2e/real/*.spec.ts`)**: Strictly scoped to physical-truth CLI/provider integration that fixtures cannot prove. Every case is registered in `scripts/real-e2e-policy.mjs` with exactly one Playwright tag (`@real-core` or `@real-extended`):
    - **Core (`@real-core`, 4 cases)**: live Claude persistent session edits, Undo conflict rejection, and cold `--resume`; live Codex app-server `apply_patch` edits, Git checkpoints with Undo, and cold `thread/resume`; live `ask` permission single-use approval scoping; and physical UI `Stop` terminating a delayed foreground shell command before its disk write completes.
-   - **Extended (`@real-extended`, 5 default cases + 5 opt-in AGY cases)**: live Claude and Codex Lead `delegate_role` read-only + writable Proposal Bar flows, live multimodal image pixel inspection across both CLIs, live CLI readiness/first-use and auth-loss recovery, plus 5 opt-in Antigravity multi-agent collaboration cases (`PACT_E2E_REAL_AGY_COLLAB=1`).
+   - **Extended (`@real-extended`, 5 default cases + 7 opt-in AGY cases)**: live Claude and Codex Lead `delegate_role` read-only + writable Proposal Bar flows, live multimodal image pixel inspection across both CLIs, live CLI readiness/first-use and auth-loss recovery, plus 7 opt-in Antigravity cases covering live permissions, multi-agent collaboration, SQLite Fork, and concurrent identity-worker reuse (`PACT_E2E_REAL_AGY_COLLAB=1`).
 
 Automatic CI never runs scheduled nightly paid workflows and never exposes provider credentials on PRs, `push dev`, or `push main` Release Please runs:
 

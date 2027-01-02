@@ -1416,6 +1416,140 @@ describe('Main isolated Antigravity storage child brokering', () => {
       vi.useRealTimers()
     }
   })
+
+  it('reuses a single identity worker across release/reopen, kills idle identity worker on Utility crash, and fences shutdown settlement on idle worker exit', async () => {
+    vi.useFakeTimers()
+    const client = createUtilityProcessClient()
+    const traffic = new LogicalIpcWorkerTraffic(['main-utility', 'main-directory'], randomUUID())
+    try {
+      client.start({ ...startOptions, traffic })
+      const utilityGen1 = harness.children.at(-1)!
+      utilityGen1.emit('message', { type: 'runtime.ready.event' })
+
+      const gen1 = randomUUID()
+      const workerKey1 = { version: 1 as const, generation: gen1, workerId: randomUUID() }
+      const job1 = { version: 1 as const, generation: gen1, requestId: randomUUID() }
+      utilityGen1.emit('message', {
+        type: 'agy-storage.open.request',
+        jobKey: job1,
+        workerKey: workerKey1,
+        action: 'read-agy-trajectory-identity',
+        deadlineAt: Date.now() + 10_000,
+        workingBytes: 128 * 1024 * 1024,
+      })
+
+      const childrenAfterFirstOpen = harness.children.length
+      const identityChild1 = harness.children.at(-1)!
+      identityChild1.exitOnKill = false
+      identityChild1.emit('spawn')
+      expect(identityChild1.posted[0]).toMatchObject({
+        type: 'init',
+        jobKey: job1,
+        workerKey: workerKey1,
+        reusable: true,
+        action: 'read-agy-trajectory-identity',
+      })
+
+      // Release to IDLE, then reopen with reuseOnly: true -> SAME OS child, zero new fork!
+      utilityGen1.emit('message', {
+        type: 'agy-storage.release.request',
+        workerKey: workerKey1,
+        jobKey: job1,
+      })
+      expect(utilityGen1.posted.at(-1)).toEqual({
+        type: 'agy-storage.release.response',
+        workerKey: workerKey1,
+        jobKey: job1,
+        ok: true,
+      })
+
+      const job2 = { version: 1 as const, generation: gen1, requestId: randomUUID() }
+      utilityGen1.emit('message', {
+        type: 'agy-storage.open.request',
+        jobKey: job2,
+        workerKey: workerKey1,
+        reuseOnly: true,
+        action: 'read-agy-trajectory-identity',
+        deadlineAt: Date.now() + 10_000,
+        workingBytes: 128 * 1024 * 1024,
+      })
+      expect(harness.children.length).toBe(childrenAfterFirstOpen)
+      expect(identityChild1.posted).toHaveLength(2)
+      expect(identityChild1.posted[1]).toMatchObject({
+        type: 'init',
+        jobKey: job2,
+        workerKey: workerKey1,
+        reusable: true,
+      })
+
+      // Return to IDLE, then crash Utility gen1 -> Main MUST kill the IDLE identity worker!
+      utilityGen1.emit('message', {
+        type: 'agy-storage.release.request',
+        workerKey: workerKey1,
+        jobKey: job2,
+      })
+      utilityGen1.emit('exit', 1)
+      expect(identityChild1.killed).toBe(true)
+
+      client.start({ ...startOptions, traffic })
+      const utilityGen2 = harness.children.at(-1)!
+      utilityGen2.emit('message', { type: 'runtime.ready.event' })
+      const gen2PostedBefore = utilityGen2.posted.length
+      identityChild1.emit('exit', 0)
+      expect(utilityGen2.posted.length).toBe(gen2PostedBefore)
+
+      // Gen2 spawns a reusable identity worker and leaves it IDLE; shutdown MUST wait for it!
+      const gen2 = randomUUID()
+      const workerKey2 = { version: 1 as const, generation: gen2, workerId: randomUUID() }
+      const job3 = { version: 1 as const, generation: gen2, requestId: randomUUID() }
+      utilityGen2.emit('message', {
+        type: 'agy-storage.open.request',
+        jobKey: job3,
+        workerKey: workerKey2,
+        action: 'read-agy-trajectory-identity',
+        deadlineAt: Date.now() + 10_000,
+        workingBytes: 128 * 1024 * 1024,
+      })
+      const identityChild2 = harness.children.at(-1)!
+      identityChild2.exitOnKill = false
+      identityChild2.emit('spawn')
+      utilityGen2.emit('message', {
+        type: 'agy-storage.release.request',
+        workerKey: workerKey2,
+        jobKey: job3,
+      })
+
+      const shutdownPromise = client.shutdown()
+      const shutdownReq = utilityRequestSchema.parse(utilityGen2.posted.at(-1))
+      utilityGen2.emit(
+        'message',
+        utilityResponseSchema.parse({
+          type: 'runtime.shutdown.response',
+          requestId: shutdownReq.requestId,
+          result: { ok: true, value: { flushed: true } },
+        }),
+      )
+      await vi.advanceTimersByTimeAsync(5_000)
+      await expect(shutdownPromise).resolves.toMatchObject({
+        ok: false,
+        error: { code: 'UNCERTAIN' },
+      })
+
+      let settled = false
+      const settlePromise = client.settlement().then(() => {
+        settled = true
+        return undefined
+      })
+      await Promise.resolve()
+      expect(settled).toBe(false)
+      identityChild2.emit('exit', 0)
+      await settlePromise
+      expect(settled).toBe(true)
+    } finally {
+      client.dispose()
+      vi.useRealTimers()
+    }
+  })
 })
 
 describe('Collaboration action IPC timeout budgets', () => {

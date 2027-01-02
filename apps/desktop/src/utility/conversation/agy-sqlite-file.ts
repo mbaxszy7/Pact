@@ -647,9 +647,9 @@ export function openAnchoredLockedSqliteView(
   const releaseView = (): void => {
     if (closed) return
     closed = true
-    activeOpenViewCount = Math.max(0, activeOpenViewCount - 1)
     try {
       rawView.close()
+      activeOpenViewCount = Math.max(0, activeOpenViewCount - 1)
     } finally {
       hooks?.onClose?.({ rootDir, parentSegments, leafName })
     }

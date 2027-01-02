@@ -184,6 +184,14 @@ export const realCases = [
     optIn: 'PACT_E2E_REAL_AGY_COLLAB',
     scenario: 'collaboration',
   },
+  {
+    path: 'tests/e2e/real/agy-collaboration.spec.ts',
+    title:
+      'opt-in real concurrent agy sessions reuse one isolated identity worker across cold and live-WAL pre-prompt inspections without timeout',
+    tier: 'extended',
+    optIn: 'PACT_E2E_REAL_AGY_COLLAB',
+    scenario: 'recovery',
+  },
 ]
 
 export const AGY_COLLAB_OPT_IN = 'PACT_E2E_REAL_AGY_COLLAB'

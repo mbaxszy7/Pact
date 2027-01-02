@@ -111,6 +111,7 @@ export interface AgyCapableForkFiles {
       cwd: string
       storageRoot?: string
       nativeSessionId: string
+      deadlineAt?: number | undefined
     },
     signal: AbortSignal,
   ): Promise<AgyTrajectoryIdentityWorkerResult>
@@ -176,60 +177,30 @@ export function createAgyNativeStorageClient(
       ? {
           async readTrajectoryIdentity(input, signal): Promise<AgyTrajectoryIdentityClientResult> {
             const storageRoot = input.appDataDir || defaultAppDataDir
-            for (let busyAttempt = 0; busyAttempt < 4; busyAttempt += 1) {
-              try {
-                // oxlint-disable-next-line no-await-in-loop -- Bounded short retry strictly when shared fork worker is momentarily busy.
-                const res = await capable.readAgyTrajectoryIdentity!(
-                  {
-                    cwd: input.cwd,
-                    ...(storageRoot ? { storageRoot } : {}),
-                    nativeSessionId: input.nativeSessionId,
-                  },
-                  signal,
-                )
-                if (res.status === 'ok') {
-                  return {
-                    status: 'ok',
-                    trajectoryId: res.trajectoryId,
-                    stepCount: res.stepCount,
-                  }
-                }
+            try {
+              const res = await capable.readAgyTrajectoryIdentity!(
+                {
+                  cwd: input.cwd,
+                  ...(storageRoot ? { storageRoot } : {}),
+                  nativeSessionId: input.nativeSessionId,
+                  ...(input.deadlineAt !== undefined ? { deadlineAt: input.deadlineAt } : {}),
+                },
+                signal,
+              )
+              if (res.status === 'ok') {
                 return {
-                  status: res.status,
-                  ...(res.reason !== undefined ? { reason: res.reason } : {}),
+                  status: 'ok',
+                  trajectoryId: res.trajectoryId,
+                  stepCount: res.stepCount,
                 }
-              } catch (error) {
-                if (signal.aborted) throw error
-                if (
-                  busyAttempt < 3 &&
-                  error instanceof Error &&
-                  error.message.includes('already active')
-                ) {
-                  // oxlint-disable-next-line no-await-in-loop -- Bounded 15ms retry for active storage worker.
-                  await new Promise<void>((resolveDelay, rejectDelay) => {
-                    const onAbort = (): void => {
-                      clearTimeout(timer)
-                      rejectDelay(
-                        signal.reason instanceof Error
-                          ? signal.reason
-                          : new Error('Operation was cancelled.'),
-                      )
-                    }
-                    const timer = setTimeout(() => {
-                      signal.removeEventListener('abort', onAbort)
-                      resolveDelay()
-                    }, 15)
-                    timer.unref?.()
-                    signal.addEventListener('abort', onAbort, { once: true })
-                  })
-                  continue
-                }
-                return classifyAgyTrajectoryIdentityError(error)
               }
-            }
-            return {
-              status: 'timeout',
-              reason: 'Antigravity trajectory identity worker remained busy.',
+              return {
+                status: res.status,
+                ...(res.reason !== undefined ? { reason: res.reason } : {}),
+              }
+            } catch (error) {
+              if (signal.aborted) throw error
+              return classifyAgyTrajectoryIdentityError(error)
             }
           },
         }

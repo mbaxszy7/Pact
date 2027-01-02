@@ -3,10 +3,14 @@ import { resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
+  AGY_STORAGE_IDENTITY_IDLE_TTL_MS,
+  AGY_STORAGE_MAX_OPERATION_DEADLINE_MS,
   AGY_STORAGE_MAX_WORKING_BYTES,
   agyStorageClosedEventSchema,
   agyStorageInitMessageSchema,
   agyStorageOpenResponseSchema,
+  agyStorageReleaseResponseSchema,
+  agyStorageWorkerClosedEventSchema,
 } from '@pact/contracts'
 
 const harness = vi.hoisted(() => {
@@ -178,9 +182,17 @@ const makeJobKey = (generation = randomUUID()) => ({
   requestId: randomUUID(),
 })
 
+const makeWorkerKey = (generation = randomUUID()) => ({
+  version: 1 as const,
+  generation,
+  workerId: randomUUID(),
+})
+
 const makeOpenRequest = (
   overrides: Partial<{
     jobKey: ReturnType<typeof makeJobKey>
+    workerKey: ReturnType<typeof makeWorkerKey>
+    reuseOnly: true
     action: 'read-agy-trajectory-identity' | 'inspect-agy-run' | 'fork'
     deadlineAt: number
     workingBytes: number
@@ -188,6 +200,8 @@ const makeOpenRequest = (
 ) => ({
   type: 'agy-storage.open.request' as const,
   jobKey: overrides.jobKey ?? makeJobKey(),
+  ...(overrides.workerKey ? { workerKey: overrides.workerKey } : {}),
+  ...(overrides.reuseOnly ? { reuseOnly: overrides.reuseOnly } : {}),
   action: overrides.action ?? ('inspect-agy-run' as const),
   deadlineAt: overrides.deadlineAt ?? Date.now() + 10_000,
   workingBytes: overrides.workingBytes ?? AGY_STORAGE_MAX_WORKING_BYTES,
@@ -470,7 +484,7 @@ describe('AgyStorageOperations', () => {
     const utility = new harness.FakeUtilityProcess()
     const generation = randomUUID()
 
-    // Identity request claiming 1 byte & 60s deadline is charged 128 MiB and capped at 3s.
+    // Identity request claiming 1 byte & 60s deadline is charged 128 MiB and capped at unified 10s.
     const idReq = makeOpenRequest({
       jobKey: makeJobKey(generation),
       action: 'read-agy-trajectory-identity',
@@ -490,8 +504,8 @@ describe('AgyStorageOperations', () => {
     expect(env!['PACT_AGY_NATIVE_MODE']).toBe('development')
     expect(env!['PACT_AGY_NATIVE_DIR']).toContain('native')
 
-    // Identity job times out at 3s (not 60s).
-    await vi.advanceTimersByTimeAsync(2_999)
+    // Identity job times out at unified 10s cap (not 60s).
+    await vi.advanceTimersByTimeAsync(AGY_STORAGE_MAX_OPERATION_DEADLINE_MS - 1)
     expect(idChild.killed).toBe(false)
     await vi.advanceTimersByTimeAsync(1)
     expect(idChild.killed).toBe(true)
@@ -685,7 +699,7 @@ describe('AgyStorageOperations', () => {
       )
       expect(env['PACT_AGY_PRIVATE_TEMP_DIR']).toBeUndefined()
 
-      // Verify init message carries clamped deadline (3s for identity, not 60s) and exact action.
+      // Verify init message carries clamped deadline (unified 10s cap, not 60s) and exact action.
       const child = harness.forkedChildren[0]!
       child.emit('spawn')
       const initMsg = agyStorageInitMessageSchema.parse(child.posted[0]!.message)
@@ -703,5 +717,458 @@ describe('AgyStorageOperations', () => {
       if (prevResources === undefined) Reflect.deleteProperty(process, 'resourcesPath')
       else Reflect.set(process, 'resourcesPath', prevResources)
     }
+  })
+
+  it('reuses a single exclusive identity worker with fresh MessageChannelMain pairs, ignores stale cancels while idle, enforces 5-minute idle TTL, and records complete control-only traffic', async () => {
+    vi.useFakeTimers()
+    const ops = new AgyStorageOperations('/app/utility/agy-storage-child.js')
+    const traffic = new LogicalIpcTrafficCollector('main-utility', randomUUID())
+    ops.configureTraffic(traffic)
+
+    const utility = new harness.FakeUtilityProcess()
+    const generation = randomUUID()
+    const workerKey = makeWorkerKey(generation)
+    const job1 = makeJobKey(generation)
+
+    // 1. Cold open forks exactly one child and transfers reusable init + fresh channel #1.
+    const req1 = makeOpenRequest({
+      jobKey: job1,
+      workerKey,
+      action: 'read-agy-trajectory-identity',
+      deadlineAt: Date.now() + 10_000,
+    })
+    expect(ops.receive(utility, req1, () => true)).toBe(true)
+    expect(harness.forkedChildren).toHaveLength(1)
+    expect(harness.channels).toHaveLength(1)
+    expect(ops.activeCount).toBe(1)
+    expect(ops.activeWorkingBytes()).toBe(AGY_STORAGE_MAX_WORKING_BYTES)
+
+    const child = harness.forkedChildren[0]!
+    child.exitOnKill = false
+    const ch1 = harness.channels[0]!
+    child.emit('spawn')
+    expect(child.posted[0]).toEqual({
+      message: {
+        type: 'init',
+        jobKey: job1,
+        workerKey,
+        reusable: true,
+        action: 'read-agy-trajectory-identity',
+        deadlineAt: req1.deadlineAt,
+      },
+      transfer: [ch1.port2],
+    })
+    expect(utility.posted[0]).toEqual({
+      message: { type: 'agy-storage.open.response', ok: true, jobKey: job1 },
+      transfer: [ch1.port1],
+    })
+
+    // 2. Concurrent identity open while busy is rejected without spawning a 2nd worker.
+    ops.receive(
+      utility,
+      makeOpenRequest({
+        jobKey: makeJobKey(generation),
+        workerKey: makeWorkerKey(generation),
+        action: 'read-agy-trajectory-identity',
+      }),
+      () => true,
+    )
+    expect(harness.forkedChildren).toHaveLength(1)
+    expect(utility.posted.at(-1)!.message).toMatchObject({
+      type: 'agy-storage.open.response',
+      ok: false,
+      code: 'CAPACITY_EXCEEDED',
+    })
+
+    // 3. Release transitions to IDLE, disarms 10s lease watchdog, retains Main physical slot.
+    expect(
+      ops.receive(
+        utility,
+        { type: 'agy-storage.release.request', workerKey, jobKey: job1 },
+        () => true,
+      ),
+    ).toBe(true)
+    expect(agyStorageReleaseResponseSchema.parse(utility.posted.at(-1)!.message)).toEqual({
+      type: 'agy-storage.release.response',
+      workerKey,
+      jobKey: job1,
+      ok: true,
+    })
+    expect(ops.activeCount).toBe(1)
+    expect(ops.activeWorkingBytes()).toBe(AGY_STORAGE_MAX_WORKING_BYTES)
+
+    // Stale cancel for released job1 while idle MUST NOT kill the idle worker!
+    ops.receive(
+      utility,
+      { type: 'agy-storage.cancel.request', jobKey: job1, reason: 'aborted' },
+      () => true,
+    )
+    expect(child.killed).toBe(false)
+
+    // Past the old 10s operation deadline while idle: child stays alive.
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(child.killed).toBe(false)
+
+    // 4. Warm open (reuseOnly: true) reuses the SAME child PID with a fresh MessageChannelMain #2.
+    const job2 = makeJobKey(generation)
+    const req2 = makeOpenRequest({
+      jobKey: job2,
+      workerKey,
+      reuseOnly: true,
+      action: 'read-agy-trajectory-identity',
+      deadlineAt: Date.now() + 10_000,
+    })
+    expect(ops.receive(utility, req2, () => true)).toBe(true)
+    expect(harness.forkedChildren).toHaveLength(1)
+    expect(harness.channels).toHaveLength(2)
+    const ch2 = harness.channels[1]!
+    expect(child.posted[1]).toEqual({
+      message: {
+        type: 'init',
+        jobKey: job2,
+        workerKey,
+        reusable: true,
+        action: 'read-agy-trajectory-identity',
+        deadlineAt: req2.deadlineAt,
+      },
+      transfer: [ch2.port2],
+    })
+    expect(utility.posted.at(-1)).toEqual({
+      message: { type: 'agy-storage.open.response', ok: true, jobKey: job2 },
+      transfer: [ch2.port1],
+    })
+    expect(ch1.port1.listenerCount('message')).toBe(0)
+    expect(ch1.port2.listenerCount('message')).toBe(0)
+    expect(ch2.port1.listenerCount('message')).toBe(0)
+    expect(ch2.port2.listenerCount('message')).toBe(0)
+
+    // 5. Release job2 -> idle TTL expires at exact 300_000 ms, kills child, emits worker.closed.event with no jobKey.
+    ops.receive(
+      utility,
+      { type: 'agy-storage.release.request', workerKey, jobKey: job2 },
+      () => true,
+    )
+    expect(agyStorageReleaseResponseSchema.parse(utility.posted.at(-1)!.message).ok).toBe(true)
+
+    await vi.advanceTimersByTimeAsync(AGY_STORAGE_IDENTITY_IDLE_TTL_MS - 1)
+    expect(child.killed).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(child.killed).toBe(true)
+    expect(ops.activeCount).toBe(1) // Held until confirmed exit!
+
+    child.emit('exit', 0)
+    expect(ops.activeCount).toBe(0)
+    expect(ops.activeWorkingBytes()).toBe(0)
+    const closed = agyStorageWorkerClosedEventSchema.parse(utility.posted.at(-1)!.message)
+    expect(closed).toEqual({
+      type: 'agy-storage.worker.closed.event',
+      workerKey,
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      cancelled: false,
+    })
+
+    const snap = traffic.snapshot()
+    expect(snap.complete).toBe(true)
+    expect(
+      snap.counters.find((c) => c.category === 'utility-main.control')?.business.messages,
+    ).toBe(0)
+    expect(
+      snap.counters.find((c) => c.category === 'main-utility.control')?.business.messages,
+    ).toBe(0)
+  })
+
+  it('prevents reuseOnly resurrection after idle exit, enforces mismatched release rejection, handles retire/cancelSource while idle, and reports workerKey on startup timeout', async () => {
+    vi.useFakeTimers()
+    const ops = new AgyStorageOperations('/app/utility/agy-storage-child.js')
+    const utility = new harness.FakeUtilityProcess()
+    const generation = randomUUID()
+    const staleWorkerKey = makeWorkerKey(generation)
+
+    // 1. reuseOnly: true when no worker exists MUST return GENERATION_MISMATCH without spawning.
+    ops.receive(
+      utility,
+      makeOpenRequest({
+        jobKey: makeJobKey(generation),
+        workerKey: staleWorkerKey,
+        reuseOnly: true,
+        action: 'read-agy-trajectory-identity',
+      }),
+      () => true,
+    )
+    expect(harness.forkedChildren).toHaveLength(0)
+    expect(utility.posted.at(-1)!.message).toMatchObject({
+      type: 'agy-storage.open.response',
+      ok: false,
+      code: 'GENERATION_MISMATCH',
+    })
+
+    // 2. Mismatched workerKey on release returns ok:false and keeps worker busy; retire kills idle worker and settlement waits for exit.
+    const workerKey = makeWorkerKey(generation)
+    const job1 = makeJobKey(generation)
+    ops.receive(
+      utility,
+      makeOpenRequest({
+        jobKey: job1,
+        workerKey,
+        action: 'read-agy-trajectory-identity',
+      }),
+      () => true,
+    )
+    const child = harness.forkedChildren[0]!
+    child.exitOnKill = false
+    child.emit('spawn')
+
+    ops.receive(
+      utility,
+      {
+        type: 'agy-storage.release.request',
+        workerKey: makeWorkerKey(generation),
+        jobKey: job1,
+      },
+      () => true,
+    )
+    expect(agyStorageReleaseResponseSchema.parse(utility.posted.at(-1)!.message).ok).toBe(false)
+
+    // Valid release -> IDLE -> retire.request kills child; settlement() waits for physical exit.
+    ops.receive(
+      utility,
+      { type: 'agy-storage.release.request', workerKey, jobKey: job1 },
+      () => true,
+    )
+    expect(agyStorageReleaseResponseSchema.parse(utility.posted.at(-1)!.message).ok).toBe(true)
+
+    let settled = false
+    const settlePromise = ops.settlement().then((ok) => {
+      settled = ok
+      return ok
+    })
+    ops.receive(
+      utility,
+      { type: 'agy-storage.retire.request', workerKey, reason: 'disposed' },
+      () => true,
+    )
+    expect(child.killed).toBe(true)
+    await Promise.resolve()
+    expect(settled).toBe(false)
+    child.emit('exit', 0)
+    await expect(settlePromise).resolves.toBe(true)
+    expect(agyStorageWorkerClosedEventSchema.parse(utility.posted.at(-1)!.message)).toMatchObject({
+      type: 'agy-storage.worker.closed.event',
+      workerKey,
+      cancelled: true,
+    })
+
+    // 3. Startup timeout on unstarted reusable worker includes workerKey in open error AND emits worker.closed.event on exit.
+    const workerKey2 = makeWorkerKey(generation)
+    const job2 = makeJobKey(generation)
+    ops.receive(
+      utility,
+      makeOpenRequest({
+        jobKey: job2,
+        workerKey: workerKey2,
+        action: 'read-agy-trajectory-identity',
+        deadlineAt: Date.now() + 1_000,
+      }),
+      () => true,
+    )
+    const unstarted = harness.forkedChildren[1]!
+    unstarted.exitOnKill = false
+
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(agyStorageOpenResponseSchema.parse(utility.posted.at(-1)!.message)).toMatchObject({
+      type: 'agy-storage.open.response',
+      ok: false,
+      jobKey: job2,
+      workerKey: workerKey2,
+      code: 'TIMEOUT',
+    })
+    expect(ops.activeCount).toBe(1)
+
+    unstarted.emit('exit', 1)
+    expect(ops.activeCount).toBe(0)
+    expect(agyStorageWorkerClosedEventSchema.parse(utility.posted.at(-1)!.message)).toMatchObject({
+      type: 'agy-storage.worker.closed.event',
+      workerKey: workerKey2,
+      jobKey: job2,
+      timedOut: true,
+    })
+
+    // 4. cancelSource kills an IDLE reusable worker and suppresses events once source is no longer current.
+    let current = true
+    const workerKey3 = makeWorkerKey(generation)
+    const job3 = makeJobKey(generation)
+    ops.receive(
+      utility,
+      makeOpenRequest({
+        jobKey: job3,
+        workerKey: workerKey3,
+        action: 'read-agy-trajectory-identity',
+      }),
+      () => current,
+    )
+    const idleChild = harness.forkedChildren[2]!
+    idleChild.exitOnKill = false
+    idleChild.emit('spawn')
+    ops.receive(
+      utility,
+      { type: 'agy-storage.release.request', workerKey: workerKey3, jobKey: job3 },
+      () => current,
+    )
+
+    current = false
+    const postedBeforeCancel = utility.posted.length
+    ops.cancelSource(utility)
+    expect(idleChild.killed).toBe(true)
+    expect(ops.activeCount).toBe(1)
+    idleChild.emit('exit', 0)
+    expect(ops.activeCount).toBe(0)
+    expect(utility.posted.length).toBe(postedBeforeCancel)
+  })
+
+  it('enforces single-PID identity admission across keyed and keyless opens in both orders while busy, idle, or stopping', () => {
+    const ops = new AgyStorageOperations('/app/utility/agy-storage-child.js')
+    const utility = new harness.FakeUtilityProcess()
+    const generation = randomUUID()
+    const workerKey = makeWorkerKey(generation)
+    const keyedJob = makeJobKey(generation)
+
+    // Order 1: Keyed identity worker blocks keyless identity opens while busy, idle, and stopping.
+    ops.receive(
+      utility,
+      makeOpenRequest({
+        jobKey: keyedJob,
+        workerKey,
+        action: 'read-agy-trajectory-identity',
+      }),
+      () => true,
+    )
+    const keyedChild = harness.forkedChildren[0]!
+    keyedChild.exitOnKill = false
+    keyedChild.emit('spawn')
+
+    // Busy -> keyless rejected, no second fork.
+    ops.receive(
+      utility,
+      makeOpenRequest({ jobKey: makeJobKey(generation), action: 'read-agy-trajectory-identity' }),
+      () => true,
+    )
+    expect(harness.forkedChildren).toHaveLength(1)
+    expect(utility.posted.at(-1)!.message).toMatchObject({
+      type: 'agy-storage.open.response',
+      ok: false,
+      code: 'CAPACITY_EXCEEDED',
+    })
+
+    // Idle -> keyless rejected, no second fork.
+    ops.receive(
+      utility,
+      { type: 'agy-storage.release.request', workerKey, jobKey: keyedJob },
+      () => true,
+    )
+    ops.receive(
+      utility,
+      makeOpenRequest({ jobKey: makeJobKey(generation), action: 'read-agy-trajectory-identity' }),
+      () => true,
+    )
+    expect(harness.forkedChildren).toHaveLength(1)
+    expect(utility.posted.at(-1)!.message).toMatchObject({
+      type: 'agy-storage.open.response',
+      ok: false,
+      code: 'CAPACITY_EXCEEDED',
+    })
+
+    // Stopping -> keyless rejected, no second fork.
+    ops.receive(
+      utility,
+      { type: 'agy-storage.retire.request', workerKey, reason: 'disposed' },
+      () => true,
+    )
+    ops.receive(
+      utility,
+      makeOpenRequest({ jobKey: makeJobKey(generation), action: 'read-agy-trajectory-identity' }),
+      () => true,
+    )
+    expect(harness.forkedChildren).toHaveLength(1)
+    expect(utility.posted.at(-1)!.message).toMatchObject({
+      type: 'agy-storage.open.response',
+      ok: false,
+      code: 'CAPACITY_EXCEEDED',
+    })
+
+    keyedChild.emit('exit', 0)
+    expect(ops.activeCount).toBe(0)
+
+    // Order 2: Keyless identity worker blocks BOTH keyed and keyless identity opens while busy and stopping.
+    const keylessJob = makeJobKey(generation)
+    ops.receive(
+      utility,
+      makeOpenRequest({ jobKey: keylessJob, action: 'read-agy-trajectory-identity' }),
+      () => true,
+    )
+    expect(harness.forkedChildren).toHaveLength(2)
+    const keylessChild = harness.forkedChildren[1]!
+    keylessChild.exitOnKill = false
+    keylessChild.emit('spawn')
+
+    for (const secondReq of [
+      makeOpenRequest({
+        jobKey: makeJobKey(generation),
+        workerKey: makeWorkerKey(generation),
+        action: 'read-agy-trajectory-identity',
+      }),
+      makeOpenRequest({
+        jobKey: makeJobKey(generation),
+        action: 'read-agy-trajectory-identity',
+      }),
+    ]) {
+      ops.receive(utility, secondReq, () => true)
+      expect(harness.forkedChildren).toHaveLength(2)
+      expect(utility.posted.at(-1)!.message).toMatchObject({
+        type: 'agy-storage.open.response',
+        ok: false,
+        code: 'CAPACITY_EXCEEDED',
+      })
+    }
+
+    // Stopping keyless identity worker STILL blocks keyed admission until exit confirms.
+    ops.receive(
+      utility,
+      { type: 'agy-storage.cancel.request', jobKey: keylessJob, reason: 'aborted' },
+      () => true,
+    )
+    ops.receive(
+      utility,
+      makeOpenRequest({
+        jobKey: makeJobKey(generation),
+        workerKey: makeWorkerKey(generation),
+        action: 'read-agy-trajectory-identity',
+      }),
+      () => true,
+    )
+    expect(harness.forkedChildren).toHaveLength(2)
+    expect(utility.posted.at(-1)!.message).toMatchObject({
+      type: 'agy-storage.open.response',
+      ok: false,
+      code: 'CAPACITY_EXCEEDED',
+    })
+
+    keylessChild.emit('exit', 0)
+    expect(ops.activeCount).toBe(0)
+
+    // After confirmed exit, keyed identity worker is admitted cleanly.
+    ops.receive(
+      utility,
+      makeOpenRequest({
+        jobKey: makeJobKey(generation),
+        workerKey: makeWorkerKey(generation),
+        action: 'read-agy-trajectory-identity',
+      }),
+      () => true,
+    )
+    expect(harness.forkedChildren).toHaveLength(3)
+    harness.forkedChildren[2]!.emit('exit', 0)
+    expect(ops.activeCount).toBe(0)
   })
 })
