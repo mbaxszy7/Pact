@@ -1434,12 +1434,24 @@ test(
         'primary',
       )
 
+      let v1PlanReviewContinued = false
       await pollStageUntil(
         ctx,
         'case-a plan v1 or review v1',
         deadlineAt,
         [500, 1000, 2000],
-        (current) => current.accepted && current.task?.status === 'ready',
+        async (current) => {
+          if (
+            !v1PlanReviewContinued &&
+            current.task?.pauseReason === 'limit' &&
+            current.availableActions.includes('continue_plan_review')
+          ) {
+            v1PlanReviewContinued = true
+            await ctx.page.getByRole('button', { name: 'Continue review', exact: true }).click()
+            return false
+          }
+          return current.accepted && current.task?.status === 'ready'
+        },
         TWO_TURN_STAGE_POLL_TIMEOUT_MS,
       )
 
@@ -1489,12 +1501,22 @@ test(
         'primary',
       )
 
+      let v2PlanReviewContinued = false
       await pollStageUntil(
         ctx,
         'case-a plan v2 or review v2',
         deadlineAt,
         [500, 1000, 2000],
-        (current) => {
+        async (current) => {
+          if (
+            !v2PlanReviewContinued &&
+            current.task?.pauseReason === 'limit' &&
+            current.availableActions.includes('continue_plan_review')
+          ) {
+            v2PlanReviewContinued = true
+            await ctx.page.getByRole('button', { name: 'Continue review', exact: true }).click()
+            return false
+          }
           if (
             current.task &&
             current.task.revision > v1ReadyRevision &&
