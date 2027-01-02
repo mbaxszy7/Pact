@@ -13,6 +13,7 @@ import {
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { computeCodeLineNumbersMinChars } from './file-location'
 
 const COMPACT_WIDTH_PX = 448 // 28rem
 const POPOVER_WIDTH_PX = 304 // w-76 (19rem)
@@ -69,9 +70,11 @@ export function findLineOriginBlock(
   return undefined
 }
 
+const LINE_ORIGIN_LEFT_PAD_CHARS = 2
+
 export function computeLineOriginMinChars(lineCount: number, compact: boolean): number {
   const digits = Math.max(4, String(Math.max(1, lineCount)).length)
-  return compact ? 2 + digits : 5 + 1 + digits
+  return LINE_ORIGIN_LEFT_PAD_CHARS + (compact ? 2 + digits : 5 + 1 + digits)
 }
 
 export function formatOriginGutterClock(
@@ -397,9 +400,13 @@ export function useMonacoLineOrigins({
       scrollDisposable.dispose()
       layoutDisposable.dispose()
       try {
+        const currentModel = editor.getModel?.()
+        const restoredLineNumbersMinChars = currentModel
+          ? computeCodeLineNumbersMinChars(currentModel.getLineCount())
+          : previousLineNumbersMinChars
         editor.updateOptions({
           lineNumbers: previousLineNumbers,
-          lineNumbersMinChars: previousLineNumbersMinChars,
+          lineNumbersMinChars: restoredLineNumbersMinChars,
           selectOnLineNumbers: previousSelectOnLineNumbers,
         })
       } catch {

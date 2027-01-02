@@ -385,14 +385,17 @@ Additional workspace productivity surfaces follow the same restrained desktop de
 
 ### Session reminders
 
-Show at most one compact raised Session reminder at a time, anchored at the bottom-right edge of the
-workspace: above the Composer when a Conversation is visible, and at the bottom-right corner in
-Settings, Runtime Preparation, or Needs attention so it never covers the Session header,
-operation-error Toasts, or message input. It uses the neutral raised surface, hairline border, 14px
-panel radius, and popover shadow, applying semantic status color strictly to the status icon
-(`Reply`, `CircleAlert`, `CircleCheck`) alongside the plain-text bounded Session title, Agent and
-one of Needs your input, Failed or Finished, with a quiet secondary `View Session` button (`Review`
-or `View workspace` for overflow summaries) and a close button. Native system notifications use only
+Show at most one compact raised Session reminder at a time, anchored cleanly at the top-right inner
+corner below the titlebar (`12px` inset from the floating sheet's top and right edges on desktop,
+full-width inset below the mobile titlebar) across Conversation, Settings, Runtime Preparation, and
+Needs attention so it stays positionally stable and never covers the titlebar actions,
+operation-error Toasts, message Composer, checklists, or docked Terminal. It uses the neutral raised
+menu surface, hairline border, 14px panel radius, popover shadow, content-fitted width (`17rem` to
+`25.5rem`), and a subtle downward entrance (`-6px → 0`, `180ms --ease-silk-out`), applying semantic
+status color strictly to the centered `28px` rounded status icon well (`Reply`, `CircleAlert`,
+`CircleCheck`) alongside the plain-text bounded Session title, Agent and one of Needs your input,
+Failed or Finished, separated by a quiet divider from a bordered secondary `View Session` button
+(`Review` or `View workspace` for overflow summaries) and a close button. Native system notifications use only
 the Pact application identity and fixed Agent/status copy; they never contain Session/Project
 titles, user content or dynamic errors. Unacknowledged background Session notifications show a numeric
 count badge (`99+` above 99) on the macOS Dock icon with a gentle single informational bounce when the

@@ -12,6 +12,16 @@ export interface ResolvedFileLocation {
   endColumn: number
 }
 
+// Reserve >= 2 monospace chars (~16px in code view, ~12px in diff view after 4px right padding)
+// to the left of right-aligned line numbers so multi-digit line numbers never press against the edge.
+const MIN_CODE_LINE_NUMBER_CHARS = 4
+const CODE_LINE_NUMBER_LEFT_PAD_CHARS = 2
+
+export function computeCodeLineNumbersMinChars(lineCount: number): number {
+  const digits = String(Math.max(1, Math.trunc(lineCount))).length
+  return Math.max(MIN_CODE_LINE_NUMBER_CHARS, digits + CODE_LINE_NUMBER_LEFT_PAD_CHARS)
+}
+
 export function resolveFileLocation(
   location: FileLocation | undefined,
   lineCount: number,

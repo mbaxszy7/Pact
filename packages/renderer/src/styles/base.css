@@ -561,7 +561,7 @@
   }
 
   .monaco-diff-editor .margin-view-overlays .line-numbers {
-    padding-right: 6px;
+    padding-right: 4px;
   }
 
   .monaco-diff-editor .insert-sign,

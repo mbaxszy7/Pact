@@ -193,25 +193,26 @@ describe('SessionReminder rail UI', () => {
     expect(onDismiss).toHaveBeenCalledTimes(1)
   })
 
-  it('positions above the composer input clearance when aboveComposer is enabled', () => {
+  it('stays anchored at the top-right below the titlebar without reacting to composer height', () => {
     const queued = document.createElement('div')
     queued.className = 'pact-queued-input'
     Object.defineProperty(queued, 'getBoundingClientRect', {
       value: () => ({ top: 700, height: 120, bottom: 820, left: 0, right: 800, width: 800 }),
     })
     document.body.appendChild(queued)
-    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 900 })
 
     try {
       render(
         <SessionReminder
-          reminder={makeReminder({ id: 'rem-composer' })}
-          aboveComposer
+          reminder={makeReminder({ id: 'rem-top-right' })}
           onView={vi.fn<() => void>()}
           onDismiss={vi.fn<() => void>()}
         />,
       )
-      expect(screen.getByRole('status').style.bottom).toBe('212px')
+      const card = screen.getByRole('status')
+      expect(card.className).toContain('top-[3.75rem]')
+      expect(card.className).toContain('right-[1.125rem]')
+      expect(card.style.bottom).toBe('')
     } finally {
       queued.remove()
     }

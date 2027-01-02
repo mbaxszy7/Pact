@@ -1495,9 +1495,6 @@ function App(): React.JSX.Element {
         key={currentReminder.id}
         reminder={currentReminder}
         pendingCount={notifications.sessionReminder?.pending ?? 1}
-        aboveComposer={
-          Boolean(selectedSessionId) && conversationVisible && !presence.nativeAttentionOpen
-        }
         onView={() => notifications.viewSessionReminder(currentReminder)}
         onDismiss={() => notifications.dismissSessionReminder(currentReminder)}
       />

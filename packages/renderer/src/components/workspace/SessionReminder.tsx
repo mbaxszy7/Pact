@@ -8,8 +8,6 @@ import type { I18nRuntime } from '@pact/i18n'
 import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
 
 const SESSION_REMINDER_DISPLAY_MS = 8_000
-const DEFAULT_COMPOSER_CLEARANCE_PX = 188
-const COMPOSER_GAP_PX = 12
 
 function statusLabel(category: SessionReminderModel['category'], t: I18nRuntime['t']): string {
   return category === 'needs_input'
@@ -32,18 +30,15 @@ function agentLabel(agentId: SessionReminderModel['agentId']): string {
 export function SessionReminder({
   reminder,
   pendingCount = 1,
-  aboveComposer = false,
   onView,
   onDismiss,
 }: {
   reminder: SessionReminderModel
   pendingCount?: number
-  aboveComposer?: boolean
   onView: () => void
   onDismiss: () => void
 }): React.JSX.Element {
   const { t } = useI18n()
-  const cardRef = useRef<HTMLDivElement>(null)
   const timerRef = useRef<number | undefined>(undefined)
   const remainingRef = useRef(SESSION_REMINDER_DISPLAY_MS)
   const startedAtRef = useRef(0)
@@ -72,45 +67,6 @@ export function SessionReminder({
     schedule(SESSION_REMINDER_DISPLAY_MS)
     return clear
   }, [reminder.id])
-
-  useEffect(() => {
-    const card = cardRef.current
-    if (!aboveComposer || !card) {
-      card?.style.removeProperty('bottom')
-      return undefined
-    }
-    const target = document.querySelector('.pact-queued-input')
-    const measure = (): void => {
-      if (!target) {
-        card.style.removeProperty('bottom')
-        return
-      }
-      const rect = target.getBoundingClientRect()
-      if (rect.height <= 0) {
-        card.style.removeProperty('bottom')
-        return
-      }
-      const maxClearance = Math.max(DEFAULT_COMPOSER_CLEARANCE_PX, window.innerHeight - 120)
-      const next = Math.min(
-        maxClearance,
-        Math.max(
-          DEFAULT_COMPOSER_CLEARANCE_PX,
-          Math.ceil(window.innerHeight - rect.top + COMPOSER_GAP_PX),
-        ),
-      )
-      card.style.bottom = `${next}px`
-    }
-    measure()
-    const observer =
-      target && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : undefined
-    if (target && observer) observer.observe(target)
-    window.addEventListener('resize', measure)
-    return () => {
-      observer?.disconnect()
-      window.removeEventListener('resize', measure)
-      card.style.removeProperty('bottom')
-    }
-  }, [aboveComposer, reminder.id])
 
   const pause = (): void => {
     if (pausedRef.current) return
@@ -177,12 +133,12 @@ export function SessionReminder({
       : reminder.category === 'completed'
         ? CircleCheck
         : Reply
-  const iconTone =
+  const iconWellTone =
     reminder.category === 'failure'
-      ? 'text-status-danger-foreground'
+      ? 'bg-status-danger-muted text-status-danger-foreground'
       : reminder.category === 'completed'
-        ? 'text-status-ready-foreground'
-        : 'text-status-info-foreground'
+        ? 'bg-status-ready-muted text-status-ready-foreground'
+        : 'bg-status-info-muted text-status-info-foreground'
   const viewLabel =
     reminder.summaryTarget === 'workspace'
       ? t('reminder.cta.workspace')
@@ -193,10 +149,7 @@ export function SessionReminder({
   return (
     // oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- Pointer and focus capture pause the status timer; the nested buttons remain the controls.
     <div
-      ref={cardRef}
-      className={`pact-session-reminder fixed right-5 z-[80] flex w-[min(24.5rem,calc(100vw-2.5rem))] items-center gap-2.5 rounded-panel border border-border bg-menu-surface py-2.5 pr-2 pl-3 text-caption text-primary shadow-island ${
-        aboveComposer ? 'bottom-[11.75rem]' : 'bottom-5'
-      }`}
+      className="pact-session-reminder fixed top-[3.75rem] right-[1.125rem] z-[80] flex w-fit min-w-[17rem] max-w-[min(25.5rem,calc(100vw-2.25rem))] items-center gap-2.5 rounded-panel border border-border bg-menu-surface py-2 pr-2 pl-2.5 text-caption text-primary shadow-popover max-[699px]:top-16 max-[699px]:right-3 max-[699px]:left-3 max-[699px]:w-auto max-[699px]:min-w-0 max-[699px]:max-w-none"
       role="status"
       aria-live="polite"
       aria-atomic="true"
@@ -206,12 +159,13 @@ export function SessionReminder({
       onFocusCapture={enterFocus}
       onBlurCapture={leaveFocus}
     >
-      <Icon
+      <span
         aria-hidden="true"
-        className={`pact-reminder-icon-pop mt-0.5 size-4 shrink-0 self-start ${iconTone}`}
-        strokeWidth={1.75}
-      />
-      <div className="min-w-0 flex-1">
+        className={`pact-reminder-icon-pop grid size-7 shrink-0 place-items-center rounded-control ${iconWellTone}`}
+      >
+        <Icon className="size-4" strokeWidth={1.85} />
+      </span>
+      <div className="min-w-0 flex-1 pr-1">
         <div className="flex min-w-0 items-center gap-1.5">
           <p className="min-w-0 flex-1 truncate font-medium leading-snug text-primary">
             {displayTitle}
@@ -219,30 +173,32 @@ export function SessionReminder({
           {!reminder.summary && pendingCount > 1 ? (
             <span
               key={pendingCount}
-              className="pact-reminder-badge shrink-0 rounded-pill border border-border bg-surface-muted px-1.5 py-0.5 text-caption font-medium leading-none text-secondary tabular-nums"
+              className="pact-reminder-badge shrink-0 rounded-pill border border-border bg-surface-muted px-1.5 py-0.5 text-[11px] font-medium leading-none text-secondary tabular-nums"
               aria-label={t('reminder.more_pending_aria', { count: pendingCount - 1 })}
             >
               +{pendingCount - 1 > 98 ? '99+' : pendingCount - 1}
             </span>
           ) : null}
         </div>
-        <p className="truncate leading-snug text-secondary">{metadata}</p>
+        <p className="mt-0.5 truncate text-[11.5px] leading-tight text-secondary">{metadata}</p>
       </div>
-      <button
-        className="pact-pressable h-7 shrink-0 rounded-lg px-2.5 font-medium text-secondary hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
-        type="button"
-        onClick={onView}
-      >
-        {viewLabel}
-      </button>
-      <button
-        className="pact-pressable grid size-7 shrink-0 place-items-center rounded-lg text-tertiary hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
-        type="button"
-        aria-label={t('reminder.dismiss_aria')}
-        onClick={onDismiss}
-      >
-        <X aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-      </button>
+      <div className="flex shrink-0 items-center gap-1 border-l border-border/70 pl-2">
+        <button
+          className="pact-pressable h-7 shrink-0 cursor-pointer rounded-control border border-border/70 bg-surface-muted/80 px-2.5 text-caption font-medium text-primary transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus"
+          type="button"
+          onClick={onView}
+        >
+          {viewLabel}
+        </button>
+        <button
+          className="pact-pressable grid size-7 shrink-0 cursor-pointer place-items-center rounded-control text-tertiary transition-colors hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus"
+          type="button"
+          aria-label={t('reminder.dismiss_aria')}
+          onClick={onDismiss}
+        >
+          <X aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+        </button>
+      </div>
     </div>
   )
 }

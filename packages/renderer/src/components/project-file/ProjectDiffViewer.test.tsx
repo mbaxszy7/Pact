@@ -98,6 +98,7 @@ const monacoHarness = vi.hoisted(() => {
   let originalEditor: FakeEditor
   let modifiedEditor: FakeEditor
   let lastDiffEditorOptions: Record<string, unknown> | undefined
+  let diffUpdateOptionsCalls: Array<Record<string, unknown>> = []
   let lastSavedViewState: { scrollTop: number; lineNumber: number } | null = null
   let restoredViewStates: Array<{ scrollTop: number; lineNumber: number }> = []
 
@@ -193,6 +194,7 @@ const monacoHarness = vi.hoisted(() => {
     lineChangesByPath = new Map()
     syncEmitOnSetModel = false
     lastDiffEditorOptions = undefined
+    diffUpdateOptionsCalls = []
     lastSavedViewState = null
     restoredViewStates = []
     originalEditor = makeEditor()
@@ -240,6 +242,7 @@ const monacoHarness = vi.hoisted(() => {
     getOriginalEditor: () => originalEditor,
     getModifiedEditor: () => modifiedEditor,
     getLastDiffEditorOptions: () => lastDiffEditorOptions,
+    getDiffUpdateOptionsCalls: () => diffUpdateOptionsCalls,
     getRestoredViewStates: () => restoredViewStates,
     api: {
       KeyCode: { F7: 65, DownArrow: 18, UpArrow: 16, KeyC: 33 },
@@ -382,7 +385,9 @@ const monacoHarness = vi.hoisted(() => {
               modifiedEditor.scrollTop = state.scrollTop
               modifiedEditor.position = { lineNumber: state.lineNumber, column: 1 }
             },
-            updateOptions: vi.fn<() => void>(),
+            updateOptions: vi.fn<(next: Record<string, unknown>) => void>((next) => {
+              diffUpdateOptionsCalls.push(next)
+            }),
             dispose: vi.fn<() => void>(),
           }
         },
@@ -666,6 +671,27 @@ describe('ProjectDiffViewer Route A lifecycle & hunk sync (High #4, Medium #7)',
     expect(mod.decorations).toHaveLength(0)
     expect(mod.getSelection()?.isEmpty()).toBe(true)
     expect(mod.getSelection()?.startColumn).toBe(15)
+    view.unmount()
+  })
+
+  it('dynamically widens lineNumbersMinChars to keep left breathing space on multi-digit files', () => {
+    const longBefore = Array.from({ length: 1200 }, (_, i) => `const line${i + 1} = ${i + 1}`).join(
+      '\n',
+    )
+    const longAfter = `${longBefore}\nconst extra = true`
+    const view = render(
+      <ProjectDiffViewer
+        path="src/large.ts"
+        before={longBefore}
+        after={longAfter}
+        beforeContentHash={'1'.repeat(64)}
+        afterContentHash={'2'.repeat(64)}
+        language="typescript"
+      />,
+    )
+
+    expect(monacoHarness.getLastDiffEditorOptions()?.lineNumbersMinChars).toBe(4)
+    expect(monacoHarness.getDiffUpdateOptionsCalls()).toContainEqual({ lineNumbersMinChars: 6 })
     view.unmount()
   })
 })

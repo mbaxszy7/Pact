@@ -23,7 +23,11 @@ import { measureMonacoWorkerMessage } from '@pact/shared/logical-ipc-traffic'
 import { useKeybinding } from '../../app/keybindings/KeybindingsProvider'
 import { readActiveCodeFontMetrics } from '../../app/useAppearanceSettings'
 import { useI18n } from '../../i18n/LocaleProvider'
-import { resolveFileLocation, type FileLocation } from './file-location'
+import {
+  computeCodeLineNumbersMinChars,
+  resolveFileLocation,
+  type FileLocation,
+} from './file-location'
 import {
   getActiveJsonWorkerLease,
   loadProjectFileLanguage,
@@ -531,7 +535,7 @@ export function ProjectCodeViewer({
         folding: true,
         glyphMargin: false,
         lineDecorationsWidth: CODE_DECORATION_WIDTH,
-        lineNumbersMinChars: 3,
+        lineNumbersMinChars: computeCodeLineNumbersMinChars(1),
         minimap: { enabled: false },
         overviewRulerBorder: false,
         overviewRulerLanes: 0,
@@ -733,7 +737,13 @@ export function ProjectCodeViewer({
         targetKey,
       }
       activeKeyRef.current = key
-      editor.updateOptions({ ariaLabel: tRef.current('file.code_viewer.aria_file', { path }) })
+      const hasCustomLineNumbers = typeof editor.getRawOptions?.().lineNumbers === 'function'
+      editor.updateOptions({
+        ariaLabel: tRef.current('file.code_viewer.aria_file', { path }),
+        ...(hasCustomLineNumbers
+          ? {}
+          : { lineNumbersMinChars: computeCodeLineNumbersMinChars(entry.model.getLineCount()) }),
+      })
 
       // Evict after attaching the active model so the evicted model is never attached to the editor.
       while (pool.size > MAX_POOLED_MODELS) {
@@ -1246,7 +1256,7 @@ export function ProjectDiffViewer({
         minimap: { enabled: false },
         overviewRulerBorder: false,
         overviewRulerLanes: 2,
-        lineNumbersMinChars: 4,
+        lineNumbersMinChars: computeCodeLineNumbersMinChars(1),
         lineDecorationsWidth: DIFF_DECORATION_WIDTH,
         glyphMargin: false,
         scrollBeyondLastLine: false,
@@ -1573,6 +1583,16 @@ export function ProjectDiffViewer({
       }
       stalePairToDispose?.original.dispose()
       stalePairToDispose?.modified.dispose()
+
+      const diffLineCount = Math.max(entry.original.getLineCount(), entry.modified.getLineCount())
+      const diffMinChars = computeCodeLineNumbersMinChars(diffLineCount)
+      const modifiedHasCustomLineNumbers =
+        typeof diffEditor.getModifiedEditor().getRawOptions?.().lineNumbers === 'function'
+      if (modifiedHasCustomLineNumbers) {
+        diffEditor.getOriginalEditor().updateOptions?.({ lineNumbersMinChars: diffMinChars })
+      } else {
+        diffEditor.updateOptions({ lineNumbersMinChars: diffMinChars })
+      }
 
       // Evict after attaching the active pair so we never dispose currently attached models.
       while (pool.size > MAX_POOLED_DIFF_ENTRIES) {

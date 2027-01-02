@@ -1503,11 +1503,11 @@ describe('Uncommitted working tree diff (M3-2 3B guards)', () => {
       const getCard = () => container.querySelector<HTMLElement>('[data-pact-line-origin-popover]')
       expect(updateOptions).not.toHaveBeenCalled()
 
-      // Activate: widens gutter, disables selectOnLineNumbers, & attaches listeners.
+      // Activate: widens gutter (including 2-char left breathing room), disables selectOnLineNumbers, & attaches listeners.
       rerender(<Harness active />)
       expect(updateOptions).toHaveBeenCalledTimes(1)
       expect(updateOptions.mock.calls[0]?.[0]).toMatchObject({
-        lineNumbersMinChars: 10,
+        lineNumbersMinChars: 12,
         selectOnLineNumbers: false,
       })
 
