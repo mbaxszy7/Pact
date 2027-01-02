@@ -1,4 +1,4 @@
-import { Check, Copy, Maximize2 } from 'lucide-react'
+import { Check, Copy, Maximize2, WrapText } from 'lucide-react'
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 
 import type { HtmlSandboxShortcutAction } from './html-sandbox'
@@ -46,6 +46,7 @@ export function RichBlockFrame({
   const withinBudget = isRichPayloadWithinBudget(code)
   const canPreview = withinBudget && !streaming
   const [view, setView] = useState<'preview' | 'code'>(defaultView)
+  const [wrapCode, setWrapCode] = useState(true)
   const [copied, setCopied] = useState(false)
 
   useEffect(() => {
@@ -132,6 +133,24 @@ export function RichBlockFrame({
               </button>
             </div>
           ) : null}
+          {effectiveView === 'code' ? (
+            <button
+              type="button"
+              aria-pressed={wrapCode}
+              className={`grid size-6 cursor-pointer place-items-center rounded-md transition-colors focus-visible:outline-2 focus-visible:outline-focus ${
+                wrapCode
+                  ? 'bg-accent-soft text-focus hover:bg-accent-soft/85'
+                  : 'text-secondary hover:bg-row-hover hover:text-primary'
+              }`}
+              aria-label={
+                wrapCode ? t('message.preview.unwrap_code') : t('message.preview.wrap_code')
+              }
+              title={wrapCode ? t('message.preview.unwrap_code') : t('message.preview.wrap_code')}
+              onClick={() => setWrapCode((current) => !current)}
+            >
+              <WrapText aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+            </button>
+          ) : null}
           <button
             type="button"
             className="grid size-6 place-items-center rounded-md text-secondary transition-colors hover:bg-row-hover hover:text-primary"
@@ -213,8 +232,13 @@ export function RichBlockFrame({
         <ScrollArea
           as="pre"
           inset={fullHeight ? 'sheet' : 'compact'}
+          autoHide={wrapCode ? 'scroll' : 'leave'}
           className={`bg-code-block-surface p-3 ${fullHeight ? 'min-h-0 flex-1' : 'max-h-[28rem]'}`}
-          viewportClassName="m-0 font-mono text-code leading-relaxed text-code-foreground [&>code]:box-decoration-slice [&>code]:rounded-none [&>code]:border-0 [&>code]:bg-transparent [&>code]:p-0 [&>code]:text-[1em] [&>code]:text-inherit [&>code]:ring-0"
+          viewportClassName={`m-0 font-mono text-code leading-relaxed text-code-foreground [&>code]:box-decoration-slice [&>code]:rounded-none [&>code]:border-0 [&>code]:bg-transparent [&>code]:p-0 [&>code]:text-[1em] [&>code]:text-inherit [&>code]:ring-0 ${
+            wrapCode
+              ? 'whitespace-pre-wrap [overflow-wrap:anywhere] [&>code]:whitespace-pre-wrap [&>code]:[overflow-wrap:anywhere]'
+              : 'whitespace-pre [&>code]:whitespace-pre [&>code]:[overflow-wrap:normal]'
+          }`}
         >
           {codeChildren ?? <code>{code}</code>}
         </ScrollArea>

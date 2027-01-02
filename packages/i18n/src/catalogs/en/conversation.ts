@@ -1610,6 +1610,8 @@ export const enConversationCatalog = {
   'message.preview.expand_title': 'Expand in side pane',
   'message.preview.copy_code': 'Copy',
   'message.preview.copied_code': 'Copied',
+  'message.preview.wrap_code': 'Wrap lines',
+  'message.preview.unwrap_code': 'Turn off line wrap',
   'message.preview.too_large': 'Preview unavailable (payload exceeds 1 MiB)',
   'message.preview.render_error': 'Unable to render preview',
   'message.preview.streaming': 'Preview available when message finishes',

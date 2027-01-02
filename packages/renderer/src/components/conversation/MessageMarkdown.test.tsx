@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { preloadLocaleCatalog } from '@pact/i18n/renderer'
 import { markdownVisibleProjection } from '@pact/shared/message-anchor-text'
 
 import { KeybindingsProvider, useKeybinding } from '../../app/keybindings/KeybindingsProvider'
@@ -13,6 +14,7 @@ import {
   splitSafeStreamingBlocks,
   type ProjectFileTarget,
 } from './MessageMarkdown'
+import { shouldDefaultWrapCodeBlock } from './rich-media/CodeBlockView'
 
 afterEach(cleanup)
 
@@ -610,6 +612,280 @@ describe('W6 MessageMarkdown incremental streaming & static components', () => {
       />,
     )
     expect(container.querySelector('button[title="src/auth/token-store.ts"]')).toBe(filePillBefore)
+  })
+})
+
+describe('MessageMarkdown wrapping policy and controls', () => {
+  it('wraps bare/prose/code blocks by default while keeping diff, patch, and ASCII diagrams unwrapped', () => {
+    expect(shouldDefaultWrapCodeBlock(undefined, 'loginWithUser was replaced as well.')).toBe(true)
+    expect(shouldDefaultWrapCodeBlock('ts', 'const value = longFunctionCall(arg1, arg2)')).toBe(
+      true,
+    )
+    expect(shouldDefaultWrapCodeBlock('diff', '-old\n+new')).toBe(false)
+    expect(shouldDefaultWrapCodeBlock('PATCH', '@@ -1 +1 @@\n-a\n+b')).toBe(false)
+    expect(shouldDefaultWrapCodeBlock(undefined, '┌──────┐\n│ Box  │\n└──────┘')).toBe(false)
+    expect(
+      shouldDefaultWrapCodeBlock('text', '+------+------+\n| col1 | col2 |\n+------+------+'),
+    ).toBe(false)
+    // Single border line does not trigger ASCII box-table heuristic.
+    expect(shouldDefaultWrapCodeBlock('text', '+------+------+\nplain sentence')).toBe(true)
+    // Box-drawing scan is bounded to the first 4096 characters.
+    expect(shouldDefaultWrapCodeBlock('text', `${'a'.repeat(4200)}\n┌──┐`)).toBe(true)
+  })
+
+  it('toggles per-block wrapping, preserves markdown-visible-v2 projection and exact raw clipboard copy, and localizes wrap controls', async () => {
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+    const writeText = vi.fn<(value: string) => Promise<void>>().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+
+    const longLine =
+      'loginWithUser was replaced as well. You can use auth.reloginMainSession(authProfiles.default()) for the default user.'
+    const markdown = [
+      'Check [packages/renderer/src/components/conversation/rich-media/CodeBlockView.tsx#L1-L40](packages/renderer/src/components/conversation/rich-media/CodeBlockView.tsx#L1-L40), `very_long_inline_identifier`, and https://example.com/very/long/url.',
+      '',
+      '```',
+      longLine,
+      '```',
+      '',
+      '```diff',
+      '-const oldHelper = loginWithUser()',
+      '+const newHelper = auth.reloginMainSession(authProfiles.default())',
+      '```',
+    ].join('\n')
+
+    try {
+      const { container, unmount } = render(
+        <LocaleProvider>
+          <MessageMarkdown content={markdown} onOpenProjectFile={() => undefined} />
+        </LocaleProvider>,
+      )
+
+      const blocks = [...container.querySelectorAll<HTMLElement>('[data-pact-code-wrap]')]
+      expect(blocks).toHaveLength(2)
+
+      const bareBlock = blocks[0]!
+      const diffBlock = blocks[1]!
+      expect(bareBlock.dataset.pactCodeWrap).toBe('on')
+      expect(diffBlock.dataset.pactCodeWrap).toBe('off')
+      expect(diffBlock.dataset.pactCodeLanguage).toBe('diff')
+
+      const barePre = bareBlock.querySelector('pre')!
+      const diffPre = diffBlock.querySelector('pre')!
+      expect(barePre.classList.contains('whitespace-pre-wrap')).toBe(true)
+      expect(barePre.classList.contains('whitespace-pre')).toBe(false)
+      expect(diffPre.classList.contains('whitespace-pre')).toBe(true)
+      expect(diffPre.classList.contains('whitespace-pre-wrap')).toBe(false)
+      expect(diffBlock.querySelector('code')?.className).toContain('min-w-full w-max')
+
+      const bareWrapBtn = bareBlock.querySelector<HTMLButtonElement>('button[aria-pressed]')!
+      const diffWrapBtn = diffBlock.querySelector<HTMLButtonElement>('button[aria-pressed]')!
+      expect(bareWrapBtn.getAttribute('aria-pressed')).toBe('true')
+      expect(bareWrapBtn.getAttribute('aria-label')).toBe('Turn off line wrap')
+      expect(diffWrapBtn.getAttribute('aria-pressed')).toBe('false')
+      expect(diffWrapBtn.getAttribute('aria-label')).toBe('Wrap lines')
+
+      // Copy in wrapped mode copies the exact unwrapped line without soft-wrap breaks.
+      const bareCopyBtn = bareBlock.querySelector<HTMLButtonElement>('button[aria-label="Copy"]')!
+      fireEvent.click(bareCopyBtn)
+      expect(writeText).toHaveBeenCalledWith(longLine)
+
+      // Toggle both blocks and verify exact class tokens, aria-pressed, and unchanged markdown-visible-v2 projection.
+      const spansBefore = collectProjectionSpans(container)
+      fireEvent.click(bareWrapBtn)
+      fireEvent.click(diffWrapBtn)
+      expect(bareBlock.dataset.pactCodeWrap).toBe('off')
+      expect(bareWrapBtn.getAttribute('aria-pressed')).toBe('false')
+      expect(barePre.classList.contains('whitespace-pre')).toBe(true)
+      expect(barePre.classList.contains('whitespace-pre-wrap')).toBe(false)
+      expect(diffBlock.dataset.pactCodeWrap).toBe('on')
+      expect(diffWrapBtn.getAttribute('aria-pressed')).toBe('true')
+      expect(diffBlock.querySelector('code')?.className).toContain('w-full')
+      expect(collectProjectionSpans(container)).toEqual(spansBefore)
+      expect(spansBefore.map((span) => span.text).join('')).toBe(
+        markdownVisibleProjection(markdown),
+      )
+
+      // Local file links, external links, and inline code carry wrapping styles.
+      const fileLinkButton = container.querySelector<HTMLButtonElement>(
+        'button[title="packages/renderer/src/components/conversation/rich-media/CodeBlockView.tsx"]',
+      )
+      expect(fileLinkButton?.classList.contains('inline')).toBe(true)
+      expect(fileLinkButton?.classList.contains('inline-flex')).toBe(false)
+      expect(fileLinkButton?.classList.contains('[overflow-wrap:anywhere]')).toBe(true)
+      const inlineCode = [...container.querySelectorAll('code')].find(
+        (node) => !node.closest('pre') && node.textContent === 'very_long_inline_identifier',
+      )
+      expect(inlineCode?.classList.contains('[overflow-wrap:anywhere]')).toBe(true)
+      const webLink = container.querySelector<HTMLAnchorElement>('a[href^="https://example.com"]')
+      expect(webLink?.classList.contains('[overflow-wrap:anywhere]')).toBe(true)
+
+      // Verify zh-Hans localized labels.
+      unmount()
+      await preloadLocaleCatalog('zh-Hans')
+      const priorPact = window.pact
+      Object.defineProperty(window, 'pact', {
+        configurable: true,
+        value: { ...priorPact, initialLocale: 'zh-Hans' },
+      })
+      try {
+        const zhView = render(
+          <LocaleProvider>
+            <MessageMarkdown content={markdown} onOpenProjectFile={() => undefined} />
+          </LocaleProvider>,
+        )
+        const zhBlocks = [
+          ...zhView.container.querySelectorAll<HTMLElement>('[data-pact-code-wrap]'),
+        ]
+        expect(zhBlocks[0]?.querySelector('button[aria-pressed]')?.getAttribute('aria-label')).toBe(
+          '取消自动换行',
+        )
+        expect(zhBlocks[1]?.querySelector('button[aria-pressed]')?.getAttribute('aria-label')).toBe(
+          '自动换行',
+        )
+      } finally {
+        Object.defineProperty(window, 'pact', {
+          configurable: true,
+          value: priorPact,
+        })
+      }
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboard)
+      } else {
+        Reflect.deleteProperty(navigator, 'clipboard')
+      }
+    }
+  })
+
+  it('recalculates right-edge overflow fade when an unwrapped patch block streams across the overflow threshold', () => {
+    const rafQueue: FrameRequestCallback[] = []
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      rafQueue.push(cb)
+      return rafQueue.length
+    })
+    const cancelSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => undefined)
+    const flushRaf = (): void => {
+      act(() => {
+        while (rafQueue.length > 0) {
+          const next = rafQueue.shift()
+          next?.(16)
+        }
+      })
+    }
+
+    try {
+      const { container, rerender } = render(
+        <LocaleProvider>
+          <MessageMarkdown
+            content={'```patch\n+short\n```'}
+            streaming
+            onOpenProjectFile={() => undefined}
+          />
+        </LocaleProvider>,
+      )
+      const pre = container.querySelector<HTMLPreElement>('pre')!
+      let currentScrollWidth = 200
+      Object.defineProperty(pre, 'clientWidth', { configurable: true, get: () => 400 })
+      Object.defineProperty(pre, 'scrollWidth', {
+        configurable: true,
+        get: () => currentScrollWidth,
+      })
+      flushRaf()
+      expect(container.querySelector('[data-pact-code-overflow="right"]')).toBeNull()
+
+      // Same-line streaming grows content past clientWidth -> right fade appears.
+      currentScrollWidth = 620
+      rerender(
+        <LocaleProvider>
+          <MessageMarkdown
+            content={`\`\`\`patch\n+short${'x'.repeat(120)}\n\`\`\``}
+            streaming
+            onOpenProjectFile={() => undefined}
+          />
+        </LocaleProvider>,
+      )
+      flushRaf()
+      expect(container.querySelector('[data-pact-code-overflow="right"]')).not.toBeNull()
+
+      // Content shrinks back within clientWidth -> right fade clears.
+      currentScrollWidth = 180
+      rerender(
+        <LocaleProvider>
+          <MessageMarkdown
+            content={'```patch\n+ok\n```'}
+            streaming
+            onOpenProjectFile={() => undefined}
+          />
+        </LocaleProvider>,
+      )
+      flushRaf()
+      expect(container.querySelector('[data-pact-code-overflow="right"]')).toBeNull()
+    } finally {
+      rafSpy.mockRestore()
+      cancelSpy.mockRestore()
+    }
+  })
+
+  it('preserves user wrap toggle state on completed prefix blocks across streaming tail updates', () => {
+    const prefix =
+      'Introductory paragraph with enough content to exceed the safe streaming block split threshold cleanly so the fenced code block immediately becomes an immutable completed prefix block from the very first render.'
+    const codeBlock = '```ts\nconst stableStreamedCode = "must keep wrap toggle state"\n```'
+    const firstDoc = `${prefix}\n\n${codeBlock}\n\nStreaming tail part 1`
+    expect(splitSafeStreamingBlocks(firstDoc, undefined)).not.toBeNull()
+    const onOpen = vi.fn<(target: ProjectFileTarget) => void>()
+
+    const { container, rerender } = render(
+      <LocaleProvider>
+        <MessageMarkdown content={firstDoc} streaming onOpenProjectFile={onOpen} />
+      </LocaleProvider>,
+    )
+
+    const block = container.querySelector<HTMLElement>('[data-pact-code-wrap]')!
+    const toggle = block.querySelector<HTMLButtonElement>('button[aria-pressed]')!
+    expect(block.dataset.pactCodeWrap).toBe('on')
+    fireEvent.click(toggle)
+    expect(block.dataset.pactCodeWrap).toBe('off')
+
+    rerender(
+      <LocaleProvider>
+        <MessageMarkdown
+          content={`${prefix}\n\n${codeBlock}\n\nStreaming tail part 1 and more tokens arriving`}
+          streaming
+          onOpenProjectFile={onOpen}
+        />
+      </LocaleProvider>,
+    )
+    expect(
+      container.querySelector<HTMLElement>('[data-pact-code-wrap]')?.dataset.pactCodeWrap,
+    ).toBe('off')
+  })
+
+  it('defaults RichBlockFrame code view to wrapped and allows toggling line wrap', () => {
+    const htmlCode = '<!doctype html><html><body><p>Long line preview content</p></body></html>'
+    const { container } = render(
+      <LocaleProvider>
+        <MessageMarkdown
+          content={`\`\`\`html\n${htmlCode}\n\`\`\``}
+          onOpenProjectFile={() => undefined}
+        />
+      </LocaleProvider>,
+    )
+    const richBlock = container.querySelector<HTMLElement>('[data-pact-rich-block="html"]')!
+    const pre = richBlock.querySelector('pre')!
+    expect(pre.classList.contains('whitespace-pre-wrap')).toBe(true)
+    expect(pre.classList.contains('whitespace-pre')).toBe(false)
+    const wrapBtn = richBlock.querySelector<HTMLButtonElement>(
+      'button[aria-label="Turn off line wrap"]',
+    )!
+    expect(wrapBtn.getAttribute('aria-pressed')).toBe('true')
+    fireEvent.click(wrapBtn)
+    expect(pre.classList.contains('whitespace-pre')).toBe(true)
+    expect(pre.classList.contains('whitespace-pre-wrap')).toBe(false)
+    expect(wrapBtn.getAttribute('aria-pressed')).toBe('false')
+    expect(wrapBtn.getAttribute('aria-label')).toBe('Wrap lines')
   })
 })
 

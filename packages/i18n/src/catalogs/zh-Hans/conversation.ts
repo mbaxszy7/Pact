@@ -1439,6 +1439,8 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'message.preview.expand_title': '在右侧放大查看',
   'message.preview.copy_code': '复制',
   'message.preview.copied_code': '已复制',
+  'message.preview.wrap_code': '自动换行',
+  'message.preview.unwrap_code': '取消自动换行',
   'message.preview.too_large': '内容超过 1 MiB，仅显示源码',
   'message.preview.render_error': '预览渲染失败',
   'message.preview.streaming': '消息生成完成后显示预览',

@@ -315,12 +315,12 @@ const SAFE_PREVIEW_COMPONENTS: Components = {
   strong: ({ children }) => <strong className="font-semibold text-primary">{children}</strong>,
   em: ({ children }) => <em className="italic">{children}</em>,
   pre: ({ children }) => (
-    <pre className="my-1.5 overflow-x-auto rounded-[7px] border border-code-border bg-code-block-surface px-2.5 py-2 font-mono text-caption leading-relaxed text-code-foreground first:mt-0 last:mb-0 [&_code]:border-0 [&_code]:bg-transparent [&_code]:p-0">
+    <pre className="my-1.5 whitespace-pre-wrap [overflow-wrap:anywhere] rounded-[7px] border border-code-border bg-code-block-surface px-2.5 py-2 font-mono text-caption leading-relaxed text-code-foreground first:mt-0 last:mb-0 [&_code]:border-0 [&_code]:bg-transparent [&_code]:p-0">
       {children}
     </pre>
   ),
   code: ({ children }) => (
-    <code className="rounded border border-code-border bg-code-surface px-1 py-0.5 font-mono text-caption text-code-foreground">
+    <code className="rounded border border-code-border bg-code-surface px-1 py-0.5 font-mono text-caption text-code-foreground [overflow-wrap:anywhere]">
       {children}
     </code>
   ),
@@ -347,7 +347,7 @@ const SAFE_PREVIEW_COMPONENTS: Components = {
         href={href}
         target="_blank"
         rel="noreferrer"
-        className="font-medium text-status-info-foreground underline decoration-status-info/40 underline-offset-4 hover:decoration-status-info"
+        className="font-medium text-status-info-foreground underline decoration-status-info/40 underline-offset-4 [overflow-wrap:anywhere] hover:decoration-status-info"
       >
         {children}
       </a>

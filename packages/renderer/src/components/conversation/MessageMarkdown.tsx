@@ -921,7 +921,7 @@ function MarkdownAnchor({
     })
     return (
       <button
-        className="inline-flex cursor-pointer items-baseline gap-1 font-medium text-status-info-foreground underline decoration-status-info/40 underline-offset-4 hover:decoration-status-info"
+        className="inline cursor-pointer text-left font-medium text-status-info-foreground underline decoration-status-info/40 underline-offset-4 [overflow-wrap:anywhere] hover:decoration-status-info focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
         type="button"
         title={target.path}
         onClick={() => onOpenProjectFileRef.current(target)}
@@ -929,13 +929,13 @@ function MarkdownAnchor({
         {isImageFile ? (
           <ImageIcon
             aria-hidden="true"
-            className="relative top-0.5 size-3.5 shrink-0"
+            className="mr-1 inline-block size-3.5 align-[-0.18em]"
             strokeWidth={1.75}
           />
         ) : (
           <FileText
             aria-hidden="true"
-            className="relative top-0.5 size-3.5 shrink-0"
+            className="mr-1 inline-block size-3.5 align-[-0.18em]"
             strokeWidth={1.75}
           />
         )}
@@ -946,7 +946,7 @@ function MarkdownAnchor({
   const isWebLink = href !== undefined && /^https?:/iu.test(href)
   return (
     <a
-      className="font-medium text-status-info-foreground underline decoration-status-info/40 underline-offset-4 hover:decoration-status-info"
+      className="font-medium text-status-info-foreground underline decoration-status-info/40 underline-offset-4 [overflow-wrap:anywhere] hover:decoration-status-info"
       href={href}
       title={isWebLink ? href : undefined}
       rel="noreferrer"
@@ -1073,7 +1073,8 @@ function MarkdownPre({
   return (
     <CodeBlockView
       rawCode={rawCode}
-      language={canColorDiff ? 'diff' : undefined}
+      language={language}
+      highlightDiff={canColorDiff}
       projectionStart={projectionStart}
     >
       {children}
@@ -1137,7 +1138,7 @@ const MARKDOWN_COMPONENTS: Components = {
   },
   code: ({ className, children }) => (
     <code
-      className={`box-decoration-clone rounded-[5px] bg-code-surface px-[5px] py-[0.5px] font-mono text-[0.87em] text-code-foreground ring-1 ring-inset ring-code-border/50 ${className ?? ''}`.trim()}
+      className={`box-decoration-clone rounded-[5px] bg-code-surface px-[5px] py-[0.5px] font-mono text-[0.87em] text-code-foreground ring-1 ring-inset ring-code-border/50 [overflow-wrap:anywhere] ${className ?? ''}`.trim()}
     >
       {children}
     </code>
