@@ -217,6 +217,14 @@ export const KEYBINDING_DEFINITIONS: readonly KeybindingDefinition[] = [
     webBrowserReserved: true,
   },
   {
+    id: 'conversation.addComment',
+    category: 'composer',
+    scope: 'workspace',
+    labelKey: 'shortcuts.action.conversation_add_comment',
+    defaultBindings: sameDefault('Mod+L'),
+    webBrowserReserved: true,
+  },
+  {
     id: 'composer.stopRun',
     category: 'composer',
     scope: 'workspace',

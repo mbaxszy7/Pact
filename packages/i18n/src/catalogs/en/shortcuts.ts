@@ -82,6 +82,7 @@ export const enShortcutsCatalog = {
 
   // Actions — Chat & Composer
   'shortcuts.action.composer_focus': 'Focus message composer',
+  'shortcuts.action.conversation_add_comment': 'Comment on selected message',
   'shortcuts.action.composer_stop_run': 'Stop active agent run',
   'shortcuts.action.composer_steer_queued': 'Steer active run with queued message',
   'shortcuts.action.composer_edit_queued': 'Edit last queued message',

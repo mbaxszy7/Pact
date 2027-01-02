@@ -802,10 +802,88 @@ describe('Keybindings catalog & engine R01–R12 invariants', () => {
           false,
         ),
       ).toMatchObject({ conflictingActionId: 'diff.nextHunk' })
+
+      // conversation.addComment and composer.focus share default Mod+L (and custom shared chords)
+      // without conflict, while rebinding conversation.addComment to Mod+K or Mod+Alt+C detects conflicts.
+      expect(
+        findConflictingKeybinding(
+          'conversation.addComment',
+          'Mod+L',
+          DEFAULT_KEYBINDINGS_SETTINGS,
+          'mac',
+          false,
+        ),
+      ).toBeNull()
+      expect(
+        findConflictingKeybinding(
+          'conversation.addComment',
+          'Alt+L',
+          {
+            ...DEFAULT_KEYBINDINGS_SETTINGS,
+            overrides: { 'composer.focus': 'Alt+L' },
+          },
+          'mac',
+          false,
+        ),
+      ).toBeNull()
+      expect(
+        findConflictingKeybinding(
+          'conversation.addComment',
+          'Mod+K',
+          DEFAULT_KEYBINDINGS_SETTINGS,
+          'mac',
+          false,
+        ),
+      ).toMatchObject({ conflictingActionId: 'search.toggle' })
+      expect(
+        findConflictingKeybinding(
+          'conversation.addComment',
+          'Mod+Alt+C',
+          DEFAULT_KEYBINDINGS_SETTINGS,
+          'mac',
+          false,
+        ),
+      ).toMatchObject({ conflictingActionId: 'diff.addComment' })
     } finally {
       monacoWrapper.remove()
       idleMainComposer.remove()
       runningSideComposer.remove()
+      detach()
+    }
+  })
+
+  it('evaluates pre-winner when() predicate so Mod+L falls back to composer.focus when no message selection is active and allows aria-readonly textboxes', () => {
+    const engine = new KeybindingsEngine('mac', DEFAULT_KEYBINDINGS_SETTINGS)
+    const detach = engine.attach(window)
+    const readOnlyDoc = document.createElement('div')
+    readOnlyDoc.setAttribute('role', 'textbox')
+    readOnlyDoc.setAttribute('aria-readonly', 'true')
+    readOnlyDoc.tabIndex = 0
+    document.body.appendChild(readOnlyDoc)
+
+    try {
+      let hasSelection = false
+      const onFocusComposer = vi.fn<() => void>()
+      const onAddMessageComment = vi.fn<() => void>()
+
+      engine.register('composer.focus', onFocusComposer, { priority: 5 })
+      engine.register('conversation.addComment', onAddMessageComment, {
+        priority: 25,
+        scopeRef: { current: readOnlyDoc },
+        when: () => hasSelection,
+      })
+
+      readOnlyDoc.focus()
+      readOnlyDoc.dispatchEvent(keyEvent('l', { code: 'KeyL', metaKey: true }))
+      expect(onAddMessageComment).toHaveBeenCalledTimes(0)
+      expect(onFocusComposer).toHaveBeenCalledTimes(1)
+
+      hasSelection = true
+      readOnlyDoc.dispatchEvent(keyEvent('l', { code: 'KeyL', metaKey: true }))
+      expect(onAddMessageComment).toHaveBeenCalledTimes(1)
+      expect(onFocusComposer).toHaveBeenCalledTimes(1)
+    } finally {
+      readOnlyDoc.remove()
       detach()
     }
   })

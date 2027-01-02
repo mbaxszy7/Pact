@@ -369,6 +369,7 @@ export const KEYBINDING_ACTION_IDS = [
   'session.archive',
   // Chat & Composer
   'composer.focus',
+  'conversation.addComment',
   'composer.stopRun',
   'composer.steerQueued',
   'composer.editQueued',

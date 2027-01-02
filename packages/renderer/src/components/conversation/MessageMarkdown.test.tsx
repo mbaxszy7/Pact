@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { markdownVisibleProjection } from '@pact/shared/message-anchor-text'
 
+import { KeybindingsProvider, useKeybinding } from '../../app/keybindings/KeybindingsProvider'
+import { LocaleProvider } from '../../i18n/LocaleProvider'
 import { selectedTextRange } from './message-selection'
 import {
   MessageMarkdown,
@@ -217,6 +219,157 @@ describe('MessageMarkdown anchor projection', () => {
     fireEvent.mouseUp(document.body)
 
     expect(screen.getByRole('button', { name: 'Comment on selected text' })).not.toBeNull()
+  })
+
+  it('triggers onCreateComment via Mod+L when message text is selected, shows shortcut tooltip, and falls back to composer.focus without selection', () => {
+    const onCreateComment = vi.fn<(selection: unknown) => void>()
+    const onFocusComposer = vi.fn<() => void>()
+
+    function Harness({ allowComment = true }: { allowComment?: boolean }): React.JSX.Element {
+      useKeybinding('composer.focus', onFocusComposer, { priority: 5 })
+      return (
+        <MessageMarkdown
+          content="Selectable message text"
+          messageId="message-1"
+          onCreateComment={allowComment ? onCreateComment : undefined}
+          onOpenProjectFile={() => undefined}
+        />
+      )
+    }
+
+    const { container, rerender } = render(
+      <LocaleProvider>
+        <KeybindingsProvider platform="darwin">
+          <Harness />
+        </KeybindingsProvider>
+      </LocaleProvider>,
+    )
+
+    // Without active selection, Mod+L falls through to composer.focus (R01).
+    fireEvent.keyDown(window, { key: 'l', code: 'KeyL', metaKey: true })
+    expect(onCreateComment).toHaveBeenCalledTimes(0)
+    expect(onFocusComposer).toHaveBeenCalledTimes(1)
+
+    // Select message text -> floating Comment button tooltip shows (⌘L) -> Mod+L commits comment & closes pill (R02).
+    const host = container.firstElementChild
+    const span = container.querySelector<HTMLElement>('[data-pact-projection-start]')
+    const text = span?.firstChild
+    if (!(host instanceof HTMLElement) || !(text instanceof Text)) {
+      throw new Error('Message fixture did not render its projection.')
+    }
+    Object.defineProperty(host, 'clientWidth', { configurable: true, value: 400 })
+    fireEvent.mouseDown(host)
+    const range = document.createRange()
+    range.setStart(text, 0)
+    range.setEnd(text, 10)
+    installRangeGeometry(range)
+    const selection = window.getSelection()
+    selection?.removeAllRanges()
+    selection?.addRange(range)
+    fireEvent.mouseUp(host)
+
+    const commentBtn = screen.getByRole('button', { name: 'Comment on selected text' })
+    expect(commentBtn.getAttribute('title')).toContain('⌘L')
+
+    fireEvent.keyDown(window, { key: 'l', code: 'KeyL', metaKey: true })
+    expect(onCreateComment).toHaveBeenCalledTimes(1)
+    expect(onCreateComment).toHaveBeenCalledWith({
+      messageId: 'message-1',
+      startOffset: 0,
+      endOffset: 10,
+      quote: 'Selectable',
+    })
+    expect(onFocusComposer).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('button', { name: 'Comment on selected text' })).toBeNull()
+
+    // Releasing shortcut keys (keyup) does not re-open the floating toolbar.
+    fireEvent.keyUp(host, { key: 'l', code: 'KeyL', metaKey: true })
+    fireEvent.keyUp(host, { key: 'Meta', code: 'MetaLeft' })
+    expect(screen.queryByRole('button', { name: 'Comment on selected text' })).toBeNull()
+
+    // When onCreateComment is unavailable (e.g. streaming), Mod+L falls back to composer.focus (R03).
+    rerender(
+      <LocaleProvider>
+        <KeybindingsProvider platform="darwin">
+          <Harness allowComment={false} />
+        </KeybindingsProvider>
+      </LocaleProvider>,
+    )
+    fireEvent.keyDown(window, { key: 'l', code: 'KeyL', metaKey: true })
+    expect(onFocusComposer).toHaveBeenCalledTimes(2)
+  })
+
+  it('blocks obscured background MessageMarkdown selections behind an open workspace-context-dialog while allowing foreground selections inside it', () => {
+    const onBgComment = vi.fn<(selection: unknown) => void>()
+    const onFgComment = vi.fn<(selection: unknown) => void>()
+
+    const { container } = render(
+      <LocaleProvider>
+        <KeybindingsProvider platform="darwin">
+          <div data-testid="bg-pane">
+            <MessageMarkdown
+              content="Background conversation message"
+              messageId="bg-msg"
+              onCreateComment={onBgComment}
+              onOpenProjectFile={() => undefined}
+            />
+          </div>
+          <dialog open className="workspace-context-dialog" data-testid="ctx-dialog">
+            <button type="button" data-testid="ctx-dialog-btn">
+              Close
+            </button>
+            <div data-testid="fg-pane">
+              <MessageMarkdown
+                content="Foreground drawer message"
+                messageId="fg-msg"
+                onCreateComment={onFgComment}
+                onOpenProjectFile={() => undefined}
+              />
+            </div>
+          </dialog>
+        </KeybindingsProvider>
+      </LocaleProvider>,
+    )
+
+    const selectWithin = (paneTestId: string, endOffset: number): void => {
+      const pane = screen.getByTestId(paneTestId)
+      const host = pane.firstElementChild
+      const span = pane.querySelector<HTMLElement>('[data-pact-projection-start]')
+      const text = span?.firstChild
+      if (!(host instanceof HTMLElement) || !(text instanceof Text)) {
+        throw new Error(`Missing projection in ${paneTestId}`)
+      }
+      Object.defineProperty(host, 'clientWidth', { configurable: true, value: 400 })
+      fireEvent.mouseDown(host)
+      const range = document.createRange()
+      range.setStart(text, 0)
+      range.setEnd(text, endOffset)
+      installRangeGeometry(range)
+      const selection = window.getSelection()
+      selection?.removeAllRanges()
+      selection?.addRange(range)
+      fireEvent.mouseUp(host)
+    }
+
+    // Background selection while workspace-context-dialog is open & focused must NOT fire on Mod+L.
+    selectWithin('bg-pane', 10)
+    const dialogBtn = screen.getByTestId('ctx-dialog-btn')
+    dialogBtn.focus()
+    fireEvent.keyDown(dialogBtn, { key: 'l', code: 'KeyL', metaKey: true })
+    expect(onBgComment).toHaveBeenCalledTimes(0)
+
+    // Foreground selection INSIDE workspace-context-dialog DOES fire on Mod+L.
+    selectWithin('fg-pane', 10)
+    const dialog = container.querySelector('dialog.workspace-context-dialog')!
+    fireEvent.keyDown(dialog, { key: 'l', code: 'KeyL', metaKey: true })
+    expect(onFgComment).toHaveBeenCalledTimes(1)
+    expect(onFgComment).toHaveBeenCalledWith({
+      messageId: 'fg-msg',
+      startOffset: 0,
+      endOffset: 10,
+      quote: 'Foreground',
+    })
+    expect(onBgComment).toHaveBeenCalledTimes(0)
   })
 })
 

@@ -1,6 +1,12 @@
 import { MessageCirclePlus, MessagesSquare, Sparkles } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 
+import { isEditableOrEditorFocus } from '../../app/keybindings/engine'
+import {
+  appendShortcutToTooltip,
+  useKeybinding,
+  useShortcutLabel,
+} from '../../app/keybindings/KeybindingsProvider'
 import { useI18n } from '../../i18n/LocaleProvider'
 import {
   selectedTextRange,
@@ -78,6 +84,11 @@ function DocumentSelectionSurface({
   documentSelection: DocumentSelectionAdapter
 }): React.JSX.Element {
   const { t } = useI18n()
+  const commentShortcutLabel = useShortcutLabel('conversation.addComment')
+  const commentTitle = appendShortcutToTooltip(
+    t('conversation.selection.comment_aria'),
+    commentShortcutLabel,
+  )
   const tRef = useRef(t)
   useLayoutEffect(() => {
     tRef.current = t
@@ -605,6 +616,59 @@ function DocumentSelectionSurface({
       }
     }
   }
+  const commitSelectionComment = (): boolean => {
+    const value = logical.current
+    const currentMessageId = latest.current.messageId
+    const createComment = latest.current.onCreateComment
+    if (
+      !value ||
+      !view ||
+      value.revision !== view.revision ||
+      value.origin !== 'user' ||
+      value.phase !== 'ready' ||
+      !createComment ||
+      !currentMessageId
+    ) {
+      return false
+    }
+    createComment({ messageId: currentMessageId, ...rangeOf(value), quote: value.quote })
+    clear()
+    return true
+  }
+
+  useKeybinding('conversation.addComment', () => commitSelectionComment(), {
+    enabled: Boolean(view && view.phase === 'ready' && onCreateComment && messageId),
+    priority: 25,
+    scopeRef: hostRef,
+    when: () => {
+      const host = hostRef.current
+      const value = logical.current
+      if (
+        !host ||
+        !value ||
+        !view ||
+        !latest.current.onCreateComment ||
+        !latest.current.messageId
+      ) {
+        return false
+      }
+      if (value.origin !== 'user' || value.phase !== 'ready' || value.revision !== view.revision) {
+        return false
+      }
+      const active = document.activeElement
+      if (isEditableOrEditorFocus(active)) return false
+      if (
+        active &&
+        active !== document.body &&
+        active !== document.documentElement &&
+        !host.contains(active)
+      ) {
+        return false
+      }
+      return true
+    },
+  })
+
   return (
     // oxlint-disable jsx-a11y/prefer-tag-over-role -- Read-only rich text retains its Markdown structure and native selection.
     <div
@@ -631,12 +695,10 @@ function DocumentSelectionSurface({
           className="absolute z-10 inline-flex h-8 w-32 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-control bg-surface-inverse px-2.5 text-caption font-medium text-inverse shadow-popover transition-[filter] duration-150 ease-out-pact hover:brightness-95 active:brightness-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
           style={{ left: view.left, top: view.top }}
           aria-label={t('conversation.selection.comment_aria')}
+          title={commentTitle}
           onPointerDown={(event) => event.preventDefault()}
           onClick={() => {
-            const value = logical.current
-            if (!value || value.revision !== view.revision || value.phase !== 'ready') return
-            onCreateComment({ messageId, ...rangeOf(value), quote: value.quote })
-            clear()
+            commitSelectionComment()
           }}
         >
           <MessageCirclePlus aria-hidden="true" className="size-4 shrink-0" strokeWidth={1.75} />
@@ -681,6 +743,11 @@ function NativeMessageSelectionSurface({
   onIndependentCheck,
 }: MessageSelectionSurfaceProps): React.JSX.Element {
   const { t } = useI18n()
+  const commentShortcutLabel = useShortcutLabel('conversation.addComment')
+  const commentTitle = appendShortcutToTooltip(
+    t('conversation.selection.comment_aria'),
+    commentShortcutLabel,
+  )
   const hostRef = useRef<HTMLDivElement>(null)
   const actionRef = useRef<HTMLDivElement>(null)
   const cancelPendingSelectionCaptureRef = useRef<(() => void) | undefined>(undefined)
@@ -795,6 +862,52 @@ function NativeMessageSelectionSurface({
   const open = Boolean(selection && hasActions)
   const coords = selection ?? lastCoords
 
+  useKeybinding(
+    'conversation.addComment',
+    () => {
+      const host = hostRef.current
+      if (!host || !selection || !messageId || !onCreateComment || isProjectionHighlightOwned()) {
+        return false
+      }
+      const browserSelection = window.getSelection()
+      const live =
+        browserSelection && browserSelection.rangeCount === 1 && !browserSelection.isCollapsed
+          ? selectedTextRange(host, browserSelection)
+          : undefined
+      if (!live) return false
+      onCreateComment({
+        messageId,
+        startOffset: live.startOffset,
+        endOffset: live.endOffset,
+        quote: live.quote,
+      })
+      browserSelection?.removeAllRanges()
+      setSelection(undefined)
+      return true
+    },
+    {
+      enabled: Boolean(open && selection && messageId && onCreateComment),
+      priority: 25,
+      scopeRef: hostRef,
+      when: () => {
+        const host = hostRef.current
+        if (!host || !open || !selection || !messageId || !onCreateComment) return false
+        if (isProjectionHighlightOwned() || isEditableOrEditorFocus(document.activeElement)) {
+          return false
+        }
+        const browserSelection = window.getSelection()
+        if (
+          !browserSelection ||
+          browserSelection.rangeCount !== 1 ||
+          browserSelection.isCollapsed
+        ) {
+          return false
+        }
+        return selectedTextRange(host, browserSelection) !== undefined
+      },
+    },
+  )
+
   return (
     // Text selection only offers the action; saving still requires an explicit click.
     // oxlint-disable-next-line jsx-a11y/no-static-element-interactions
@@ -802,7 +915,19 @@ function NativeMessageSelectionSurface({
       ref={hostRef}
       className="relative min-w-0 break-words text-body leading-[1.64] tracking-[-0.005em] text-primary dark:leading-[1.68] dark:tracking-normal"
       onMouseDown={(event) => beginSelectionCapture(event.target, event.button)}
-      onKeyUp={captureSelection}
+      onKeyUp={(event) => {
+        if (
+          event.metaKey ||
+          event.ctrlKey ||
+          event.altKey ||
+          event.key === 'Meta' ||
+          event.key === 'Control' ||
+          event.key === 'Alt'
+        ) {
+          return
+        }
+        captureSelection()
+      }}
     >
       <div data-pact-message-content>{children}</div>
       {hasActions && messageId ? (
@@ -819,7 +944,7 @@ function NativeMessageSelectionSurface({
               className="inline-flex h-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap px-2.5 text-caption font-medium text-inverse transition-colors duration-150 ease-out-pact hover:bg-current/8 active:bg-current/14 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
               type="button"
               aria-label={t('conversation.selection.comment_aria')}
-              title={t('conversation.selection.comment_aria')}
+              title={commentTitle}
               onMouseDown={(event) => event.preventDefault()}
               onMouseUp={(event) => event.stopPropagation()}
               onKeyUp={(event) => event.stopPropagation()}

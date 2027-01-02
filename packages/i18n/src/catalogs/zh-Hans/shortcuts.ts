@@ -81,6 +81,7 @@ export const zhHansShortcutsCatalog: LocaleCatalog<ShortcutsCatalog> = {
 
   // Actions — Chat & Composer
   'shortcuts.action.composer_focus': '聚焦消息输入框',
+  'shortcuts.action.conversation_add_comment': '为所选消息添加评论',
   'shortcuts.action.composer_stop_run': '停止当前运行',
   'shortcuts.action.composer_steer_queued': '用排队消息立即引导当前运行',
   'shortcuts.action.composer_edit_queued': '取回上一条排队消息重新编辑',

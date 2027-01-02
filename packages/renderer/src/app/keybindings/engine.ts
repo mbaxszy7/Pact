@@ -47,6 +47,11 @@ export interface KeybindingRegistrationOptions {
   readonly priority?: number | undefined
   readonly scopeRef?: ScopeElementRefLike | undefined
   /**
+   * Optional pre-winner guard evaluated before scoring candidates. Returning `false` skips this
+   * registration so lower-priority bindings on the same chord (e.g. `composer.focus`) can win.
+   */
+  readonly when?: ((event: KeyboardEvent) => boolean) | undefined
+  /**
    * `'none'` (default): blocked when any blocking `<dialog open>` is present outside `scopeRef`.
    * `'search-exceptions'`: allows `.workspace-context-dialog` and `[data-provider-usage-popover]`.
    * `'always'`: allowed even when a modal dialog is open (e.g. closing an already-open Search modal).
@@ -61,6 +66,7 @@ interface RegisteredHandlerEntry {
   enabled: boolean
   priority: number
   scopeRef: ScopeElementRefLike | undefined
+  when: ((event: KeyboardEvent) => boolean) | undefined
   modalPolicy: 'none' | 'search-exceptions' | 'always'
 }
 
@@ -332,6 +338,14 @@ function isCodeLensHostedAction(def: KeybindingDefinition): boolean {
 }
 
 function doActionsConflict(left: KeybindingDefinition, right: KeybindingDefinition): boolean {
+  // conversation.addComment only wins while a quotable message/Plan/Report selection is active;
+  // otherwise Mod+L falls through cleanly to composer.focus.
+  if (
+    (left.id === 'conversation.addComment' && right.id === 'composer.focus') ||
+    (right.id === 'conversation.addComment' && left.id === 'composer.focus')
+  ) {
+    return false
+  }
   if (doKeybindingScopesConflict(left.scope, right.scope)) return true
   // terminal.new is dispatched globally across the workspace even when the terminal is not focused.
   if (
@@ -440,7 +454,16 @@ function isEditableTextTarget(target: HTMLElement): boolean {
     )
   }
   if (target.isContentEditable) return true
-  return target.getAttribute('role') === 'textbox'
+  return (
+    target.getAttribute('role') === 'textbox' && target.getAttribute('aria-readonly') !== 'true'
+  )
+}
+
+export function isEditableOrEditorFocus(element: Element | null): boolean {
+  if (!(element instanceof HTMLElement)) return false
+  return (
+    isEditableTextTarget(element) || isMonacoEditorInput(element) || isXtermInputTarget(element)
+  )
 }
 
 function findBlockingModalDialog(
@@ -608,6 +631,7 @@ export class KeybindingsEngine {
       enabled: options?.enabled ?? true,
       priority: options?.priority ?? 0,
       scopeRef: options?.scopeRef,
+      when: options?.when,
       modalPolicy: options?.modalPolicy ?? 'none',
     }
     const list = this.handlers.get(actionId) ?? []
@@ -787,7 +811,7 @@ export class KeybindingsEngine {
 
       if (!this.matchesEvent(event, candidate.chord)) continue
 
-      const entry = this.findActiveHandler(def.id, def.scope, doc, focusTarget)
+      const entry = this.findActiveHandler(def.id, def.scope, doc, focusTarget, event)
       if (!entry) continue
 
       let score = entry.priority * 100 + SCOPE_TIER[def.scope]
@@ -809,6 +833,7 @@ export class KeybindingsEngine {
     scope: KeybindingScope,
     doc: Document | null,
     focusTarget: HTMLElement | null,
+    event: KeyboardEvent,
   ): RegisteredHandlerEntry | null {
     const entries = this.handlers.get(actionId)
     if (!entries || entries.length === 0) return null
@@ -827,6 +852,7 @@ export class KeybindingsEngine {
     for (let i = entries.length - 1; i >= 0; i -= 1) {
       const entry = entries[i]!
       if (!entry.enabled) continue
+      if (entry.when && !entry.when(event)) continue
       const scopeElement = entry.scopeRef?.current ?? null
       if (scopeElement) {
         if (!scopeElement.isConnected) continue

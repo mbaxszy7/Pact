@@ -1,9 +1,14 @@
 import { expect, type ElectronApplication, type Page } from '@playwright/test'
+import { randomUUID } from 'node:crypto'
+import { resolve } from 'node:path'
 
+import { defaultBuiltInAdvisorRole } from '../../../packages/contracts/src/index.js'
+import { PactDatabase } from '../../../packages/persistence/src/index.js'
 import { quitPact } from '../native-quit.js'
 import { createRuntimeFixture, test, type RuntimeFixture } from '../runtime-fixture.js'
 
 const primaryMod = process.platform === 'darwin' ? 'Meta' : 'Control'
+const migrationsFolder = resolve(import.meta.dirname, '../../../packages/persistence/drizzle')
 
 async function addProjectViaDialog(
   fixture: RuntimeFixture,
@@ -142,12 +147,124 @@ test('configures keyboard shortcuts with conflict replacement, persists across c
 
     // Restore defaults in Settings -> Shortcuts and confirm sidebar Search badge returns to ⌘K / Ctrl+K.
     await window.keyboard.press(`${primaryMod}+/`)
+    await expect(window.getByTestId('shortcut-record-conversation.addComment')).toContainText(
+      process.platform === 'darwin' ? '⌘L' : 'Ctrl+L',
+    )
     await window.getByTestId('shortcuts-restore-defaults').click()
     await expect(window.getByTestId('shortcuts-restore-defaults')).toHaveCount(0)
     await window.getByRole('button', { name: 'Back to app' }).click()
     await expect(window.getByTestId('sidebar-search-trigger')).toContainText(
       process.platform === 'darwin' ? '⌘K' : 'Ctrl+K',
     )
+  } finally {
+    if (app) await quitPact(app)
+    await fixture.dispose()
+  }
+})
+
+test('opens inline message Comment via Mod+L when text is selected and falls back to focusing Composer without selection', async () => {
+  const fixture = await createRuntimeFixture({ mode: 'ui' })
+  let app: ElectronApplication | undefined
+  try {
+    const database = await PactDatabase.open({
+      filePath: fixture.databaseFile,
+      migrationsFolder,
+    })
+    const projectId = randomUUID()
+    const sessionId = randomUUID()
+    const sessionTitle = 'Message comment shortcut session'
+    const createdAt = new Date().toISOString()
+    const directoryPath = await fixture.createProjectDirectory('msg-comment-shortcut-repo')
+    try {
+      database.projectCatalogRepository.add({
+        id: projectId,
+        name: 'msg-comment-shortcut-repo',
+        directoryPath,
+        kind: 'git',
+        createdAt,
+      })
+      database.sessionRepository.create(
+        { id: sessionId, projectId, title: sessionTitle, createdAt },
+        {
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('claude')],
+        },
+      )
+      const started = database.conversationRepository.beginRun({
+        sessionId,
+        clientMessageId: randomUUID(),
+        content: 'Explain shortcuts.',
+        expectedCommentsRevision: 0,
+        commentIds: [],
+        agentId: 'codex',
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+      })
+      database.conversationRepository.applyEvent(sessionId, started.run.id, {
+        agentId: 'codex',
+        type: 'text.completed',
+        turnId: 'shortcut-turn',
+        outputId: 'shortcut-output',
+        text: 'Selecting message text lets you comment immediately via shortcut.',
+      })
+      database.conversationRepository.applyEvent(sessionId, started.run.id, {
+        agentId: 'codex',
+        type: 'turn.completed',
+        turnId: 'shortcut-turn',
+        outcome: 'completed',
+      })
+    } finally {
+      database.close()
+    }
+
+    app = await fixture.launch({ PACT_TEST_SYSTEM_LOCALE: 'en-US' })
+    const window = await app.firstWindow()
+    const sessionBtn = window.getByRole('button', { name: sessionTitle, exact: true })
+    await expect(sessionBtn).toBeVisible()
+    await sessionBtn.click()
+    await expect(
+      window.getByText('Selecting message text lets you comment immediately via shortcut.'),
+    ).toBeVisible()
+
+    // R01: Without message selection, Mod+L focuses the Composer input cleanly.
+    const composerInput = window.getByRole('combobox', { name: 'Message' })
+    await window.keyboard.press(`${primaryMod}+l`)
+    await expect(composerInput).toBeFocused()
+
+    // R02: Select message phrase -> floating Comment button tooltip shows shortcut -> Mod+L opens New comment editor.
+    await window.evaluate(() => {
+      const phrase = 'comment immediately'
+      const host = [...document.querySelectorAll<HTMLElement>('[data-pact-message-content]')].find(
+        (candidate) => candidate.textContent?.includes(phrase),
+      )
+      const span = host?.querySelector<HTMLElement>('[data-pact-projection-start]')
+      const text = span?.firstChild
+      if (!host || !span || !(text instanceof Text)) {
+        throw new Error('Seeded assistant message projection missing.')
+      }
+      const start = text.data.indexOf(phrase)
+      if (start < 0) throw new Error('Seeded phrase missing.')
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+      host.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }))
+      const range = document.createRange()
+      range.setStart(text, start)
+      range.setEnd(text, start + phrase.length)
+      const selection = document.getSelection()
+      selection?.removeAllRanges()
+      selection?.addRange(range)
+      span.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }))
+    })
+    const commentBtn = window.getByRole('button', { name: 'Comment on selected text' })
+    await expect(commentBtn).toBeVisible()
+    await expect(commentBtn).toHaveAttribute(
+      'title',
+      expect.stringContaining(process.platform === 'darwin' ? '⌘L' : 'Ctrl+L'),
+    )
+
+    await window.keyboard.press(`${primaryMod}+l`)
+    await expect(window.getByRole('heading', { name: 'New comment' })).toBeVisible()
+    await expect(commentBtn).toHaveCount(0)
   } finally {
     if (app) await quitPact(app)
     await fixture.dispose()

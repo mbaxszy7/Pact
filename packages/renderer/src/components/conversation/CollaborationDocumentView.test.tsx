@@ -12,6 +12,8 @@ import type {
 
 import { markdownProjectionPages } from '@pact/shared/message-anchor-text'
 
+import { KeybindingsProvider, useKeybinding } from '../../app/keybindings/KeybindingsProvider'
+import { LocaleProvider } from '../../i18n/LocaleProvider'
 import { CollaborationDocumentView } from './CollaborationDocumentView'
 import { focusProjectionRange, selectedTextRange } from './message-selection'
 
@@ -570,6 +572,101 @@ it('retires a pending retry when switching to another document', async () => {
     await screen.findByText('Second source')
     expect(unsubscribers[1]).toHaveBeenCalledOnce()
     expect(first.read).toHaveBeenCalledTimes(2)
+  } finally {
+    view.unmount()
+    root.remove()
+  }
+})
+
+it('triggers DocumentSelectionSurface comment via Mod+L inside aria-readonly textbox and ignores source reveal selections', async () => {
+  const text = '0123456789'.repeat(100)
+  const fixture = documentFixture(text)
+  const onCreateComment = vi.fn<(selection: unknown) => void>()
+  const onFocusComposer = vi.fn<() => void>()
+  const root = document.createElement('div')
+  document.body.append(root)
+  root.getBoundingClientRect = () => new DOMRect(0, 100, 400, 400)
+  const continuous = { viewport: { current: root } }
+
+  function Harness({
+    reveal,
+  }: {
+    reveal?: { id: string; startOffset: number; endOffset: number } | undefined
+  }): React.JSX.Element {
+    useKeybinding('composer.focus', onFocusComposer, { priority: 5 })
+    return (
+      <CollaborationDocumentView
+        {...fixture.props}
+        continuous={{ ...continuous, ...(reveal ? { reveal } : {}) }}
+        onCreateComment={onCreateComment}
+      />
+    )
+  }
+
+  const view = render(
+    <LocaleProvider>
+      <KeybindingsProvider platform="darwin">
+        <Harness />
+      </KeybindingsProvider>
+    </LocaleProvider>,
+    { container: root },
+  )
+  try {
+    await waitFor(() => expect(projectionSpans(root).length).toBeGreaterThan(0))
+    const textbox = screen.getByRole('textbox', { name: 'Plan text' })
+    const span = projectionSpans(root)[0]!
+    const textNode = span.firstChild
+    if (!(textNode instanceof Text)) {
+      throw new Error('Expected projection span Text node.')
+    }
+    Object.defineProperty(document, 'caretRangeFromPoint', {
+      configurable: true,
+      value: (x: number) => {
+        const range = document.createRange()
+        range.setStart(textNode, Math.max(0, Math.min(textNode.length, x)))
+        range.collapse(true)
+        return range
+      },
+    })
+
+    // User pointer selection inside DocumentSelectionSurface -> ready button has (⌘L) tooltip -> Mod+L commits comment.
+    fireEvent.pointerDown(textbox, { button: 0, clientX: 5, clientY: 200 })
+    fireEvent.pointerMove(document, { clientX: 25, clientY: 200 })
+    await act(async () => {
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+    })
+    fireEvent.pointerUp(document)
+
+    const commentBtn = await screen.findByRole('button', { name: 'Comment on selected text' })
+    expect(commentBtn.getAttribute('title')).toContain('⌘L')
+
+    fireEvent.keyDown(textbox, { key: 'l', code: 'KeyL', metaKey: true })
+    expect(onCreateComment).toHaveBeenCalledTimes(1)
+    expect(onCreateComment).toHaveBeenCalledWith(
+      expect.objectContaining({
+        startOffset: 5,
+        endOffset: 25,
+        quote: text.slice(5, 25),
+      }),
+    )
+    expect(onFocusComposer).toHaveBeenCalledTimes(0)
+    expect(screen.queryByRole('button', { name: 'Comment on selected text' })).toBeNull()
+
+    // Source reveal (origin === 'source') must NOT trigger conversation.addComment on Mod+L; falls through to composer.focus.
+    view.rerender(
+      <LocaleProvider>
+        <KeybindingsProvider platform="darwin">
+          <Harness reveal={{ id: 'rev-1', startOffset: 10, endOffset: 20 }} />
+        </KeybindingsProvider>
+      </LocaleProvider>,
+    )
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    fireEvent.keyDown(textbox, { key: 'l', code: 'KeyL', metaKey: true })
+    expect(onCreateComment).toHaveBeenCalledTimes(1)
+    expect(onFocusComposer).toHaveBeenCalledTimes(1)
   } finally {
     view.unmount()
     root.remove()

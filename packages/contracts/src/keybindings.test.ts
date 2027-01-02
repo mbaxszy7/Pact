@@ -14,13 +14,14 @@ import {
 } from './keybindings.js'
 
 describe('@pact/contracts keybindings schema and chord validation', () => {
-  it('registers all 57 canonical keybinding action IDs without duplicates', () => {
-    expect(KEYBINDING_ACTION_IDS.length).toBe(57)
+  it('registers all 58 canonical keybinding action IDs without duplicates', () => {
+    expect(KEYBINDING_ACTION_IDS.length).toBe(58)
     expect(new Set(KEYBINDING_ACTION_IDS).size).toBe(KEYBINDING_ACTION_IDS.length)
   })
 
   it('validates single-chord hotkeys and rejects sequences, whitespace, control characters, and overlong strings', () => {
     expect(isValidKeybindingChord('Mod+K', 'search.toggle')).toBe(true)
+    expect(isValidKeybindingChord('Mod+L', 'conversation.addComment')).toBe(true)
     expect(isValidKeybindingChord('Control+`', 'terminal.toggle')).toBe(true)
     expect(isValidKeybindingChord('F6', 'workspace.focusNext')).toBe(true)
     expect(isValidKeybindingChord('Mod+Shift+[', 'session.previous')).toBe(true)

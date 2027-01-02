@@ -359,6 +359,10 @@ export function useKeybinding(
 ): void {
   const ctx = useContext(KeybindingsContext)
   const onInvoke = useEffectEvent(handler)
+  const hasWhen = Boolean(options?.when)
+  const onWhen = useEffectEvent((event: KeyboardEvent) =>
+    options?.when ? options.when(event) : true,
+  )
   const enabled = options?.enabled ?? true
   const priority = options?.priority ?? 0
   const scopeRef = options?.scopeRef
@@ -375,6 +379,7 @@ export function useKeybinding(
       enabled,
       priority,
       scopeRef,
+      when: hasWhen ? (event) => onWhen(event) : undefined,
       modalPolicy,
     })
     return () => {
@@ -383,7 +388,7 @@ export function useKeybinding(
         engine.detach()
       }
     }
-  }, [actionId, ctx, enabled, modalPolicy, platformHint, priority, scopeRef])
+  }, [actionId, ctx, enabled, hasWhen, modalPolicy, platformHint, priority, scopeRef])
 }
 
 export function useShortcutLabel(
