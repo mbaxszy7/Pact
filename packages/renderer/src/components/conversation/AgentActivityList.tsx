@@ -617,54 +617,58 @@ export function LiveActivityBar({
     <div
       data-pact-live-activity-bar
       aria-label={t('conversation.work_log.live_aria')}
-      className="mt-1.5 flex flex-col gap-1.5"
+      className="mt-1.5 flex flex-col gap-1.5 px-0.5"
     >
-      <div className="relative flex min-w-0 items-center gap-1.5">
-        <LoaderCircle
-          aria-hidden="true"
-          className={`pointer-events-none relative z-10 session-activity-spin size-3.5 shrink-0 ${accentClass}`}
-          strokeWidth={1.9}
-        />
-        {canExpand ? (
-          <button
-            type="button"
-            data-pact-live-activity-toggle
-            aria-expanded={expanded}
-            aria-controls={detailsId}
-            onClick={() => {
-              const next = !expanded
-              if (next) setContentMounted(true)
-              onToggleExpanded(next)
-            }}
-            className="-ms-5 inline-flex min-h-7 min-w-0 max-w-full cursor-pointer items-center gap-2 rounded-control py-0.5 pe-2 ps-5.5 text-left text-caption text-secondary transition-colors hover:bg-surface-muted/75 hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
-          >
-            <span className="min-w-0 truncate font-medium text-primary">{statusText}</span>
-            {elapsed ? (
-              <span className="shrink-0 font-mono text-[11.5px] tabular-nums text-tertiary">
-                {elapsed}
-              </span>
-            ) : null}
-            <ChevronRight
-              aria-hidden="true"
-              className={`size-3.5 shrink-0 text-tertiary transition-transform duration-150 ${expanded ? 'rotate-90' : ''}`}
-              strokeWidth={1.8}
-            />
-          </button>
-        ) : (
-          <output className="ms-0.5 inline-flex min-h-7 min-w-0 max-w-full items-center gap-2 py-0.5 text-caption text-secondary">
-            <span className="min-w-0 truncate font-medium text-primary">{statusText}</span>
-            {elapsed ? (
-              <span className="shrink-0 font-mono text-[11.5px] tabular-nums text-tertiary">
-                {elapsed}
-              </span>
-            ) : null}
-          </output>
-        )}
+      <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
+        <div className="relative inline-flex min-h-7 min-w-0 max-w-full items-center">
+          <LoaderCircle
+            aria-hidden="true"
+            className={`pointer-events-none absolute inset-y-0 start-2 z-10 my-auto session-activity-spin size-3.5 shrink-0 ${accentClass}`}
+            strokeWidth={1.9}
+          />
+          {canExpand ? (
+            <button
+              type="button"
+              data-pact-live-activity-toggle
+              aria-expanded={expanded}
+              aria-controls={detailsId}
+              onClick={() => {
+                const next = !expanded
+                if (next) setContentMounted(true)
+                onToggleExpanded(next)
+              }}
+              className={`group inline-flex min-h-7 min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-control py-1 pe-1.5 ps-7 text-left text-caption text-secondary transition-colors duration-150 hover:bg-surface-muted/80 hover:text-primary focus-visible:outline-2 focus-visible:outline-focus forced-colors:bg-transparent forced-colors:hover:bg-transparent ${
+                expanded ? 'bg-surface-muted/55' : ''
+              }`}
+            >
+              <span className="min-w-0 truncate font-medium text-primary">{statusText}</span>
+              {elapsed ? (
+                <span className="shrink-0 font-mono text-[11.5px] tabular-nums text-tertiary transition-colors duration-150 group-hover:text-secondary">
+                  {elapsed}
+                </span>
+              ) : null}
+              <ChevronRight
+                aria-hidden="true"
+                className={`size-3.5 shrink-0 text-tertiary transition-[transform,rotate,color] duration-150 ease-out-pact group-hover:text-secondary ${expanded ? 'rotate-90' : ''}`}
+                strokeWidth={1.8}
+              />
+            </button>
+          ) : (
+            <output className="inline-flex min-h-7 min-w-0 max-w-full items-center gap-1.5 py-1 pe-1.5 ps-7 text-caption text-secondary">
+              <span className="min-w-0 truncate font-medium text-primary">{statusText}</span>
+              {elapsed ? (
+                <span className="shrink-0 font-mono text-[11.5px] tabular-nums text-tertiary">
+                  {elapsed}
+                </span>
+              ) : null}
+            </output>
+          )}
+        </div>
         {mildLoopBreaker ? (
           <div
             data-pact-loop-breaker="warning"
             data-pact-loop-breaker-tier="mild"
-            className="inline-flex min-w-0 shrink items-center gap-1 text-caption text-tertiary"
+            className="inline-flex min-w-0 max-w-full shrink items-center gap-1 text-caption text-tertiary"
           >
             <span aria-hidden="true">·</span>
             <output
@@ -707,7 +711,7 @@ export function LiveActivityBar({
           }}
         >
           {showContent ? (
-            <div className={`min-h-0 overflow-hidden border-l-2 pl-3 ${guideClass}`}>
+            <div className={`ml-[14px] min-h-0 overflow-hidden border-l-2 pl-3 ${guideClass}`}>
               {loading && activities.length === 0 ? (
                 <p className="py-1 text-caption text-tertiary">
                   {t('conversation.work_log.loading')}
