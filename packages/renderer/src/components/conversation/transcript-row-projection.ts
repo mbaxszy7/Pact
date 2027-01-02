@@ -684,18 +684,30 @@ export function projectConversationTranscriptRows(
       )
     )
   })
-  const result: ConversationTranscriptRow[] = messages.map((message) => ({
-    key:
-      message.segmentOrdinal !== undefined && message.segmentOrdinal > 0
-        ? `message:${message.id}`
-        : sourceMessageId === message.id
-          ? `source:${message.id}`
-          : message.replyToMessageId
-            ? `reply:${message.replyToMessageId}:${message.agentId ?? 'unknown'}:${message.runId ?? 'unknown'}`
-            : `message:${message.id}`,
-    message,
-    run: undefined,
-  }))
+  const result: ConversationTranscriptRow[] = messages.map((message) => {
+    const msgRun = message.runId ? runsById.get(message.runId) : undefined
+    const msgRoleId = message.roleId ?? msgRun?.roleId ?? LEAD_ROLE_ID
+    const msgDelegationId =
+      message.role === 'assistant' && msgRoleId !== LEAD_ROLE_ID
+        ? (message.delegationId ?? msgRun?.delegationId)
+        : undefined
+    const parentRunId = msgDelegationId
+      ? delegationsById.get(msgDelegationId)?.parentRunId
+      : undefined
+    return {
+      key:
+        message.segmentOrdinal !== undefined && message.segmentOrdinal > 0
+          ? `message:${message.id}`
+          : sourceMessageId === message.id
+            ? `source:${message.id}`
+            : message.replyToMessageId
+              ? `reply:${message.replyToMessageId}:${message.agentId ?? 'unknown'}:${message.runId ?? 'unknown'}`
+              : `message:${message.id}`,
+      message,
+      run: undefined,
+      parentRunId,
+    }
+  })
   result.sort((left, right) =>
     compareConversationDisplayOrder(
       conversationMessageOrder(left.message!),
@@ -745,6 +757,15 @@ export function projectConversationTranscriptRows(
     const steerAnchorIndex = run.steerSummary
       ? result.findIndex((row) => row.message?.id === run.steerSummary?.lastInputMessageId)
       : -1
+    const runCreatedMs = parseIsoMs(run.createdAt)
+    const isRowNotAfterRun = (row: ConversationTranscriptRow): boolean => {
+      const rowRun = row.run ?? (row.message?.runId ? runsById.get(row.message.runId) : undefined)
+      const rowTs = rowRun?.createdAt ?? row.message?.createdAt
+      if (!rowTs) return true
+      const rowMs = parseIsoMs(rowTs)
+      if (rowMs !== undefined && runCreatedMs !== undefined) return rowMs <= runCreatedMs
+      return rowTs <= run.createdAt
+    }
     const replyIndex =
       tailRowIndex >= 0
         ? tailRowIndex
@@ -758,7 +779,8 @@ export function projectConversationTranscriptRows(
                   row.message.agentId === run.agentId &&
                   (row.message.roleId ?? LEAD_ROLE_ID) === (run.roleId ?? LEAD_ROLE_ID) &&
                   !row.message.delegationId &&
-                  !run.delegationId,
+                  !run.delegationId &&
+                  isRowNotAfterRun(row),
               )
     const userIndex =
       replyIndex >= 0
@@ -766,7 +788,7 @@ export function projectConversationTranscriptRows(
         : result.findIndex(
             (row) =>
               row.message?.id === run.userMessageId ||
-              row.message?.replyToMessageId === run.userMessageId,
+              (row.message?.replyToMessageId === run.userMessageId && isRowNotAfterRun(row)),
           )
     if (userIndex < 0) continue
     let index = userIndex + 1
@@ -778,9 +800,7 @@ export function projectConversationTranscriptRows(
         next.message?.runId !== run.id
       )
         break
-      const nextRun =
-        next.run ?? (next.message?.runId ? runsById.get(next.message.runId) : undefined)
-      if (nextRun && nextRun.createdAt > run.createdAt) break
+      if (!isRowNotAfterRun(next)) break
       index += 1
     }
     result.splice(index, 0, { key: `changes:${run.id}`, message: undefined, run })
@@ -954,11 +974,13 @@ export function projectConversationTranscriptRows(
       runsById,
       matchingDelegation?.parentRunId,
     )
+    const parentRunId = matchingDelegation?.parentRunId
     if (insertAt >= 0) {
       result.splice(insertAt, 0, {
         key: `reply:${run.userMessageId}:${run.agentId}:${run.id}`,
         message: undefined,
         run,
+        ...(parentRunId ? { parentRunId } : {}),
       })
     } else if (
       !hasNewerHistory &&
@@ -966,9 +988,7 @@ export function projectConversationTranscriptRows(
         (matchingDelegation != null && isLiveDelegation(matchingDelegation)))
     ) {
       const specOriginMs = minDefinedMs([
-        matchingDelegation?.parentRunId
-          ? parseIsoMs(runsById.get(matchingDelegation.parentRunId)?.createdAt)
-          : undefined,
+        parentRunId ? parseIsoMs(runsById.get(parentRunId)?.createdAt) : undefined,
         parseIsoMs(matchingDelegation?.createdAt),
         parseIsoMs(run.createdAt),
       ])
@@ -984,6 +1004,7 @@ export function projectConversationTranscriptRows(
         key: `reply:${run.userMessageId}:${run.agentId}:${run.id}`,
         message: undefined,
         run,
+        ...(parentRunId ? { parentRunId } : {}),
       }
       if (specOriginMs !== undefined) {
         const idx = result.findIndex(

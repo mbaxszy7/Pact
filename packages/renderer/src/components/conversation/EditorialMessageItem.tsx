@@ -104,6 +104,7 @@ export interface ConversationTranscriptRow {
   key: string
   message: ConversationViewProjection['messages'][number] | undefined
   run: AgentRun | undefined
+  parentRunId?: string | undefined
   postSteerTailRun?: AgentRun | undefined
   preStartDelegation?: RoleDelegationSummary | undefined
   fanout?:

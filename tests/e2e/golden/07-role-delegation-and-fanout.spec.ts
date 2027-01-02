@@ -1815,3 +1815,329 @@ test('two-tier loop breaker stays silent on routine command failures, renders li
     await fixture.dispose()
   }
 })
+
+test('anchors a failed standalone specialist under its parent Lead hop and keeps later Lead footer on the latest changes card', async () => {
+  test.setTimeout(120_000)
+  const fixture = await createRuntimeFixture({ mode: 'ui' })
+  const gitDir = await fixture.createProjectDirectory('standalone-specialist-anchor', true)
+  await initGitCommit(gitDir)
+
+  const db = await PactDatabase.open({ filePath: fixture.databaseFile, migrationsFolder })
+  const projectId = randomUUID()
+  const sessionId = randomUUID()
+  const rootUserMsgId = randomUUID()
+  const lead1RunId = randomUUID()
+  const lead1MsgId = randomUUID()
+  const failedSpecRunId = randomUUID()
+  const failedDelegationId = randomUUID()
+  const lead2RunId = randomUUID()
+  const lead2MsgId = randomUUID()
+  const reviewerRole = {
+    id: randomUUID(),
+    slug: 'reviewer',
+    isBuiltin: false,
+    displayName: 'Stage Reviewer',
+    specialty: 'Independent read-only reviewer',
+    capability: 'read_only' as const,
+    agentId: 'agy' as const,
+    model: null,
+    effort: null,
+    speed: 'native' as const,
+    instructions: '',
+    writeScope: [] as string[],
+    position: 1,
+  }
+  const baseMs = Date.UTC(2027, 0, 2, 10, 50, 0)
+  const iso = (seconds: number): string => new Date(baseMs + seconds * 1000).toISOString()
+
+  try {
+    db.projectCatalogRepository.add({
+      id: projectId,
+      name: 'Anchor Regression Project',
+      directoryPath: gitDir,
+      kind: 'git',
+      createdAt: iso(0),
+    })
+    db.sessionRepository.create(
+      { id: sessionId, projectId, title: 'Standalone Anchor Regression', createdAt: iso(0) },
+      {
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('codex'), reviewerRole],
+      },
+      null,
+      undefined,
+      undefined,
+      { titleSource: 'user' },
+    )
+
+    db.drizzle
+      .insert(conversationMessages)
+      .values({
+        id: rootUserMsgId,
+        sessionId,
+        role: 'user',
+        content: 'Run Phase 1 and verify the backoff guard.',
+        state: 'complete',
+        sequence: 1,
+        createdAt: iso(1),
+        updatedAt: iso(1),
+      })
+      .run()
+
+    // Lead 1 hop at 10:50:10 -> delegates standalone @reviewer that fails at 10:50:24 with zero assistant message.
+    db.drizzle
+      .insert(agentRuns)
+      .values({
+        id: lead1RunId,
+        sessionId,
+        userMessageId: rootUserMsgId,
+        agentId: 'claude',
+        roleId: 'lead',
+        roleSlug: 'lead',
+        roleDisplayName: 'Lead',
+        roleCapability: 'read_only',
+        rolePersistence: 'persistent',
+        turnWriteAccess: 'read_only',
+        contextMode: 'incremental_handoff',
+        status: 'completed',
+        attemptCount: 1,
+        settingsRevision: 1,
+        nativeSessionId: 'native-lead-anchor',
+        nativeTurnId: 'turn-lead-1',
+        nativeOutcome: 'completed',
+        nativeEffectsState: 'settled',
+        dispatchPhase: 'ended',
+        createdAt: iso(5),
+        updatedAt: iso(15),
+      })
+      .run()
+    db.drizzle
+      .insert(conversationMessages)
+      .values({
+        id: lead1MsgId,
+        sessionId,
+        runId: lead1RunId,
+        replyToMessageId: rootUserMsgId,
+        role: 'assistant',
+        agentId: 'claude',
+        roleId: 'lead',
+        roleSlug: 'lead',
+        roleDisplayName: 'Lead',
+        content: 'Lead hop 1 delegated Phase 1 review.',
+        state: 'complete',
+        sequence: 2,
+        createdAt: iso(10),
+        updatedAt: iso(15),
+      })
+      .run()
+
+    db.drizzle
+      .insert(agentRuns)
+      .values({
+        id: failedSpecRunId,
+        sessionId,
+        userMessageId: rootUserMsgId,
+        agentId: 'agy',
+        roleId: reviewerRole.id,
+        roleSlug: reviewerRole.slug,
+        roleDisplayName: reviewerRole.displayName,
+        roleCapability: 'read_only',
+        rolePersistence: 'ephemeral_cold',
+        turnWriteAccess: 'read_only',
+        contextMode: 'clean_brief',
+        delegationId: failedDelegationId,
+        runPurpose: 'delegated_specialist',
+        status: 'failed',
+        attemptCount: 1,
+        settingsRevision: 1,
+        failureKind: 'transient_transport',
+        failureMessage: 'Connection to the Agent was interrupted.',
+        nativeEffectsState: 'settled',
+        dispatchPhase: 'not_sent',
+        createdAt: iso(16),
+        updatedAt: iso(25),
+      })
+      .run()
+    db.drizzle
+      .insert(roleDelegations)
+      .values({
+        id: failedDelegationId,
+        sessionId,
+        rootUserMessageId: rootUserMsgId,
+        parentRunId: lead1RunId,
+        nativeCallId: 'anchor-failed-reviewer',
+        turnSequenceOrdinal: 1,
+        targetRoleId: reviewerRole.id,
+        targetRoleSlug: reviewerRole.slug,
+        targetRoleDisplayName: reviewerRole.displayName,
+        targetRoleRevision: 1,
+        targetAgentId: 'agy',
+        capability: 'read_only',
+        turnWriteAccess: 'read_only',
+        rolePersistence: 'ephemeral_cold',
+        contextMode: 'clean_brief',
+        goal: 'Independent Phase 1 stage review: single-instance reusable AGY identity worker lifecycle',
+        doneCriteria: 'Review completed',
+        status: 'failed',
+        specialistRunId: failedSpecRunId,
+        createdAt: iso(16),
+        updatedAt: iso(25),
+      })
+      .run()
+
+    // Lead 2 hop much later (same rootUserMessageId) with reply + workspaceChanges card.
+    db.drizzle
+      .insert(agentRuns)
+      .values({
+        id: lead2RunId,
+        sessionId,
+        userMessageId: rootUserMsgId,
+        agentId: 'claude',
+        roleId: 'lead',
+        roleSlug: 'lead',
+        roleDisplayName: 'Lead',
+        roleCapability: 'write',
+        rolePersistence: 'persistent',
+        turnWriteAccess: 'write',
+        contextMode: 'incremental_handoff',
+        status: 'completed',
+        attemptCount: 1,
+        settingsRevision: 1,
+        nativeSessionId: 'native-lead-anchor',
+        nativeTurnId: 'turn-lead-2',
+        nativeOutcome: 'completed',
+        nativeEffectsState: 'settled',
+        dispatchPhase: 'ended',
+        createdAt: iso(6000),
+        updatedAt: iso(6120),
+      })
+      .run()
+    db.drizzle
+      .insert(conversationMessages)
+      .values({
+        id: lead2MsgId,
+        sessionId,
+        runId: lead2RunId,
+        replyToMessageId: rootUserMsgId,
+        role: 'assistant',
+        agentId: 'claude',
+        roleId: 'lead',
+        roleSlug: 'lead',
+        roleDisplayName: 'Lead',
+        content: 'Lead hop 2 strengthened backoff guard and verified all tests.',
+        state: 'complete',
+        sequence: 3,
+        createdAt: iso(6100),
+        updatedAt: iso(6120),
+      })
+      .run()
+
+    const beforeContent = '# Delegation fixture\n'
+    const afterContent = '# Delegation fixture\nupdated\n'
+    const changeSet = db.workspaceChangesRepository.begin({
+      runId: lead2RunId,
+      sessionId,
+      projectId,
+      agentId: 'claude',
+      root: gitDir,
+      preCheckpointId: null,
+      preTreeOid: null,
+    })
+    const settled = db.workspaceChangesRepository.settle({
+      id: changeSet.id,
+      postCheckpointId: null,
+      postTreeOid: null,
+      files: [
+        {
+          path: 'README.md',
+          previousPath: null,
+          kind: 'modified',
+          beforeBlobOid: null,
+          afterBlobOid: null,
+          before: {
+            hash: createHash('sha256').update(beforeContent).digest('hex'),
+            bytes: Buffer.byteLength(beforeContent),
+            mode: 0o100644,
+          },
+          after: {
+            hash: createHash('sha256').update(afterContent).digest('hex'),
+            bytes: Buffer.byteLength(afterContent),
+            mode: 0o100644,
+          },
+          additions: 1,
+          deletions: 0,
+          hidden: false,
+          reason: null,
+          beforeAvailable: true,
+          afterAvailable: true,
+          modeKnown: true,
+          undoStrategy: 'three_way',
+        },
+      ],
+    })
+    db.conversationRepository.recordWorkspaceChanges(settled)
+
+    db.drizzle
+      .insert(nativeAgentContexts)
+      .values({
+        sessionId,
+        agentId: 'claude',
+        roleId: 'lead',
+        nativeSessionId: 'native-lead-anchor',
+        bindingGeneration: 1,
+        state: 'active',
+        continuationState: 'ready',
+        lastRunId: lead2RunId,
+        updatedAt: iso(6120),
+      })
+      .run()
+  } finally {
+    db.close()
+  }
+
+  let app: ElectronApplication | undefined
+  try {
+    app = await fixture.launch({ PACT_TEST_SYSTEM_LOCALE: 'en-US' })
+    const page = await app.firstWindow()
+    await page.getByRole('button', { name: 'Standalone Anchor Regression', exact: true }).click()
+
+    const lead1Article = page.locator(`article[data-pact-message-id="${lead1MsgId}"]`)
+    const failedSpecRow = page.locator(`[data-pact-specialist-row="${failedSpecRunId}"]`)
+    const lead2Article = page.locator(`article[data-pact-message-id="${lead2MsgId}"]`)
+    const lead2ChangesArticle = page.locator(`article[data-pact-change-run-id="${lead2RunId}"]`)
+
+    const assertOrderAndFooter = async (): Promise<void> => {
+      await expect(lead1Article).toBeVisible({ timeout: 20_000 })
+      await expect(failedSpecRow).toBeVisible({ timeout: 20_000 })
+      await expect(lead2Article).toBeVisible({ timeout: 20_000 })
+      await expect(lead2ChangesArticle).toBeVisible({ timeout: 20_000 })
+
+      const [lead1Box, failedBox, lead2Box, changesBox] = await Promise.all([
+        lead1Article.boundingBox(),
+        failedSpecRow.boundingBox(),
+        lead2Article.boundingBox(),
+        lead2ChangesArticle.boundingBox(),
+      ])
+      expect(lead1Box && failedBox && lead2Box && changesBox).toBeTruthy()
+      // Exact visual order: Lead 1 -> failed standalone @reviewer -> Lead 2 -> Lead 2 changes card.
+      expect(failedBox!.y).toBeGreaterThan(lead1Box!.y)
+      expect(lead2Box!.y).toBeGreaterThan(failedBox!.y)
+      expect(changesBox!.y).toBeGreaterThan(lead2Box!.y)
+
+      // Lead 2's footer stays attached to Lead 2's changes card (never hijacked by older @reviewer).
+      await expect(lead2ChangesArticle.locator('[data-pact-message-actions]')).toHaveCount(1)
+      await expect(lead2Article.locator('[data-pact-message-actions]')).toHaveCount(0)
+      const failedListItem = failedSpecRow.locator('xpath=ancestor::li[1]')
+      await expect(failedListItem.locator('[data-pact-message-actions]')).toHaveCount(0)
+    }
+
+    await assertOrderAndFooter()
+
+    // Re-verify in zh-Hans locale as well.
+    await setLoopBreakerAppearance(page, 'zh-Hans', 'light')
+    await assertOrderAndFooter()
+  } finally {
+    if (app) await quitPact(app)
+    await fixture.dispose()
+  }
+})

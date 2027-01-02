@@ -1209,12 +1209,88 @@ export function resolveComposerIdlePlaceholder(
   return t('conversation.composer.placeholder_default')
 }
 
+function compareIsoTimestamps(left: string, right: string): number {
+  const leftMs = Date.parse(left)
+  const rightMs = Date.parse(right)
+  if (Number.isFinite(leftMs) && Number.isFinite(rightMs)) {
+    return leftMs - rightMs
+  }
+  return left.localeCompare(right)
+}
+
+function standaloneRowTimestamp(
+  row: import('./EditorialMessageItem').ConversationTranscriptRow,
+  runsById: ReadonlyMap<string, AgentRun>,
+): string | undefined {
+  if (row.postSteerTailRun) return row.postSteerTailRun.createdAt
+  if (row.run) return row.run.createdAt
+  if (row.message) {
+    const msgRun = row.message.runId ? runsById.get(row.message.runId) : undefined
+    return msgRun?.createdAt ?? row.message.createdAt
+  }
+  return undefined
+}
+
+function standaloneRowRootUserId(
+  row: import('./EditorialMessageItem').ConversationTranscriptRow,
+  runsById: ReadonlyMap<string, AgentRun>,
+): string | undefined {
+  if (row.postSteerTailRun) return row.postSteerTailRun.userMessageId
+  if (row.run) return row.run.userMessageId
+  if (row.message) {
+    const msgRun = row.message.runId ? runsById.get(row.message.runId) : undefined
+    return msgRun?.userMessageId ?? row.message.replyToMessageId
+  }
+  return undefined
+}
+
 export function findStandaloneSpecialistInsertIndex(
   rows: readonly import('./EditorialMessageItem').ConversationTranscriptRow[],
   run: AgentRun,
   runsById: ReadonlyMap<string, AgentRun>,
   parentRunId?: string,
 ): number {
+  if (parentRunId) {
+    const parentMsgIndex = rows.findLastIndex(
+      (row) => row.message?.role === 'assistant' && row.message.runId === parentRunId,
+    )
+    const parentTailIndex = rows.findLastIndex((row) => row.postSteerTailRun?.id === parentRunId)
+    const parentChangesIndex = rows.findLastIndex((row) => row.key === `changes:${parentRunId}`)
+    const parentPlaceholderIndex = rows.findLastIndex(
+      (row) => !row.message && !row.key.startsWith('changes:') && row.run?.id === parentRunId,
+    )
+    const parentIndex = Math.max(
+      parentMsgIndex,
+      parentTailIndex,
+      parentChangesIndex,
+      parentPlaceholderIndex,
+    )
+    if (parentIndex >= 0) {
+      let index = parentIndex + 1
+      while (index < rows.length) {
+        const next = rows[index]!
+        if (next.key === `changes:${parentRunId}`) {
+          index += 1
+          continue
+        }
+        const compatiblePeerParent =
+          next.parentRunId === parentRunId ||
+          (next.parentRunId === undefined &&
+            standaloneRowRootUserId(next, runsById) === run.userMessageId)
+        if (compatiblePeerParent && isDelegatedSpecialistRow(next, runsById)) {
+          const nextTs = standaloneRowTimestamp(next, runsById)
+          const nextId = next.run?.id ?? next.message?.runId ?? next.key
+          const cmp = nextTs ? compareIsoTimestamps(nextTs, run.createdAt) : -1
+          if (cmp < 0 || (cmp === 0 && nextId < run.id)) {
+            index += 1
+            continue
+          }
+        }
+        break
+      }
+      return index
+    }
+  }
   const userIndex = rows.findIndex((row) => row.message?.id === run.userMessageId)
   if (userIndex >= 0) {
     let index = userIndex + 1
@@ -1227,34 +1303,17 @@ export function findStandaloneSpecialistInsertIndex(
         (next.message?.runId ? runsById.get(next.message.runId) : undefined)
       const sameTurn =
         next.message?.replyToMessageId === run.userMessageId ||
-        nextRun?.userMessageId === run.userMessageId ||
-        next.preStartDelegation?.rootUserMessageId === run.userMessageId ||
-        Boolean(
-          next.fanout?.entries.some(
-            (entry) =>
-              entry.run?.userMessageId === run.userMessageId ||
-              entry.delegation?.rootUserMessageId === run.userMessageId,
-          ),
-        )
+        nextRun?.userMessageId === run.userMessageId
       if (!sameTurn) break
+      const nextTs = standaloneRowTimestamp(next, runsById)
+      const cmp = nextTs ? compareIsoTimestamps(nextTs, run.createdAt) : -1
+      if (cmp > 0) break
+      if (cmp === 0 && nextRun && nextRun.id > run.id && isDelegatedSpecialistRow(next, runsById)) {
+        break
+      }
       index += 1
     }
     return index
-  }
-  if (parentRunId) {
-    const parentMsgIndex = rows.findLastIndex(
-      (row) => row.message?.role === 'assistant' && row.message.runId === parentRunId,
-    )
-    const parentTailIndex =
-      parentMsgIndex < 0 ? rows.findIndex((row) => row.postSteerTailRun?.id === parentRunId) : -1
-    const parentIndex = parentMsgIndex >= 0 ? parentMsgIndex : parentTailIndex
-    if (parentIndex >= 0) {
-      let index = parentIndex + 1
-      while (index < rows.length && rows[index]?.key === `changes:${parentRunId}`) {
-        index += 1
-      }
-      return index
-    }
   }
   return -1
 }
@@ -1564,7 +1623,10 @@ function delegationClusterOwner(
       row.run?.userMessageId ??
       (row.message?.runId ? runsById.get(row.message.runId)?.userMessageId : undefined) ??
       row.message?.replyToMessageId
-    return { rootUserMessageId: specUserId }
+    return {
+      ...(row.parentRunId ? { parentRunId: row.parentRunId } : {}),
+      rootUserMessageId: specUserId,
+    }
   }
   return {}
 }

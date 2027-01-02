@@ -2,17 +2,18 @@
 import { Virtualizer } from '@tanstack/react-virtual'
 import { describe, expect, it, vi } from 'vitest'
 
-import type {
-  AgentRun,
-  ConversationMessage,
-  FanoutBatchProjection,
-  RoleDelegationSummary,
+import {
+  LEAD_ROLE_ID,
+  type AgentRun,
+  type ConversationMessage,
+  type FanoutBatchProjection,
+  type RoleDelegationSummary,
 } from '@pact/contracts'
 
 import type { ConversationViewProjection } from './conversation-window'
 import type { ConversationTranscriptRow } from './EditorialMessageItem'
 
-import { buildTranscriptVirtualRange } from './conversation-view-helpers'
+import { buildTranscriptVirtualRange, buildTurnFooterPlacements } from './conversation-view-helpers'
 import { projectConversationTranscriptRows } from './transcript-row-projection'
 import {
   areVirtualItemsLayoutSynced,
@@ -2719,5 +2720,852 @@ describe('projectConversationTranscriptRows eb4d6138 Stage 3 row guards', () => 
     expect(
       estimateTranscriptRowHeight(inlineBacktickProseRow, undefined, emptyRuns, 900),
     ).toBeGreaterThan(220)
+  })
+
+  it('R01/R02: anchors a zero-message failed standalone specialist under its parentRunId rather than sinking below later Lead hops and changes cards', () => {
+    const userId = crypto.randomUUID()
+    const lead1Id = crypto.randomUUID()
+    const lead2Id = crypto.randomUUID()
+    const lead3Id = crypto.randomUUID()
+    const revRunId = crypto.randomUUID()
+    const revDelId = crypto.randomUUID()
+    const backendRunId = crypto.randomUUID()
+    const backendDelId = crypto.randomUUID()
+
+    const tUser = '2027-01-02T10:00:00.000Z'
+    const tLead1 = '2027-01-02T10:49:00.000Z'
+    const tRev = '2027-01-02T10:50:16.000Z'
+    const tLead2 = '2027-01-02T11:20:00.000Z'
+    const tBackend = '2027-01-02T11:24:00.000Z'
+    const tLead3 = '2027-01-02T12:48:00.000Z'
+
+    const userMsg = makeMessage(1, {
+      id: userId,
+      role: 'user',
+      content: 'Fix bug',
+      createdAt: tUser,
+    })
+    const lead1Msg = makeMessage(2, {
+      role: 'assistant',
+      runId: lead1Id,
+      replyToMessageId: userId,
+      agentId: 'agy',
+      roleId: LEAD_ROLE_ID,
+      content: 'Delegating Phase 1 stage review to @reviewer.',
+      createdAt: tLead1,
+    })
+    const lead2Msg = makeMessage(3, {
+      role: 'assistant',
+      runId: lead2Id,
+      replyToMessageId: userId,
+      agentId: 'agy',
+      roleId: LEAD_ROLE_ID,
+      content: 'Switching to @backend.',
+      createdAt: tLead2,
+    })
+    const backendMsg = makeMessage(4, {
+      role: 'assistant',
+      runId: backendRunId,
+      replyToMessageId: userId,
+      agentId: 'codex',
+      roleId: 'role-backend',
+      delegationId: backendDelId,
+      content: 'Implemented fix.',
+      createdAt: tBackend,
+    })
+    const lead3Msg = makeMessage(5, {
+      role: 'assistant',
+      runId: lead3Id,
+      replyToMessageId: userId,
+      agentId: 'agy',
+      roleId: LEAD_ROLE_ID,
+      content: 'Final delivery report.',
+      createdAt: tLead3,
+    })
+
+    const lead1Run = makeRun(lead1Id, userId, {
+      agentId: 'agy',
+      roleId: LEAD_ROLE_ID,
+      responseMessageId: lead1Msg.id,
+      status: 'completed',
+      createdAt: tLead1,
+      updatedAt: tLead1,
+    })
+    const revRun = makeRun(revRunId, userId, {
+      agentId: 'agy',
+      roleId: 'role-reviewer',
+      roleSlug: 'reviewer',
+      delegationId: revDelId,
+      status: 'failed',
+      failureKind: 'transient_transport',
+      createdAt: tRev,
+      updatedAt: '2027-01-02T10:50:25.000Z',
+    })
+    const lead2Run = makeRun(lead2Id, userId, {
+      agentId: 'agy',
+      roleId: LEAD_ROLE_ID,
+      responseMessageId: lead2Msg.id,
+      status: 'completed',
+      createdAt: tLead2,
+      updatedAt: tLead2,
+    })
+    const backendRun = makeRun(backendRunId, userId, {
+      agentId: 'codex',
+      roleId: 'role-backend',
+      roleSlug: 'backend',
+      delegationId: backendDelId,
+      responseMessageId: backendMsg.id,
+      status: 'completed',
+      createdAt: tBackend,
+      updatedAt: tBackend,
+    })
+    const lead3Run = makeRun(lead3Id, userId, {
+      agentId: 'agy',
+      roleId: LEAD_ROLE_ID,
+      responseMessageId: lead3Msg.id,
+      status: 'completed',
+      createdAt: tLead3,
+      updatedAt: tLead3,
+      workspaceChanges: {
+        id: crypto.randomUUID(),
+        sessionId,
+        projectId: crypto.randomUUID(),
+        runId: lead3Id,
+        agentId: 'agy',
+        state: 'ready',
+        fileCount: 1,
+        additions: 31,
+        deletions: 23,
+        undoUnavailableReason: null,
+        createdAt: tLead3,
+        finalizedAt: tLead3,
+      },
+    })
+
+    const revDelegation: RoleDelegationSummary = {
+      id: revDelId,
+      sessionId,
+      rootUserMessageId: userId,
+      parentRunId: lead1Id,
+      targetRoleId: 'role-reviewer',
+      targetRoleSlug: 'reviewer',
+      targetRoleDisplayName: 'Stage Reviewer',
+      targetRoleRevision: 1,
+      targetAgentId: 'agy',
+      goal: 'Independent Phase 1 stage review',
+      doneCriteria: 'Review complete',
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      status: 'failed',
+      specialistRunId: revRunId,
+      turnSequenceOrdinal: 1,
+      createdAt: tRev,
+      updatedAt: '2027-01-02T10:50:25.000Z',
+    }
+    const backendDelegation: RoleDelegationSummary = {
+      id: backendDelId,
+      sessionId,
+      rootUserMessageId: userId,
+      parentRunId: lead2Id,
+      targetRoleId: 'role-backend',
+      targetRoleSlug: 'backend',
+      targetRoleDisplayName: 'Backend Pair',
+      targetRoleRevision: 1,
+      targetAgentId: 'codex',
+      goal: 'Fix review findings',
+      doneCriteria: 'Checks pass',
+      capability: 'write',
+      turnWriteAccess: 'write',
+      status: 'completed',
+      specialistRunId: backendRunId,
+      turnSequenceOrdinal: 1,
+      createdAt: tBackend,
+      updatedAt: tBackend,
+    }
+
+    const runs = [lead1Run, revRun, lead2Run, backendRun, lead3Run]
+    const runsById = new Map(runs.map((r) => [r.id, r]))
+    const rows = projectConversationTranscriptRows({
+      snapshot: baseSnapshot({
+        messages: [userMsg, lead1Msg, lead2Msg, backendMsg, lead3Msg],
+        runs,
+        delegations: [revDelegation, backendDelegation],
+      }),
+      messageMeta: {},
+      sourceMessageId: undefined,
+      runArtifacts: [
+        {
+          userMessageId: userId,
+          agentId: 'agy',
+          roleId: LEAD_ROLE_ID,
+          totalCount: 1,
+          latestRunId: lead3Id,
+        },
+      ],
+      activeRun: undefined,
+      activeRunHasMessage: false,
+      runsById,
+      isSideChat: false,
+      workflowRestartPaused: false,
+      hasNewerHistory: false,
+    })
+
+    const lead1Idx = rows.findIndex((r) => r.message?.id === lead1Msg.id)
+    const revIdx = rows.findIndex((r) => r.run?.id === revRunId)
+    const lead2Idx = rows.findIndex((r) => r.message?.id === lead2Msg.id)
+    const backendIdx = rows.findIndex((r) => r.message?.id === backendMsg.id)
+    const lead3Idx = rows.findIndex((r) => r.message?.id === lead3Msg.id)
+    const changes3Idx = rows.findIndex((r) => r.key === `changes:${lead3Id}`)
+
+    expect(revIdx).toBe(lead1Idx + 1)
+    expect(revIdx).toBeLessThan(lead2Idx)
+    expect(lead2Idx).toBeLessThan(backendIdx)
+    expect(backendIdx).toBeLessThan(lead3Idx)
+    expect(lead3Idx).toBeLessThan(changes3Idx)
+    expect(rows[revIdx]?.parentRunId).toBe(lead1Id)
+    expect(rows[backendIdx]?.parentRunId).toBe(lead2Id)
+
+    // Turn footer belongs on the final changes card under Lead 3, NOT on the old @reviewer card.
+    const placements = buildTurnFooterPlacements(rows, runsById)
+    expect(placements[changes3Idx]?.footerMessage?.id).toBe(lead3Msg.id)
+    expect(placements[changes3Idx]?.hasBottomHoverActions).toBe(true)
+    expect(placements[revIdx]?.footerMessage).toBeUndefined()
+
+    // Same-parent single-hop ordering: failed specialist stays after its parent's changes and earlier sibling specialist.
+    const sameParentRev2Id = crypto.randomUUID()
+    const sameParentRev2DelId = crypto.randomUUID()
+    const sameParentRev2Run = makeRun(sameParentRev2Id, userId, {
+      agentId: 'agy',
+      roleId: 'role-reviewer',
+      roleSlug: 'reviewer',
+      delegationId: sameParentRev2DelId,
+      status: 'failed',
+      createdAt: '2027-01-02T11:25:00.000Z',
+      updatedAt: '2027-01-02T11:25:05.000Z',
+    })
+    const sameParentRev2Del: RoleDelegationSummary = {
+      ...revDelegation,
+      id: sameParentRev2DelId,
+      parentRunId: lead2Id,
+      specialistRunId: sameParentRev2Id,
+      turnSequenceOrdinal: 2,
+      createdAt: '2027-01-02T11:25:00.000Z',
+      updatedAt: '2027-01-02T11:25:05.000Z',
+    }
+    const peerRuns = [...runs, sameParentRev2Run]
+    const peerRows = projectConversationTranscriptRows({
+      snapshot: baseSnapshot({
+        messages: [userMsg, lead1Msg, lead2Msg, backendMsg, lead3Msg],
+        runs: peerRuns,
+        delegations: [revDelegation, backendDelegation, sameParentRev2Del],
+      }),
+      messageMeta: {},
+      sourceMessageId: undefined,
+      runArtifacts: undefined,
+      activeRun: undefined,
+      activeRunHasMessage: false,
+      runsById: new Map(peerRuns.map((r) => [r.id, r])),
+      isSideChat: false,
+      workflowRestartPaused: false,
+      hasNewerHistory: false,
+    })
+    const peerBackendIdx = peerRows.findIndex((r) => r.message?.id === backendMsg.id)
+    const peerRev2Idx = peerRows.findIndex((r) => r.run?.id === sameParentRev2Id)
+    const peerLead3Idx = peerRows.findIndex((r) => r.message?.id === lead3Msg.id)
+    expect(peerRev2Idx).toBe(peerBackendIdx + 1)
+    expect(peerRev2Idx).toBeLessThan(peerLead3Idx)
+  })
+
+  it('R03: falls back chronologically under rootUserMessageId when parentRunId is absent or evicted without sinking below later Lead hops', () => {
+    const userId = crypto.randomUUID()
+    const lead1Id = crypto.randomUUID()
+    const lead2Id = crypto.randomUUID()
+    const revRunId = crypto.randomUUID()
+    const revDelId = crypto.randomUUID()
+
+    const userMsg = makeMessage(1, {
+      id: userId,
+      role: 'user',
+      content: 'Continue',
+      createdAt: '2027-01-02T10:00:00.000Z',
+    })
+    const lead1Msg = makeMessage(2, {
+      role: 'assistant',
+      runId: lead1Id,
+      replyToMessageId: userId,
+      agentId: 'agy',
+      roleId: LEAD_ROLE_ID,
+      content: 'Hop 1',
+      createdAt: '2027-01-02T10:49:00.000Z',
+    })
+    const lead2Msg = makeMessage(3, {
+      role: 'assistant',
+      runId: lead2Id,
+      replyToMessageId: userId,
+      agentId: 'agy',
+      roleId: LEAD_ROLE_ID,
+      content: 'Hop 2 final',
+      createdAt: '2027-01-02T12:49:00.000Z',
+    })
+
+    const lead1Run = makeRun(lead1Id, userId, {
+      agentId: 'agy',
+      roleId: LEAD_ROLE_ID,
+      responseMessageId: lead1Msg.id,
+      status: 'completed',
+      createdAt: '2027-01-02T10:49:00.000Z',
+      updatedAt: '2027-01-02T10:49:00.000Z',
+    })
+    const revRun = makeRun(revRunId, userId, {
+      agentId: 'agy',
+      roleId: 'role-reviewer',
+      roleSlug: 'reviewer',
+      delegationId: revDelId,
+      status: 'failed',
+      createdAt: '2027-01-02T10:50:16.000Z',
+      updatedAt: '2027-01-02T10:50:25.000Z',
+    })
+    const lead2Run = makeRun(lead2Id, userId, {
+      agentId: 'agy',
+      roleId: LEAD_ROLE_ID,
+      responseMessageId: lead2Msg.id,
+      status: 'completed',
+      createdAt: '2027-01-02T12:48:00.000Z',
+      updatedAt: '2027-01-02T12:49:00.000Z',
+    })
+    const runs = [lead1Run, revRun, lead2Run]
+    const runsById = new Map(runs.map((r) => [r.id, r]))
+
+    // Case A: delegation summary evicted (parentRunId unavailable) -> chronological cutoff keeps @reviewer between Hop 1 and Hop 2.
+    const evictedDelRows = projectConversationTranscriptRows({
+      snapshot: baseSnapshot({
+        messages: [userMsg, lead1Msg, lead2Msg],
+        runs,
+        delegations: [],
+      }),
+      messageMeta: {},
+      sourceMessageId: undefined,
+      runArtifacts: undefined,
+      activeRun: undefined,
+      activeRunHasMessage: false,
+      runsById,
+      isSideChat: false,
+      workflowRestartPaused: false,
+      hasNewerHistory: false,
+    })
+    expect(evictedDelRows.findIndex((r) => r.run?.id === revRunId)).toBe(
+      evictedDelRows.findIndex((r) => r.message?.id === lead1Msg.id) + 1,
+    )
+    expect(evictedDelRows.findIndex((r) => r.run?.id === revRunId)).toBeLessThan(
+      evictedDelRows.findIndex((r) => r.message?.id === lead2Msg.id),
+    )
+
+    // Case B: parent Lead hop 1 had no visible message in window while userMsg + lead2Msg are resident -> still inserts before Hop 2.
+    const zeroProseParentRows = projectConversationTranscriptRows({
+      snapshot: baseSnapshot({
+        messages: [userMsg, lead2Msg],
+        runs,
+        delegations: [
+          {
+            id: revDelId,
+            sessionId,
+            rootUserMessageId: userId,
+            parentRunId: lead1Id,
+            targetRoleId: 'role-reviewer',
+            targetRoleSlug: 'reviewer',
+            targetRoleDisplayName: 'Stage Reviewer',
+            targetRoleRevision: 1,
+            targetAgentId: 'agy',
+            goal: 'Review',
+            doneCriteria: 'Done',
+            capability: 'read_only',
+            turnWriteAccess: 'read_only',
+            status: 'failed',
+            specialistRunId: revRunId,
+            turnSequenceOrdinal: 1,
+            createdAt: '2027-01-02T10:50:16.000Z',
+            updatedAt: '2027-01-02T10:50:25.000Z',
+          },
+        ],
+      }),
+      messageMeta: {},
+      sourceMessageId: undefined,
+      runArtifacts: undefined,
+      activeRun: undefined,
+      activeRunHasMessage: false,
+      runsById,
+      isSideChat: false,
+      workflowRestartPaused: false,
+      hasNewerHistory: false,
+    })
+    expect(zeroProseParentRows.findIndex((r) => r.run?.id === revRunId)).toBe(
+      zeroProseParentRows.findIndex((r) => r.message?.id === userMsg.id) + 1,
+    )
+    expect(zeroProseParentRows.findIndex((r) => r.run?.id === revRunId)).toBeLessThan(
+      zeroProseParentRows.findIndex((r) => r.message?.id === lead2Msg.id),
+    )
+  })
+
+  it('R02/R03 (partial eviction): preserves chronological peer order across partial delegation eviction and reversed run arrays for both message-backed and placeholder peers', () => {
+    const userId = crypto.randomUUID()
+    const lead2Id = crypto.randomUUID()
+    const lead3Id = crypto.randomUUID()
+    const peerEarlyRunId = crypto.randomUUID()
+    const peerEarlyDelId = crypto.randomUUID()
+    const peerLateRunId = crypto.randomUUID()
+    const peerLateDelId = crypto.randomUUID()
+
+    const userMsg = makeMessage(1, {
+      id: userId,
+      role: 'user',
+      content: 'Audit peers',
+      createdAt: '2027-01-02T11:00:00.000Z',
+    })
+    const lead2Msg = makeMessage(2, {
+      role: 'assistant',
+      runId: lead2Id,
+      replyToMessageId: userId,
+      agentId: 'agy',
+      roleId: LEAD_ROLE_ID,
+      content: 'Lead hop 2',
+      createdAt: '2027-01-02T11:20:00.000Z',
+    })
+    const peerEarlyMsg = makeMessage(3, {
+      role: 'assistant',
+      runId: peerEarlyRunId,
+      replyToMessageId: userId,
+      agentId: 'codex',
+      roleId: 'role-backend',
+      delegationId: peerEarlyDelId,
+      content: 'Early backend result',
+      createdAt: '2027-01-02T11:24:00.000Z',
+    })
+    const lead3Msg = makeMessage(4, {
+      role: 'assistant',
+      runId: lead3Id,
+      replyToMessageId: userId,
+      agentId: 'agy',
+      roleId: LEAD_ROLE_ID,
+      content: 'Lead hop 3',
+      createdAt: '2027-01-02T12:00:00.000Z',
+    })
+
+    const lead2Run = makeRun(lead2Id, userId, {
+      agentId: 'agy',
+      roleId: LEAD_ROLE_ID,
+      responseMessageId: lead2Msg.id,
+      status: 'completed',
+      createdAt: '2027-01-02T11:20:00.000Z',
+      updatedAt: '2027-01-02T11:20:00.000Z',
+    })
+    const peerEarlyMsgRun = makeRun(peerEarlyRunId, userId, {
+      agentId: 'codex',
+      roleId: 'role-backend',
+      roleSlug: 'backend',
+      delegationId: peerEarlyDelId,
+      responseMessageId: peerEarlyMsg.id,
+      status: 'completed',
+      createdAt: '2027-01-02T11:24:00.000Z',
+      updatedAt: '2027-01-02T11:24:00.000Z',
+    })
+    const peerEarlyPlaceholderRun = makeRun(peerEarlyRunId, userId, {
+      agentId: 'codex',
+      roleId: 'role-backend',
+      roleSlug: 'backend',
+      delegationId: peerEarlyDelId,
+      status: 'failed',
+      createdAt: '2027-01-02T11:24:00.000Z',
+      updatedAt: '2027-01-02T11:24:05.000Z',
+    })
+    const peerLateRun = makeRun(peerLateRunId, userId, {
+      agentId: 'agy',
+      roleId: 'role-reviewer',
+      roleSlug: 'reviewer',
+      delegationId: peerLateDelId,
+      status: 'failed',
+      createdAt: '2027-01-02T11:25:00.000Z',
+      updatedAt: '2027-01-02T11:25:05.000Z',
+    })
+    const lead3Run = makeRun(lead3Id, userId, {
+      agentId: 'agy',
+      roleId: LEAD_ROLE_ID,
+      responseMessageId: lead3Msg.id,
+      status: 'completed',
+      createdAt: '2027-01-02T12:00:00.000Z',
+      updatedAt: '2027-01-02T12:00:00.000Z',
+    })
+    const peerLateDelegation: RoleDelegationSummary = {
+      id: peerLateDelId,
+      sessionId,
+      rootUserMessageId: userId,
+      parentRunId: lead2Id,
+      targetRoleId: 'role-reviewer',
+      targetRoleSlug: 'reviewer',
+      targetRoleDisplayName: 'Stage Reviewer',
+      targetRoleRevision: 1,
+      targetAgentId: 'agy',
+      goal: 'Later review',
+      doneCriteria: 'Done',
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      status: 'failed',
+      specialistRunId: peerLateRunId,
+      turnSequenceOrdinal: 2,
+      createdAt: '2027-01-02T11:25:00.000Z',
+      updatedAt: '2027-01-02T11:25:05.000Z',
+    }
+    const peerEarlyDelegation: RoleDelegationSummary = {
+      ...peerLateDelegation,
+      id: peerEarlyDelId,
+      targetRoleId: 'role-backend',
+      targetRoleSlug: 'backend',
+      targetRoleDisplayName: 'Backend Pair',
+      targetAgentId: 'codex',
+      specialistRunId: peerEarlyRunId,
+      turnSequenceOrdinal: 1,
+      createdAt: '2027-01-02T11:24:00.000Z',
+      updatedAt: '2027-01-02T11:24:05.000Z',
+    }
+
+    // 1. Message-backed early peer (delegation evicted) + failed placeholder late peer (delegation resident),
+    //    tested in BOTH run iteration orders.
+    for (const orderedRuns of [
+      [lead2Run, peerEarlyMsgRun, peerLateRun, lead3Run],
+      [lead3Run, peerLateRun, peerEarlyMsgRun, lead2Run],
+    ]) {
+      const rows = projectConversationTranscriptRows({
+        snapshot: baseSnapshot({
+          messages: [userMsg, lead2Msg, peerEarlyMsg, lead3Msg],
+          runs: orderedRuns,
+          delegations: [peerLateDelegation],
+        }),
+        messageMeta: {},
+        sourceMessageId: undefined,
+        runArtifacts: undefined,
+        activeRun: undefined,
+        activeRunHasMessage: false,
+        runsById: new Map(orderedRuns.map((r) => [r.id, r])),
+        isSideChat: false,
+        workflowRestartPaused: false,
+        hasNewerHistory: false,
+      })
+      const l2Idx = rows.findIndex((r) => r.message?.id === lead2Msg.id)
+      const earlyIdx = rows.findIndex((r) => r.message?.id === peerEarlyMsg.id)
+      const lateIdx = rows.findIndex((r) => r.run?.id === peerLateRunId)
+      const l3Idx = rows.findIndex((r) => r.message?.id === lead3Msg.id)
+      expect([l2Idx, earlyIdx, lateIdx, l3Idx]).toEqual([l2Idx, l2Idx + 1, l2Idx + 2, l2Idx + 3])
+    }
+
+    // 2. Two placeholder peers with ONLY ONE delegation summary resident (either early or late),
+    //    tested in BOTH run iteration orders.
+    for (const residentDelegations of [[peerLateDelegation], [peerEarlyDelegation]]) {
+      for (const orderedRuns of [
+        [lead2Run, peerEarlyPlaceholderRun, peerLateRun, lead3Run],
+        [lead3Run, peerLateRun, peerEarlyPlaceholderRun, lead2Run],
+      ]) {
+        const rows = projectConversationTranscriptRows({
+          snapshot: baseSnapshot({
+            messages: [userMsg, lead2Msg, lead3Msg],
+            runs: orderedRuns,
+            delegations: residentDelegations,
+          }),
+          messageMeta: {},
+          sourceMessageId: undefined,
+          runArtifacts: undefined,
+          activeRun: undefined,
+          activeRunHasMessage: false,
+          runsById: new Map(orderedRuns.map((r) => [r.id, r])),
+          isSideChat: false,
+          workflowRestartPaused: false,
+          hasNewerHistory: false,
+        })
+        const l2Idx = rows.findIndex((r) => r.message?.id === lead2Msg.id)
+        const earlyIdx = rows.findIndex((r) => r.run?.id === peerEarlyRunId)
+        const lateIdx = rows.findIndex((r) => r.run?.id === peerLateRunId)
+        const l3Idx = rows.findIndex((r) => r.message?.id === lead3Msg.id)
+        expect([l2Idx, earlyIdx, lateIdx, l3Idx]).toEqual([l2Idx, l2Idx + 1, l2Idx + 2, l2Idx + 3])
+      }
+    }
+  })
+
+  it('R01/R05 (changes-only parent & post-steer tail): keeps specialist anchored after parent changes and post-steer tail without misattaching Lead 2 footer', () => {
+    // Case 1: Zero-message changes-only Lead 1 -> failed Specialist 1 -> Lead 2 reply.
+    {
+      const userId = crypto.randomUUID()
+      const lead1Id = crypto.randomUUID()
+      const lead2Id = crypto.randomUUID()
+      const spec1RunId = crypto.randomUUID()
+      const spec1DelId = crypto.randomUUID()
+
+      const userMsg = makeMessage(1, {
+        id: userId,
+        role: 'user',
+        content: 'Edit and review',
+        createdAt: '2027-01-02T10:00:00.000Z',
+      })
+      const lead2Msg = makeMessage(2, {
+        role: 'assistant',
+        runId: lead2Id,
+        replyToMessageId: userId,
+        agentId: 'agy',
+        roleId: LEAD_ROLE_ID,
+        content: 'Lead 2 wrap-up.',
+        createdAt: '2027-01-02T10:10:00.000Z',
+      })
+      const lead1Run = makeRun(lead1Id, userId, {
+        agentId: 'agy',
+        roleId: LEAD_ROLE_ID,
+        status: 'completed',
+        createdAt: '2027-01-02T10:01:00.000Z',
+        updatedAt: '2027-01-02T10:02:00.000Z',
+        workspaceChanges: {
+          id: crypto.randomUUID(),
+          sessionId,
+          projectId: crypto.randomUUID(),
+          runId: lead1Id,
+          agentId: 'agy',
+          state: 'ready',
+          fileCount: 1,
+          additions: 10,
+          deletions: 2,
+          undoUnavailableReason: null,
+          createdAt: '2027-01-02T10:01:00.000Z',
+          finalizedAt: '2027-01-02T10:02:00.000Z',
+        },
+      })
+      const spec1Run = makeRun(spec1RunId, userId, {
+        agentId: 'agy',
+        roleId: 'role-reviewer',
+        roleSlug: 'reviewer',
+        delegationId: spec1DelId,
+        status: 'failed',
+        createdAt: '2027-01-02T10:03:00.000Z',
+        updatedAt: '2027-01-02T10:03:09.000Z',
+      })
+      const lead2Run = makeRun(lead2Id, userId, {
+        agentId: 'agy',
+        roleId: LEAD_ROLE_ID,
+        responseMessageId: lead2Msg.id,
+        status: 'completed',
+        createdAt: '2027-01-02T10:09:00.000Z',
+        updatedAt: '2027-01-02T10:10:00.000Z',
+      })
+      const spec1Del: RoleDelegationSummary = {
+        id: spec1DelId,
+        sessionId,
+        rootUserMessageId: userId,
+        parentRunId: lead1Id,
+        targetRoleId: 'role-reviewer',
+        targetRoleSlug: 'reviewer',
+        targetRoleDisplayName: 'Stage Reviewer',
+        targetRoleRevision: 1,
+        targetAgentId: 'agy',
+        goal: 'Review hop 1 changes',
+        doneCriteria: 'Done',
+        capability: 'read_only',
+        turnWriteAccess: 'read_only',
+        status: 'failed',
+        specialistRunId: spec1RunId,
+        turnSequenceOrdinal: 1,
+        createdAt: '2027-01-02T10:03:00.000Z',
+        updatedAt: '2027-01-02T10:03:09.000Z',
+      }
+      for (const variantRuns of [
+        [lead1Run, spec1Run, lead2Run],
+        [lead1Run, spec1Run],
+      ]) {
+        const runsById = new Map(variantRuns.map((r) => [r.id, r]))
+        const rows = projectConversationTranscriptRows({
+          snapshot: baseSnapshot({
+            messages: [userMsg, lead2Msg],
+            runs: variantRuns,
+            delegations: [spec1Del],
+          }),
+          messageMeta: {},
+          sourceMessageId: undefined,
+          runArtifacts: [
+            {
+              userMessageId: userId,
+              agentId: 'agy',
+              roleId: LEAD_ROLE_ID,
+              totalCount: 1,
+              latestRunId: lead1Id,
+            },
+          ],
+          activeRun: undefined,
+          activeRunHasMessage: false,
+          runsById,
+          isSideChat: false,
+          workflowRestartPaused: false,
+          hasNewerHistory: false,
+        })
+        expect(rows.map((r) => r.key)).toEqual([
+          `message:${userMsg.id}`,
+          `changes:${lead1Id}`,
+          `reply:${userId}:agy:${spec1RunId}`,
+          `reply:${userId}:agy:${lead2Id}`,
+        ])
+        const placements = buildTurnFooterPlacements(rows, runsById)
+        expect(placements[1]?.footerMessage).toBeUndefined()
+        expect(placements[2]?.footerMessage).toBeUndefined()
+        expect(placements[3]?.hasBottomHoverActions).toBe(true)
+      }
+    }
+
+    // Case 2: Parent with pre-steer prose + steer user input + bodyless postSteerTailRun + changes -> post-steer Specialist -> Lead 2.
+    {
+      const userId = crypto.randomUUID()
+      const steerUserId = crypto.randomUUID()
+      const lead1Id = crypto.randomUUID()
+      const lead2Id = crypto.randomUUID()
+      const spec1RunId = crypto.randomUUID()
+      const spec1DelId = crypto.randomUUID()
+
+      const userMsg = makeMessage(1, {
+        id: userId,
+        role: 'user',
+        content: 'Start task',
+        createdAt: '2027-01-02T10:00:00.000Z',
+      })
+      const lead1PreSteerMsg = makeMessage(2, {
+        role: 'assistant',
+        runId: lead1Id,
+        replyToMessageId: userId,
+        agentId: 'agy',
+        roleId: LEAD_ROLE_ID,
+        content: 'Pre-steer analysis.',
+        createdAt: '2027-01-02T10:01:00.000Z',
+      })
+      const steerUserMsg = makeMessage(3, {
+        id: steerUserId,
+        role: 'user',
+        content: 'Also run review',
+        createdAt: '2027-01-02T10:02:00.000Z',
+      })
+      const lead2Msg = makeMessage(4, {
+        role: 'assistant',
+        runId: lead2Id,
+        replyToMessageId: userId,
+        agentId: 'agy',
+        roleId: LEAD_ROLE_ID,
+        content: 'Follow-up after review.',
+        createdAt: '2027-01-02T10:10:00.000Z',
+      })
+      const lead1Run = makeRun(lead1Id, userId, {
+        agentId: 'agy',
+        roleId: LEAD_ROLE_ID,
+        responseMessageId: lead1PreSteerMsg.id,
+        status: 'completed',
+        createdAt: '2027-01-02T10:00:30.000Z',
+        updatedAt: '2027-01-02T10:03:00.000Z',
+        steerSummary: {
+          settled: true,
+          lastInputMessageId: steerUserId,
+          lastInputSequence: 3,
+          activeSegmentOrdinal: 1,
+          hasActiveSegmentBody: false,
+          workLogSummary: {
+            segmentOrdinal: 1,
+            toolSteps: 1,
+            failedSteps: 0,
+            interruptedSteps: 0,
+            hasThinking: false,
+            startedAt: '2027-01-02T10:02:01.000Z',
+            endedAt: '2027-01-02T10:02:50.000Z',
+          },
+        },
+        workspaceChanges: {
+          id: crypto.randomUUID(),
+          sessionId,
+          projectId: crypto.randomUUID(),
+          runId: lead1Id,
+          agentId: 'agy',
+          state: 'ready',
+          fileCount: 1,
+          additions: 5,
+          deletions: 1,
+          undoUnavailableReason: null,
+          createdAt: '2027-01-02T10:02:30.000Z',
+          finalizedAt: '2027-01-02T10:02:55.000Z',
+        },
+      })
+      const spec1Run = makeRun(spec1RunId, userId, {
+        agentId: 'agy',
+        roleId: 'role-reviewer',
+        roleSlug: 'reviewer',
+        delegationId: spec1DelId,
+        status: 'failed',
+        createdAt: '2027-01-02T10:03:10.000Z',
+        updatedAt: '2027-01-02T10:03:19.000Z',
+      })
+      const lead2Run = makeRun(lead2Id, userId, {
+        agentId: 'agy',
+        roleId: LEAD_ROLE_ID,
+        responseMessageId: lead2Msg.id,
+        status: 'completed',
+        createdAt: '2027-01-02T10:09:00.000Z',
+        updatedAt: '2027-01-02T10:10:00.000Z',
+      })
+      const spec1Del: RoleDelegationSummary = {
+        id: spec1DelId,
+        sessionId,
+        rootUserMessageId: userId,
+        parentRunId: lead1Id,
+        targetRoleId: 'role-reviewer',
+        targetRoleSlug: 'reviewer',
+        targetRoleDisplayName: 'Stage Reviewer',
+        targetRoleRevision: 1,
+        targetAgentId: 'agy',
+        goal: 'Post-steer review',
+        doneCriteria: 'Done',
+        capability: 'read_only',
+        turnWriteAccess: 'read_only',
+        status: 'failed',
+        specialistRunId: spec1RunId,
+        turnSequenceOrdinal: 1,
+        createdAt: '2027-01-02T10:03:10.000Z',
+        updatedAt: '2027-01-02T10:03:19.000Z',
+      }
+      const runs = [lead1Run, spec1Run, lead2Run]
+      const runsById = new Map(runs.map((r) => [r.id, r]))
+      const rows = projectConversationTranscriptRows({
+        snapshot: baseSnapshot({
+          messages: [userMsg, lead1PreSteerMsg, steerUserMsg, lead2Msg],
+          runs,
+          delegations: [spec1Del],
+        }),
+        messageMeta: {},
+        sourceMessageId: undefined,
+        runArtifacts: [
+          {
+            userMessageId: userId,
+            agentId: 'agy',
+            roleId: LEAD_ROLE_ID,
+            totalCount: 1,
+            latestRunId: lead1Id,
+          },
+        ],
+        activeRun: undefined,
+        activeRunHasMessage: false,
+        runsById,
+        isSideChat: false,
+        workflowRestartPaused: false,
+        hasNewerHistory: false,
+      })
+      expect(rows.map((r) => r.key)).toEqual([
+        `message:${userMsg.id}`,
+        `reply:${userId}:agy:${lead1Id}`,
+        `message:${steerUserId}`,
+        `post-steer-tail:${lead1Id}`,
+        `changes:${lead1Id}`,
+        `reply:${userId}:agy:${spec1RunId}`,
+        `reply:${userId}:agy:${lead2Id}`,
+      ])
+      const placements = buildTurnFooterPlacements(rows, runsById)
+      const lead2Idx = rows.findIndex((r) => r.message?.id === lead2Msg.id)
+      const spec1Idx = rows.findIndex((r) => r.run?.id === spec1RunId)
+      expect(placements[spec1Idx]?.footerMessage).toBeUndefined()
+      expect(placements[lead2Idx]?.hasBottomHoverActions).toBe(true)
+    }
   })
 })

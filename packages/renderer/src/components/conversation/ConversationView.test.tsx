@@ -7690,6 +7690,50 @@ describe('buildTurnFooterPlacements & transcriptRowSpacing foreign fanout bounda
     expect(missingRunPlacements[0]!.hasBottomHoverActions).toBe(true)
     expect(missingRunPlacements[1]!.footerMessage).toBeUndefined()
     expect(missingRunPlacements[1]!.turnKey).toBeUndefined()
+
+    // R04: Standalone delegated specialist row with a foreign parentRunId (same rootUserMessageId)
+    // must flush the later Lead hop's footer and separate from different-parent peer rows with pb-6.
+    const foreignParentSpecRow = {
+      key: `reply:${turnBUserId}:agy:${crypto.randomUUID()}`,
+      message: undefined,
+      parentRunId: turnARunId,
+      run: {
+        ...leadRun,
+        id: crypto.randomUUID(),
+        userMessageId: turnBUserId,
+        roleId: 'role-reviewer',
+        delegationId: crypto.randomUUID(),
+        status: 'failed' as const,
+      },
+    }
+    const sameParentSpecRow = {
+      key: `reply:${turnBUserId}:codex:${crypto.randomUUID()}`,
+      message: undefined,
+      parentRunId: turnBRunId,
+      run: {
+        ...leadRun,
+        id: crypto.randomUUID(),
+        userMessageId: turnBUserId,
+        roleId: 'role-backend',
+        delegationId: crypto.randomUUID(),
+        status: 'completed' as const,
+      },
+    }
+    const sameRootForeignParentPlacements = buildTurnFooterPlacements(
+      [rows[0]!, foreignParentSpecRow],
+      runsById,
+    )
+    expect(sameRootForeignParentPlacements[0]!.hasBottomHoverActions).toBe(true)
+    expect(sameRootForeignParentPlacements[1]!.footerMessage).toBeUndefined()
+    expect(sameRootForeignParentPlacements[1]!.turnKey).toBeUndefined()
+    expect(transcriptRowSpacing(sameParentSpecRow, foreignParentSpecRow, runsById)).toBe('pb-6')
+    expect(
+      transcriptRowSpacing(
+        sameParentSpecRow,
+        { ...foreignParentSpecRow, parentRunId: turnBRunId },
+        runsById,
+      ),
+    ).toBe('pb-2')
   })
 
   it.each(['claude', 'codex', 'agy'] as const)(
